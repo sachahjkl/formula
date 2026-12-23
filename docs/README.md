@@ -49,6 +49,21 @@ Put flags after the command name. Run `formula <command> --help` for the full li
 - `--define NAME=value` (or `-D NAME=value`): defines a `#config(NAME, default)` constant.
 - `-o <path>` (or `--out <path>`): sets the output file or build output directory.
 
+### Build a library or a WebAssembly module
+
+Use `formula build src --emit obj` to produce an object for an external linker.
+Without `main`, the object includes the concrete procedures and globals of the root module.
+Calling a procedure named `entry` has no special effect on initialization.
+
+An object without `main` and a Modus module have no startup procedure.
+Their globals and `@(static)` locals need values the compiler can store in the image.
+For example, `len(Color)` uses the number of declared enum members, even when their values have gaps.
+If an initializer needs execution, the compiler reports `E7096`. Move the computation to a procedure the host calls.
+
+For WebAssembly, use `--target freestanding-wasm64p32`.
+The compiler keeps `main`, exported procedures, `@(init)` procedures and the code they use.
+Each instance runs initialization once. The host decides when to call `main`.
+
 ## Inspect SSA costs
 
 Run `formula ir tests/arithmetic.fm divide --release --cost` to replace the dump with a report before register allocation.
@@ -332,6 +347,10 @@ A multiple assignment evaluates the right-hand values once, from left to right. 
 
 #### Set initial values and check results
 
+Formula evaluates explicit arguments in written order, then omitted defaults in parameter order.
+A default runs at the call site. Names in the default refer to the scope of its signature.
+For an indirect call, the callback signature supplies the defaults. Two callbacks for the same procedure can use different defaults.
+
 A field initializer supplies the value when a literal omits that field.
 A named result starts at its declared initial value. A partial return sets the first results in order.
 A bare return keeps the current results. A deferred statement can still change them before the caller receives them.
@@ -392,6 +411,11 @@ If a name also matches a positional enum member, write `x = x` for the field or 
 
 Use `#packed` to remove padding. Use `#place field` to put the next declaration at an existing field's offset.
 For a set of flags, declare an enum of bit positions and use `bit_set[Enum]`.
+To choose storage explicitly, use `bit_set[Enum; u32]`. Use an integer type with enough bits for every position in the set's domain.
+A range in a bit set literal uses constant bounds. Only included members must lie in the set's domain.
+An empty or reversed range contributes no members, even at the limits of `int`.
+When you convert a `bit_set` to a number, its mask is unsigned. A `bit_field` uses the sign of its storage type.
+Each member of a `bit_field` uses its own declared type.
 
 Named `struct` declarations are nominal. Unnamed `struct { ... }` types share structural identity when their field names, types, order, and layout flags match.
 Give each direct field a different name. Use `_` for padding.
@@ -481,6 +505,8 @@ A fixed destination supplies the element type and requires the exact length.
 Use an explicit element type for an empty array. In `[u8(1), 2]`, both elements are bytes. `[u8(1), 256]` fails because `256` does not fit.
 In `int.[1, 3 = 7, 9]`, indices one and two hold zero.
 A computed array takes its length from a fixed array or a constant range. The body can use runtime data.
+In a constant array, a `#run` in the element expression executes once for each element that reaches it.
+For an empty array, the compiler still checks the expression. A named constant keeps its own value across all elements.
 
 ```formula
 #module motion
@@ -539,7 +565,12 @@ main :: proc() {
 
 `0..<len(values)` excludes the upper bound. In a collection loop, the value comes first and the index second. Each `switch` case ends without falling through. The empty `case:` handles all other indices.
 
-`defer` runs the check when `main` exits, after the loop fills the array. Multiple deferred statements run in reverse order. If a call ends in a Boolean or error result, `or_return` propagates failure to the caller. For example, `value := parse(text) or_return` binds `value` only on success.
+`defer` runs the check when `main` exits, after the loop fills the array. Multiple deferred statements run in reverse order.
+If a call ends in a Boolean or error result, `or_return` propagates failure to the caller.
+For example, `value := parse(text) or_return` binds `value` only on success.
+
+A parameter default can also use `or_return`. If a call omits that argument, the calling procedure must accept the failure result.
+Supplying the argument skips the default.
 
 A switch on an enum checks all cases unless you specify `#partial` or provide a default.
 Use `fallthrough` to continue into the following case.
@@ -918,7 +949,20 @@ If the copies need too much memory, use an ordinary `for` loop when all elements
 For a subset, return `[]Field_Info` from a filter and use `#for field in #run saved_fields(Player)`.
 The loop index follows the filtered order. `field.index` identifies the original declaration.
 
-`#if` discards incompatible branches before checking them. `compiles(expr)` probes an expression without running it.
+`#if` discards unselected branches before checking them. An unconditional declaration is in scope regardless of source order.
+A declaration inside a branch enters scope when the compiler selects that branch.
+A declaration condition can use an alias of a name in scope, even through an intermediate constant.
+
+`compiles(expr)` checks an expression without running it. It checks all required operands and omitted arguments.
+It can use a procedure signature without checking its body. It can also use a typed constant alias declared later.
+For example, `compiles(TABLE[0])` can check the element type of a computed array without evaluating its elements.
+
+A probe can reuse the result of a completed `#run`. If it needs a new `#run`, it returns `false`.
+This includes choosing a `#if` branch, determining an array type or supplying a value to a generic record.
+
+For a circular constant dependency, the compiler reports `E7016` once per declaration in the cycle.
+A reader outside the cycle gets no cycle error.
+
 To generate a whole block, return `Code` from `#code { ... }` and use `#insert derive_decoder(T)` in the caller.
 For a closed union, use an exhaustive switch expression. Include `case nil` when the type permits it.
 See the [decoder example](../tests/generated_decoder.fm).
@@ -990,14 +1034,31 @@ main :: proc() {
 
 A standalone `#run` block executes during checking, even inside a procedure that the program never calls.
 The block can use constants and its own locals. It cannot read a runtime local from the enclosing procedure.
+The result of `#run` follows the assignment rules of its destination. For a typed integer, use an explicit conversion to obtain a float.
+A fixed array length can depend on `#run`, as in `len([N]u8 {})`. When the compiler first needs `N`, it obtains the value and keeps any changes to `#no_reset` globals.
 `#compile_time` distinguishes compile-time execution. `#filepath` gives the directory of `#file` after path remapping.
 
 Each `#run` initializes an ordinary global or `@(static)` local on the first read, write or address operation.
 A skipped branch cannot trigger its initializer. In the example, reading `early` also initializes `later`.
 
-At program startup, ordinary globals start at zero. Within a module, initializers run in declaration order.
+A slice returned by `#run` keeps its address even when its length is zero.
+For example, `items[1:1]` points at the second element of a two-element array. A `nil` slice has no address.
+The array must outlive the call. A slice into a local array cannot escape the call, even if the slice is empty.
+
+An `any` stores an address in `data` and a type identifier in `id`.
+For `ANSWER: any: i32(42)`, `ANSWER.id` is `typeid_of(i32)`. A copy keeps the same address.
+A typed null pointer keeps its pointer type. A bare `nil` gives an empty `any`.
+
+At program startup, ordinary globals start at zero. Imported modules initialize before their importers.
+Within a module, initializers run in declaration order.
 The initializer of `early` reads `later` before its assignment. The program therefore sees zero in `early`.
 After the global initializers, startup applies context defaults and calls the `@(init)` procedures.
+
+A local declared with `@(static)` keeps its value across calls. Declare one variable at a time.
+At startup, reachable statics initialize in declaration order, before the first call.
+A nested static initializes before the static that contains it. A read before initialization sees zero.
+Its initializer can use constants, globals, other static locals, and variables declared inside the initializer.
+The initializer cannot use the enclosing procedure's parameters or automatic variables. A jump cannot leave the initializer.
 
 Prefix a mutable module variable with `#no_reset` to retain its last successful compile-time value at startup.
 Later evaluations see the retained value, including explicit zeros. A failed evaluation publishes no change.
@@ -1062,6 +1123,10 @@ See the [wire round trip and property test](../tests/everyday_composition.fm) an
 ### Compile-time `Scope` and `#expand` macros
 
 `#expand` inserts the body at each call site. Local names stay separate: `caller.value` reads 23 from `main`, while `local_scope.value` reads 19 from `add_bias`. Pass `#scope_caller` to access a caller’s bindings.
+
+Each expansion has its own omitted defaults. A `#run` in one of these defaults runs once for that expansion.
+An explicit argument skips the default. Neither `type_of` nor `compiles` starts the run.
+In a default, `or_return` propagates failure to the calling procedure. Inside the expanded body, it ends the expanded call.
 
 ```formula
 #module scopes

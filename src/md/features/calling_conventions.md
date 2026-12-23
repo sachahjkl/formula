@@ -33,7 +33,10 @@ Once Modus or the standard library needs custom conventions (`Preserve_All` for 
 - **Structural type identity**: two procedure types with identical canonical `Abi_Descriptor` fields share the same `Type_Id`. Built-in conventions (`"win64"`, `"sysv"`, `"c"`, `"contextless"`, default Formula) are predefined constants of the same struct, so `proc "win64" (...)` and `proc #abi(abi.Win64) (...)` are identical types.
 - **Escape hatch**: if a future ABI exceeds the declarative fields (for example custom per-argument placement), a `#run (Signature) -> Call_Plan` callback produces the per-parameter assignment directly without adding a dedicated ABI sub-language.
 
-The checker interns the built-in conventions once per target. It keeps the resulting IDs with the descriptor table that each worker copies. Several conventions can share one descriptor, so an enum value cannot serve as its ID. Only new descriptors from `#abi` need the shared lock.
+The checker interns the built-in conventions once per target. Several conventions can share one descriptor, so an enum value cannot serve as its ID.
+Size the descriptor table from the distinct conventions in the program. Keep a published prefix valid when the table grows.
+A worker can read an existing ID. If it needs a new descriptor, retry the body on the coordinator in source order.
+The calling convention at index zero is valid. A failed allocation must stop checking before a different type takes that convention.
 
 ## Selection in the IR
 

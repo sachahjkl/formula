@@ -600,8 +600,8 @@ Contrast a serial chain with independent work. Check a loop with a recurrence, a
 Inspect real procedures from BFS, JSON scanning and ChaCha20 without changing the benchmarks.
 
 Keep ordinary IR dumps and generated program bytes unchanged. Compare identical inputs with the reference compiler.
-Use the [release gate](speed_budget.md#release-self-build-gate): at least 1,000,000 physical lines/s at the median,
-16 threads on workhorse, compiler cache disabled. Report the last 24 and the number of passing builds.
+For the [release gate](speed_budget.md#release-self-build-gate), the median must exceed 1,000,000 physical lines per second.
+Use 16 threads on `workhorse` with the compiler cache disabled. Report the median of the last 24 builds and the number of passing builds.
 At `91c30ffc`, 248,198 lines took 237.75 ms at the median (63/80 at the floor; last 24: 246.65 ms).
 Check identical inputs separately so adding compiler source cannot buy a speedup.
 Before changing code generation, compare results with C and use paired user cycles at multiple stack positions.

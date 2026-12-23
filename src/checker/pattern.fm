@@ -8,11 +8,15 @@
 #import "std:lang/parser"
 
 PATTERN_MAX_UNION_VARIANTS :: 64
-PATTERN_MAX_BINDINGS :: 16
 
-// A case keeps its bindings in a list of 16, which the check of an unused binding and of a name bound twice reads, so
-// a 17th binding is an error, never a binding that these checks miss.
-PATTERN_BINDINGS_FULL :: "a case binds at most 16 names"
+// The scope holds named bindings. The discard reference has a local but no name in scope.
+Pattern_Bindings :: struct {
+	first: u32,
+	discard_reference: u32,
+	later_alternative: bool,
+	present:         []bool,
+	failures_before: u64,
+}
 
 // Returns true if `sw_node` uses pattern matching (structs/arrays/unions, guards, wildcards, bindings, or compound cases).
 switch_needs_pattern_engine :: proc(bc: ^Body_Checker, sw_node: u32, subj_type: Type_Id) -> bool {
@@ -54,7 +58,7 @@ switch_needs_pattern_engine :: proc(bc: ^Body_Checker, sw_node: u32, subj_type: 
 }
 
 // Checks whether a pattern node is an identifier that resolves to an existing constant/type (not a fresh binding).
-pattern_ident_is_const_or_type :: proc(bc: ^Body_Checker, name: string) -> bool {
+pattern_ident_is_const_or_type :: proc(bc: ^Body_Checker, name: string, symbol: u32) -> bool {
 	p := bc.program
 	if primitive_type_lookup(name) != TYPE_INVALID || prelude_type_lookup(p, name) != TYPE_INVALID do return true
 	_, is_pb := lookup_poly_binding(p, name)
@@ -63,48 +67,72 @@ pattern_ident_is_const_or_type :: proc(bc: ^Body_Checker, name: string) -> bool 
 	if is_pv do return true
 	_, is_lc := body_lookup_local_const(bc, name)
 	if is_lc do return true
-	sym := lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, name)
-	return sym != 0 && (p.symbols[sym].kind == .Const || p.symbols[sym].kind == .Type)
+	return symbol != 0 && (p.symbols[symbol].kind == .Const || p.symbols[symbol].kind == .Type)
 }
 
-// Recursively checks a match pattern against `subj_type`, registering bindings into `bind_names`/`bind_lids`.
-// The rules of a name that is no constant in a pattern (src/md/features/match.md, "The patterns"): `x is P` binds
-// no name, and a name that resolves to a variable is an error, as the reader can take it for a comparison. A name that
-// an alternative of the same case already bound binds the same local.
-pattern_binding_allowed :: proc(bc: ^Body_Checker, token: u32, name: string, bound: []string, allow_bind: bool) -> bool {
-	p := bc.program
-	if !allow_bind {
+// A name from another scope is a variable, which a pattern cannot compare. A name already bound by this case
+// reuses its local, so each matching alternative can supply the value to the same guard and body.
+pattern_bind :: proc(bc: ^Body_Checker, node: u32, name: string, symbol: u32, subject: Type_Id, bindings: ^Pattern_Bindings, by_reference: bool) -> bool {
+	p     := bc.program
+	f     := p.files[bc.file_index]
+	token := f.ast.nodes[node].token
+	if bindings == nil {
 		program_error(p, bc.file_index, token, "x is P binds no name", "E5201")
 		return false
 	}
-
-	for bound_name in bound {
-		if bound_name == name do return true
+	if body_failure_count(bc) != bindings.failures_before do return false
+	if name == "_" && bindings.discard_reference != 0 {
+		f.node_symbols[node] = LOCAL_SYMBOL_BASE + bindings.discard_reference
+		return true
 	}
 
-	if _, is_local := body_lookup_local(bc, name); is_local {
+	local_type  := subject if by_reference else type_default_concrete(p, subject)
+	local_index := body_find_local_binding(bc, name)
+	is_variable := false
+	if local_index >= 0 {
+		binding := &body_bindings(bc)[local_index]
+		if u32(local_index) >= bindings.first {
+			index := u32(local_index) - bindings.first
+			if !bindings.later_alternative || bindings.present[index] {
+				program_error_named(p, bc.file_index, token, "the pattern alternative binds ", name, " more than once", "E5217")
+				return false
+			}
+			local := &p.locals[binding.local_id]
+			if local.type_id != local_type {
+				program_error_message(p, bc.file_index, token, message_three("the binding ", subject_name(name), " has type ", subject_type(local_type), " in this alternative; the first alternative uses ", subject_type(local.type_id), ""), "E5220")
+				return false
+			}
+			if local.is_ref != by_reference {
+				ending := " by reference in each alternative" if local.is_ref else " by value in each alternative"
+				program_error_named(p, bc.file_index, token, "bind ", name, ending, "E5221")
+				return false
+			}
+			bindings.present[index] = true
+			f.node_symbols[node]    = LOCAL_SYMBOL_BASE + binding.local_id
+			return true
+		}
+		if !binding.is_scope_param {
+			if binding.marks != 0 do body_binding_use(bc, binding)
+			is_variable = true
+		}
+	}
+	if is_variable || (symbol != 0 && p.symbols[symbol].kind == .Global) {
 		program_error(p, bc.file_index, token, "a pattern compares constants", "E5202")
 		program_note(p, .Help, "compare a variable in a guard")
 		return false
 	}
-	sym := lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, name)
-	if sym != 0 && p.symbols[sym].kind == .Global {
-		program_error(p, bc.file_index, token, "a pattern compares constants", "E5202")
-		program_note(p, .Help, "compare a variable in a guard")
+
+	if bindings.later_alternative && name != "_" {
+		program_error_named(p, bc.file_index, token, "the pattern alternative introduces ", name, ", which the first alternative does not bind", "E5219")
 		return false
 	}
+	local_id := body_add_local(bc, name, local_type, false, 0, by_reference) or_return
+	if name == "_" do bindings.discard_reference = local_id
+	f.node_symbols[node] = LOCAL_SYMBOL_BASE + local_id
 	return true
 }
 
-check_pattern :: proc(
-	bc: ^Body_Checker,
-	pat_node: u32,
-	subj_type: Type_Id,
-	bind_names: []string,
-	bind_lids: []u32,
-	bind_count: ^int,
-	allow_bind: bool,
-) {
+check_pattern :: proc(bc: ^Body_Checker, pat_node: u32, subj_type: Type_Id, bindings: ^Pattern_Bindings = nil) {
 	if pat_node == parser.NO_NODE || subj_type == TYPE_INVALID do return
 	p  := bc.program
 	f  := p.files[bc.file_index]
@@ -113,41 +141,11 @@ check_pattern :: proc(
 	ensure_type_layout(p, ut)
 	st := p.types[ut]
 
-	// Wildcard `_`.
-	if pn.kind == .Expr_Ident && node_tok_text(p, bc.file_index, pn.token) == "_" {
-		f.node_types[pat_node] = subj_type
-		return
-	}
-
 	// Reference binding `&r`.
 	if pn.kind == .Expr_Unary && f.ast.tokens[pn.token].kind == .Ampersand && pn.a != parser.NO_NODE && f.ast.nodes[pn.a].kind == .Expr_Ident {
-		rname := node_tok_text(p, bc.file_index, f.ast.nodes[pn.a].token)
-		if !pattern_binding_allowed(bc, f.ast.nodes[pn.a].token, rname, bind_names[:bind_count^], allow_bind) do return
-		if allow_bind {
-			existing := u32(0)
-
-			for bi in 0..<bind_count^ {
-				if bind_names[bi] == rname {
-					existing = bind_lids[bi]
-					break
-				}
-			}
-
-			if existing != 0 {
-				f.node_symbols[pn.a] = LOCAL_SYMBOL_BASE + existing
-			} else {
-				lid, allocated := body_add_local(bc, rname, subj_type, false, 0, true)
-				if !allocated do return
-				f.node_symbols[pn.a] = LOCAL_SYMBOL_BASE + lid
-				if bind_count^ < len(bind_names) {
-					bind_names[bind_count^] = rname
-					bind_lids[bind_count^]  = lid
-					bind_count^ += 1
-				} else {
-					program_error(p, bc.file_index, f.ast.nodes[pn.a].token, PATTERN_BINDINGS_FULL, "E5203")
-				}
-			}
-		}
+		name   := node_tok_text(p, bc.file_index, f.ast.nodes[pn.a].token)
+		symbol := lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, name)
+		if !pattern_bind(bc, pn.a, name, symbol, subj_type, bindings, true) do return
 		f.node_types[pat_node] = subj_type
 		return
 	}
@@ -161,6 +159,19 @@ check_pattern :: proc(
 		}
 		f.node_types[pat_node] = subj_type
 		return
+	}
+
+	name: string
+	symbol: u32
+	is_binding := false
+	if pn.kind == .Expr_Ident {
+		name = node_tok_text(p, bc.file_index, pn.token)
+		if name == "_" {
+			f.node_types[pat_node] = subj_type
+			return
+		}
+		symbol     = lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, name)
+		is_binding = !pattern_ident_is_const_or_type(bc, name, symbol)
 	}
 
 	// Union subject: `nil`, `Type`, `Type{...}`, `Type(inner_pat)`.
@@ -193,7 +204,7 @@ check_pattern :: proc(
 						suggest_field(p, vt, fname, bc.file_index)
 					} else {
 						f.node_symbols[it] = fid
-						check_pattern(bc, itn.a, p.fields[fid].type_id, bind_names, bind_lids, bind_count, allow_bind)
+						check_pattern(bc, itn.a, p.fields[fid].type_id, bindings)
 					}
 				} else if itn.kind == .Expr_Ident {
 					fname    := node_tok_text(p, bc.file_index, itn.token)
@@ -202,7 +213,7 @@ check_pattern :: proc(
 						program_error_lacks(p, bc.file_index, itn.token, vt, "field", fname, "E5204")
 						suggest_field(p, vt, fname, bc.file_index)
 					} else {
-						check_pattern(bc, it, p.fields[fid].type_id, bind_names, bind_lids, bind_count, allow_bind)
+						check_pattern(bc, it, p.fields[fid].type_id, bindings)
 					}
 				} else {
 					program_error_typed(p, bc.file_index, error_place_node(it), "a pattern of ", vt, " names each field as `field = pattern` or `field`", "E5205")
@@ -222,11 +233,11 @@ check_pattern :: proc(
 			f.node_symbols[pat_node] = node_sym_encode_pattern_tag(union_variant_tag(p, ut, vidx))
 			f.node_types[pat_node]   = vt
 			if pn.b != parser.NO_NODE {
-				check_pattern(bc, pn.b, vt, bind_names, bind_lids, bind_count, allow_bind)
+				check_pattern(bc, pn.b, vt, bindings)
 			}
 			return
 		}
-		if pn.kind == .Type_Named || (pn.kind == .Expr_Ident && pattern_ident_is_const_or_type(bc, node_tok_text(p, bc.file_index, pn.token))) {
+		if pn.kind == .Type_Named || (pn.kind == .Expr_Ident && !is_binding) {
 			vt := resolve_type_node(p, bc.file_index, pat_node)
 			vidx, _, found := union_find_variant(p, ut, vt)
 			if !found {
@@ -254,7 +265,7 @@ check_pattern :: proc(
 					suggest_field(p, ut, fname, bc.file_index)
 				} else {
 					f.node_symbols[it] = fid
-					check_pattern(bc, itn.a, p.fields[fid].type_id, bind_names, bind_lids, bind_count, allow_bind)
+					check_pattern(bc, itn.a, p.fields[fid].type_id, bindings)
 				}
 			} else if itn.kind == .Expr_Ident {
 				fname    := node_tok_text(p, bc.file_index, itn.token)
@@ -263,7 +274,7 @@ check_pattern :: proc(
 					program_error_lacks(p, bc.file_index, itn.token, ut, "field", fname, "E5204")
 					suggest_field(p, ut, fname, bc.file_index)
 				} else {
-					check_pattern(bc, it, p.fields[fid].type_id, bind_names, bind_lids, bind_count, allow_bind)
+					check_pattern(bc, it, p.fields[fid].type_id, bindings)
 				}
 			} else {
 				program_error_typed(p, bc.file_index, error_place_node(it), "a pattern of ", subj_type, " names each field as `field = pattern` or `field`", "E5205")
@@ -285,7 +296,7 @@ check_pattern :: proc(
 				program_error_typed(p, bc.file_index, error_place_node(it), "too many elements in pattern of ", subj_type, "", "E5206")
 				break
 			}
-			check_pattern(bc, it, st.element_type, bind_names, bind_lids, bind_count, allow_bind)
+			check_pattern(bc, it, st.element_type, bindings)
 			elem_count += 1
 			it = f.ast.nodes[it].next
 		}
@@ -293,39 +304,10 @@ check_pattern :: proc(
 		return
 	}
 
-	// Value binding by copy (fresh identifier not naming a constant/type).
-	if pn.kind == .Expr_Ident {
-		iname := node_tok_text(p, bc.file_index, pn.token)
-		if !pattern_ident_is_const_or_type(bc, iname) {
-			if !pattern_binding_allowed(bc, pn.token, iname, bind_names[:bind_count^], allow_bind) do return
-			if allow_bind {
-				existing := u32(0)
-
-				for bi in 0..<bind_count^ {
-					if bind_names[bi] == iname {
-						existing = bind_lids[bi]
-						break
-					}
-				}
-
-				if existing != 0 {
-					f.node_symbols[pat_node] = LOCAL_SYMBOL_BASE + existing
-				} else {
-					lid, allocated := body_add_local(bc, iname, type_default_concrete(p, subj_type), false, 0)
-					if !allocated do return
-					f.node_symbols[pat_node] = LOCAL_SYMBOL_BASE + lid
-					if bind_count^ < len(bind_names) {
-						bind_names[bind_count^] = iname
-						bind_lids[bind_count^]  = lid
-						bind_count^ += 1
-					} else {
-						program_error(p, bc.file_index, pn.token, PATTERN_BINDINGS_FULL, "E5203")
-					}
-				}
-			}
-			f.node_types[pat_node] = subj_type
-			return
-		}
+	if is_binding {
+		if !pattern_bind(bc, pat_node, name, symbol, subj_type, bindings, false) do return
+		f.node_types[pat_node] = subj_type
+		return
 	}
 
 	// Constant / literal / enum shorthand value pattern: its type fits the subject of the switch.
@@ -669,6 +651,39 @@ pattern_binding_token :: proc(p: ^Program, file_index: File_Id, pattern: u32, na
 	return found
 }
 
+// The first alternative declares the locals. Later alternatives fill their slots before the guard can use them.
+check_case_patterns :: proc(bc: ^Body_Checker, first_pattern: u32, subject: Type_Id, bindings: ^Pattern_Bindings) -> bool {
+	p := bc.program
+	f := p.files[bc.file_index]
+
+	for pattern := first_pattern; pattern != parser.NO_NODE; pattern = f.ast.nodes[pattern].next {
+		bindings.failures_before = body_failure_count(bc)
+		check_pattern(bc, pattern, subject, bindings)
+		if p.parallel_abort || p.table_full || body_failure_count(bc) != bindings.failures_before do return false
+
+		if !bindings.later_alternative {
+			bindings.later_alternative = true
+			count := bc.scope_count - bindings.first
+			if count != 0 && f.ast.nodes[pattern].next != parser.NO_NODE {
+				marks := parameter_marks(p, bc.file_index, count)
+				if marks == nil do return false
+				bindings.present = marks[:count]
+			}
+		} else {
+			for index in 0..<len(bindings.present) {
+				if !bindings.present[index] {
+					name := body_bindings(bc)[bindings.first + u32(index)].name
+					program_error_named(p, bc.file_index, f.ast.nodes[pattern].token, "the pattern alternative does not bind ", name, ", which the first alternative binds", "E5218")
+					return false
+				}
+				bindings.present[index] = false
+			}
+		}
+	}
+
+	return true
+}
+
 // Checks a pattern `Stmt_Switch` or `Expr_Switch` (`NODE_FLAG_PATTERN_SWITCH`), including bindings, guards, and match diagnostics.
 check_pattern_switch :: proc(bc: ^Body_Checker, node: u32, subj_type: Type_Id, expected: Type_Id = TYPE_INVALID) -> Type_Id {
 	p := bc.program
@@ -740,32 +755,33 @@ check_pattern_switch :: proc(bc: ^Body_Checker, node: u32, subj_type: Type_Id, e
 	branches: Closure_Branches = ---
 	closure_begin_branches(bc, &branches, n.token)
 	defer bc.closure_branches = branches.parent
-	case_start := branches.start
-	c := n.b
+	case_start     := branches.start
+	patterns_valid := true
 
-	for c != parser.NO_NODE {
+	case_loop: for c := n.b; c != parser.NO_NODE; c = f.ast.nodes[c].next {
 		cn := f.ast.nodes[c]
 		body_push_scope(bc)
-		bind_names: [PATTERN_MAX_BINDINGS]string
-		bind_lids: [PATTERN_MAX_BINDINGS]u32
-		bind_count := 0
+		defer body_pop_scope(bc)
+		bindings    := Pattern_Bindings {first = bc.scope_count}
+		binding_end := bindings.first
 
 		if cn.a == parser.NO_NODE {
 			has_default = true
 		} else {
+			if !check_case_patterns(bc, cn.a, eff_subj_t, &bindings) {
+				if p.parallel_abort || p.table_full do return TYPE_INVALID
+				patterns_valid   = false
+				prev_fallthrough = false
+				continue case_loop
+			}
 			if seen_catchall do case_never_reached(p, bc.file_index, cn.a, catchall_token)
-			// Check each alternative pattern in this case.
+			// Count coverage only after all alternatives can reach the same guard and body.
 			single_variant_type := TYPE_INVALID
 			alt_count := 0
 			m         := cn.a
 
 			for m != parser.NO_NODE {
 				mn := f.ast.nodes[m]
-				check_pattern(bc, m, eff_subj_t, bind_names, bind_lids, &bind_count, true)
-				if p.parallel_abort || p.table_full {
-					body_pop_scope(bc)
-					return TYPE_INVALID
-				}
 				if st.kind == .Union && node_sym_is_pattern_tag(f.node_symbols[m]) {
 					vtag := node_sym_pattern_tag(f.node_symbols[m])
 					if vtag > 0 {
@@ -855,21 +871,19 @@ check_pattern_switch :: proc(bc: ^Body_Checker, node: u32, subj_type: Type_Id, e
 				m = mn.next
 			}
 
+			binding_end = bc.scope_count
 			if is_ts {
 				bname := node_tok_text(p, bc.file_index, n.token)
 				bt    := eff_subj_t
 				if alt_count == 1 && single_variant_type != TYPE_INVALID do bt = single_variant_type
 				blid, allocated := body_add_local(bc, bname, bt, false, 0, by_ref)
-				if !allocated {
-					body_pop_scope(bc)
-					return TYPE_INVALID
-				}
+				if !allocated do return TYPE_INVALID
 				f.node_symbols[c] = LOCAL_SYMBOL_BASE + blid
 				f.node_types[c]   = bt
 			}
 		}
 
-		if !is_expr && prev_fallthrough && bind_count > 0 {
+		if !is_expr && prev_fallthrough && (binding_end > bindings.first || bindings.discard_reference != 0) {
 			program_error(p, bc.file_index, prev_fall_tok, "fallthrough goes into a case with bindings", "E5209")
 		}
 		if cn.c != parser.NO_NODE {
@@ -895,11 +909,10 @@ check_pattern_switch :: proc(bc: ^Body_Checker, node: u32, subj_type: Type_Id, e
 
 		closure_case_end(bc, &case_start, cn.b, is_expr)
 
-		// Check unused pattern bindings (catches misspelled constants like `MAX_DEPHT`).
-		for bi in 0..<bind_count {
-			bname := bind_names[bi]
-			if bname == "_" do continue
-			used := cn.c != parser.NO_NODE && ast_subtree_uses_ident(p, bc.file_index, cn.c, bname)
+		// Read only the pattern bindings. The type-switch name and the body can add more to the same scope.
+		for index in bindings.first..<binding_end {
+			bname := body_bindings(bc)[index].name
+			used  := cn.c != parser.NO_NODE && ast_subtree_uses_ident(p, bc.file_index, cn.c, bname)
 			if !used {
 				sc := cn.b
 
@@ -917,14 +930,12 @@ check_pattern_switch :: proc(bc: ^Body_Checker, node: u32, subj_type: Type_Id, e
 			}
 		}
 
-		body_pop_scope(bc)
 		prev_fallthrough = has_fall
 		prev_fall_tok    = fall_tok
-		c = cn.next
 	}
 
 	// Exhaustiveness check for non-`#partial` switches (and always for `switch` expressions) without catchall/default.
-	if !is_partial && !has_default && !seen_catchall {
+	if patterns_valid && !is_partial && !has_default && !seen_catchall {
 		if st.kind == .Union {
 			tag, split_type, split_tag, complete := union_first_uncovered(p, st, covered_union, covered_sub_union, sub_union_type)
 			if !complete {
@@ -958,7 +969,8 @@ check_pattern_switch :: proc(bc: ^Body_Checker, node: u32, subj_type: Type_Id, e
 	if !complete && bc.closure_journal.count != branches.start {
 		complete = pattern_cases_cover_each(p, st, is_two_bool_struct, covered_union, covered_sub_union, sub_union_type, covered_bool_pair, covered_members, !st.is_no_nil, covered_bool_true, covered_bool_false)
 	}
-	closure_join_switch(bc, &branches, complete)
+	closure_join_switch(bc, &branches, complete && patterns_valid)
+	if !patterns_valid do return TYPE_INVALID
 	if is_expr do return switch_expr_finalize_result(bc, &expr_result, node)
 	return TYPE_VOID
 }

@@ -15,8 +15,8 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 
 ## The important subtleties
 
-- **The output is the same bytes for the same inputs**, for any count of threads and any schedule. The messages of the build program arrive in waves sorted by the place in the source, never in the order of completion ([features/metaprogramming.md](features/metaprogramming.md), "The phases and the waves").
-- **The build program modifies a declaration only in two windows**: before its typecheck, or in the wave of its own `Typechecked` message for a body. Later, a `#run` can have used the old form at one schedule and not at another ([features/metaprogramming.md](features/metaprogramming.md), "The modification mode").
+- **The same inputs give the same bytes** for any thread count and schedule. Each message wave follows file order, then registration order within each file. See [the phases and the waves](features/metaprogramming.md#the-phases-and-the-waves).
+- **An edit applies to the declaration in the current message.** In [modification mode](features/metaprogramming.md#the-modification-mode), `Parsed` permits declaration edits. `Typechecked` permits only a new procedure body. A `#run` that calls a modifiable procedure waits for its entire wave to close.
 - **A source module builds to a module, which a cache keeps by key.** The key holds the sources, the build program, the compiler, the options and each input that compile-time code read, so a hit is exact ([features/modules.md](features/modules.md)).
 - **One workspace builds all of modus.** A source module is typechecked once; a procedure is generated once and placed in each output that reaches it ([infrastructure/compiler_architecture.md](infrastructure/compiler_architecture.md), "One workspace, many outputs").
 - **The context costs nothing where it is not used.** It travels in `r15` only in the procedures that need it, computed on the call graph ([features/context.md](features/context.md)). The translated code of modus uses none.

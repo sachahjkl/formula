@@ -19,9 +19,19 @@ The compiler gives facts: the image of the program (its bytes, rebases, referenc
 
 An object without `main` uses each concrete procedure and global of the root module as a reachability root. A top-level `#run` does not change those roots or suppress the object writer.
 
+Select the startup procedure once per native image. Layout, lowering and the merge of worker data must use the same symbol. An object without `main` is a library. Calling a procedure named `entry` in that library must not reset its globals or static locals. A build program can use a parameterless `entry` in a workspace without `main`. A Modus module has no startup procedure.
+
+Without a startup procedure, fold checked initializers to values and constant objects without resolving names or executing code again. Materialize slice backing in the initialized part of writable data. Use the same relocation records for initializer values and constant objects. Reject an initializer that needs execution. Substituting zero changes the first read.
+
+Fold a fixed `len` from the checked type. For a type operand, read the type in its binding because the operand itself has type `typeid`. Count declared enum members and use the element or lane count of a fixed array or SIMD type. A fixed length never needs the operand's value.
+
+If no IR entry initializes the global storage, the image stores static initializers for globals and `@(static)` locals in its initialized data prefix. Use the checked aggregate defaults for omitted fields and elements. An explicit field or element replaces both the default bytes and their relocations. For a structure-of-arrays layout, place each field of an explicit element in its column. Read saved `#run` values during emission. An IR entry keeps responsibility for initialization when present.
+
 ## Native image bounds
 
 Compute each aligned extent before storing it in the image's 32-bit offsets. Check the writable data, thread-local block and page-aligned image separately. The zero tail needs no initializer buffer.
+
+Each code patch contributes at most one rebase or one code reference. Each data relocation contributes at most one rebase. Reserve these bounds before applying patches. Losing a rebase after an allocation failure leaves an invalid pointer in the image.
 
 Check each relative displacement against its signed field at its actual origin. A large zero tail does not make an earlier reference invalid. For a relocatable object, the linker decides the distance between sections. The compiler checks references it resolves within a section.
 
@@ -267,7 +277,7 @@ A build never stops with no reason. Each refusal of the code generator and of a 
 - **An import** that its DLL lacks names the procedure and the DLL that exports it (`windows_exports_check`).
 - **An error counted with no text** is a fault of formula: `build_failed` then says so with its phase, ``the phase `generate` failed with an error that has no text``. Until 2026-12-10 such a build ended with "generate stopped" alone.
   - The cause on the Windows job of CI: the guesses of the lowering set `suppress_errors` on the one program that the workers share. Two workers that saved and restored it at once left it set, so the next error was counted with no text.
-  - A guess in the code generator now writes no field of the program (`checker.suppress_begin`), as the code generator keeps no error of a guess (`in_codegen`).
+  - A guess in the code generator now writes no field of the program (`checker.suppress_begin`), as the code generator keeps no error of a guess (`program.codegen_mode != .None`).
   - `tests/stress/codegen_guesses.fm` builds 400 programs, 8 at once on 16 threads: master failed it in 2 runs of 4.
 - An error of the code generator is given on the main thread while no worker runs (`checker.codegen_error_message`).
 

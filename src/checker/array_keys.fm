@@ -1,0 +1,202 @@
+#module checker
+
+#import "std:lang/parser"
+
+@(private)
+constant_array_index :: proc(p: ^Program, file: File_Id, node: u32, key: Type_Id) -> Constant_Int {
+	if node == parser.NO_NODE do return {}
+	expression := p.files[file].ast.nodes[node]
+	if key != TYPE_INVALID && expression.kind == .Expr_Selector && expression.a == parser.NO_NODE {
+		return constant_enum_member(p, key, node_tok_text(p, file, expression.token))
+	}
+	return eval_const_typed(p, file, node)
+}
+
+// Keep an invalid position distinct from an unknown index, as lower_index_int does.
+@(private)
+array_index_position :: proc(p: ^Program, index: Constant_Int, array: ^Type_Info = nil) -> u64 {
+	low      := u64(index.value)
+	high     := constant_wide_high(p, index)
+	negative := (high >> 63 != 0) != constant_integer_extended(p, index, high)
+	if array == nil || array.kind != .Array || array.index_enum == TYPE_INVALID do return low if high == 0 && !negative else ~u64(0)
+	// Subtraction uses two words. Exclude values that cannot have the sign of a key with those bits.
+	if negative != (type_is_signed(p, array.index_enum) && high >> 63 != 0) do return ~u64(0)
+	origin := array.kind_data.array_minimum
+	position, upper := comptime_u128_sub(low, high, u64(origin.low), u64(origin.high))
+	return position if upper == 0 else ~u64(0)
+}
+
+constant_array_position :: proc(p: ^Program, file: File_Id, node: u32, array: ^Type_Info) -> (position: u64, ok: bool) {
+	key   := array.index_enum if array.kind == .Array else TYPE_INVALID
+	index := constant_array_index(p, file, node, key)
+	if !index.ok do return 0, false
+	return array_index_position(p, index, array), true
+}
+
+// Save each endpoint before the next expression can change its backing storage.
+@(private = "file")
+array_key_bound :: proc(p: ^Program, file: File_Id, slot, operand: u32, array: ^Type_Info, body: ^Body_Checker) -> (value: i64, ok: bool) {
+	f      := p.files[file]
+	errors := p.error_count
+	cycles := p.cycle_count
+	index_enum := array.index_enum if array != nil && array.kind == .Array else TYPE_INVALID
+	if body != nil && operand != parser.NO_NODE {
+		expected := index_enum if index_enum != TYPE_INVALID else TYPE_INT
+		checked  := check_operand_with_hint(body, operand, expected, descend = true)
+		if checked == TYPE_INVALID || projection_interrupted(p, errors, cycles) do return 0, false
+		if !check_index_type(body, operand, checked, INDEX_TYPES, "E4048") do return 0, false
+	}
+	symbol := f.node_symbols[slot]
+	if node_sym_is_comptime(symbol) {
+		id := symbol - COMPTIME_SYMBOL_BASE
+		if id < p.comptime_value_count && p.comptime_values[id].kind == .Int do return p.comptime_values[id].int_val, true
+	}
+	index := if operand == parser.NO_NODE {
+		array_key_name(p, file, slot, index_enum, body)
+	} else {
+		constant_array_index(p, file, operand, index_enum)
+	}
+	if projection_interrupted(p, errors, cycles) do return 0, false
+	if !valid_index_type(p, index.type_id) {
+		place := slot if operand == parser.NO_NODE else operand
+		program_error_typed(p, file, error_place_node(place), "", index.type_id, INDEX_TYPES, "E4048")
+		return 0, false
+	}
+	if !index.ok do return 0, false
+	if index_enum != TYPE_INVALID {
+		value = i64(array_index_position(p, index, array))
+	} else {
+		if !type_dimension_fits_int(p, index) {
+			program_error(p, file, f.ast.nodes[slot].token, "array literal index out of bounds", "E4041")
+			return 0, false
+		}
+		value = index.value
+	}
+	if !comptime_can_publish(p) do return value, true
+	if p.active_bc != nil && p.active_bc.constant_check == .Computed_Element && p.computed_binding == nil do return value, true
+	id := comptime_value_add(p)
+	if id == 0 do return 0, false
+	p.comptime_values[id] = Comptime_Value {kind = .Int, type_id = TYPE_INT, int_val = value}
+	keep_declaration_run(p, file, slot, id, f.node_types[slot])
+	return value, true
+}
+
+// Return inclusive positions. The minimum may be outside the range of an ordinary int.
+array_key_bounds :: proc(p: ^Program, file: File_Id, node: u32, array: ^Type_Info = nil, body: ^Body_Checker = nil) -> (first, last: i64, ok: bool) {
+	f   := p.files[file]
+	key := f.ast.nodes[node].b
+	if key == parser.NO_NODE || f.ast.nodes[key].kind != .Switch_Range {
+		operand      := key if f.ast.nodes[node].flags & parser.NODE_FLAG_KEYED_INIT != 0 else parser.NO_NODE
+		value, known := array_key_bound(p, file, node, operand, array, body)
+		return value, value, known
+	}
+	bounds         := f.ast.nodes[key]
+	low, low_known := array_key_bound(p, file, node, bounds.a, array, body)
+	if constant_dependency_blocked(p) || (p.waiting_mode && p.waiting_hit) do return 0, 0, false
+	high, high_known := array_key_bound(p, file, key, bounds.b, array, body)
+	if !low_known || !high_known do return 0, 0, false
+	if bounds.flags & parser.NODE_FLAG_RANGE_INCLUSIVE == 0 {
+		if high <= low do return 0, -1, true
+		high -= 1
+	}
+	return low, high, true
+}
+
+// A bare key shares the field syntax of a record. It has no separate expression node.
+@(private = "file")
+array_key_name :: proc(p: ^Program, file: File_Id, node: u32, index_enum: Type_Id, body: ^Body_Checker) -> Constant_Int {
+	if body != nil {
+		name := node_tok_text(p, file, p.files[file].ast.nodes[node].token)
+		if body_find_local_binding(body, name) >= 0 do return {}
+		_, _, _, promoted := body_using_field(body, name)
+		if promoted || p.table_full || p.parallel_abort do return {}
+		if index, found := body_lookup_local_const(body, name); found {
+			constant := body.local_consts[index]
+			syntax_record_local_binding(p, file, node, constant.name)
+			if constant.comptime_id == 0 do return {}
+			return constant_value_integer(p, p.comptime_values[constant.comptime_id])
+		}
+	}
+	return eval_const_name(p, file, node, index_enum)
+}
+
+@(private = "file")
+array_key_active :: proc(p: ^Program, request: Constant_Request) -> bool {
+	if p.symbols[request.symbol].const_settling do return true
+
+	for evaluation := p.constant_evaluation; evaluation != nil; evaluation = evaluation.walk.outer_evaluation {
+		node := constant_graph_find(evaluation.walk, request)
+		if node != nil && !node.finished do return true
+	}
+
+	return false
+}
+
+// A later key can overwrite one position of an earlier range.
+@(private)
+array_literal_projection :: proc(p: ^Program, file: File_Id, node: u32, type: Type_Id, zero: bool, position: u32, owner: u32) -> (File_Id, u32, Type_Id, bool, bool) {
+	array := &p.types[type]
+	if zero || node == parser.NO_NODE do return file, parser.NO_NODE, array.element_type, true, true
+	source  := p.files[file]
+	literal := source.ast.nodes[node]
+	// A computed array has one body. Its values live in its folded object.
+	if literal.kind != .Expr_Compound || literal.c != parser.NO_NODE do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	next     := u32(0)
+	selected := parser.NO_NODE
+
+	for current := literal.b; current != parser.NO_NODE; current = source.ast.nodes[current].next {
+		entry       := source.ast.nodes[current]
+		first, last := next, next
+		value       := current
+		if entry.kind == .Field_Init {
+			start, end: i64
+			known: bool
+			ready := node_sym_is_comptime(source.node_symbols[current])
+			if ready && entry.b != parser.NO_NODE && source.ast.nodes[entry.b].kind == .Switch_Range {
+				ready = node_sym_is_comptime(source.node_symbols[entry.b])
+			}
+			if ready || owner == 0 || p.codegen_mode != .None || p.parallel_mode {
+				start, end, known = array_key_bounds(p, file, current, array)
+			} else {
+				// An active key sees the prefix that supplied its input.
+				request := Constant_Request {kind = .Array_Key, symbol = owner, .file, node = current, element = type}
+				if selected != parser.NO_NODE && array_key_active(p, request) do break
+				answer := resolve_constant_request(p, request)
+				start, end, known = answer.first, answer.last, answer.known
+			}
+			if !known || start < 0 || end < start || end >= i64(array.array_length) do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+			first, last = u32(start), u32(end)
+			value       = entry.a
+		}
+		if first <= position && position <= last do selected = value
+		next = last + 1
+	}
+
+	return file, selected, array.element_type, selected == parser.NO_NODE, true
+}
+
+// A key advances the next position. A later key can fill a hole without shortening the array.
+@(private)
+array_literal_count :: proc(p: ^Program, file: File_Id, node: u32, element: Type_Id, body: ^Body_Checker) -> (count: u32, ok: bool) {
+	source   := p.files[file]
+	position := i64(0)
+
+	for current := source.ast.nodes[node].b; current != parser.NO_NODE; current = source.ast.nodes[current].next {
+		entry := source.ast.nodes[current]
+		if entry.kind == .Field_Init {
+			errors := p.error_count
+			cycles := p.cycle_count
+			first, last, known := array_key_bounds(p, file, current, body = body)
+			if projection_interrupted(p, errors, cycles) do return 0, false
+			if known && first >= 0 && last >= first do position = last
+		}
+		if position >= i64(U32_MAX) || u64(position + 1) * u64(p.types[element].size) > U32_MAX {
+			program_error(p, file, entry.token, "the inferred array exceeds the size limit", "E7033")
+			return 0, false
+		}
+		position += 1
+		count     = max(count, u32(position))
+	}
+
+	return count, true
+}

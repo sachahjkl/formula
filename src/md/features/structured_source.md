@@ -919,8 +919,20 @@ Keep this index specific to the captured configuration. Unchecked branches have 
 Reject a rename when rechecking fails or a resolved occurrence changes target.
 Replay declaration names and integer values together on the parent before accepting a child.
 Keep spelling, prepared name hashes and all spans consistent with a fresh capture.
-During indexing only, record integer constant lookups in a separate table. A folded value in the normal
-node table can hide the declaration used by an array length or another constant. Do not change evaluation results.
+During indexing only, record resolved constant names in a separate table. A folded value in the normal node table
+can hide the declaration used by a scalar, a projection, or a type expression. Do not change evaluation results.
+Record the binding before checking the value or type. A retry can short-circuit and skip a read that already resolved.
+For a projection, record the base constant at its own token. Use the same scope and probe limits as ordinary references.
+Index the immediate declaration selected by name lookup for each type, value and procedure reference.
+The evaluation target can follow several aliases. It cannot replace the immediate binding, even when both names have the same spelling.
+An alias without an editable name still owns a scope binding. Its initializer supplies the reference to the next declaration in the chain.
+
+An explicit `compiles` or `is_constant` operand contributes its resolved source names to the reference index.
+Keep the binding even when a later part of the operand fails. Discard temporary checker annotations and execution edges.
+Confine each probe to the operand's source tokens and to declarations that survive it.
+Discard bindings from speculative overload checks. A nested explicit operand follows the enclosing probe's limits.
+A top-level `#if` can select an active branch while diagnostics are suppressed. Keep its explicit probe bindings.
+Rebuild these bindings after a rename. Refuse the edit if it adds, drops or retargets an indexed occurrence.
 
 ## Named type references
 

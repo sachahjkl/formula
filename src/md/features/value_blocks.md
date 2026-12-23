@@ -16,6 +16,13 @@ Keep ordinary statement `if` and postfix conditionals. A block never changes the
 For an error summary, collect explicit exits from the prefix and follow the final value on fallthrough.
 Keep its source location, so the two arms of a conditional have distinct evidence.
 
+Preserve the type and storage of a conditional result through aliases, nested branches and `#run`.
+An arm can name a type or convert a value. Only a type value passes its type binding to the conditional.
+An ordinary conditional uses the common branch type. A `#if` checks only its selected branch.
+An untyped branch can supply a value but cannot set the destination type of a `#run` in the other branch.
+Keep the run's source type until the checker joins the branches.
+Reuse checked run results when the constant settles after an earlier check or wait.
+
 Offer a migration only when all paths initialize one fresh local exactly once and the new expression preserves
 its type, evaluation order, scope and cleanup. Keep comments and skip uncertain edits. The CLI and editor
 must use the same checked edits. Do not rewrite an existing concise conditional for style alone.

@@ -132,8 +132,9 @@ Codegen :: struct {
 	data_size: u32,
 	tbss_size: u32,
 	thread_local_block: bool, // the thread-local globals live in a block of each thread (src/md/features/thread_local.md)
-	patches:     []Patch,
-	patch_count: u32,
+	patches:        []Patch,
+	patch_count:    u32,
+	startup_symbol: u32, // Only this procedure can extend the image with storage for startup temporaries.
 	// The procedure that is being generated.
 	proc_symbol:      u32,
 	procedure_cache:  ^buildcache.Procedure_Cache,
@@ -170,7 +171,8 @@ Codegen :: struct {
 	check_place_name_symbol:   u32,
 	check_place_name_plus_one: u32,
 	// Cached `.rodata` offsets of emitted `Program.constant_objects` (0xFFFFFFFF = not yet emitted).
-	constant_object_ro_off: []u32,
+	constant_object_ro_off:       []u32,
+	constant_object_data_offsets: []u32, // Offset plus one, indexed by constant object ID.
 	// Per-procedure out-of-line cold bounds-check stubs (flushed right after epilogue `ret`).
 	bounds_stubs:      []amd64.Cold_Bounds_Stub,
 	bounds_stub_count: u32,
@@ -404,7 +406,9 @@ rodata_ensure_constant_object :: proc(cg: ^Codegen, obj_id: u32) -> u32 {
 			switch rel.kind {
 			case .Object:
 				if rel.target > 0 && rel.target < p.constant_object_count {
-					if identifier := p.constant_objects[rel.target].loaded_file; identifier != 0 {
+					if int(rel.target) < len(cg.constant_object_data_offsets) && cg.constant_object_data_offsets[rel.target] != 0 {
+						add_rodata_patch(cg, .Absolute_64, .Data, cur_off + rel.offset, cg.constant_object_data_offsets[rel.target] - 1 + rel.addend)
+					} else if identifier := p.constant_objects[rel.target].loaded_file; identifier != 0 {
 						add_rodata_patch(cg, .Absolute_64, .Loaded_File, cur_off + rel.offset, identifier, rel.addend)
 					} else {
 						t_off := reserve_one(cg, rel.target, &queue, &q_tail)
@@ -427,44 +431,51 @@ rodata_ensure_constant_object :: proc(cg: ^Codegen, obj_id: u32) -> u32 {
 	return root_off
 }
 
+write_constant_object_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, object, source_offset, size, base_off: u32) {
+	p       := cg.program
+	obj     := &p.constant_objects[object]
+	src_end := min(source_offset + size, u32(len(obj.bytes)))
+	if src_end > source_offset {
+		static_copy_bytes(cg, dst, relocs, base_off, obj.bytes[source_offset:src_end])
+	}
+
+	for ri in u32(0)..<obj.reloc_count {
+		rel := obj.relocs[ri]
+		if rel.offset < source_offset || rel.offset >= src_end do continue
+		place := base_off + (rel.offset - source_offset)
+		switch rel.kind {
+		case .Object:
+			if rel.target > 0 && rel.target < p.constant_object_count {
+				if int(rel.target) < len(cg.constant_object_data_offsets) && cg.constant_object_data_offsets[rel.target] != 0 {
+					static_emit_ptr_reloc(cg, relocs, place, .Data, cg.constant_object_data_offsets[rel.target] - 1 + rel.addend)
+				} else if identifier := p.constant_objects[rel.target].loaded_file; identifier != 0 {
+					static_emit_ptr_reloc(cg, relocs, place, .Loaded_File, identifier, rel.addend)
+				} else {
+					t_off := rodata_ensure_constant_object(cg, rel.target)
+					static_emit_ptr_reloc(cg, relocs, place, .Rodata, t_off + rel.addend)
+				}
+			}
+		case .Procedure:
+			if rel.target > 0 && rel.target < p.symbol_count {
+				psym := checker.resolve_symbol_alias(p, rel.target)
+				if p.symbols[psym].kind == .Proc {
+					static_emit_ptr_reloc(cg, relocs, place, .Procedure, psym)
+				}
+			}
+		case .Global:
+			static_emit_symbol_address(cg, relocs, place, rel.target, rel.addend)
+		}
+	}
+}
+
 // Writes a compile-time `Comptime_Value` into pre-allocated `.rodata` (when `relocs == nil`) or `.data` (`dst`) at `base_off`.
 write_comptime_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, tid: checker.Type_Id, cv: checker.Comptime_Value, base_off: u32) {
+	if cv.kind == .Invalid do return
 	p   := cg.program
 	cur := checker.type_unwrap_distinct(p, checker.type_default_concrete(p, tid))
 	t   := p.types[cur]
 	if cv.kind == .Object && cv.object_id > 0 && cv.object_id < p.constant_object_count {
-		obj     := &p.constant_objects[cv.object_id]
-		src_end := min(cv.byte_offset + t.size, u32(len(obj.bytes)))
-		if src_end > cv.byte_offset {
-			static_copy_bytes(cg, dst, relocs, base_off, obj.bytes[cv.byte_offset:src_end])
-		}
-
-		for ri in u32(0)..<obj.reloc_count {
-			rel := obj.relocs[ri]
-			if rel.offset < cv.byte_offset || rel.offset >= src_end do continue
-			place := base_off + (rel.offset - cv.byte_offset)
-			switch rel.kind {
-			case .Object:
-				if rel.target > 0 && rel.target < p.constant_object_count {
-					if identifier := p.constant_objects[rel.target].loaded_file; identifier != 0 {
-						static_emit_ptr_reloc(cg, relocs, place, .Loaded_File, identifier, rel.addend)
-					} else {
-						t_off := rodata_ensure_constant_object(cg, rel.target)
-						static_emit_ptr_reloc(cg, relocs, place, .Rodata, t_off + rel.addend)
-					}
-				}
-			case .Procedure:
-				if rel.target > 0 && rel.target < p.symbol_count {
-					psym := checker.resolve_symbol_alias(p, rel.target)
-					if p.symbols[psym].kind == .Proc {
-						static_emit_ptr_reloc(cg, relocs, place, .Procedure, psym)
-					}
-				}
-			case .Global:
-				static_emit_symbol_address(cg, relocs, place, rel.target, rel.addend)
-			}
-		}
-
+		write_constant_object_into(cg, dst, relocs, cv.object_id, cv.byte_offset, t.size, base_off)
 		return
 	}
 	if t.kind == .String || t.kind == .Untyped_String {
@@ -1073,299 +1084,6 @@ rodata_patch_scalar :: proc(cg: ^Codegen, base_off: u32, size: u32, v: u64) {
 	}
 }
 
-// Recursively writes a compile-time constant expression of type `tid` into
-// `cg.rodata` (when `relocs == nil`) or into `.data` buffer `dst` (when `relocs != nil`) at `base_off`.
-write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, fi: checker.File_Id, tid: checker.Type_Id, node: u32, base_off: u32) {
-	p    := cg.program
-	f    := p.files[fi]
-	utid := checker.type_unwrap_distinct(p, tid)
-	t    := p.types[utid]
-	if node == parser.NO_NODE do return
-	cur_node := node
-	n        := f.ast.nodes[cur_node]
-	if t.kind == .String {
-		sv, sok := checker.eval_const_string(p, fi, cur_node)
-		if sok && static_emit_text_pointer(cg, relocs, base_off, sv) {
-			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, u64(len(sv)))
-		}
-		return
-	}
-	if t.kind == .Cstring {
-		if n.kind == .Expr_Nil do return
-		sv, sok := checker.eval_const_string(p, fi, cur_node)
-		if sok {
-			_ = static_emit_text_pointer(cg, relocs, base_off, sv, require_terminator = true)
-		}
-		return
-	}
-	if t.kind == .Proc {
-		procedure := checker.expr_const_proc_symbol(p, fi, cur_node)
-		if procedure != 0 do static_emit_ptr_reloc(cg, relocs, base_off, .Procedure, procedure)
-		return
-	}
-	if (t.kind == .Pointer || t.kind == .Rawptr) && n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Ampersand && n.a != parser.NO_NODE {
-		target := checker.constant_address_symbol(p, fi, n.a)
-		if target != 0 {
-			static_emit_symbol_address(cg, relocs, base_off, target, 0)
-			return
-		}
-	}
-	if t.kind == .Struct || t.kind == .Array || t.kind == .Simd || t.kind == .Union || t.kind == .Bit_Set || t.kind == .Bit_Field || t.kind == .Slice {
-		csym := u32(0)
-		if n.kind == .Expr_Ident {
-			csym = f.node_symbols[cur_node]
-			if csym == 0 {
-				csym = checker.lookup_module_symbol_in_file(p, f.module_index, fi, checker.node_tok_text(p, fi, n.token))
-			}
-		} else if n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident {
-			tmod, is_imp := checker.lookup_import(p, fi, checker.node_tok_text(p, fi, f.ast.nodes[n.a].token))
-			if is_imp {
-				csym = checker.lookup_module_symbol(p, tmod, checker.node_tok_text(p, fi, n.token))
-			}
-		}
-		if checker.node_sym_is_comptime(csym) {
-			write_comptime_value_into(cg, dst, relocs, tid, p.comptime_values[csym - checker.COMPTIME_SYMBOL_BASE], base_off)
-			return
-		}
-		if csym > 0 && csym < checker.COMPTIME_SYMBOL_BASE && p.symbols[csym].kind == .Const {
-			if p.symbols[csym].alias_target != 0 do csym = p.symbols[csym].alias_target
-			cs := p.symbols[csym]
-			if cs.kind == .Const && cs.kind_data.constant.comptime_id != 0 {
-				write_comptime_value_into(cg, dst, relocs, tid, p.comptime_values[cs.kind_data.constant.comptime_id], base_off)
-				return
-			}
-			cdecl := p.files[cs.file_index].ast.nodes[cs.decl_node]
-			if cdecl.b != parser.NO_NODE {
-				write_const_expr_into(cg, dst, relocs, cs.file_index, tid, cdecl.b, base_off)
-				return
-			}
-		}
-		// A field or an element of a constant (`THEME.accent.foreground`, `TABLE[2]`) is the node that it names. A form
-		// that names no node is a constant that `checker.const_aggregate_settle` evaluated.
-		if n.kind == .Expr_Selector || n.kind == .Expr_Index {
-			efi, enode, _, ezero, eok := checker.resolve_const_aggregate_literal(p, fi, cur_node)
-			if eok {
-				if !ezero do write_const_expr_into(cg, dst, relocs, efi, tid, enode, base_off)
-				return
-			}
-		}
-	}
-	if t.kind == .Enum {
-		if n.kind == .Expr_Selector && n.a == parser.NO_NODE {
-			ev, _ := checker.lookup_enum_member(p, utid, checker.node_tok_text(p, fi, n.token))
-			static_patch_scalar(cg, dst, relocs, base_off, t.size, u64(ev))
-			return
-		}
-		ev, _ := checker.eval_const_int(p, fi, cur_node)
-		static_patch_scalar(cg, dst, relocs, base_off, t.size, u64(ev))
-		return
-	}
-	if t.kind == .Bit_Set && n.kind == .Expr_Compound {
-		elem_t  := checker.type_unwrap_distinct(p, t.element_type)
-		mask_lo := u64(0)
-		mask_hi := u64(0)
-		cur     := n.b
-
-		for cur != parser.NO_NODE {
-			en := f.ast.nodes[cur]
-			ev := i64(0)
-			if p.types[elem_t].kind == .Enum && en.kind == .Expr_Selector && en.a == parser.NO_NODE {
-				ev, _ = checker.lookup_enum_member(p, elem_t, checker.node_tok_text(p, fi, en.token))
-			} else {
-				ev, _ = checker.eval_const_int(p, fi, cur)
-			}
-			bit := u64(ev)
-			if bit < 64 do mask_lo |= u64(1) << bit
-			else if bit < 128 do mask_hi |= u64(1) << (bit - 64)
-			cur = en.next
-		}
-
-		static_patch_scalar(cg, dst, relocs, base_off, t.size, mask_lo, mask_hi)
-		return
-	}
-	if t.kind == .Union {
-		if n.kind == .Expr_Nil || (n.kind == .Expr_Compound && n.a == parser.NO_NODE && n.b == parser.NO_NODE) {
-			return
-		}
-		vi := u32(0)
-		if t.field_count > 1 {
-			nt := f.node_types[cur_node]
-
-			for i in u32(0)..<t.field_count {
-				if p.fields[t.first_field + i].type_id == nt {
-					vi = i
-					break
-				}
-			}
-		}
-		if vi < t.field_count {
-			vtid := p.fields[t.first_field + vi].type_id
-			write_const_expr_into(cg, dst, relocs, fi, vtid, cur_node, base_off)
-			if t.kind_data.union_tag.size > 0 {
-				tag := checker.union_variant_tag(p, utid, vi)
-				static_patch_scalar(cg, dst, relocs, base_off + t.kind_data.union_tag.offset, t.kind_data.union_tag.size, u64(tag))
-			}
-		}
-		return
-	}
-	if t.kind == .Bit_Field && n.kind == .Expr_Compound {
-		low, high, known := checker.eval_const_bit_field_words(p, fi, cur_node, utid)
-		if known do static_patch_scalar(cg, dst, relocs, base_off, t.size, low, high)
-		return
-	}
-	if t.kind == .Struct && n.kind == .Expr_Compound {
-		pos := u32(0)
-		cur := n.b
-
-		for cur != parser.NO_NODE {
-			en := f.ast.nodes[cur]
-			if en.kind == .Field_Init {
-				fname := checker.node_tok_text(p, fi, en.token)
-				ftid, foff, found := checker.lookup_struct_field_deep(p, utid, fname)
-				if found {
-					write_const_expr_into(cg, dst, relocs, fi, ftid, en.a, base_off + foff)
-				}
-			} else {
-				for pos < t.field_count && .Placed in p.fields[t.first_field + pos].flags {
-					pos += 1
-				}
-
-				if pos < t.field_count {
-					fld := p.fields[t.first_field + pos]
-					write_const_expr_into(cg, dst, relocs, fi, fld.type_id, cur, base_off + fld.offset)
-					pos += 1
-				}
-			}
-			cur = en.next
-		}
-
-		return
-	}
-	if t.kind == .Slice {
-		elem_t     := p.types[t.element_type]
-		elem_size  := elem_t.size
-		elem_align := elem_t.align
-		if elem_align < 1 do elem_align = 1
-		if n.kind == .Expr_Compound {
-			// Determine slice length (supports both positional and keyed initializers).
-			max_len := u32(0)
-			idx     := u32(0)
-			cur     := n.b
-
-			for cur != parser.NO_NODE {
-				en         := f.ast.nodes[cur]
-				target_idx := idx
-				if en.kind == .Field_Init {
-					cval, _   := checker.eval_field_init_key_int(p, fi, cur, 0)
-					target_idx = u32(cval)
-					idx        = target_idx + 1
-				} else {
-					idx += 1
-				}
-				if target_idx + 1 > max_len do max_len = target_idx + 1
-				cur = en.next
-			}
-
-			if max_len > 0 {
-				for (cg.rodata.length % elem_align) != 0 {
-					encoder.emit_u8(&cg.rodata, 0)
-				}
-
-				elems_off := cg.rodata.length
-				encoder.buffer_append_zeros(&cg.rodata, max_len * elem_size)
-				static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, elems_off)
-				static_patch_scalar(cg, dst, relocs, base_off + 8, 8, u64(max_len))
-				idx = 0
-				cur = n.b
-
-				for cur != parser.NO_NODE {
-					en         := f.ast.nodes[cur]
-					target_idx := idx
-					val_node   := cur
-					if en.kind == .Field_Init {
-						cval, _   := checker.eval_field_init_key_int(p, fi, cur, 0)
-						target_idx = u32(cval)
-						idx        = target_idx + 1
-						val_node   = en.a
-					} else {
-						idx += 1
-					}
-					if target_idx < max_len {
-						write_const_expr_into(cg, nil, nil, fi, t.element_type, val_node, elems_off + target_idx * elem_size)
-					}
-					cur = en.next
-				}
-			}
-			return
-		}
-		sv, sok := checker.eval_const_string(p, fi, cur_node)
-		if sok && static_emit_text_pointer(cg, relocs, base_off, sv, elem_align) {
-			elem_count := u64(len(sv)) / u64(elem_size) if elem_size > 1 else u64(len(sv))
-			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, elem_count)
-		}
-		return
-	}
-	if t.kind == .Array || t.kind == .Simd {
-		if n.kind == .Expr_Compound {
-			elem_size := p.types[t.element_type].size
-			idx       := u32(0)
-			cur       := n.b
-
-			for cur != parser.NO_NODE {
-				en         := f.ast.nodes[cur]
-				target_idx := idx
-				val_node   := cur
-				if en.kind == .Field_Init {
-					cval, last, _ := checker.array_key_bounds(p, fi, cur, t.index_enum)
-					kv        := cval - (t.kind_data.array_low if t.index_enum != 0 else 0)
-					target_idx = u32(kv)
-					idx        = target_idx + u32(last - cval) + 1
-					val_node   = en.a
-				} else {
-					idx += 1
-				}
-
-				for target_idx < idx && target_idx < t.array_length {
-					write_const_expr_into(cg, dst, relocs, fi, t.element_type, val_node, base_off + target_idx * elem_size)
-					target_idx += 1
-				}
-
-				cur = en.next
-			}
-
-			return
-		}
-		sv, sok := checker.eval_const_string(p, fi, cur_node)
-		if sok && len(sv) > 0 {
-			n_copy := len(sv)
-			if u32(n_copy) > t.size do n_copy = int(t.size)
-			static_copy_bytes(cg, dst, relocs, base_off, (transmute([]u8) sv)[:n_copy])
-		}
-		return
-	}
-	if checker.type_is_float(p, utid) {
-		fv, _ := checker.eval_const_float(p, fi, cur_node)
-		if t.size == 4 {
-			static_patch_scalar(cg, dst, relocs, base_off, 4, u64(transmute(u32) f32(fv)))
-		} else {
-			static_patch_scalar(cg, dst, relocs, base_off, 8, transmute(u64) fv)
-		}
-		return
-	}
-	v, _ := checker.eval_const_int(p, fi, cur_node)
-	if utid == checker.TYPE_TYPEID && v > 0 && u64(v) < u64(p.type_count) {
-		rtti_record_root_tid(cg, checker.Type_Id(v))
-	}
-	v_hi := ~u64(0) if (t.size == 16 && t.is_signed && v < 0) else u64(0)
-	bits := checker.constant_integer_storage_bits(u64(v), &t)
-	static_patch_scalar(cg, dst, relocs, base_off, t.size, bits, v_hi)
-}
-
-// Recursively writes a compile-time constant expression of type `tid` into `cg.rodata` at `base_off`.
-write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: checker.File_Id, tid: checker.Type_Id, node: u32, base_off: u32) {
-	write_const_expr_into(cg, nil, nil, fi, tid, node, base_off)
-}
-
 // An initializer can point to any other object, including one declared later.
 reserve_constant_array_rodata :: proc(cg: ^Codegen, symbol: u32) {
 	info   := &cg.program.symbols[symbol]
@@ -1376,17 +1094,24 @@ reserve_constant_array_rodata :: proc(cg: ^Codegen, symbol: u32) {
 	encoder.buffer_append_zeros(&cg.rodata, layout.size)
 }
 
-emit_constant_array_rodata :: proc(cg: ^Codegen, symbol: u32) {
-	p    := cg.program
-	info := &p.symbols[symbol]
-	checker.const_aggregate_settle(p, symbol)
+emit_constant_array_rodata :: proc(cg: ^Codegen, symbol: u32) -> bool {
+	p     := cg.program
+	info  := &p.symbols[symbol]
 	value := info.kind_data.constant.comptime_id
 	if value != 0 {
 		rodata_write_comptime_value_at(cg, info.type_id, p.comptime_values[value], info.rodata_offset)
-		return
+		return true
 	}
 	decl := p.files[info.file_index].ast.nodes[info.decl_node]
-	write_const_expr_to_rodata(cg, info.file_index, info.type_id, decl.b, info.rodata_offset)
+	errors_before := p.error_count
+	folded, state := checker.fold_static_initializer(p, info.file_index, decl.b, info.type_id)
+	if p.error_count != errors_before do return false
+	if state == .Needs_Execution {
+		checker.program_error_named(p, info.file_index, decl.token, "cannot materialize the constant ", info.name, " in the native image", "E7096")
+		return false
+	}
+	rodata_write_comptime_value_at(cg, info.type_id, folded, info.rodata_offset)
+	return true
 }
 
 // The system of the output, which the code generator reads for the convention of a call, the probes of a frame and the

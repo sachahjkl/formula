@@ -13,3 +13,22 @@ Use the existing computed array loop and constant evaluator. The static result t
 Keep the constant-bound range form. Reject collections with runtime length, enumerated or structure-of-arrays storage, and reference bindings.
 Check the result size as for any fixed array. The constant folder uses the checked length and the caller's storage.
 The source and result have separate layouts. An element count alone cannot predict their storage cost.
+
+A constant initializer checks its types and selects its `#if` branches before it folds a computed array. Each concrete condition selects its branch once, even when the result array is empty. The type check defers a `#run` that supplies an element value. The folder executes it only for elements that reach it, in operand order. Both integer and floating-point arithmetic read the left operand before the right operand inside the element.
+
+If a dependency suspends a computed array, keep the completed elements and the completed runs of the current element. Restore the syntax annotations when the folder leaves the element. On retry, restore its saved run values for that element only. A run in a named constant still belongs to that declaration.
+
+The reader evaluates a projection index in its own scope. If it selects an element of a named module constant, evaluate the selected initializer without the reader's computed, generic, or local bindings.
+If the named constant is itself a projection, its own indices belong to its declaration scope.
+A resumed reader can use that completed answer under any binding: the cache identifies the selected initializer, not the index expression. A probe does not publish an answer.
+
+An element of type `any` follows the same rule. It boxes the concrete result of the run after evaluation.
+The type check cannot repeat the run to recover the payload type.
+
+A `compiles` probe can check the type of a projection without settling the array. Probes cannot start a run to obtain a value.
+Naming the projection in a second constant preserves this rule. Check its declared type and index in its own scope.
+A typed name can become an aggregate alias when the checker first reads it. Read its type and value state from the target after evaluation, including during a probe.
+The target remains the single owner of the storage. The probe restores the alias with the other declarations that it borrowed.
+For a module constant, follow statically known `#if` arms to its computed array literal. Resolve the length and element type as for a direct literal.
+The type does not require the yield expression or its conditions. If a branch choice or the type itself needs an unfinished run, the probe cannot resolve it.
+Restore the annotations of the borrowed initializer with the declaration when the probe ends.

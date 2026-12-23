@@ -1,5 +1,6 @@
 #module checker
 
+#import "std:collections"
 #import "std:lang/parser"
 #import "std:memory"
 
@@ -31,6 +32,13 @@ refresh_constant_aliases :: proc(p: ^Program, first: u32) {
 }
 
 alias_type_application :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
+	if alias_type_intrinsic(p, file, node) do return true
+	target := resolve_symbol_alias(p, alias_declaration(p, file, node))
+	return target != 0 && p.symbols[target].kind == .Type && p.symbols[target].is_polymorphic
+}
+
+@(private = "file")
+alias_type_intrinsic :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
 	source := p.files[file]
 	callee := source.ast.nodes[node]
 	name   := node_tok_text(p, file, callee.token)
@@ -41,36 +49,151 @@ alias_type_application :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
 			module, found := lookup_import(p, file, node_tok_text(p, file, source.ast.nodes[callee.a].token))
 			if found && p.modules[module].is_intrinsics do return true
 		}
-	} else {
-		return false
 	}
-	target := resolve_symbol_alias(p, alias_declaration(p, file, node))
-	return target != 0 && p.symbols[target].kind == .Type && p.symbols[target].is_polymorphic
+	return false
 }
 
 @(private = "file")
-direct_alias_target :: proc(p: ^Program, current: u32) -> u32 {
-	entry := &p.symbols[current]
-	if entry.removed || entry.kind != .Const || entry.alias_target != 0 do return 0
+alias_initializer :: proc(p: ^Program, entry: ^Symbol_Info) -> u32 {
+	if entry.removed || entry.kind != .Const || entry.alias_target != 0 do return parser.NO_NODE
 	source := p.files[entry.file_index]
 	decl   := source.ast.nodes[entry.decl_node]
-	if decl.kind != .Decl_Const || (decl.a | decl.c | decl.d) != 0 || decl.b == parser.NO_NODE do return 0
-	named := alias_declaration(p, entry.file_index, decl.b)
-	if named == 0 do return 0
-	target := resolve_symbol_alias(p, named)
-	kind   := p.symbols[target].kind
+	if decl.kind != .Decl_Const || (decl.a | decl.c | decl.d) != 0 do return parser.NO_NODE
+	return decl.b
+}
+
+@(private = "file")
+alias_target_allowed :: proc(p: ^Program, entry: ^Symbol_Info, target: u32) -> bool {
+	kind := p.symbols[target].kind
 	// A public constant can expose the value of a private parameter. Linking
 	// the names instead gives the exported constant the parameter's visibility.
 	if kind == .Const && p.symbols[target].is_private && !entry.is_private {
 		owner := &p.symbols[target]
 		if owner.decl_node != 0 {
 			node := p.files[owner.file_index].ast.nodes[owner.decl_node]
-			if node.kind == .Decl_Const && (node.c | node.d) != 0 do return 0
+			if node.kind == .Decl_Const && (node.c | node.d) != 0 do return false
 		}
 	}
-	if kind != .Type && kind != .Proc && kind != .Proc_Group && kind != .Const do return 0
-	syntax_record_use(p, entry.file_index, decl.b, named)
+	return kind == .Type || kind == .Proc || kind == .Proc_Group || kind == .Const
+}
+
+@(private = "file")
+direct_alias_target :: proc(p: ^Program, current: u32) -> u32 {
+	entry := &p.symbols[current]
+	value := alias_initializer(p, entry)
+	if value == parser.NO_NODE do return 0
+	named := alias_declaration(p, entry.file_index, value)
+	if named == 0 do return 0
+	target := resolve_published_alias(p, named)
+	if !alias_target_allowed(p, entry, target) do return 0
+	syntax_record_use(p, entry.file_index, value, named, immediate = true)
 	return target
+}
+
+@(private = "file")
+Condition_Alias_Step :: struct {
+	symbol: u32,
+	kind:   parser.Node_Kind,
+}
+
+Condition_Alias_Change :: struct {
+	symbol: u32,
+	before: Symbol_Info,
+}
+
+@(private = "file")
+save_condition_alias :: proc(p: ^Program, symbol: u32) -> bool {
+	if collections.stack_push(p.condition_alias_changes, Condition_Alias_Change { .symbol, before = p.symbols[symbol] }) do return true
+	entry := &p.symbols[symbol]
+	storage_error(p, entry.file_index, p.files[entry.file_index].ast.nodes[entry.decl_node].token, "the checker cannot save a provisional alias", "E5004")
+	return false
+}
+
+@(private = "file")
+restore_condition_aliases :: proc(p: ^Program) {
+	changes := p.condition_alias_changes
+
+	for changes.count != 0 {
+		changes.count -= 1
+		change        := changes.items[changes.count]
+		entry         := &p.symbols[change.symbol]
+		next  := entry.next_module_sym
+		entry^ = change.before
+		entry.next_module_sym = next
+	}
+}
+
+finish_condition_aliases :: proc(p: ^Program) {
+	restore_condition_aliases(p)
+	collections.stack_release(p.condition_alias_changes)
+	p.condition_alias_changes = nil
+}
+
+invalidate_shadowed_condition_aliases :: proc(p: ^Program, module: Module_Id, name: string) {
+	changes := p.condition_alias_changes
+	if changes == nil || changes.count == 0 || p.checking_probe do return
+	if lookup_module_declaration(p, module, name) != 0 do restore_condition_aliases(p)
+}
+
+// Probe lookups can reach an alias before the declaration pass. Only publish
+// paths that end in declarations already present when the condition started.
+resolve_condition_alias :: proc(p: ^Program, start: u32) -> u32 {
+	buffer: [16]Condition_Alias_Step = ---
+	path := walk_stack_make(buffer)
+	defer collections.stack_release(&path)
+	defer for step in path.items[:path.count] do p.symbols[step.symbol].alias_resolving = false
+	current := start
+
+	for {
+		entry := &p.symbols[current]
+		if entry.alias_resolving || current >= p.condition_alias_limit do return start
+		value := alias_initializer(p, entry)
+		if value == parser.NO_NODE do break
+		node := p.files[entry.file_index].ast.nodes[value]
+		name := value
+		kind := node.kind
+		if (kind == .Expr_Call || record_bake_syntax(p, entry.file_index, node)) && node.a != parser.NO_NODE {
+			name = node.a
+			if kind == .Expr_Call && alias_type_intrinsic(p, entry.file_index, name) {
+				if !save_condition_alias(p, current) do return start
+				promote_alias_type(p, entry, false)
+				break
+			}
+		} else if kind != .Expr_Ident && kind != .Expr_Selector {
+			break
+		}
+		named := alias_declaration(p, entry.file_index, name)
+		if named == 0 do return start
+		if !collections.stack_push(&path, Condition_Alias_Step { symbol = current, .kind }) {
+			storage_error(p, entry.file_index, node.token, "the checker cannot allocate the alias path", "E5004")
+			return start
+		}
+		entry.alias_resolving = true
+		current = resolve_published_alias(p, named)
+	}
+
+	for path.count != 0 {
+		path.count -= 1
+		step       := path.items[path.count]
+		entry      := &p.symbols[step.symbol]
+		entry.alias_resolving = false
+		if step.kind == .Expr_Call || step.kind == .Expr_Bake_Arguments {
+			bake   := step.kind == .Expr_Bake_Arguments
+			target := &p.symbols[current]
+			if target.kind == .Type && (bake || target.is_polymorphic) {
+				if !save_condition_alias(p, step.symbol) do return start
+				promote_alias_type(p, entry, bake)
+			}
+			current = step.symbol
+		} else if alias_target_allowed(p, entry, current) {
+			if !save_condition_alias(p, step.symbol) do return start
+			publish_alias(p, step.symbol, current)
+		} else {
+			current = step.symbol
+		}
+	}
+
+	return current
 }
 
 // A bare name can become a type alias only after a later addition declares its target.
@@ -117,13 +240,19 @@ resolve_early_type_alias :: proc(p: ^Program, file: File_Id, node: u32) {
 
 promote_record_bake :: proc(p: ^Program, symbol: u32) -> bool {
 	if !record_bake_declaration(p, symbol) do return false
-	entry := &p.symbols[symbol]
-	entry.kind_data = {}
-	entry.kind      = .Type
-	entry.is_polymorphic  = true
-	p.has_type_decls      = true
-	p.has_generic_records = true
+	promote_alias_type(p, &p.symbols[symbol], true)
 	return true
+}
+
+@(private = "file")
+promote_alias_type :: proc(p: ^Program, entry: ^Symbol_Info, bake: bool) {
+	entry.kind_data  = {}
+	entry.kind       = .Type
+	p.has_type_decls = true
+	if bake {
+		entry.is_polymorphic  = true
+		p.has_generic_records = true
+	}
 }
 
 resolve_declaration_aliases :: proc(p: ^Program, first: u32) {
@@ -169,17 +298,14 @@ resolve_declaration_aliases :: proc(p: ^Program, first: u32) {
 	}
 
 	for symbol := first; symbol < p.symbol_count; symbol = skip_procedures(plain, symbol + 1) {
-		entry := &p.symbols[symbol]
-		if entry.removed || entry.kind != .Const || entry.alias_target != 0 do continue
+		entry       := &p.symbols[symbol]
+		initializer := alias_initializer(p, entry)
+		if initializer == parser.NO_NODE do continue
 		source := p.files[entry.file_index]
-		decl   := source.ast.nodes[entry.decl_node]
-		if decl.kind != .Decl_Const || (decl.a | decl.c | decl.d) != 0 || decl.b == parser.NO_NODE do continue
-		value := source.ast.nodes[decl.b]
+		value  := source.ast.nodes[initializer]
 		if value.kind != .Expr_Call || value.a == parser.NO_NODE || !alias_type_application(p, entry.file_index, value.a) do continue
-		entry.kind_data  = {}
-		entry.kind       = .Type
-		p.has_type_decls = true
-		promoted         = true
+		promote_alias_type(p, entry, false)
+		promoted = true
 	}
 
 	if promoted do refresh_constant_aliases(p, first)

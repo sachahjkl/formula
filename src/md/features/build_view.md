@@ -24,6 +24,10 @@ so even a short trace can need a large span table. Release that table after emis
 Release raw intervals and sorting buffers after cost preparation. Keep published costs until report destruction.
 If an allocation fails, mark timing incomplete and keep the build result and any available measurements.
 
+Count an interpreted call only after execution starts. If a dependency blocks a running call,
+record the attempt as stopped. The dependency owns any diagnostic. Count an execution failure
+only when the interpreter reports it. An attempt that waits before execution creates no sample.
+
 The view switch belongs to the window. Opening Build from a database compiles the checked graph.
 Keep one window title and one application icon for both entry points. Switching views must keep the window and its theme.
 Opening Source from a build command shows the selected procedure in the report. The report grants no write access.

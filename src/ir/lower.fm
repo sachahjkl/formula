@@ -65,6 +65,7 @@ Lower_Defer :: struct {
 	previous:     u32,
 	file_index:   checker.File_Id,
 	stmt_node:    u32,
+	local_frame:  ^Lower_Local_Frame,
 	scope_depth:  u32,
 	registration: u32, // Scratch SSA variable plus one; zero for an unconditional defer.
 	// The restore of a `push_context`: `Context_Set(old_context)` instead of a statement.
@@ -75,6 +76,7 @@ Lower_Defer :: struct {
 }
 
 Lower_Expand_Frame :: struct {
+	local_frame:   ^Lower_Local_Frame,
 	ret\  _type:   checker.Type_Id,
 	proc\ _type:   checker.Type_Id,
 	is_scalar_ret: bool,
@@ -85,23 +87,21 @@ Lower_Expand_Frame :: struct {
 	named_ret_count:   u32,
 }
 
-// A global initializer or a standalone `#run` keeps computed array locals in slots.
-Startup_Local :: struct {
-	outer:   ^Startup_Local,
-	symbol:  u32,
-	address: Value_Id,
+// The same checked expression can supply more than one argument in a function.
+Lower_Local_Frame :: struct {
+	indices: collections.Map(u32, u32),
 }
 
 Lowerer :: struct {
-	startup_locals: ^Startup_Local,
-	arena:      ^memory.Arena,
-	program:    ^checker.Program,
-	file_index: checker.File_Id,
-	symbol_id:  u32,
-	proc_type:  checker.Type_Id,
-	function:   ^Ir_Function,
-	failed:     bool,
-	failure:    Lower_Failure,
+	local_frame: ^Lower_Local_Frame,
+	arena:       ^memory.Arena,
+	program:     ^checker.Program,
+	file_index:  checker.File_Id,
+	symbol_id:   u32,
+	proc_type:   checker.Type_Id,
+	function:    ^Ir_Function,
+	failed:      bool,
+	failure:     Lower_Failure,
 	// The innermost node in lowering, so a refusal in a catch-all `case:` still names its construct, and its file: a
 	// default argument, an `#expand` body or an `#insert` lowers from another file and returns to this one.
 	current_node: u32,
@@ -118,8 +118,8 @@ Lowerer :: struct {
 	source_place: Ir_Source_Place,
 	first_local:  u32,
 	local_count:  u32,
-	// Per-local classification (arena-allocated to `local_count` instead of 13 KiB stack arrays;
-	// scalarized 128-bit high halves occupy synthetic indices local_count ..< next_braun_local)
+	// Procedure locals keep their original indices. Expression locals and
+	// scratch variables get new indices from the same SSA counter.
 	local_types:      [^]Ir_Type,
 	local_is_slot:    [^]bool,
 	local_is_i128:    [^]bool,
@@ -127,6 +127,8 @@ Lowerer :: struct {
 	local_slots:      [^]Value_Id, // Slot or Parameter(in_memory) address value
 	local_addr_taken: [^]bool,
 	local_written:    [^]bool,
+	local_source_ids: [^]u32,
+	local_capacity:   u32,
 	next_braun_local: u32,
 	// The capacity of `local_types`, `local_def_block` and `local_def_value`: the variables of the locals, the high
 	// halves of 128-bit locals, and the scratch variables of the lowering (`lower_scratch_variable`).
@@ -204,6 +206,8 @@ Lowerer :: struct {
 	// one of its: a literal of that call then only pushes its frame.
 	into_frames:      collections.Stack(Lower_Into_Frame),
 	into_from_driver: bool,
+	// Declaration defaults wait on this work list while their caller's IR is emitted.
+	default_arguments: ^Lower_Default_Arguments,
 }
 
 LOWER_SOURCE_BYTES_PER_VALUE :: u32(4)
@@ -294,7 +298,7 @@ ir_type_from_checker_compute :: proc(program: ^checker.Program, type_id: checker
 		case 8: return .Integer_64, true
 		}
 		return .Void, false
-	case .Int, .Enum:
+	case .Int, .Enum, .Bit_Set, .Bit_Field:
 		elem := info
 		if info.kind == .Enum {
 			elem = &program.types[info.element_type]
@@ -317,15 +321,6 @@ ir_type_from_checker_compute :: proc(program: ^checker.Program, type_id: checker
 			case 4: return .Unsigned_32, true
 			case 8: return .Integer_64, true
 			}
-		}
-		return .Void, false
-	case .Bit_Set, .Bit_Field:
-		if info.size > 8 do return .Void, false
-		switch info.size {
-		case 1: return .Unsigned_8, true
-		case 2: return .Unsigned_16, true
-		case 4: return .Unsigned_32, true
-		case 8: return .Integer_64, true
 		}
 		return .Void, false
 	case .Float:
@@ -765,14 +760,15 @@ lower_scope_slots_end :: proc(lower: ^Lowerer, depth: u32, falls_through: bool) 
 
 // During #run, taking the address can run an initializer on this path.
 lower_global_address :: proc(lower: ^Lowerer, symbol: u32) -> Value_Id #no_bounds_check {
-	address := lower_emit(lower, .Global_Address, .Integer_64) if lower.program.lowering_for_run else ir_value_new(lower.function, .Global_Address, .Integer_64, NO_BLOCK)
+	address := lower_emit(lower, .Global_Address, .Integer_64) if lower.program.codegen_mode == .Run else ir_value_new(lower.function, .Global_Address, .Integer_64, NO_BLOCK)
 	lower.function.operand_a[address] = symbol
 	return address
 }
 
 lower_local_addr :: proc(lower: ^Lowerer, rel: u32) -> Value_Id #no_bounds_check {
-	loc := &lower.program.locals[lower.first_local + rel]
-	if loc.static_symbol != 0 && lower.program.lowering_for_run do return lower_global_address(lower, loc.static_symbol)
+	local := lower.first_local + rel if rel < lower.local_count else lower.local_source_ids[rel]
+	loc   := &lower.program.locals[local]
+	if loc.static_symbol != 0 && lower.program.codegen_mode == .Run do return lower_global_address(lower, loc.static_symbol)
 	if loc.is_ref {
 		return lower_read_variable(lower, rel, lower.current_block)
 	}
@@ -1300,14 +1296,13 @@ lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: boo
 			if checker.node_sym_is_using_field(sym) {
 				// A name that `using v` brings reads or writes a field of `v`.
 				lid := n.a - 1
-				if lid >= lower.first_local && lid < lower.first_local + lower.local_count {
-					if in_addr_of do lower.local_addr_taken[lid - lower.first_local] = true
-					if in_lhs do lower.local_written[lid - lower.first_local] = true
+				if rel := lower_local_index(lower, lid); rel != NO_LOCAL {
+					if in_addr_of do lower.local_addr_taken[rel] = true
+					if in_lhs do lower.local_written[rel] = true
 				}
 			} else if sym >= checker.LOCAL_SYMBOL_BASE {
 				lid := sym - checker.LOCAL_SYMBOL_BASE
-				if lid >= lower.first_local && lid < lower.first_local + lower.local_count {
-					rel := lid - lower.first_local
+				if rel := lower_local_index(lower, lid); rel != NO_LOCAL {
 					if in_addr_of do lower.local_addr_taken[rel] = true
 					if in_lhs do lower.local_written[rel] = true
 				}
@@ -1393,11 +1388,11 @@ lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: boo
 
 				for ai in u32(0)..<inst.arg_count {
 					ab := program.expand_args[inst.first_arg + ai]
-					if ab.local_id >= lower.first_local && ab.local_id < lower.first_local + lower.local_count {
-						lower.local_written[ab.local_id - lower.first_local] = true
+					if rel := lower_local_index(lower, ab.local_id); rel != NO_LOCAL {
+						lower.local_written[rel] = true
 					}
-					if ab.is_var_slice && ab.var_slot >= lower.first_local && ab.var_slot < lower.first_local + lower.local_count {
-						lower.local_addr_taken[ab.var_slot - lower.first_local] = true
+					if ab.is_var_slice {
+						if rel := lower_local_index(lower, ab.var_slot); rel != NO_LOCAL do lower.local_addr_taken[rel] = true
 					}
 					if ab.arg_node != parser.NO_NODE {
 						lower.file_index = ab.arg_file
@@ -1503,14 +1498,13 @@ lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: boo
 					sym := f.node_symbols[cur]
 					if checker.node_sym_is_using_field(sym) {
 						lid := cn.a - 1
-						if lid >= lower.first_local && lid < lower.first_local + lower.local_count {
-							if needs_address do lower.local_addr_taken[lid - lower.first_local] = true
-							lower.local_written[lid - lower.first_local] = true
+						if rel := lower_local_index(lower, lid); rel != NO_LOCAL {
+							if needs_address do lower.local_addr_taken[rel] = true
+							lower.local_written[rel] = true
 						}
 					} else if sym >= checker.LOCAL_SYMBOL_BASE {
 						lid := sym - checker.LOCAL_SYMBOL_BASE
-						if lid >= lower.first_local && lid < lower.first_local + lower.local_count {
-							rel   := lid - lower.first_local
+						if rel := lower_local_index(lower, lid); rel != NO_LOCAL {
 							boxed := has_any_temps && len(f.any_temp_locals) > int(cur) && f.any_temp_locals[cur] == checker.ANY_TEMP_DIRECT_LVALUE
 							if needs_address || boxed do lower.local_addr_taken[rel] = true
 							lower.local_written[rel] = true
@@ -1772,14 +1766,14 @@ lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: boo
 				asid := f.node_symbols[node]
 				if asid > 0 && asid < program.symbol_count && program.symbols[asid].kind == .Proc && program.symbols[asid].kind_data.procedure.closure_info_id != 0 {
 					ci := &program.closures[program.symbols[asid].kind_data.procedure.closure_info_id - 1]
-					if ci.env_local_id != checker.NO_INDEX_U32 && ci.env_local_id >= lower.first_local && ci.env_local_id < lower.first_local + lower.local_count {
-						lower.local_addr_taken[ci.env_local_id - lower.first_local] = true
+					if rel := lower_local_index(lower, ci.env_local_id); rel != NO_LOCAL {
+						lower.local_addr_taken[rel] = true
 					}
 
 					for ci_k in u32(0)..<ci.capture_count {
 						cap := program.closure_captures[ci.first_capture + ci_k]
-						if cap.is_by_ref && cap.outer_local_id >= lower.first_local && cap.outer_local_id < lower.first_local + lower.local_count {
-							lower.local_addr_taken[cap.outer_local_id - lower.first_local] = true
+						if cap.is_by_ref {
+							if rel := lower_local_index(lower, cap.outer_local_id); rel != NO_LOCAL do lower.local_addr_taken[rel] = true
 						}
 					}
 				}
@@ -1987,7 +1981,7 @@ lower_startup :: proc(lower: ^Lowerer, startup: ^Lower_Startup) #no_bounds_check
 		if initializer == parser.NO_NODE {
 			lower_default_into(lower, address, global.type_id)
 		} else {
-			lower_expr_into(lower, initializer, address, global.type_id)
+			lower_initializer_into(lower, initializer, address, global.type_id)
 		}
 		if lower.failed do return
 	}
@@ -2004,7 +1998,7 @@ lower_startup :: proc(lower: ^Lowerer, startup: ^Lower_Startup) #no_bounds_check
 			field := &p.fields[context_info.first_field + context_default.field_index]
 			lower.function.uses_context = true
 			record := lower_emit(lower, .Context_Address, .Integer_64)
-			lower_expr_into(lower, context_default.value_node, lower_add_offset(lower, record, i64(field.offset)), field.type_id)
+			lower_initializer_into(lower, context_default.value_node, lower_add_offset(lower, record, i64(field.offset)), field.type_id)
 			if lower.failed do return
 		}
 	}
@@ -2076,8 +2070,8 @@ lowerer_make :: proc(arena: ^memory.Arena, program: ^checker.Program, function: 
 	if loc_cap < 1 do loc_cap = 1
 	types_cap        := loc_cap * 2
 	raw_ltypes, lok1 := memory.arena_allocate_bytes_uninitialized(arena, types_cap, 1)
-	raw_lhi, lok2    := memory.arena_allocate_bytes_uninitialized(arena, loc_cap * 4, 4)
-	raw_lslots, lok3 := memory.arena_allocate_bytes_uninitialized(arena, loc_cap * 4, 4)
+	raw_lhi, lok2    := memory.arena_allocate_bytes(arena, loc_cap * 4, 4)
+	raw_lslots, lok3 := memory.arena_allocate_bytes(arena, loc_cap * 4, 4)
 	raw_lflags, lok4 := memory.arena_allocate_bytes(arena, loc_cap * 4, 1)
 	raw_def_cache, lok5 := memory.arena_allocate_bytes(arena, types_cap * 8, 4)
 	if !lok1 || !lok2 || !lok3 || !lok4 || !lok5 do return {}, false
@@ -2100,6 +2094,7 @@ lowerer_make :: proc(arena: ^memory.Arena, program: ^checker.Program, function: 
 		.max_values,
 		.first_local,
 		.local_count,
+		local_capacity    = u32(loc_cap),
 		local_types       = ([^]Ir_Type)(raw_data(raw_ltypes)),
 		local_is_slot     = ([^]bool)(&lflags[0]),
 		local_is_i128     = ([^]bool)(&lflags[loc_cap]),
@@ -2194,80 +2189,83 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	}
 
 	// Classify locals and emit Parameter / Slot instructions in entry block.
+	// An offset check creates blocks. It must follow the reads of all argument registers.
+	Relative_Parameter :: struct {
+		destination: Value_Id,
+		argument:    Value_Id,
+		type_id:     checker.Type_Id,
+	}
+	inline_relative_parameters: [4]Relative_Parameter = ---
+	relative_parameters := collections.stack_make(inline_relative_parameters, memory.arena_allocator(arena))
+
 	for i in u32(0)..<sym.kind_data.procedure.local_count {
 		loc := &program.locals[sym.kind_data.procedure.first_local + i]
-		if loc.is_param && i >= pt.field_count do continue
-		if loc.static_symbol != 0 {
-			// A run resolves this slot at each use, including a use in a loop.
-			global       := NO_VALUE if program.lowering_for_run else lower_global_address(&lower, loc.static_symbol)
-			static_ir, _ := ir_type_from_checker(program, loc.type_id)
-			lower.local_is_slot[i] = true
-			lower.local_types[i]   = static_ir
-			lower.local_slots[i]   = global
-			continue
-		}
-		if loc.is_ref {
-			// By-reference loop binding (`for &v in ...`): SSA variable `i` holds the element pointer (`Integer_64`).
-			lower.local_is_slot[i] = true
-			lower.local_types[i]   = .Integer_64
-			lower.local_slots[i]   = NO_VALUE
-			continue
-		}
-		if type_is_int128(program, loc.type_id) && !loc.is_param && !lower.local_addr_taken[i] {
-			hi_idx := lower_scratch_variable(&lower, .Integer_64)
+		if i >= pt.field_count && loc.is_param do continue
+		if !loc.is_param || loc.is_ref || loc.static_symbol != 0 {
+			lower_classify_local(&lower, i, loc)
 			if lower.failed do return Ir_Function {}, lower.failure
-			lower.local_is_i128[i] = true
-			lower.local_is_slot[i] = false
-			lower.local_types[i]   = .Integer_64
-			lower.local_hi_idx[i]  = hi_idx
 			continue
 		}
 		ir_t, is_sc         := ir_type_from_checker(program, loc.type_id)
 		lower.local_types[i] = ir_t
-		na_flag        := FLAG_PARAM_NO_ALIAS if (loc.is_param && .No_Alias in loc.flags) else u8(0)
-		is_rel_ptr_loc := program.types[checker.type_unwrap_distinct(program, loc.type_id)].kind == .Rel_Pointer
+		na_flag        := FLAG_PARAM_NO_ALIAS if .No_Alias in loc.flags else u8(0)
+		local_kind     := program.types[checker.type_unwrap_distinct(program, loc.type_id)].kind
+		is_rel_ptr_loc := local_kind == .Rel_Pointer
 		// A vector parameter arrives in memory, as the calling convention passes an aggregate.
-		in_memory := loc.is_param && is_sc && ir_type_is_vector(ir_t)
+		in_memory := is_sc && ir_type_is_vector(ir_t)
 		if !is_sc || in_memory || lower.local_addr_taken[i] || is_rel_ptr_loc {
 			lower.local_is_slot[i] = true
-			if loc.is_param && (!is_sc || in_memory) && !lower.local_written[i] && !lower.local_addr_taken[i] {
+			if (!is_sc || in_memory) && !lower.local_written[i] && !lower.local_addr_taken[i] {
 				// Read-only aggregate parameter: reference directly via Parameter(FLAG_PARAM_IN_MEMORY)!
 				param_v := lower_emit(&lower, .Parameter, .Integer_64)
 				function.operand_a[param_v] = loc.param_index
 				function.flags[param_v]     = FLAG_PARAM_IN_MEMORY | na_flag
 				lower.local_slots[i]        = param_v
 			} else {
-				tinfo := &program.types[checker.type_unwrap_distinct(program, loc.type_id)]
-				slot  := ir_value_new(&function, .Slot, .Integer_64, NO_BLOCK)
-				function.operand_a[slot] = tinfo.size
-				function.operand_b[slot] = tinfo.align if tinfo.align > 0 else 8
-				lower.local_slots[i]     = slot
-				if loc.is_param {
-					if is_sc && !in_memory {
-						param_v := lower_emit(&lower, .Parameter, ir_t)
-						function.operand_a[param_v] = loc.param_index
-						function.flags[param_v]     = na_flag
-						lower_store(&lower, slot, param_v, 0)
+				slot := lower_slot_of(&lower, loc.type_id)
+				lower.local_slots[i] = slot
+				if is_sc && !in_memory {
+					param_v := lower_emit(&lower, .Parameter, ir_t)
+					function.operand_a[param_v] = loc.param_index
+					function.flags[param_v]     = na_flag
+					if is_rel_ptr_loc {
+						if !lower_push(&lower, &relative_parameters, Relative_Parameter { destination = slot, argument = param_v, type_id = loc.type_id }) {
+							return Ir_Function {}, lower.failure
+						}
 					} else {
-						param_v := lower_emit(&lower, .Parameter, .Integer_64)
-						function.operand_a[param_v] = loc.param_index
-						function.flags[param_v]     = FLAG_PARAM_IN_MEMORY | na_flag
+						lower_store(&lower, slot, param_v, 0)
+					}
+				} else {
+					param_v := lower_emit(&lower, .Parameter, .Integer_64)
+					function.operand_a[param_v] = loc.param_index
+					function.flags[param_v]     = FLAG_PARAM_IN_MEMORY | na_flag
+					if local_kind == .Rel_Slice {
+						if !lower_push(&lower, &relative_parameters, Relative_Parameter { destination = slot, argument = param_v, type_id = loc.type_id }) {
+							return Ir_Function {}, lower.failure
+						}
+					} else {
 						lower_copy_aggregate(&lower, slot, param_v, loc.type_id)
 					}
 				}
 			}
 		} else {
-			lower.local_is_slot[i] = false
-			if loc.is_param {
-				param_v := lower_emit(&lower, .Parameter, ir_t)
-				function.operand_a[param_v] = loc.param_index
-				function.flags[param_v]     = na_flag
-				lower_write_variable(&lower, i, entry, param_v)
-			}
+			param_v := lower_emit(&lower, .Parameter, ir_t)
+			function.operand_a[param_v] = loc.param_index
+			function.flags[param_v]     = na_flag
+			lower_write_variable(&lower, i, entry, param_v)
 		}
 	}
 
-	lower_initialize_results(&lower, sym.type_id, pt.field_count)
+	for parameter in relative_parameters.items[:relative_parameters.count] {
+		info := &program.types[checker.type_unwrap_distinct(program, parameter.type_id)]
+		if info.kind == .Rel_Pointer {
+			lower_rel_ptr_store(&lower, parameter.destination, parameter.argument, info.rel_base_size, decl.token)
+		} else {
+			lower_copy_aggregate(&lower, parameter.destination, parameter.argument, parameter.type_id, decl.token)
+		}
+	}
+
+	lower_initialize_results(&lower, sym.type_id, lower.first_local + pt.field_count)
 	if lower.failed do return Ir_Function {}, lower.failure
 
 	lower_no_alias_checks(&lower, sym, pt.field_count)

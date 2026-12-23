@@ -168,6 +168,9 @@ if shape is Circle && count > 0 { ... }
 - **`&name` is a reference into the scrutinee**, as `switch &v in u` today. The scrutinee must be addressable. A write through the reference changes the scrutinee.
   The choice of storage applies to the whole switch. A reference in a later case needs the original storage from the first test. If a guard writes to an array and returns false, that later case sees the updated elements. With only value bindings, later cases test the original array copy.
 - **The alternatives of one case bind the same names with the same types.** `case Circle{radius = r}, Square{side = r}:` is valid when both fields have one type.
+  The first alternative defines the local slots. Every other alternative must supply each name once, with the same type and reference mode.
+  Order can differ. The wildcard supplies no name. A guard must never read a slot left empty by the selected alternative.
+  A reference stored in a slot for a copy can expose an address as the result. Reject this mismatch before lowering.
 - **A binding that the case does not use is an error**, with a help that proposes the closest constant name. Reason: a misspelled constant becomes a binding that matches anything, and the unused binding is how the author learns it.
 - **`switch v in u`** keeps its meaning with patterns: `v` has the type of the variant of the case, and the patterns of the case add their own bindings.
 
@@ -237,6 +240,10 @@ if shape is Circle && count > 0 { ... }
 - **`where` for a runtime guard.** `where` stays a compile-time condition.
 
 ## Effects on the compiler
+
+A case owns its bindings. Reuse the same local for a name shared by its alternatives.
+Track every binding through the guard and body, including a reference binding. The number of bindings follows the pattern.
+An `is` expression has no case scope and cannot introduce a binding.
 
 - **Parser**: a pattern node for each row of the table of "The patterns". A case label parses as a pattern list, then an optional `if` and an expression. The labels of today parse to the same nodes as now (constant, range, type, `nil`), so the checker sees them as patterns with no change of meaning. `is` is a binary operator whose right side parses as a pattern.
 - **Checker**: the type of each pattern against the type of its place, the constant or binding rule for names, the scope of the bindings, the same bindings in each alternative, the unused binding, completeness and unreachable cases. Completeness is the usefulness check of a pattern matrix (Maranget, "Warnings for pattern matching", 2007). Its cost grows with the count of cases times the depth of the patterns. The switches of modus have no nested patterns, so they cost what they cost today.

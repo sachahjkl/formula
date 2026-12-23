@@ -1,0 +1,3 @@
+type: Fixed
+
+**Constant dependencies.** Long chains of arithmetic, field reads, array indexing and compile-time calls compile without overflowing the compiler stack. A field read preserves the order of effects in an independent literal. The compiler reports each declaration in a cycle once, including cycles through computed arrays and floating-point expressions. Reading an independent field from a running compile-time call does not require the address of the whole aggregate. An initializer call interrupted by an independent field read resumes without repeating its effects. Nested compile-time calls can read more than 64 globals or static variables. Compile-time loops can carry more than 64 values across a block, including SIMD values.

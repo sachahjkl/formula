@@ -295,7 +295,11 @@ Use `Allocator` arguments, explicit lifetimes, deterministic iteration and indep
 
 Keep immutable report data and producer callbacks separate from compiler adapters. Exercise the report reader without the `formula:` collection.
 `tools/formulatool/src/commands/stdlib_boundary.fm` uses the token stream from `check.fm` for direct, aliased and relative imports.
-It ignores comments and string examples. Exercise an embedded driver separately.
+It ignores comments and string examples. Check the normalized paths of direct imports.
+Storage and its children must stay independent of language modules, developer tools and the interface.
+The source model must stay independent of storage, the parser, its own adapters, developer tools and the interface.
+The codec and workspace join these layers. Applying the model rule to them prevents that composition.
+Exercise an embedded driver separately.
 The original 34 exceptions are gone. Test the boundary in `tests/formulatool_stdlib_boundary.fm`.
 `src/inspect` collects compiler data. `src/driver/inspect` starts the standalone inspector.
 `std:devenv/build/profile/snapshot` owns the shared value types. The checker API exposes aliases to those declarations.

@@ -17,7 +17,6 @@ encoder :: #import "std:arch/amd64"
 // the worst case of one procedure, about 500 bytes for each term of an expression in a debug build: 4 GiB holds a body
 // of some 8 million terms, where 256 MiB refused a chain of 600,000.
 SSA_ARENA_SIZE :: 4 * 1024 * 1024 * 1024
-SSA_MAX_PHI_MOVES :: 256
 SSA_SAFE_DISP32_LIMIT :: i64(0x40000000)
 SSA_IMM32_SYM\ _LIMIT :: i64(0x7FFFFFFF)
 
@@ -73,11 +72,12 @@ Ssa_Jtab :: struct {
 }
 
 Ssa_Emitter :: struct {
-	cg:       ^backend.Codegen,
-	function: ^ir.Ir_Function,
-	alloc:    ^backend.Register_Allocation,
-	proc_abi: Abi_Descriptor,
-	is_win64: bool,
+	cg:        ^backend.Codegen,
+	function:  ^ir.Ir_Function,
+	alloc:     ^backend.Register_Allocation,
+	phi_moves: collections.Array(Phi_Move),
+	proc_abi:  Abi_Descriptor,
+	is_win64:  bool,
 	is_stack_block: bool,
 	is_sysv:        bool,
 	sysv_fast_params: bool,
@@ -729,7 +729,7 @@ ssa_emit_single_phi_move :: proc(em: ^Ssa_Emitter, mv: Phi_Move) #no_bounds_chec
 	}
 }
 
-ssa_emit_phi_copies :: proc(em: ^Ssa_Emitter, from_blk: ir.Block_Id, to_blk: ir.Block_Id, $observe: bool, observer: ^Phi_Copy_Observer = nil) #no_bounds_check {
+ssa_emit_phi_copies :: proc(em: ^Ssa_Emitter, from_blk: ir.Block_Id, to_blk: ir.Block_Id, $observe: bool, observer: ^Phi_Copy_Observer = nil) -> bool #no_bounds_check {
 	fn       := em.function
 	preds    := &fn.block_predecessors[to_blk]
 	pred_idx := backend.CODEGEN_INVALID_U32
@@ -741,11 +741,10 @@ ssa_emit_phi_copies :: proc(em: ^Ssa_Emitter, from_blk: ir.Block_Id, to_blk: ir.
 		}
 	}
 
-	if pred_idx == backend.CODEGEN_INVALID_U32 do return
+	if pred_idx == backend.CODEGEN_INVALID_U32 do return true
 
-	moves: [SSA_MAX_PHI_MOVES]Phi_Move
-	move_count := u32(0)
-	tlist      := &fn.block_instructions[to_blk]
+	em.phi_moves.count = 0
+	tlist := &fn.block_instructions[to_blk]
 
 	for k in u32(0)..<tlist.count {
 		pv := tlist.items[k]
@@ -755,7 +754,6 @@ ssa_emit_phi_copies :: proc(em: ^Ssa_Emitter, from_blk: ir.Block_Id, to_blk: ir.
 		if pred_idx >= fn.extra.items[plist] do continue
 		arg := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[plist + 1 + pred_idx]))
 		if arg == pv || arg == ir.NO_VALUE do continue
-		if move_count >= SSA_MAX_PHI_MOVES do break
 
 		is_x := ir.ir_type_in_float_register(fn.types[pv])
 		dloc := Phi_Loc {}
@@ -774,14 +772,16 @@ ssa_emit_phi_copies :: proc(em: ^Ssa_Emitter, from_blk: ir.Block_Id, to_blk: ir.
 			sloc = Phi_Loc {kind = .Slot, slot = em.alloc.value_slot[arg]}
 		}
 		if phi_loc_equal(dloc, sloc) do continue
-		moves[move_count] = Phi_Move {dst = dloc, src = sloc, ir_t = fn.types[pv], is_xmm = is_x}
+		move := Phi_Move {dst = dloc, src = sloc, ir_t = fn.types[pv], is_xmm = is_x}
+		if collections.array_append(&em.phi_moves, move) != .None do return false
 		#if observe {
-			if move_count == 0 do observer.edge(observer.data, from_blk, to_blk)
-			observer.copy(observer.data, moves[move_count], arg, pv, aop)
+			if em.phi_moves.count == 1 do observer.edge(observer.data, from_blk, to_blk)
+			observer.copy(observer.data, move, arg, pv, aop)
 		}
-		move_count += 1
 	}
 
+	moves      := em.phi_moves.data
+	move_count := u32(em.phi_moves.count)
 	#if observe {
 		for reader in u32(0)..<move_count {
 			for writer in u32(0)..<move_count {
@@ -846,20 +846,24 @@ ssa_emit_phi_copies :: proc(em: ^Ssa_Emitter, from_blk: ir.Block_Id, to_blk: ir.
 			break
 		}
 	}
+
+	return true
 }
 
 // Allocation splits critical edges. Selection emits phi copies at the resulting jumps.
-replay_phi_copies :: proc(function: ^ir.Ir_Function, allocation: ^backend.Register_Allocation, observer: ^Phi_Copy_Observer) {
-	emitter := Ssa_Emitter {.function, alloc = allocation}
+replay_phi_copies :: proc(function: ^ir.Ir_Function, allocation: ^backend.Register_Allocation, observer: ^Phi_Copy_Observer) -> bool {
+	emitter := Ssa_Emitter {.function, alloc = allocation, phi_moves = {allocator = memory.arena_allocator(function.arena)}}
 
 	for block in allocation.block_order[:allocation.block_order_count] {
 		instructions := &function.block_instructions[block]
 		if instructions.count == 0 do continue
 		last := instructions.items[instructions.count - 1]
 		if function.ops[last] == .Jump {
-			ssa_emit_phi_copies(&emitter, block, ir.Block_Id(function.operand_a[last]), true, observer)
+			if !ssa_emit_phi_copies(&emitter, block, ir.Block_Id(function.operand_a[last]), true, observer) do return false
 		}
 	}
+
+	return true
 }
 
 // ============================================================================
@@ -1470,7 +1474,8 @@ ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_typ
 				locs[i]    = Ssa_Sysv_Param_Loc {kind = .Stack_Val, slot = stack_idx}
 				stack_idx += 1
 			}
-		} else if backend.is_scalar_type(p, pf.type_id) || abi.aggregate_rule != .SysV_Eightbyte {
+		} else if backend.is_scalar_type(p, pf.type_id) || abi.aggregate_rule != .SysV_Eightbyte ||
+		p.types[checker.type_unwrap_distinct(p, pf.type_id)].kind == .Rel_Slice {
 			if int_idx < max_int {
 				locs[i]  = Ssa_Sysv_Param_Loc {kind = .Int_Reg, slot = int_idx}
 				int_idx += 1
@@ -1897,7 +1902,7 @@ ssa_emit_intrinsic :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		registers[0] = encoder.RCX
 		registers[1] = encoder.RAX
 		registers[2] = encoder.RDX
-	case .Write_Control, .Write_Debug, .Invalidate_Page, .Flush_Cache_Line, .Load_Interrupt_Table, .Load_Task_Register, .Load_Through_Gs, .Host_Builtin, .Wasm_Memory_Size, .Wasm_Memory_Grow, .Wasm_Atomic_Notify, .Wasm_Atomic_Wait:
+	case .Write_Control, .Write_Debug, .Invalidate_Page, .Flush_Cache_Line, .Load_Interrupt_Table, .Load_Task_Register, .Load_Through_Gs, .Host_Builtin, .Constant_Projection, .Constant_Projection_Base, .Wasm_Memory_Size, .Wasm_Memory_Grow, .Wasm_Atomic_Notify, .Wasm_Atomic_Wait:
 		registers[0] = encoder.RAX
 	case .Fence, .Pause, .Cycle_Counter, .Read_Control, .Read_Debug, .Interrupts_Off, .Interrupts_On, .User_Access_On, .User_Access_Off:
 	}
@@ -2043,8 +2048,8 @@ ssa_emit_intrinsic :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		encoder.emit_u8(&cg.code, encoder.REX_W)
 		encoder.emit_u8(&cg.code, 0x8B)
 		encoder.emit_u8(&cg.code, 0x00)
-	case .Host_Builtin, .Wasm_Memory_Size, .Wasm_Memory_Grow, .Wasm_Atomic_Notify, .Wasm_Atomic_Wait:
-		// Emitted only when `Program.lowering_for_run` is true; never reaches native selection.
+	case .Host_Builtin, .Constant_Projection, .Constant_Projection_Base, .Wasm_Memory_Size, .Wasm_Memory_Grow, .Wasm_Atomic_Notify, .Wasm_Atomic_Wait:
+		// Emitted only when `Program.codegen_mode == .Run`; never reaches native selection.
 	}
 
 	result := fn.types[v]
@@ -2244,10 +2249,13 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	has_ret_buf   := sret_v != ir.NO_VALUE
 	uses_sret     := has_ret_buf && abi_uses_indirect_return(p, &callee_abi, callee_type)
 	aggregate_in_registers := has_ret_buf && !uses_sret
-	ret_info := abi_aggregate_return_registers(p, &callee_abi, callee_type) if aggregate_in_registers else Sysv_Aggregate_Info {}
-	ret_ir   := fn.types[v]
-	has_ret  := !has_ret_buf && ret_ir != .Void
-	ret_size := p.types[cpt.kind_data.procedure_returns.type_id].size if has_ret else u32(0)
+	ret_info    := abi_aggregate_return_registers(p, &callee_abi, callee_type) if aggregate_in_registers else Sysv_Aggregate_Info {}
+	ret_ir      := fn.types[v]
+	has_ret     := !has_ret_buf && ret_ir != .Void
+	result_type := cpt.kind_data.procedure_returns.type_id
+	ret_size    := p.types[result_type].size if has_ret else u32(0)
+	// The offset width is the memory layout. A scalar result carries the resolved address.
+	if has_ret && p.types[checker.type_unwrap_distinct(p, result_type)].kind == .Rel_Pointer do ret_size = ir.ir_type_size(ret_ir)
 	call_reg := abi_indirect_call_register(&callee_abi)
 	clobber_gprs, clobber_xmms := abi_call_clobbers(&callee_abi, is_indirect)
 
@@ -2452,7 +2460,8 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 				xr := abi_float_argument_register(&callee_abi, slot)
 				encoder.emit_scalar_float_load(&cg.code, xr, encoder.RSP, stage_off, p.types[checker.type_unwrap_distinct(p, param_tid)].size != 4)
 			} else if ir.type_is_scalar(p, param_tid) {
-				sz := p.types[checker.type_unwrap_distinct(p, param_tid)].size
+				parameter := &p.types[checker.type_unwrap_distinct(p, param_tid)]
+				sz        := ir.ir_type_size(arg_t) if parameter.kind == .Rel_Pointer else parameter.size
 				if sz == 1 || sz == 2 || sz == 4 {
 					encoder.emit_load(&cg.code, gr, encoder.RSP, stage_off, sz, backend.scalar_load_signed(p, param_tid))
 				} else {
@@ -4602,7 +4611,10 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 
 	case .Jump:
 		target := ir.Block_Id(fn.operand_a[v])
-		ssa_emit_phi_copies(em, blk, target, false)
+		if !ssa_emit_phi_copies(em, blk, target, false) {
+			cg.failed = true
+			return
+		}
 		if target != next_blk && em.block_emitted[target] && ssa_header_rotates(em, target) {
 			// A copied header removes a jump to the test or dispatch.
 			ssa_emit_header_copy(em, target, next_blk)
@@ -5399,8 +5411,9 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 
 	em := Ssa_Emitter {
 		.cg,
-		function = &fn,
-		alloc    = &alloc,
+		function  = &fn,
+		alloc     = &alloc,
+		phi_moves = {allocator = memory.arena_allocator(fn.arena)},
 		.proc_abi,
 		.is_win64,
 		.is_stack_block,

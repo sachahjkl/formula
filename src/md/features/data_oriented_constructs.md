@@ -91,9 +91,16 @@ case .Halt:
 - **Semantics:** Structured threaded dispatch over dense integer or enum values. Each `continue switch(expr)` emits a direct indirect jump through the jump table at the end of its case arm rather than branching back to one shared loop header.
 - **Why:** Matches C's GNU computed-goto performance on bytecode VMs (`benchmarks/interp`, `benchmarks/expr_vm`, `src/checker/comptime.fm`) and DFA lexers without unsafe label pointers.
 
+The checker needs only the nearest threaded switch. Restore the enclosing subject when leaving a nested switch.
+A separate execution of `#run` has no enclosing switch. The statement nesting limit also bounds threaded switches.
+
 ## Wave C: Compile-time power and zero-copy data (implemented)
 
 ### 8. Compile-time `#for` over `type_info(T).fields` and `type_info(E).variants` with `@(...)` note queries
+
+The checker keeps the active bindings in nesting order. A copied checker borrows the outer prefix and owns its additions.
+Restore the outer count when the iteration ends. The statement nesting limit already bounds the chain.
+An independent limit on active bindings rejects valid reflection over nested records.
 
 Builds directly on typed compile-time notes ([notes.md](notes.md)).
 
@@ -135,6 +142,20 @@ inspect_struct :: proc(ctx: ^ui.Context, v: ^$T) -> (changed: bool) {
 
 - **Semantics:** Stores a signed `i16` or `i32` byte offset relative to the pointer's own storage address (`0` denotes `nil`). Dereferencing computes `rawptr(uintptr(&p) + uintptr(isize(p.offset)))`. Relative slices pair a relative base offset with a `u32`/`u16` length.
 - **Why:** Cuts pointer memory footprint in half for ASTs, BVHs, and UI trees, and enables zero-copy `mmap` loading of assets, caches, and Modus IPC buffers with zero pointer relocation.
+
+The offset belongs to its storage address. To copy an individual relative value, resolve the source offset before computing the offset at the destination. A byte copy of a complete relocatable region preserves offsets within that region.
+
+A zero-length view can still point into live storage. Preserve that address when encoding the offset because `raw_data` exposes it. Only a null address maps to the nil offset. Slice equality with `nil` still tests the length.
+
+Module and local aliases use the parser's range of type nodes. An alias of a relative pointer or slice keeps its offset width.
+
+Lower a relative pointer expression to an absolute address. Decode an offset only when the expression reads storage. Constants, conversions, calls and conditional expressions can supply the address directly. Lower a relative slice into its destination. Each selected branch writes that destination, and materialized values use the same compact layout as variables.
+
+A scalar call passes and returns the resolved address of a relative pointer. A call passes a relative slice through storage and writes a relative slice result at its destination. Moving the compact bytes through registers loses the base address.
+
+When a call expands a tuple of results into arguments, it decodes each relative pointer from its field in the result buffer. A tuple assignment also reads each field in its source layout. If a slice changes layout, write the decoded address and length in the destination layout. An explicit conversion to a named relative slice uses the same layout as an implicit conversion.
+
+A typed `nil` has no target address. Its stored offset is zero, and its stored length is also zero for a slice. Constants and compile-time results use the same representation. A non-nil relative value cannot leave `#run` as a standalone constant because its offset depends on storage in the run.
 
 ## Wave D: Next-generation layout and structured parallelism (implemented)
 

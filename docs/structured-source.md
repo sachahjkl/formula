@@ -693,10 +693,18 @@ The checker rebuilds the reference index for the captured configuration.
 Renaming updates the declaration and its resolved uses. The command rejects a change to an indexed binding or the entry point.
 It preserves comments, strings and unrelated uses of the same spelling.
 The index covers module constants, type aliases, named types and procedures, including generic declarations.
-For `A :: B` and `B :: C`, the dependency of `A` is `B`. Renaming `B` preserves the name of `C`.
+For type aliases `A :: B` and `B :: C`, renaming `B` updates `A` and preserves the name of `C`.
+The index has no separate rename target for an alias of a procedure or value.
+If `C` is a procedure or value, renaming `C` updates `B :: C` and leaves `A :: B` unchanged.
+This also applies when two modules use the same name: renaming `helper.Value` changes the initializer in
+`Value :: helper.Value` and leaves local uses of `Value` unchanged.
 Calls with different type arguments refer to the same generic declaration. A token shared by several specializations
 has one occurrence ID. If the targets disagree, the index omits that occurrence.
-Foreign, exported and generated procedures stay outside the index. Overload probes and uninstantiated bodies can lack references.
+The index includes names resolved inside `compiles` and `is_constant`, even when `compiles` returns false.
+If a rename binds a previously unresolved name in a probe, the editor rejects the rename.
+The index records resolved constant names in scalar expressions and projections.
+It retains a resolved use if evaluation waits for the value and a later attempt skips the use.
+Foreign, exported and generated procedures stay outside the index. Checks of overload candidates and uninstantiated bodies can lack references.
 Unchecked branches and uses without a resolved binding stay outside the index. Check other configurations separately.
 Names that change lexer hints, including `typeid` and `context_default`, are reserved for these edits.
 

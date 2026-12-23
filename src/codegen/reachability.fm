@@ -32,11 +32,10 @@ dce_mark_sym :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail
 }
 
 dce_enqueue :: proc(reachable: []bool, queue: []u32, qtail: ^u32, target: u32) #no_bounds_check {
+	// The queue has one slot per mark, and callers enqueue only unmarked symbols.
 	reachable[target] = true
-	if int(qtail^) < len(queue) {
-		queue[qtail^] = target
-		qtail^       += 1
-	}
+	queue[qtail^]     = target
+	qtail^ += 1
 }
 
 // A check that the lowering reports through `trap_failed` of the prelude: a division, an assertion on a union, an
@@ -482,7 +481,17 @@ dce_visit_stmt :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 	n := &f.ast.nodes[node]
 	// The children of a statement under `#no_bounds_check` are under it too, also those that wait on the list.
 	no_bounds_check := walk.no_bounds_check
-	if (n.flags & parser.NODE_FLAG_NO_BOUNDS_CHECK) != 0 do walk.no_bounds_check = true
+	flags := n.flags & (parser.NODE_FLAG_NO_BOUNDS_CHECK | parser.NODE_FLAG_STATIC | parser.NODE_FLAG_THREAD_LOCAL)
+	if flags != 0 {
+		if flags & parser.NODE_FLAG_NO_BOUNDS_CHECK != 0 do walk.no_bounds_check = true
+		// Detached expressions have no procedure-local range to supply their static storage.
+		if flags & (parser.NODE_FLAG_STATIC | parser.NODE_FLAG_THREAD_LOCAL) != 0 && n.kind == .Stmt_Var_Decl && n.a != parser.NO_NODE {
+			binding := f.node_symbols[n.a]
+			if binding >= checker.LOCAL_SYMBOL_BASE && binding - checker.LOCAL_SYMBOL_BASE < p.local_count {
+				dce_mark_sym(p, walk.reachable, walk.queue, walk.qtail, p.locals[binding - checker.LOCAL_SYMBOL_BASE].static_symbol, walk.result)
+			}
+		}
+	}
 	defer walk.no_bounds_check = no_bounds_check
 	if checker.is_iterator_expansion(f, node) {
 		dce_visit_expr(walk, node)
@@ -629,20 +638,20 @@ dce_visit_stmt :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 
 // Iteratively marks every procedure and global symbol reachable from `value` via `Constant_Object` relocations
 // (zero recursion; terminates on cyclic constant object graphs using `visited_objects`).
-dce_mark_value_procedures :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u32, visited_objects: []u8, type_id: checker.Type_Id, value: checker.Comptime_Value) {
+dce_mark_value_procedures :: proc(arena: ^memory.Arena, p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u32, visited_objects: []u8, type_id: checker.Type_Id, value: checker.Comptime_Value) -> bool {
 	if value.kind == .Int {
 		if type_id != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, checker.type_default_concrete(p, type_id))].kind == .Proc {
 			if value.int_val > 0 && u64(value.int_val) < u64(p.symbol_count) {
 				dce_mark_sym(p, reachable, queue, qtail, checker.resolve_symbol_alias(p, u32(value.int_val)))
 			}
 		}
-		return
+		return true
 	}
-	if value.kind != .Object || value.object_id == 0 || value.object_id >= p.constant_object_count do return
-	if int(value.object_id) < len(visited_objects) && visited_objects[value.object_id] != 0 do return
+	if value.kind != .Object || value.object_id == 0 || value.object_id >= p.constant_object_count do return true
+	if int(value.object_id) < len(visited_objects) && visited_objects[value.object_id] != 0 do return true
 	if p.constant_objects[value.object_id].reloc_count == 0 {
 		if int(value.object_id) < len(visited_objects) do visited_objects[value.object_id] = 1
-		return
+		return true
 	}
 	work_inline: [64]u32
 	work   := work_inline[:]
@@ -673,10 +682,9 @@ dce_mark_value_procedures :: proc(p: ^checker.Program, reachable: []bool, queue:
 				if int(rel.target) < len(visited_objects) do visited_objects[rel.target] = 1
 				if p.constant_objects[rel.target].reloc_count == 0 do continue
 				if w_tail >= len(work) {
-					nc      := len(work) * 2
-					raw, ok := memory.arena_allocate_bytes_uninitialized(p.arena, nc * size_of(u32), align_of(u32))
-					if !ok do return
-					grown := ([^]u32)(raw_data(raw))[:nc]
+					capacity         := len(work) * 2
+					grown, allocated := memory.arena_allocate_slice_uninitialized(arena, u32, capacity)
+					if !backend.codegen_allocated(p, allocated, capacity * size_of(u32), " bytes to the reachability queue of constant objects") do return false
 
 					for wi in w_head..<w_tail do grown[wi - w_head] = work[wi]
 
@@ -689,17 +697,21 @@ dce_mark_value_procedures :: proc(p: ^checker.Program, reachable: []bool, queue:
 			}
 		}
 	}
+
+	return true
 }
 
 // Marks the procedures of the values of `#run` whose owner is `owner` (`checker.run_value_record`): `chains` links the
 // values of each owner, from `chains.first[owner]`.
-dce_mark_run_values :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u32, holds: []u8, chains: ^Dce_Run_Chains, owner: u32) {
+dce_mark_run_values :: proc(arena: ^memory.Arena, p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u32, holds: []u8, chains: ^Dce_Run_Chains, owner: u32) -> bool {
 	for index := chains.first[owner]; index != 0; index = chains.next[index - 1] {
 		value := p.run_values[index - 1]
 		// The constant that the lowering copies (`checker.run_value_data_add`).
 		if value.data != 0 do dce_mark_sym(p, reachable, queue, qtail, value.data)
-		dce_mark_value_procedures(p, reachable, queue, qtail, holds, value.type_id, p.comptime_values[value.comptime_id])
+		if !dce_mark_value_procedures(arena, p, reachable, queue, qtail, holds, value.type_id, p.comptime_values[value.comptime_id]) do return false
 	}
+
+	return true
 }
 
 // The values of `#run` of each owner, as lists: `first[owner]` is the index plus one of its first value in
@@ -722,6 +734,19 @@ Image_Purpose :: enum u8 {
 	// nothing calls.
 	Workspace,
 	Module, // a module of modus: its exports (`module_exports`)
+	Wasm, // `main` if present, each `@(init)` and each `@(export)`
+}
+
+// A build program can name `entry` when it writes a workspace. In a library that name has no special meaning.
+image_startup :: proc(program: ^checker.Program, purpose: Image_Purpose, target: backend.Target_OS) -> u32 {
+	if target == .Modus || purpose == .Wasm do return 0
+	symbol := program.entry_symbol
+	if symbol == 0 && purpose == .Workspace do symbol = checker.lookup_module_symbol(program, 0, "entry")
+	if symbol == 0 do return 0
+	entry := &program.symbols[symbol]
+	if entry.kind != .Proc || !entry.checked || entry.is_asm || entry.is_foreign || entry.alias_target != 0 do return 0
+	if program.entry_symbol == 0 && program.types[entry.type_id].field_count != 0 do return 0
+	return symbol
 }
 
 // The exports of a module of modus, in the order of their symbols: each `@(export)` procedure of the root module, else
@@ -788,7 +813,7 @@ image_roots :: proc(program: ^checker.Program, purpose: Image_Purpose, roots: []
 
 	// Each image of a Windows program holds `start.startup`, which the entry stub calls before the entry; an object
 	// is linked with the start of its linker.
-	if purpose != .Object {
+	if purpose != .Object && purpose != .Wasm {
 		if startup := checker.windows_startup_symbol(program); startup != 0 {
 			roots[count] = startup
 			count       += 1
@@ -809,6 +834,7 @@ dce_walk_body :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, tail
 		field := &p.fields[index]
 		if .Has_Default not_in field.flags do continue
 		root.statement = false
+		root.file      = field.file_index
 		root.node      = field.default_node
 		dce_walk(p, reachable, queue, tail, root, no_report, result, may_mutate)
 	}
@@ -832,50 +858,38 @@ dce_mark_allocators :: proc(walk: ^Dce_Walk) {
 	}
 }
 
-compute_reachable_procs :: proc(cg: ^backend.Codegen, roots: []u32, reachable: []bool) {
-	p := cg.program
-	q_bytes, ok := memory.arena_allocate_bytes(cg.arena, int(p.symbol_count + 1) * size_of(u32), align_of(u32))
-	if !ok {
-		p.context_system_allocators = true
-
-		for sid := u32(1); sid < p.symbol_count; sid += 1 {
-			reachable[sid] = true
-		}
-
-		return
-	}
-	queue := ([^]u32)(raw_data(q_bytes))[:p.symbol_count + 1]
+// Extends the marks from the given roots. The caller must discard the result on failure.
+compute_reachable_procs :: proc(arena: ^memory.Arena, p: ^checker.Program, release: bool, roots: []u32, reachable: []bool) -> bool {
+	queue, queue_allocated := memory.arena_allocate_slice_uninitialized(arena, u32, len(reachable))
+	if !backend.codegen_allocated(p, queue_allocated, len(reachable) * size_of(u32), " bytes to the reachability queue of symbols") do return false
 	qhead := u32(0)
 	qtail := u32(0)
 	// The values of `#run` that a body, a note or an initializer holds, and the procedures that they hold
 	// (`checker.run_value_record`). Made only when the program has such a value: the walk of the bodies does not look for
 	// them, as each test in it costs millions of instructions in a debug build of `src/driver`.
-	holds, holds_ok := memory.arena_allocate_bytes(cg.arena, int(max(p.constant_object_count, 1)), 1)
-	if !holds_ok {
-		for sid := u32(1); sid < p.symbol_count; sid += 1 {
-			reachable[sid] = true
-		}
-
-		return
-	}
+	object_count := int(max(p.constant_object_count, 1))
+	holds, holds_allocated := memory.arena_allocate_slice(arena, u8, object_count)
+	if !backend.codegen_allocated(p, holds_allocated, object_count, " bytes to the reachability marks of constant objects") do return false
 	chains: Dce_Run_Chains
 	if p.run_value_count > 0 {
-		first_bytes, first_ok := memory.arena_allocate_bytes(cg.arena, int(p.symbol_count + 1) * size_of(u32), align_of(u32))
-		next_bytes, next_ok   := memory.arena_allocate_bytes(cg.arena, int(p.run_value_count) * size_of(u32), align_of(u32))
-		if first_ok && next_ok {
-			chains.first = ([^]u32)(raw_data(first_bytes))[:p.symbol_count + 1]
-			chains.next  = ([^]u32)(raw_data(next_bytes))[:p.run_value_count]
+		owner_count := int(p.symbol_count) + 1
+		value_count := int(p.run_value_count)
+		first, first_allocated := memory.arena_allocate_slice(arena, u32, owner_count)
+		if !backend.codegen_allocated(p, first_allocated, owner_count * size_of(u32), " bytes to the reachability chains of #run owners") do return false
+		next, next_allocated := memory.arena_allocate_slice_uninitialized(arena, u32, value_count)
+		if !backend.codegen_allocated(p, next_allocated, value_count * size_of(u32), " bytes to the reachability chains of #run values") do return false
+		chains = {.first, .next}
 
-			// Built from the last value down, so each list keeps the order of the check.
-			for index := p.run_value_count; index > 0; index -= 1 {
-				owner := p.run_values[index - 1].owner
-				if owner > p.symbol_count do continue
-				chains.next[index - 1] = chains.first[owner]
-				chains.first[owner]    = index
-			}
+		// Built from the last value down, so each list keeps the order of the check.
+		for index := p.run_value_count; index > 0; index -= 1 {
+			owner := p.run_values[index - 1].owner
+			if owner > p.symbol_count do continue
+			chains.next[index - 1] = chains.first[owner]
+			chains.first[owner]    = index
 		}
+
+		if !dce_mark_run_values(arena, p, reachable, queue, &qtail, holds, &chains, 0) do return false
 	}
-	if len(chains.first) > 0 do dce_mark_run_values(p, reachable, queue, &qtail, holds, &chains, 0)
 
 	for root in roots {
 		dce_mark_sym(p, reachable, queue, &qtail, root)
@@ -894,7 +908,7 @@ compute_reachable_procs :: proc(cg: ^backend.Codegen, roots: []u32, reachable: [
 
 	// Debug checks that a relative store fits its width, and reports a failure through `trap_failed`. Release has no
 	// such check, so it keeps its outputs.
-	if !cg.release {
+	if !release {
 		for type_index in u32(checker.TYPE_FIRST_USER)..<p.type_count {
 			kind := p.types[type_index].kind
 			if kind == .Rel_Pointer || kind == .Rel_Slice {
@@ -934,7 +948,7 @@ compute_reachable_procs :: proc(cg: ^backend.Codegen, roots: []u32, reachable: [
 			next_batch = limit
 			if dce_batch_has_work(p, queue[qhead:limit]) {
 				if len(results) == 0 {
-					results, _ = memory.arena_allocate_slice_uninitialized(cg.arena, Dce_Result, DCE_BATCH_MAX)
+					results, _ = memory.arena_allocate_slice_uninitialized(arena, Dce_Result, DCE_BATCH_MAX)
 				}
 				can_batch = len(results) != 0 && dce_batch_run(&batch, p, reachable, queue[qhead:limit], results)
 				if can_batch {
@@ -964,7 +978,7 @@ compute_reachable_procs :: proc(cg: ^backend.Codegen, roots: []u32, reachable: [
 		s := p.symbols[sid]
 		if s.kind == .Global {
 			if value := s.kind_data.global.retained_value; value != 0 {
-				dce_mark_value_procedures(p, reachable, queue, &qtail, holds, s.type_id, p.comptime_values[value])
+				if !dce_mark_value_procedures(arena, p, reachable, queue, &qtail, holds, s.type_id, p.comptime_values[value]) do return false
 				continue
 			}
 			decl      := p.files[s.file_index].ast.nodes[s.decl_node]
@@ -979,11 +993,15 @@ compute_reachable_procs :: proc(cg: ^backend.Codegen, roots: []u32, reachable: [
 			if decl.b != parser.NO_NODE {
 				dce_walk_expr(p, reachable, queue, &qtail, s.file_index, decl.b, &may_mutate)
 			}
-			if s.kind_data.constant.comptime_id != 0 do dce_mark_value_procedures(p, reachable, queue, &qtail, holds, s.type_id, p.comptime_values[s.kind_data.constant.comptime_id])
+			if value := s.kind_data.constant.comptime_id; value != 0 {
+				if !dce_mark_value_procedures(arena, p, reachable, queue, &qtail, holds, s.type_id, p.comptime_values[value]) do return false
+			}
 			continue
 		}
 		if s.kind != .Proc || !s.checked do continue
-		if len(chains.first) > 0 && chains.first[sid] != 0 do dce_mark_run_values(p, reachable, queue, &qtail, holds, &chains, sid)
+		if len(chains.first) > 0 && chains.first[sid] != 0 {
+			if !dce_mark_run_values(arena, p, reachable, queue, &qtail, holds, &chains, sid) do return false
+		}
 
 		for li in u32(0)..<s.kind_data.procedure.local_count {
 			loc := p.locals[s.kind_data.procedure.first_local + li]
@@ -1002,7 +1020,7 @@ compute_reachable_procs :: proc(cg: ^backend.Codegen, roots: []u32, reachable: [
 		for pi in 0..<pt.field_count {
 			pf := p.fields[pt.first_field + pi]
 			// Debug checks on entry that a `#no_alias` slice overlaps no other slice parameter.
-			if .No_Alias in pf.flags && !cg.release do dce_mark_trap_report(p, reachable, queue, &qtail)
+			if .No_Alias in pf.flags && !release do dce_mark_trap_report(p, reachable, queue, &qtail)
 		}
 
 		if result != nil && !may_mutate {
@@ -1011,4 +1029,6 @@ compute_reachable_procs :: proc(cg: ^backend.Codegen, roots: []u32, reachable: [
 			dce_walk_body(p, reachable, queue, &qtail, &s, may_mutate = &may_mutate)
 		}
 	}
+
+	return true
 }

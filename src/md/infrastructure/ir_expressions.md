@@ -9,6 +9,31 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
 
 ## Decisions
 
+- **Numeric conversions of 128-bit sets and packed fields use integer words.**
+  Evaluate the operand once. A set is unsigned even with signed storage. A packed field takes the sign of its backing integer.
+  Floating-point conversions need both words, including the sign at bit 127. Narrow integers keep the low bits.
+  Use the same IR as integer conversions so native code and `#run` agree.
+  Keep both words in typed constants too. The sign of the low word cannot recover the upper fields.
+
+- **An omitted argument runs at its call site.** Its expression belongs to the parameter's declaration file, which can differ from the call's file.
+  Checking a parameter default records the status types that its `or_return` expressions can propagate.
+  The parameter field in the call's signature owns this check. A type on the default's syntax node does not prove that the field has its contract.
+  Mark a field ready only after its complete check. Resume a dependent check after its required field is ready.
+  Keep the dependency request on the checker for that expression. A nested procedure or a probe completes its own check.
+  If a dependency reaches a field whose check is active, report one cycle.
+  A probe restores the field state and its expression annotations. Reuse an existing `#run` result when checking the same expression again.
+  Check those types against the call site's return target and defer scope when an argument is omitted.
+  If that call is in another default, pass the requirement on until an omission has a return target.
+  An expansion body or procedure literal has its own return target. Expansion arguments still run in the caller.
+  A `return` statement in the default itself has no enclosing procedure.
+  A chain of omitted arguments can cross arbitrarily many declarations. Keep pending evaluations in the lowering arena.
+  Split the call's block at a nested default. Lower the expression with the existing argument lowering, then join the rest of the call.
+  Keep the original argument slot for a memory value. Resolve a scalar argument's value before handing the IR to the next stage.
+  Retain active defers until the pending evaluations complete. A default that returns early uses the defers active at its call site.
+  If a defer lowers an expansion, complete its defaults before sealing the expansion's exit block.
+
+- **An overloaded operator uses the ordinary call result convention.** Pass the destination address only for a result returned in memory. Store a register result after the call, including during startup. The backend uses the destination operand to select the result convention and place the arguments.
+
 - **A bit field takes its value in the declared member type.** Literals and assignments evaluate each value once. A 128-bit integer or enum produces two words even for a four-bit member. Only insertion uses the offset and width to select bits and preserve adjacent members.
 
 - **Unary plus preserves its operand.** Evaluate a memory-backed operand before writing the destination. A literal can read the previous value of that destination. Skip a chain of plus signs together so it consumes no extra stack per sign.

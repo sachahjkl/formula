@@ -13,6 +13,12 @@ The call and its arguments have no runtime effects. A symbol number identifies t
 Use a procedure address in scalar IR and a procedure relocation for each static field or element.
 Repeated selections, imported constants, aliases and values returned by `#run` must all point to the same concrete procedure.
 Keep the checked overload choice. Looking up the group by name loses that choice.
+A run can read an aggregate before the ordinary value check binds its elements.
+Use the field or element type to bind a requested procedure in the declaration's scope.
+Keep the literal lazy. Lowering and image emission only read completed bindings.
+The checker and the image writer read the same bound procedure or saved constant value.
+Resolve aliases the same way for scalar and aggregate relocations. Only a nil procedure needs no relocation.
+A call node names its callee. That symbol cannot stand for the call's result in static data.
 
 An omitted `#caller_code` parameter binds the original call as a `Code` constant in each expansion.
 Its text and source offset refer to the caller, even when the template comes from another module.
@@ -39,6 +45,18 @@ The IR builder knows whether it serves the interpreter. It supplies `#compile_ti
 ### `#run`: execute any code
 
 `#run expression` runs the expression at compile time and puts its value in the program as a constant.
+The destination gives untyped literals their context. A typed operand must satisfy the same assignment rule as the expression without `#run`.
+Check the operand before execution so a rejected result cannot change a `#no_reset` global.
+Apply this rule to typed module constants and generic record value arguments, including defaults.
+If inference needs a record argument, evaluate the argument even if an earlier type query only inspected its operand.
+An active probe can read a saved result. It cannot evaluate a new argument.
+Resolve the declared type once. Use it as the operand context and check assignment before the interpreter converts the result.
+An explicit `#run` in an `any` constant uses the same operand check as any other typed module constant.
+If resolution of a compound literal type reports an error, stop evaluating the constant.
+Leave cycles and pending dependencies to the declaration checker so it can retry them.
+Use the type from the checker. The interpreter can store a value in a different representation.
+An operator gives each operand a hint until overload selection. Keep the operand type so the operator can apply its own widening rule.
+For an `any` destination, keep the concrete result type until ordinary boxing records its type and data.
 
 ```
 crc_table_make :: proc() -> [256]u32 {
@@ -62,9 +80,23 @@ CRC_TABLE :: #run crc_table_make() // 1 KiB of constant data
   Leave conversions to the ordinary initializer checks and keep the declaration busy during lookup.
 - **Bit fields.** A named `#run` result already holds the bits in storage order. Keep both words of a 128-bit result in read-only data. A field selection and a local copy must read the same bits, even across bit 64. Smaller results fit in a register.
 - **The order.** A `#run` needs the typecheck of the procedures that it calls, and their IR. The compiler typechecks and lowers them first, on demand ([../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md), "Typecheck").
-- **Constant dependencies.** A constant is busy while the compiler checks and runs its initializer. A read of that constant, including a field or an element, is a declaration cycle. A recursive procedure can run if it does not read a constant that is still busy.
+- **Constant dependencies.** The checker tracks the whole value and the selected fields or elements of a constant as separate requests.
+A read cycles when it needs an active request. A read of a different field or element can finish independently.
+In interpreted IR, a read of an inactive aggregate uses its normal initialization order.
+If the aggregate is active, a projection requests the selected initializer only when execution reaches the read.
+The checker folds the initializer in its declared type. The same request supplies integer, float and aggregate readers.
+Use the indices computed by the running procedure. Do not retry the procedure after this read.
+Taking an address still requires the aggregate. If materialization fails, stop the run without reading or folding the initializer again.
+Check the first direct call reached by a constant initializer before it runs. If its body needs another constant, resolve that constant on the same declaration stack and retry the check.
+Select the call by executing the operand in order. Never prepare a body from an untaken branch.
+Only a prefix without effects can restart. Checking a body that executes another run also ends this prefix.
+An ordered initializer can require a projection after an effect. Save the [run state](../infrastructure/state_machines.md#5-a-run-of-the-interpreter) until that projection can continue.
+A nested run at the execution limit fails without publishing a value.
 
 The interpreter only lowers a procedure after its body check succeeds. A later `#run` that calls a procedure with a failed body check stops at the same failure.
+An unfinished or invalid dependency blocks the run. Its checker owns the diagnostic, including a cycle that it reports later.
+If execution fails without a diagnostic or a blocked dependency, report the failure at that `#run`.
+Errors in other declarations do not suppress this diagnostic.
 
 ### `#insert`: generate code
 
@@ -140,7 +172,9 @@ build :: proc() {
 
 ## Workspace data in a build program
 
-`global_place` reports a location only for a global retained in the output. A declaration alone does not reserve storage. Otherwise a discarded runtime global such as `linux_slots` can create a spurious module import.
+`global_place` reports a location only for a module global retained in the output. A declaration alone does not reserve storage. Otherwise a discarded runtime global such as `linux_slots` can create a spurious module import. Two procedures can use the same local name. A lookup by name cannot identify their static storage.
+
+The checker gives `@(static)` and `@(thread_local)` locals global storage symbols. These symbols keep the local name and declaration node for their lexical identity. Only the body checker checks that declaration. An early `#run` or a body retry can create storage before the next module pass or declaration wave. Module passes skip this storage. Neither workspace mode gives it a declaration message or a modification window.
 
 The public snapshot carries deterministic type sizes, alignment, procedure
 ownership, source spans and resolved imports. A type without a finished layout
@@ -208,8 +242,8 @@ This table describes the messages planned for the multi-output API. See [The sta
 
 The compiler works in parallel, so the order in which declarations finish their typecheck changes from one compile to the next. The messages must not show that order. So the compiler delivers them in waves:
 
-1. **A wave** is the set of units that finished a step since the last delivery. At the barrier, the compiler sorts the wave by a stable key: the index of the source module in the order of the inputs, the path of the file in the source module, and the offset of the declaration in the file. Generated text has the key of the message that added it, then the order of the additions.
-2. **The build program reads the whole wave**, in that order, while the compiler waits. Code that it adds goes to the next wave.
+1. **A wave** contains the declarations ready for delivery. Collect their indices in file order and in registration order within a file.
+2. **The build program reads the wave** one declaration at a time. A queued addition cannot change that list.
 3. **`Typechecked_All`** returns control to the build program when no more declarations are ready. All additions pending at this boundary start one more round. The calls run within the interpreter's step budget. A fixed round count rejects finite generators and makes their outcome depend on internal retries in modification mode. Before `workspace_begin`, additions join the initial source. During checking, queue them until the next `Typechecked_All` boundary. From `Generated_All` onward, `code_add` returns false.
 4. **The layout of `Context` is closed** at the first `Typechecked_All` ([context.md](context.md), "Refused forms"). Reject a later `#add_context` at its declaration. A value for an existing field can still wait.
 
@@ -224,7 +258,22 @@ Keep an unresolved directive open until an addition or a closed modification wav
 Record a branch choice or generated file once. A retry must skip completed work, including its `#run`.
 A declaration can need the same value more than once, during folding, validation and a later workspace wave.
 Keep the original result and type before conversion. If a scalar fold needs a different kind, reject that fold without running the expression again.
+Publish the type that the numeric fold produces for an inferred constant. An untyped operand takes the type of its typed peer.
+Carry floating-point types with the operands, including across suspension. Do not execute a run to discover its type.
 Keep a completed `#run` on its expression node. Separate calls and specializations must keep separate effects.
+Keep a terminal interpreter failure and its diagnostic for the same concrete call. A retry reads the failure without executing the call again.
+Probes, suspended requests and provisional checker diagnostics do not publish a terminal failure.
+Use one concrete site for a saved failure and for a suspended execution. Its syntax identifies a fixed binding or a specialization.
+A computed array also identifies the site by its backing object and current element. The index of a runtime loop still cannot cross into `#run`.
+The interpreter also matches the owning request and the entry procedure before it resumes.
+An array dimension needed by `len` is a real dependency, even when the operand is a literal or a projection.
+Resolve that dimension in the normal checker so the result and its retained effects become visible together.
+Do not use a speculative value check to find a fixed length. Read the operand's layout without evaluating its elements or index.
+Apply the same rule to module and local constants. Check the operand's types, including its index, even when its value is unused.
+Discard the annotations of a type inquiry before checking a view for its value. Keep completed runs that determined its type.
+A view can still need its bounds or backing value.
+Use the same container type for layout and value checks of an index through a pointer.
+For one-argument `min` and `max`, recognize a type operand before resolving it. A recognized type can require a dimension before it yields a numeric type.
 In a procedure, a scalar fold can finish a `#run` before the checker knows the rest of a condition.
 Use that result when checking the operand and when resuming the body. Bind local constants again from the saved result.
 Only reuse nodes with fixed bindings. A shared template or computed element can change value between evaluations.
@@ -241,6 +290,10 @@ An expansion follows the same rule as a procedure call. The candidate reads the 
 An expansion owns a copy of its body. Each unrolled iteration has its own nodes.
 Reuse results in the same copy. Separate calls and iterations must still evaluate their own expressions.
 A record layout can run a procedure before the global declaration pass. Resolve the type of a referenced global on demand.
+The same layout can take a procedure as a value before the signature pass. A direct call, a value and a local alias
+request the same declared signature, including its ABI. Never store an unresolved signature in a local binding.
+An unevaluated operand yields to the declaration type stack. A running initializer can start a nested signature check.
+Only the call needs the body. Taking a procedure as a value cannot execute its defaults or publish its body.
 When additions stop, resolve outstanding directives with the same diagnostics as a direct build.
 
 A mutable global needs its initializer. A procedure needs both its parameter defaults and its body.
@@ -249,25 +302,22 @@ Retry only unresolved values after new declarations or a modification wave. Keep
 For a generic procedure, check a default with the type and value arguments of that instance.
 The default of a local procedure can also name constants captured where the procedure was declared.
 Keep completed defaults when a compile-time call checks an instance before the general pass over declarations.
+An omitted argument requests its default during call checking. The request uses the concrete signature and the declaring scope.
+Lowering reads the checked expression. A second check during lowering can suppress its errors or repeat a compile-time effect.
 When additions stop, check outstanding values with waiting disabled. Report the error at the original expression before generation.
 
 The cost of a barrier is the wait of the threads for the slowest unit of the wave. The compiler makes a wave at the end of each phase, and inside a phase only when the build program intercepts the messages of that step.
 
 ## The place of generated code
 
-Each line that the compiler compiles has a place that a reader can open: a debugger shows it, and a fault names it. The rule depends on the origin of the code:
+A `Code` value carries the origin of its tokens. Generated text has its own syntax tree.
+Keep the originating file, module and insertion site so lookup and diagnostics use the right scope.
+A repeated check can reuse a fragment only when both the text and the source location match.
+Two insertions with the same spelling can see different declarations.
 
-| Origin | Place |
-|---|---|
-| A `Code` value (`#code { ... }`) | The place of each node in the source where the `#code` block is written. No file is written |
-| A string (`#insert` of a string, `text_add`, a body that the modification mode builds from a string) | A generated file, which the compiler always writes |
-
-- **The generated file** is `generated/<path of the origin file>.<line>.<column>.<hash>.fm` in the output folder. The origin is the place of the `#insert` or of the call in the build program. The hash is the first 16 hexadecimal digits of the BLAKE3 hash of the text.
-- **Line 1 of the file names its origin**: `// #insert, from src/kernel/main.fm:42:2`. The text starts on line 2.
-- **The name holds no counter.** Two units can make strings at one place in parallel (a `#insert` in a polymorphic procedure, once for each instance). A counter takes the order of completion; the hash of the text does not. Two equal texts are one file.
-- **The file is an output.** The build record names it with its hash, as each other output.
-
-Jai does the same: it writes each string to `.build/.added_strings_w<N>.jai` with its origin in a comment, and a `Code` value keeps the places of its source.
+A scanner or parser error in a batch of additions identifies `<code_add>`.
+The source span refers to the whole batch, including separators between calls.
+A rejected replacement leaves the original declaration available to the build program.
 
 ## The modification mode
 
@@ -275,22 +325,22 @@ The build program has two modes, which `Workspace_Options.mode` selects:
 
 | Mode | Option | What the build program can do |
 |---|---|---|
-| Addition | `.Add` (the default) | Add text, `Code` and source modules |
-| Modification | `.Modify` | The same, and modify a declaration in its two windows |
+| Addition | `.Add` (the default) | Add source text to the root module |
+| Modification | `.Modify` | Add text and edit the declaration in the current message |
 
 The modification mode exists for instrumentation and for rewrites over a whole program: count the calls of each procedure, add a check at the entry of each export, replace a procedure body with a generated one. Jai allows the same.
 
 ### What changes, and when
 
-A declaration has two windows of modification. Outside them, the compiler refuses a modification, with the place of the call in the build program and the place of the declaration.
+An edit must name the declaration in the current message. A later message closes the previous edit window.
+On refusal, `modification_refusal` explains which condition failed.
 
 | Window | Message | What the build program can modify |
 |---|---|---|
-| Before its typecheck | `Parsed`: a wave of declarations that are parsed and not typechecked yet. The compiler sends it in the modification mode only | Everything: the type, the fields of a record, the value of a constant, the body, the attributes. It can also remove the declaration. No other declaration was checked against it yet |
-| After its typecheck | `Typechecked`, in the wave that holds the declaration | The body of a procedure, and the attributes that change the code only (`#force_inline`, `#no_bounds_check`, `@(cold)`). Never its type: the callers were checked against it |
+| Before typechecking | `Parsed` in modification mode | Remove or replace the declaration, or replace its procedure body |
+| After typechecking | `Typechecked` in modification mode | Replace a procedure body while preserving its signature |
 
 - **The procedures:** `declaration_replace(declaration, source)` and `declaration_remove(declaration)` in the `Parsed` window; `body_replace(declaration, source)` in both windows. `declaration_body_source(declaration)` reads the current body.
-- **The old body can be read as source.** The planned `Code` payload lets a build program wrap the tree while preserving its source locations.
 - **A new body is typechecked again**, against the type that the declaration keeps. A fault in it names its place by the rule of "The place of generated code".
 - **Two modifications of one declaration in one wave** apply in the order of the calls. The build program runs on one thread, so that order is fixed.
 
@@ -299,7 +349,9 @@ A declaration has two windows of modification. Outside them, the compiler refuse
 A modification is deterministic only if no other unit used the old form before it. The parallel typecheck does not give that guarantee alone:
 
 - **The type of a declaration** is read by each user as soon as it is ready. So the type changes only before the typecheck of the declaration starts: the window `Parsed`, with the typecheck of the wave waiting for the build program.
-- **The body of a procedure** is read by `#run` (which executes it), and later by inlining and by the analysis of the context. In the modification mode, `#run` does not execute a procedure until the wave of its `Typechecked` message is closed. Inlining and the analysis of the context start after `Typechecked_All`. So in its own `Typechecked` wave, no unit has used the body yet, at any schedule.
+- **The body of a procedure.** In modification mode, `#run` waits for the `Typechecked` wave of a modifiable declaration to close.
+  A procedure literal belongs to its enclosing expression. It has no separate declaration message or modification window.
+  The procedure list of the image still includes the literal. Inlining and context analysis start after `Typechecked_All`.
 - **A later window is refused.** At a later wave, a `#run` can have executed the old body or not, depending on the schedule. A modification there makes the output depend on the schedule.
 
 ### How a reader sees a modification
@@ -328,6 +380,9 @@ Pure `#run` is the default. What pure compile-time code can read:
 - **The files of the inputs.** The build program names each input with `input_file` or `input_folder`. The compiler records the path and the BLAKE3 hash of each file it reads. A recipe of modus gives the inputs by hash, so the record of the compile names exactly what it read. `#load("name")` reads a path from the folder of its file, `..` allowed, as in Odin (decided by the owner on 2026-12-02, so the translated code of modus reads its resources unchanged); its value is a constant string, and a variable with no type that it starts has the type `[]u8`, as in Odin (`kernel_file := #load(...)` of the boot program of modus); the record of each file that it reads, with its hash, comes with the cache of modules.
 - **The options, the source and the messages.**
 - **Its own memory.** Each run has an arena of the interpreter. A pointer of compile-time code is an offset in that memory: it never shows an address of the host.
+  A folded pointer argument can also carry an explicit number for a conversion. Keep its target bits only outside the reserved ranges for frames, data, the allocator and procedures.
+  A number in those ranges can alias an unrelated allocation or procedure. Require a relocation there, even before the run allocates its first frame.
+  Passing a number grants no storage. Loads, stores and pointer results still need their usual checks.
 
 What pure compile-time code cannot read: a clock, the environment, a path of the host that is not an input, the network, a foreign procedure, a raw system call, a random source (a seed in the options gives a generator of the base library), the count of threads, the order of the work. Attempting a foreign call or raw `syscall` without `--impure` stops the compile with a diagnostic stating `--impure` is required.
 
@@ -358,39 +413,42 @@ An expression `#insert` has two parts: the source operand and the expression par
 - **`transmute` between two types of one size where one is no scalar reads the bytes of the layout of the value as the target**, as the code does: a union and bytes, a record and an array or an integer, bytes and an integer (`ct_eval_expr_transmute`). Between two scalars it converts the value. Until 2026-12-10 a pair that the interpreter did not know kept the value of the source, so `transmute(u32)[4]u8{...}` gave 0 (`tests/run_transmute_shapes.fm`).
 - **An untyped integer holds 128 bits.** A value of the type `untyped int` keeps the high half of its two's complement in `int_hi`, also when the value fits in 64 bits: 0xFFFFFFFFFFFFFFFF is the low half all ones and the high half zero, -1 is both halves all ones. So an operator between two untyped integers, and a unary operator on one, works on 128 signed bits, and the conversion to a type reads the two halves. A typed integer of 64 bits or less keeps its value in `int_val` alone; an operator between an untyped integer and such a value works on the 64 bits of that type. Until 2026-12-10 an untyped integer that fit in 64 bits kept only `int_val`, so 0xFFFFFFFFFFFFFFFF and -1 had one form: where no type was expected, `0xFFFFFFFFFFFFFFFF * value` of a `u128` multiplied by 2^128 - 1 (`tests/run_untyped_wide.fm`, found by `formulatool fuzz`).
 - **A loop over a place reads it at each step.** `for element in array`, where `array` is a variable, a field or an element of one, or a dereference, reads the element of each step from the place, as native code does, and gives the loop variable a copy of it: a write of the body to a later element shows when the loop reaches it. Another iterable, a constant or the result of a call, is evaluated once. Until 2026-12-10 `#run` evaluated the array as a value, a copy, before the loop (`tests/run_for_in_place.fm`, found by `formulatool fuzz`).
-- **An address goes through bytes in the interpreter of the IR**, as in the code: a string, a slice, a pointer and a record that holds one, stored into bytes and read back, keep their addresses, and `transmute` and `mem_copy` read the bytes of the target (`tests/run_address_in_bytes.fm`). Each `#run` that calls a procedure runs on the interpreter of the IR first (step 5 of [../infrastructure/one_ir.md](../infrastructure/one_ir.md)). The interpreter of the AST, which runs the others until step 5 ends, holds such a value as a cell of its own: a store of it into bytes, and a read of one from bytes that are not zero, is an error there, `` `#run` cannot keep the address of `name` in bytes `` (`ct_address_check`), decided on 2026-12-10 by the owner, when the address was lost with no error.
-- **Each access is checked** against the arena of the run. A fault stops the compile with the stack of the compile-time procedures and their places in the source.
-- **`mem_copy`, `mem_set` and `mem_compare`** run as native code of the compiler: the main cost of a writer of files is a copy of bytes.
-- **Budget.** A run has a bound of instructions (an option). An endless loop stops the compile with its place.
-- **Its frames are on the stack, with a fixed limit** (decided by the owner on 2026-12-10, after the review of the loop of activations). A call of compile-time code recurses in the interpreter of the AST, and a recursion stops with an error at 151 nested calls (`CT_MAX_DEPTH`): "#run recursion reached 151 nested calls in `name`". The limit is a count, the same in each build, on each thread and for each count of threads. Reason for 151: it follows from the frames. A level of a recursion in a `return` holds a call, a block, a `return` and two expressions, 13 KiB of native frames of the interpreter (`CT_LEVEL_KIBIBYTES`, from `CT_FRAME_*`), and 151 levels fit in the 2 MiB budget beside the frame of the body of the deepest call (68 KiB) and the frames of the `#run` around the first call. The step `interpreter_frames` of `formulatool test` reads the frames from the prologues of the procedures in the built compilers, debug and `--release`, and fails when a `CT_FRAME_*` differs, so a frame that grows lowers the limit instead of passing the budget. A call keeps its arguments in an arena of its thread, not in its frame: with its arrays in the frame, a level counted 36 KiB and the limit was 48. The deepest `#run` code of the tests, in `std:json`, nests 20 to 23 calls. The interpreter counts these frames for each nest of `#run` code (`ct_nest`, `CT_NATIVE_BUDGET`, 2 MiB): a nest of calls in arguments or of expressions that passes it stops with an error, never with a signal. The interpreter of the IR (step 5 of [../infrastructure/one_ir.md](../infrastructure/one_ir.md)) keeps its frames in a list and removes the limit.
-  - **The kinds of statements and expressions that take many locals have procedures of their own** (`ct_eval_stmt_assign`, `ct_eval_expr_slice`, ...), and the body of a call (`ct_eval_call_expr_body`, 72 KiB) is off the stack during the call that it asks for. A byte view, `mem_copy` and `mem_zero` use a buffer of the thread (`Program.ct_scratch`, `ct_step_bytes`), not one in each frame. Names, indexes, binary operators and declarations of variables stay in the dispatchers: they are most of the steps, and a call for each costs more than their frames save. Without these changes a level held about 150 KiB, so fewer than 16 levels fit.
-  - Refused: the loop of activations of 2026-12-10, which ran each call past the 16th from a list and ran the statement of a call again from its start, with the values of its calls. It recorded the calls only, so a read after a call saw what the callee changed (`y = x + bump(&x)`), and a value recorded by the order of the calls could feed the other branch of `&&` or `? :`: the value of a `#run` depended on whether a call was deeper than 16 (`tests/deep_run.fm`). Refused: a larger stack, and a stack that grows in segments: each only moves the limit ([../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md), "The job system").
+- **Addresses survive byte copies.** A pointer or view written to bytes and read back must still identify its target.
+  `tests/run_address_in_bytes.fm` checks `transmute` and `mem_copy`.
+- **Each access checks its range.** A fault stops execution before the run can publish its result.
+- **The IR interpreter keeps explicit call frames.** Resuming at the next instruction preserves reads made before a call and effects inside it.
+  Procedure depth, IR steps and nested interpreter entries have separate limits. See [calls as data](../infrastructure/one_ir.md#calls-as-data).
 
 ## The state of the compiler
 
 Field validators pass `type_info(T).fields[index].location` to `compiler.error`. See [field metadata](field_metadata.md).
 
-- **`#run` works on one thread, during the typecheck.** A `#run` that calls a procedure checks the body of that procedure at once, then lowers it. The waves and the build program come next.
+- **`#run` executes during checking.** A newly reached procedure needs its checked body before lowering. An untaken branch cannot trigger a call.
 - **A polymorphic procedure runs its checked instance in `#run`.** Only the checker unrolls `#for` and runs `#modify`, so the interpreter runs the instance that compiled code runs. Before a `#run` expression runs, the checker checks each of its calls that names a polymorphic procedure, as callee or as argument, as a body checks a call (`ct_check_polymorphic_calls`): this makes the instance. In a body, that check sees the local constants and adds no call to the procedure. A procedure that the expression calls is checked before it runs, so its own calls hold instances. A call in a generic body that the interpreter runs holds none, so the interpreter takes the instance from the cache of the checker by the bindings of the call (`ct_checked_poly_instance`); a procedure with `#modify` runs its instance only when the call holds it, as the clause rewrites the key of the cache. If no instance exists, the generic body runs, except when it holds a `#for`: then the `#run` fails at its place, with the name of the procedure. *Refused:* a second unrolling of `#for` in the interpreter, which would have to give the same nodes and facts as the checker. *Refused:* run a generic body with its `#for` skipped, which gave a wrong value with no error.
 - **`#insert` of a string works at the level of the file and in a body.** At the level of the file, the inserts run after the collection of the declarations, in the order of the files. Their declarations join the source module, and a generated file can insert again. In a body, the statements share the scope and the defers of the insert. Each check of the body parses the text again, so each instance of a polymorphic procedure has its own nodes. Generated code sees the imports of the file of its insert, and imports nothing itself. `#insert` inside a record comes later.
 - **`#insert` of a `Code` parses the tokens of its block again** at each insert, as new nodes with the places of the source: a fault names the line of the `#code` block, and two inserts, or two instances of a polymorphic procedure, have their own nodes. `Code` is `distinct u32` in the prelude; its value is the node of the block, a value of the compile only. The procedures that take a `Code` apart and build one (`compiler.code_*`) come with the build program.
 - **`base:compiler` runs at compile time.** A workspace compiles a root inside the build program. `output_write` writes only in the `--out` folder (`build/out` by default) and refuses names with `..`. A command without an output folder runs the build program and reports the same errors. In that case `output_write` returns `true` without writing.
 - **Direct checks and compilation.** `workspace_check(w, root)` checks the root and its imports without emitting code. Both direct calls return a `Build_Result`. `code_add(w, source)` adds text to the root module. Each direct compile starts again from the sources and the added text in order.
 - **Declaration order.** A workspace reports files in load order and symbols in registration order within each file. Registration can interleave files. Count eligible symbols by file, prefix the counts, then scatter symbols in registration order. Scanning every symbol for each file made report collection quadratic.
-- **Incremental messages.** After `workspace_begin(w, root)` succeeds, call `message_next(w)` until `message.kind == .Complete`. Read `message.declaration` on `.Parsed` and `.Typechecked`, and `message.phase` on `.Phase`. At `Phase.Typechecked_All`, `message.checked` counts new declarations, completed retries and checked bodies across all waves of the round. Read `message.result` only on `.Complete`, and use `message.result.ok` to test success. If `code_add` adds text at `Typechecked_All`, the next round delivers only declarations that no previous round delivered. A failed append stops the run before the compiler can check incomplete text. Code generation runs once after the last round. A workspace uses the same declaration passes as a build, so it expands top-level `#if` and `#insert`.
-- **A missing name waits.** In a workspace that gives messages, a name that no scope has makes its unit wait on it instead of a diagnostic: a declaration of a file, a body, or a directive statement ([../infrastructure/units.md](../infrastructure/units.md)). A unit that reads a waiting declaration, or runs a procedure whose body waits, waits on it. A declaration whose text holds a wait (from its first token to the next declaration of its file) gets its Typechecked message in the round where its units check with no wait. If the build program adds code at Typechecked_All, the next round parses it into the same source, declares its names, and checks its units and the units whose waits it satisfies: no other unit checks again. If it adds nothing, the waiting units check again with no waits, so their missing names give the diagnostics of a plain compile, with their suggestions, and the workspace fails. `examples/commands` is one loop over one workspace: `main` names `COMMANDS` and `run_command`, which the build program writes from the `@(command)` procedures that the messages give.
+- **Incremental messages.** After a successful `workspace_begin`, the build program calls `message_next` until `Complete`.
+  `Parsed` and `Typechecked` carry a declaration. `Phase` carries the boundary. `Complete` carries the result, including diagnostics on failure.
+  A successful workspace generates code once, after the last round.
+- **A missing name waits.** Retries preserve completed dependencies and effects. The last check diagnoses unresolved names with waiting disabled.
+  See [message rounds](../infrastructure/units.md#message-rounds) for progress, diagnostic ownership and `message.checked`.
+  In `examples/commands`, `main` uses `COMMANDS` and `run_command` before the build program generates them.
 - **A procedure group waits as one declaration.** Publish its flattened list only when all names, nested groups and concrete signatures are ready. A later member can change the winner even when an existing member matches. Keep generic members lazy. Reject a recursive group on the active path.
-- **The wait is a unit that checks again from its start, not a suspended unit.** A unit that waits keeps nothing: its diagnostics go nowhere, and when it checks again its node facts are written again, its entities and constants of the first check are abandoned, a record declaration keeps its type, and a procedure literal takes back its procedure. The rounds run on one thread in the order of the units, so the result stays a function of the root and of the added texts. A checker that suspends a unit in place is layer 4 of [../infrastructure/units.md](../infrastructure/units.md).
+- **A bare alias can delay a procedure group.** If the alias waits for its target, the group cannot know its member's kind yet. If the target never arrives, report the missing name at the alias. If the target is present and neither a procedure nor a group, report an invalid member at the group.
+- **A terminal member error ends dependency checks for the group.** Continue reporting invalid or missing members. Leave the types of other declarations to their own checks so a failed dependency cannot discard an error already found in this group.
+- **A wait belongs to the unfinished check.** Retain published types, completed defaults and saved `#run` results.
+  An incomplete attempt cannot publish its body, diagnostics or speculative bindings. Its readers must wait too.
 - **Parallel waves and declared inputs.** An incremental workspace checks speculative body waves in parallel and checks waiting units in deterministic order. `compiler.input_file` and `compiler.input_folder` restrict pure workspace `#load` reads to declared paths. The built-in standard library can read its own bundled resources by relative path, including the export lists that the default Windows allocators need. Both the source and the resource must stay inside the built-in library. A project that replaces `std:` must declare its inputs. `result.inputs` lists the normalized paths and 64-character BLAKE3 hashes for source and `#load` files in path order. Cache manifests track `#load` files and invalidate the cache on edits. `--schedule-seed=<N>` changes the worker queue order to verify that outputs remain byte-identical.
 - **The system of a workspace.** Resolve `.Default` from the parent's build target, even under `--impure`. The child receives the same system name in `target.OS` and `#config(TARGET_OS, ...)`. An explicit system overrides both. Match `Workspace_System` members by name: neither declaration order nor the values of `target.Os` define the mapping. `compiler.workspace_system(w)` reports the selected system before and after compilation. Reject an unrepresentable system instead of reporting Linux. Set `.Freestanding` for EFI so the image omits the hosted failure handler.
 - **A build program reports an error with `compiler.error(place, message, help)`**: an error of the compile at `place`, a `Source_Place` that a writer takes with `#caller_location`, in the form of [diagnostics.md](diagnostics.md), with `help` as its `help:` note (none when it is empty). The run stops there, so the `assert` around the writer gives no second error. It returns `false`, so a writer writes `return compiler.error(...)`. Before, a writer returned `false` with no reason, and the build program stopped on its `assert`. A `Source_Place` of the call of a writer comes from its parameter `place := #caller_location`: in a run, as in compiled code, it is the place of the call. Before 2026-12-11 the interpreter evaluated `#caller_location` where the parameter declares it, so a writer named its own declaration. The head of the error moves from the `(` of the call to the start of its callee, as a diagnostic places its head.
 - **A workspace of rounds checks the defaults of the context** in its first round, as pass 3.5 of `check_program` does (`check_context_default_values`), because the start of its program lowers them. Before 2026-12-11 a workspace of `workspace_begin` never checked them, so a start that wrote a default refused `main`. The default of `assertion_failed` of the system, which each workspace of Linux holds, showed it in the mode of modification of the step `cli`.
 - **Modification mode.** Create the workspace with `compiler.workspace_create({mode = .Modify})`. Pass the current message's declaration to the edit procedure. If an edit fails, read `compiler.modification_refusal(w)`. `result.modifications` describes applied edits and their before and after BLAKE3 hashes. In this mode, `#run` waits for a called procedure's `Typechecked` wave to close so it always sees the replacement body.
-- **The generated file is not written yet**, because the compiler has no output folder yet. Its path names the place and the hash of the text, and a diagnostic names it. The hash is FNV-1a on 64 bits until the compiler has BLAKE3.
-- **The addresses of a run are virtual.** The memory of the run is at `1 << 32`, rodata at `2 << 32`, data at `3 << 32`, and procedure `i` at `(4 << 32) + 16 i`. A pointer that data holds is written with its address of the interpreter, and the image replaces it later with its rebase. So the interpreter reads a constant string as the code reads it.
-- **A run writes a copy of data.** The variables of the file in the image keep their initial values whatever a run does.
-- **The value of a run** is a constant: an integer, a float, a boolean, an enumeration, a string (its bytes are copied), or a record or an array with no pointer (its bytes go to rodata at their first use).
-- **A fault stops the compile** at the `#run`, with the reason and the procedure where the run stopped. The IR has no places in the source yet, so the line inside that procedure is not given.
+- **A run uses virtual target addresses.** The checker commits the result and `#no_reset` storage together after success.
+  An ordinary global keeps its program initializer. A returned pointer must identify live storage.
+  See [results as constant data](../infrastructure/one_ir.md#results-as-constant-data) for views, shared objects and cycles.
 - **Measure** (2026-12-02, host load about 100 on 16 threads): `fib(27)`, about 830,000 calls, takes 0.11 s of user time in the compiler built by clang `-O2`, and 2.2 s in the compiler built by chibicc.
 
 ## First-class compile-time scopes and `#expand`
@@ -412,6 +470,9 @@ beta :: proc(c1: Scope, c2 := #scope_caller) #expand {
 - **Compile-time-only type**: `Scope` exists only during `#expand`, `#run`, and `#insert` checking. Storing a `Scope` in a runtime struct or returning it from a runtime procedure is a compile error.
 - **Exact-scope vs upward lookup**: `c1.name` resolves by walking upward from `c1`; an explicit local-only form (`c1.#local.name`) checks only `c1` itself so a missing caller binding never silently resolves to a module global.
 - **Parallel determinism**: `#expand` and `Scope` only read and bind inside the calling procedure body, never mutating external top-level declarations, so parallel unit typechecking stays deterministic.
+- **Parameter defaults use assignment rules.** Check each omitted default in the declaration's scope with the concrete parameter type. Record boxing and the failure status of `or_return` before lowering the argument in the caller.
+- **Each expansion owns the value of its defaults.** The non-polymorphic declaration checks the expression without executing its `#run` operands. Each concrete call that omits an argument executes its copy. Type queries and probes check without executing the copy. If a dependency waits, resume with the same copy so completed runs keep their values.
+- **A default cannot depend on itself.** Use the declaration's expression and the concrete polymorphic arguments to detect a cycle across expansion copies. A different specialization can still reach a base case. Reuse the ordinary default-cycle diagnostic.
 - **`return` and `or_return` leave the expansion, not the caller.** The checker types the body against the results of the `#expand` procedure, so `return` gives the results of the expansion, and `or_return` gives the failure as its last result (false for a `bool`) with the named results before it; the code of the caller goes on after the call. Each leaves after the defers of the blocks of the body; a `defer` at the top of the body belongs to the block of the caller ([data_oriented_constructs.md](data_oriented_constructs.md), "Caller-scoped `defer` inside `#expand`"). Reason: a hidden return from the caller would make one call of an `#expand` procedure end the procedure that calls it, with a result that the checker never checked against it.
 - **Named results inside an expansion follow the ordinary return rules.** Before running inner deferred actions, publish explicit return values or the propagated failure to the corresponding named results. Capture the outgoing values and the error decision before cleanup. Later writes change what subsequent deferred actions read, but cannot change the captured result. Keep top-level deferred actions in the caller's scope.
   A single 128-bit integer result occupies two words. Capture both in the expansion result slot and make both available to deferred actions before the caller reads the result.

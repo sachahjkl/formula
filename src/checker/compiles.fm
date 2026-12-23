@@ -1,5 +1,6 @@
 #module checker
 
+#import "std:collections"
 #import "std:memory"
 #import "std:lang/parser"
 
@@ -15,24 +16,143 @@ Probe_Instance :: struct {
 	operator_scope: u32,
 }
 
-Probe_Constant :: struct {
-	previous: ^Probe_Constant,
-	symbol:   u32,
-	value:    Symbol_Info,
+// A declaration can contain the syntax of a default. Restore their changes in reverse order.
+Probe_Change :: struct {
+	previous:    ^Probe_Change,
+	file:        File_Id,
+	symbol:      u32,
+	value:       Symbol_Info,
+	field:       u32,
+	field_flags: Field_Flags,
+	field_metadata: ^Field_Metadata,
+	dependency:     ^Constant_Dependency,
+	annotations:    collections.Stack(Probe_Annotation),
+	buffer:         [8]Probe_Annotation,
 }
 
-// A probe can read the constants it evaluates, including constants that refer to its temporary declarations.
-probe_constant_save :: proc(p: ^Program, symbol: u32) -> bool {
-	info      := &p.symbols[symbol]
-	saved, ok := memory.arena_allocate(p.arena, Probe_Constant)
-	if !ok {
-		storage_error(p, info.file_index, p.files[info.file_index].ast.nodes[info.decl_node].token,
-			"the checker cannot save a constant for the expression probe", "E5004")
-		return false
+Probe_Checker :: struct {
+	body: Body_Checker,
+	next: ^Probe_Checker,
+}
+
+// Probe results can refer to constants or group members that disappear when the probe ends.
+probe_declaration_save :: proc(p: ^Program, symbol: u32) -> bool {
+	info  := &p.symbols[symbol]
+	token := p.files[info.file_index].ast.nodes[info.decl_node].token
+	saved := probe_change_add(p, info.file_index, token)
+	if saved == nil do return false
+	saved.symbol = symbol
+	saved.value  = info^
+	// The operand can ask for a different declaration before its ordinary pass. Its input belongs to the probe too.
+	if info.kind == .Global || info.kind == .Const || info.kind == .Type {
+		return probe_annotations_ready(p, info.file_index, info.decl_node, token, &saved.annotations)
 	}
-	saved^ = {previous = p.probe_constant, .symbol, value = info^}
-	p.probe_constant = saved
 	return true
+}
+
+// Omitted arguments can refer to defaults outside the operand and in another file.
+probe_default_save :: proc(p: ^Program, field: u32) -> bool {
+	info  := &p.fields[field]
+	saved := probe_change_add(p, info.file_index, info.name_token)
+	if saved == nil do return false
+	saved.field       = field
+	saved.field_flags = info.flags
+	saved.field_metadata = info.metadata
+	return probe_annotations_ready(p, info.file_index, info.default_node, info.name_token, &saved.annotations)
+}
+
+@(private = "file")
+probe_change_add :: proc(p: ^Program, file: File_Id, token: u32) -> ^Probe_Change {
+	saved := p.probe_change_free
+	if saved != nil {
+		p.probe_change_free = saved.previous
+	} else if allocation, ok := memory.growing_arena_allocate(&p.auxiliary_arena, Probe_Change); ok {
+		saved = allocation
+	} else {
+		storage_error(p, file, token, "the checker cannot save the state of the expression probe", "E5004")
+		return nil
+	}
+	saved^ = {previous = p.probe_changes, .file}
+	saved.annotations = walk_stack_make(saved.buffer)
+	p.probe_changes   = saved
+	return saved
+}
+
+@(private)
+probe_restore_changes :: proc(p: ^Program, changes: ^Probe_Change) {
+	for p.probe_changes != changes {
+		saved := p.probe_changes
+		p.probe_changes = saved.previous
+		if dependency := saved.dependency; dependency != nil && dependency.contextual {
+			probe_change_exchange(p, saved, reverse = true)
+			saved.previous     = dependency.changes
+			dependency.changes = saved
+			continue
+		}
+		restore_probe_annotations(p.files[saved.file], &saved.annotations)
+		if saved.symbol != 0 {
+			p.symbols[saved.symbol] = saved.value
+		} else {
+			p.fields[saved.field].flags    = saved.field_flags
+			p.fields[saved.field].metadata = saved.field_metadata
+		}
+		saved.previous      = p.probe_change_free
+		p.probe_change_free = saved
+	}
+}
+
+@(private = "file")
+probe_change_exchange :: proc(p: ^Program, change: ^Probe_Change, reverse: bool) {
+	file := p.files[change.file]
+
+	for index in 0..<change.annotations.count {
+		position := change.annotations.count - 1 - index if reverse else index
+		swap_probe_annotation(file, &change.annotations.items[position])
+	}
+
+	if change.symbol != 0 {
+		p.symbols[change.symbol], change.value = change.value, p.symbols[change.symbol]
+	} else {
+		field := &p.fields[change.field]
+		field.flags, change.field_flags       = change.field_flags, field.flags
+		field.metadata, change.field_metadata = change.field_metadata, field.metadata
+	}
+}
+
+@(private)
+probe_dependency_detach :: proc(p: ^Program, dependency: ^Constant_Dependency, previous: ^Probe_Change) {
+	for p.probe_changes != previous {
+		change         := p.probe_changes
+		p.probe_changes = change.previous
+		probe_change_exchange(p, change, reverse = true)
+		change.dependency  = dependency
+		change.previous    = dependency.changes
+		dependency.changes = change
+	}
+}
+
+@(private)
+probe_dependency_borrow :: proc(p: ^Program, dependency: ^Constant_Dependency) {
+	for dependency.changes != nil {
+		change := dependency.changes
+		dependency.changes = change.previous
+		probe_change_exchange(p, change, reverse = false)
+		change.previous = p.probe_changes
+		p.probe_changes = change
+	}
+}
+
+@(private)
+probe_dependency_release :: proc(p: ^Program, dependency: ^Constant_Dependency) {
+	dependency.contextual = false
+
+	for dependency.changes != nil {
+		change := dependency.changes
+		dependency.changes = change.previous
+		collections.stack_release(&change.annotations)
+		change.previous     = p.probe_change_free
+		p.probe_change_free = change
+	}
 }
 
 cache_procedure :: proc(p: ^Program, instance: ^Probe_Instance, template: u32, arguments: []Type_Id, is_value: []bool, values: []i64, symbol, operator_scope: u32) {
@@ -77,56 +197,178 @@ eval_expression_probe :: proc(p: ^Program, file_index: File_Id, node: u32, body:
 		else do program_error(p, file_index, call.token, "compiles takes exactly one expression", "E7008")
 		return 0, false
 	}
-	return probe_expression(p, file_index, call.b, body, constant, call.token)
+	// A question about whether an expression checks cannot suspend its enclosing type check.
+	previous_attempt := p.declaration_type_attempt
+	p.declaration_type_attempt = nil
+	defer p.declaration_type_attempt = previous_attempt
+	return probe_expression(p, file_index, call.b, body, constant, call.token, explicit_call = node)
+}
+
+@(private)
+probe_annotations_ready :: proc(p: ^Program, file: File_Id, operand, token: u32, saved: ^collections.Stack(Probe_Annotation), keep_comptime := false) -> bool {
+	failure := save_probe_annotations(p.arena, p.files[file], operand, saved, keep_comptime)
+	if failure == .None do return true
+	if failure == .Storage {
+		storage_error(p, file, token, "the expression probe cannot allocate the annotation walk stack", "E5004")
+	} else {
+		storage_error(p, file, token, "the expression probe cannot address the operand syntax", "E8002")
+	}
+	return false
+}
+
+// An inference result can refer to any part of the type graph. Keep that
+// graph intact, and let an enclosing speculative probe own its rollback.
+@(private)
+check_inferred_expression :: proc(p: ^Program, file: File_Id, operand, token: u32, body: ^Body_Checker, constant_check: Constant_Check = .None) -> Type_Id {
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return TYPE_INVALID
+	}
+	if p.codegen_mode != .None do return TYPE_INVALID
+	if body != nil do return infer_expression_in_scope(body, operand, token)
+	storage := allocate_probe_checker(p, file, token)
+	if storage == nil do return TYPE_INVALID
+	defer release_probe_checker(p, storage)
+	checker := &storage.body
+	body_checker_init(checker, p, file, p.files[file].module_index)
+	checker.constant_check = constant_check
+	body_ensure_root_scope(checker)
+	return infer_expression_in_scope(checker, operand, token)
+}
+
+@(private = "file")
+allocate_probe_checker :: proc(p: ^Program, file: File_Id, token: u32) -> ^Probe_Checker {
+	if storage := p.probe_checker_free; storage != nil {
+		p.probe_checker_free = storage.next
+		return storage
+	}
+	raw, allocated := memory.growing_arena_allocate_bytes_uninitialized(&p.auxiliary_arena, size_of(Probe_Checker), align_of(Probe_Checker))
+	if !allocated {
+		storage_error(p, file, token, "the arena of the checker is exhausted", "E5004")
+		return nil
+	}
+	return (^Probe_Checker)(raw_data(raw))
+}
+
+// This type inquiry borrows the caller's scope without leaving a checked value there.
+@(private)
+infer_layout_expression :: proc(p: ^Program, file: File_Id, node: u32, body: ^Body_Checker) -> Type_Id {
+	if p.parallel_mode do return TYPE_INVALID
+	token   := p.files[file].ast.nodes[node].token
+	storage := allocate_probe_checker(p, file, token)
+	if storage == nil do return TYPE_INVALID
+	defer release_probe_checker(p, storage)
+	checker := &storage.body
+	if body != nil && body.file_index == file {
+		if !borrow_probe_scope(p, checker, body, token) do return TYPE_INVALID
+	} else {
+		body_checker_init(checker, p, file, p.files[file].module_index)
+		checker.constant_check = .Initializer
+		body_ensure_root_scope(checker)
+	}
+	checker.length_operand = true
+	return infer_expression_in_scope(checker, node, token)
+}
+
+@(private = "file")
+borrow_probe_scope :: proc(p: ^Program, checker, body: ^Body_Checker, token: u32) -> bool {
+	checker^ = body^
+	checker.argument_calls = nil
+	// Reads update binding marks even with flow tracking disabled.
+	if body.spilled_bindings != nil {
+		entries := body.spilled_bindings[:body.binding_capacity]
+		if !binding_room(p, body.file_index, token, &entries, body.scope_count, 1, true) do return false
+		checker.spilled_bindings = raw_data(entries)
+		checker.binding_capacity = u32(len(entries))
+	}
+	checker.frame_input = {}
+	flow_stop(checker)
+	return true
+}
+
+@(private = "file")
+release_probe_checker :: proc(p: ^Program, storage: ^Probe_Checker) {
+	storage.next         = p.probe_checker_free
+	p.probe_checker_free = storage
+}
+
+@(private = "file")
+infer_expression_in_scope :: proc(body: ^Body_Checker, operand, token: u32) -> Type_Id {
+	p    := body.program
+	file := body.file_index
+	buffer: [16]Probe_Annotation = ---
+	annotations   := walk_stack_make(buffer)
+	keep_comptime := !p.checking_probe && !p.suppress_errors
+	defer restore_probe_annotations(p.files[file], &annotations, keep_comptime)
+	if !probe_annotations_ready(p, file, operand, token, &annotations, keep_comptime) do return TYPE_INVALID
+	bindings    := save_compile_bindings(p)
+	place_file  := p.place_file
+	place_token := p.place_token
+	defer {
+		restore_compile_bindings(p, &bindings)
+		p.active_bc   = bindings.active_body
+		p.place_file  = place_file
+		p.place_token = place_token
+	}
+	p.active_bc = body
+	body.infer_call_result   = true
+	body.unevaluated_operand = true
+	errors   := p.error_count
+	refusals := p.refusal_count
+	types    := p.type_count
+	result   := check_expr(body, operand, TYPE_INVALID)
+	if p.type_count > types && p.layout_depth == 0 do finalize_deferred_type_layouts(p, types)
+	if p.table_full do return TYPE_INVALID
+	if p.refusal_count != refusals {
+		program_error(p, file, token, "the compiler could not infer the expression type", "E7009")
+		return TYPE_INVALID
+	}
+	if p.error_count != errors || p.waiting_hit || declaration_type_blocked(p) do return TYPE_INVALID
+	return result
 }
 
 @(private)
 probe_expression :: proc(p: ^Program, file_index: File_Id, operand: u32, body: ^Body_Checker, constant: bool, token: u32,
-	expected := TYPE_INVALID, group_candidate := u32(0), borrow_check: ^Call_Borrow_Check = nil) -> (i64, bool) {
+	expected := TYPE_INVALID, group_candidate := u32(0), borrow_check: ^Call_Borrow_Check = nil, explicit_call := parser.NO_NODE) -> (i64, bool) {
 	file := p.files[file_index]
 	if p.parallel_mode {
 		p.parallel_abort = true
 		return 0, false
 	}
-	if p.in_codegen do return 0, false
-	raw, allocated := memory.arena_allocate_bytes_uninitialized(p.arena, size_of(Body_Checker), align_of(Body_Checker))
-	if !allocated {
-		storage_error(p, file_index, token, "the arena of the checker is exhausted", "E5004")
-		return 0, false
-	}
-	checker := (^Body_Checker)(raw_data(raw))
+	if p.codegen_mode != .None || constant_dependency_blocked(p) do return 0, false
+	previous_walk := p.constant_walk
+	// A retry can borrow declarations only in the same diagnostic mode and binding scope.
+	// The enclosing probe owns the results that the walk settles between attempts.
+	if !p.checking_probe || (!constant && !p.suppress_errors) || p.computed_binding != nil ||
+	p.poly_binding_count != 0 || p.local_const_count != 0 do p.constant_walk = nil
+	defer p.constant_walk = previous_walk
+	storage := allocate_probe_checker(p, file_index, token)
+	if storage == nil do return 0, false
+	defer release_probe_checker(p, storage)
+	checker := &storage.body
 	if body != nil && body.file_index == file_index {
-		checker^ = body^
-		checker.argument_calls  = nil
-		checker.pending_globals = nil
-		// Reads update binding marks even with flow tracking disabled.
-		if body.spilled_bindings != nil {
-			entries := body.spilled_bindings[:body.binding_capacity]
-			if !binding_room(p, file_index, token, &entries, body.scope_count, 1, true) do return 0, false
-			checker.spilled_bindings = raw_data(entries)
-			checker.binding_capacity = u32(len(entries))
-		}
-		checker.run_input = {}
-		flow_stop(checker)
+		if !borrow_probe_scope(p, checker, body, token) do return 0, false
 	} else {
 		body_checker_init(checker, p, file_index, file.module_index)
 		body_ensure_root_scope(checker)
 	}
+	checker.infer_call_result       = false
+	checker.constant_probe_operand  = operand if constant else parser.NO_NODE
+	checker.constant_global_operand = false
 	if constant do checker.unevaluated_operand = true
 	else if expected == TYPE_INVALID && group_candidate == 0 do checker.statement_call = operand
 	// Candidate checks must leave earlier argument checks intact, including their completed runs.
 	buffer: [16]Probe_Annotation = ---
 	saved_annotations := walk_stack_make(buffer)
 	defer restore_probe_annotations(file, &saved_annotations)
-	failure := save_probe_annotations(p.arena, file, operand, &saved_annotations)
-	if failure != .None {
-		if failure == .Storage {
-			storage_error(p, file_index, token, "the expression probe cannot allocate the annotation walk stack", "E5004")
-		} else {
-			storage_error(p, file_index, token, "the expression probe cannot address the operand syntax", "E8002")
-		}
-		return 0, false
-	}
+	if !probe_annotations_ready(p, file_index, operand, token, &saved_annotations) do return 0, false
+	syntax_buffer: [16]u32 = ---
+	syntax_nodes := walk_stack_make(syntax_buffer)
+	defer collections.stack_release(&syntax_nodes)
+	syntax, indexed := prepare_syntax_probe(p, file_index, explicit_call, saved_annotations.items[:saved_annotations.count], &syntax_nodes)
+	if !indexed do return 0, false
+	previous_syntax := p.syntax_probe
+	defer p.syntax_probe = previous_syntax
 	previous      := p.active_bc
 	probing       := p.checking_probe
 	refusals      := p.refusal_count
@@ -150,14 +392,20 @@ probe_expression :: proc(p: ^Program, file_index: File_Id, operand: u32, body: ^
 	expansions    := p.expand_instance_count
 	arguments     := p.expand_arg_count
 	bindings      := save_compile_bindings(p)
-	constants     := p.probe_constant
-	owner         := checker.proc_symbol
-	symbol        := p.symbols[owner]
-	errors        := p.error_count
+	changes       := p.probe_changes
+	// A probe must finish its own default checks without suspending its caller.
+	checker.default_field_request        = nil
+	checker.reported_dependency_failures = 0
+	checker.borrowed_initializer_errors  = 0
+	checker.probe_failed_binding         = false
+	owner  := checker.proc_symbol
+	symbol := p.symbols[owner]
+	errors := p.error_count
 	suppressed: Suppressed_Errors
 	if !constant do suppressed = suppress_begin(p)
 	p.active_bc      = checker
 	p.checking_probe = true
+	p.syntax_probe   = &syntax if len(syntax.nodes) != 0 else nil
 	result := TYPE_INVALID
 	if group_candidate == 0 {
 		result = check_expr(checker, operand, expected)
@@ -171,23 +419,29 @@ probe_expression :: proc(p: ^Program, file_index: File_Id, operand: u32, body: ^
 		if _, bound := instantiate_poly_proc(checker, group_candidate, operand, borrow_check, signature_only = true); bound do result = TYPE_VOID
 	}
 	// A probe owns the diagnostics of the deferred declarations that its operand introduced.
-	if p.type_count > types && p.layout_depth == 0 do finalize_deferred_type_layouts(p, types)
-	valid := p.error_count == errors && result != TYPE_INVALID
+	if !constant_dependency_blocked(p) && p.type_count > types && p.layout_depth == 0 do finalize_deferred_type_layouts(p, types)
+	valid := !constant_dependency_blocked(p) && p.error_count == errors && p.cycle_count == cycles &&
+	checker.reported_dependency_failures == 0 && (result != TYPE_INVALID || checker.constant_global_operand)
 	if !constant do valid = suppress_end(p, suppressed) && valid
 	answer := valid
 	if constant && valid {
-		answer = checked_constant(p, file_index, operand, result)
-		valid  = p.error_count == errors
+		answer = !checker.constant_global_operand && checked_constant(p, file_index, operand, result)
+		valid  = !constant_dependency_blocked(p) && p.error_count == errors && p.cycle_count == cycles
 	}
+	// A declaration reports its own cycles and initializer errors during its ordinary check.
+	cycle := p.cycle_count != cycles
+	if cycle && probing && previous_walk != nil do previous_walk.frame.probe_contextual = true
+	// A failed binding gives false. A provisional binding can still become available after a retry.
+	unavailable := cycle || checker.borrowed_initializer_errors != 0 || checker.probe_failed_binding
+	if unavailable do answer = false
 
-	for p.probe_constant != constants {
-		saved := p.probe_constant
-		p.symbols[saved.symbol] = saved.value
-		p.probe_constant        = saved.previous
-	}
+	probe_restore_changes(p, changes)
 
-	// An instance with members owns file and symbol numbers that the probe releases below.
-	if !valid || scopes != p.record_scope_count do discard_probe_instances(p, instances)
+	// A record can refer to a temporary declaration through a field or signature.
+	temporary_declarations := files != p.file_count || symbols != p.symbol_count || scopes != p.record_scope_count
+	if !valid || temporary_declarations do discard_probe_instances(p, instances)
+	// Registration expects fresh slots. A procedure's local index overlaps a constant's stored value ID.
+	memory.zero_slice(p.symbols[symbols:p.symbol_count])
 	p.record_scope_count = scopes
 	p.plain_procedures   = plain
 	p.small_body_roots   = roots
@@ -214,5 +468,5 @@ probe_expression :: proc(p: ^Program, file_index: File_Id, operand: u32, body: ^
 		program_error(p, file_index, token, "the compiler could not finish the expression probe", "E7009")
 		return 0, false
 	}
-	return 1 if answer else 0, !p.waiting_hit && (!constant || valid)
+	return 1 if answer else 0, !constant_dependency_blocked(p) && !p.waiting_hit && (!constant || valid || (unavailable && p.error_count == errors))
 }

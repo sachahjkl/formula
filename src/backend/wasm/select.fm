@@ -8,13 +8,6 @@
 #import "../../checker"
 #import "../../ir"
 
-Wasm_Phi_Locals :: struct {
-	integer_32: u32,
-	integer_64: u32,
-	float_32:   u32,
-	float_64:   u32,
-}
-
 Wasm_Ir_Ctx :: struct {
 	mod:        ^Wasm_Module,
 	program:    ^checker.Program,
@@ -33,8 +26,8 @@ Wasm_Ir_Ctx :: struct {
 	frame_size:       u32,
 	saved_sp\ _local: u32,
 	frame_base_local: u32,
-	// Scratch locals for parallel phi copy and helpers.
-	phi_locals: []Wasm_Phi_Locals,
+	// One word holds a vector chunk while its destination address is pushed.
+	phi_word_local: u32,
 	// Enclosing control labels for Ramsey's stackifier.
 	labels: collections.Stack(u32),
 }
@@ -265,80 +258,104 @@ wasm_emit_phi_copies :: proc(ctx: ^Wasm_Ir_Ctx, from: u32, target: u32) {
 	if wasm_stopped(ctx) do return
 	fn   := ctx.fn
 	list := &fn.block_instructions[target]
-	if list.count == 0 || fn.ops[list.items[0]] != .Phi do return
-	preds := &fn.block_predecessors[target]
-	edge  := u32(0)
+	end  := list.count
 
-	for edge < preds.count && u32(preds.items[edge]) != from do edge += 1
+	for end > 0 && fn.ops[list.items[end - 1]] != .Phi do end -= 1
 
-	if edge == preds.count do return
+	if end == 0 do return
 
-	phi_count := u32(0)
+	pred := &fn.block_predecessors[target]
+	edge := u32(0)
 
-	for phi_count < list.count && fn.ops[list.items[phi_count]] == .Phi do phi_count += 1
+	for edge < pred.count && u32(pred.items[edge]) != from do edge += 1
 
-	if phi_count == 0 do return
+	if edge == pred.count {
+		wasm_refuse_phi(ctx, "the edge has no matching predecessor")
+		return
+	}
 
-	// Grow scratch temp locals if needed so simultaneous phi swaps never clobber live phi registers.
-	if int(phi_count) > len(ctx.phi_locals) {
-		grown, allocated := wasm_grow_table(ctx.mod, ctx.phi_locals, max(int(phi_count), 8), " bytes to the WASM phi locals")
-		if !allocated do return
+	// A vector address is not a snapshot of the bytes at that address.
+	for index in u32(0)..<end {
+		phi := list.items[index]
+		if fn.ops[phi] != .Phi do continue
+		operands := fn.operand_c[phi]
+		if operands >= fn.extra.count || edge >= fn.extra.items[operands] ||
+		edge >= fn.extra.count - operands - 1 {
+			wasm_refuse_phi(ctx, "the edge has no input")
+			return
+		}
+		source := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[operands + 1 + edge]))
+		if u32(source) >= fn.value_count || ctx.val_local[phi] == WASM_NO_IDX {
+			wasm_refuse_phi(ctx, "a value has no location")
+			return
+		}
+		kind        := fn.types[phi]
+		source_kind := fn.types[source]
+		if ir.ir_type_is_vector(kind) {
+			if source_kind != kind || ctx.val_local[source] == WASM_NO_IDX {
+				wasm_refuse_phi(ctx, "a vector input has no matching shadow slot")
+				return
+			}
 
-		for i in len(ctx.phi_locals)..<len(grown) {
-			grown[i].integer_32 = wasm_alloc_local(ctx, WASM_VAL_I32)
-			grown[i].integer_64 = wasm_alloc_local(ctx, WASM_VAL_I64)
-			grown[i].float_32   = wasm_alloc_local(ctx, WASM_VAL_F32)
-			grown[i].float_64   = wasm_alloc_local(ctx, WASM_VAL_F64)
+			for word in u32(0)..<ir.ir_type_size(kind) / 8 {
+				wasm_push_val(ctx, source)
+				wasm_mem_op(&ctx.code, WASM_OP_I64_LOAD, 0, word * 8)
+			}
+
+			continue
+		}
+		if ctx.val_local[source] == WASM_NO_IDX {
+			#partial switch fn.ops[source] {
+			case .Constant, .Slot, .Rodata_Address, .Global_Address, .Procedure_Address:
+			case:
+				wasm_refuse_phi(ctx, "a scalar input has no location")
+				return
+			}
+		}
+		target_type := wasm_ir_valtype(kind)
+		source_type := wasm_ir_valtype(source_kind)
+		if ir.ir_type_is_vector(source_kind) || source_type == WASM_VAL_VOID || target_type == WASM_VAL_VOID {
+			wasm_refuse_phi(ctx, "a scalar input has an incompatible type")
+			return
+		}
+		wasm_push_val(ctx, source)
+		if source_type == WASM_VAL_I64 && target_type == WASM_VAL_I32 {
+			wasm_op(&ctx.code, WASM_OP_I32_WRAP_I64)
+		} else if source_type == WASM_VAL_I32 && target_type == WASM_VAL_I64 {
+			wasm_op(&ctx.code, WASM_OP_I64_EXTEND_I32_U)
+		} else if source_type != target_type {
+			wasm_refuse_phi(ctx, "a scalar input has an incompatible type")
+			return
+		}
+	}
+
+	// Commit from the operand stack in reverse order, after every input is read.
+	for index := end; index > 0; index -= 1 {
+		phi := list.items[index - 1]
+		if fn.ops[phi] != .Phi do continue
+		kind := fn.types[phi]
+		if !ir.ir_type_is_vector(kind) {
+			wasm_local_set(&ctx.code, ctx.val_local[phi])
+			continue
+		}
+		if ctx.phi_word_local == WASM_NO_IDX {
+			ctx.phi_word_local = wasm_alloc_local(ctx, WASM_VAL_I64)
 			if wasm_stopped(ctx) do return
 		}
 
-		ctx.phi_locals = grown
-	}
-
-	// Pass 1: evaluate all incoming operands into temps (for vectors, copy bytes into target vector slot via temp).
-	for i in u32(0)..<phi_count {
-		phi     := list.items[i]
-		ops_idx := fn.operand_c[phi]
-		if ops_idx == ir.IR_NO_INDEX || edge >= fn.extra.items[ops_idx] do continue
-		src  := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[ops_idx + 1 + edge]))
-		kind := fn.types[phi]
-		if ir.ir_type_is_vector(kind) {
-			// Copy vector bytes from `src` to `phi`'s shadow slot.
+		for offset := ir.ir_type_size(kind); offset > 0; offset -= 8 {
+			wasm_local_set(&ctx.code, ctx.phi_word_local)
 			wasm_push_val(ctx, phi)
-			wasm_push_val(ctx, src)
-			wasm_i32_const(&ctx.code, i32(ir.ir_type_size(kind)))
-			wasm_memory_copy(&ctx.code)
-			continue
-		}
-		wasm_push_val(ctx, src)
-		vt := wasm_ir_valtype(kind)
-		// Match width if a 32-bit pointer feeds a 64-bit phi or vice versa.
-		src_vt := wasm_ir_valtype(fn.types[src])
-		if src_vt == WASM_VAL_I64 && vt == WASM_VAL_I32 do wasm_op(&ctx.code, WASM_OP_I32_WRAP_I64)
-		else if src_vt == WASM_VAL_I32 && vt == WASM_VAL_I64 do wasm_op(&ctx.code, WASM_OP_I64_EXTEND_I32_U)
-		switch vt {
-		case WASM_VAL_I32: wasm_local_set(&ctx.code, ctx.phi_locals[i].integer_32)
-		case WASM_VAL_I64: wasm_local_set(&ctx.code, ctx.phi_locals[i].integer_64)
-		case WASM_VAL_F32: wasm_local_set(&ctx.code, ctx.phi_locals[i].float_32)
-		case WASM_VAL_F64: wasm_local_set(&ctx.code, ctx.phi_locals[i].float_64)
-		case: wasm_op(&ctx.code, WASM_OP_DROP)
+			wasm_local_get(&ctx.code, ctx.phi_word_local)
+			wasm_mem_op(&ctx.code, WASM_OP_I64_STORE, 0, offset - 8)
 		}
 	}
+}
 
-	// Pass 2: move temps into phi destination locals.
-	for i in u32(0)..<phi_count {
-		phi  := list.items[i]
-		kind := fn.types[phi]
-		if ir.ir_type_is_vector(kind) || ctx.val_local[phi] == WASM_NO_IDX do continue
-		switch wasm_ir_valtype(kind) {
-		case WASM_VAL_I32: wasm_local_get(&ctx.code, ctx.phi_locals[i].integer_32)
-		case WASM_VAL_I64: wasm_local_get(&ctx.code, ctx.phi_locals[i].integer_64)
-		case WASM_VAL_F32: wasm_local_get(&ctx.code, ctx.phi_locals[i].float_32)
-		case WASM_VAL_F64: wasm_local_get(&ctx.code, ctx.phi_locals[i].float_64)
-		case: continue
-		}
-		wasm_local_set(&ctx.code, ctx.val_local[phi])
-	}
+@(private = "file")
+wasm_refuse_phi :: proc(ctx: ^Wasm_Ir_Ctx, reason: string) {
+	ctx.mod.failed = true
+	checker.codegen_error_message(ctx.program, checker.message_one("cannot select a WASM phi: ", checker.subject_name(reason), ""), "E7007")
 }
 
 wasm_emit_return_inst :: proc(ctx: ^Wasm_Ir_Ctx, term: ir.Value_Id) {
@@ -1459,6 +1476,7 @@ wasm_emit_ir_function :: proc(m: ^Wasm_Module, def_idx: u32) -> bool {
 		ret_valtype = ret_vt,
 		.code,
 		wasm_param_count = ft.param_count,
+		phi_word_local   = WASM_NO_IDX,
 		.val_local,
 		.slot_offset,
 	}

@@ -10,10 +10,10 @@
 #import "std:strings"
 #import "std:lang/parser"
 
-COMPTIME_MAX_STEPS :: u64(1) << 32
 U64_MODULUS_F64 :: 18446744073709551616.0
 
-// Maximum call depth of `#run` on the IR interpreter (frames live in a heap `Stack`, not on the native stack).
+// Step and frame counts keep execution limits independent of the host stack and worker schedule.
+COMPTIME_MAX_STEPS :: u64(1) << 32
 COMPTIME_MAX_DEPTH :: u32(1024)
 
 // Help texts shared across compile-time diagnostics.
@@ -49,6 +49,7 @@ Comptime_Eval :: struct {
 	steps:     u64,
 	had_error: bool,
 	error_reported:   bool,
+	body_check_cycle: bool,
 	forbid_globals:   bool,
 	constant_value:   bool,
 	error_file:       File_Id,
@@ -135,7 +136,8 @@ workspace_record_failed_diagnostics :: proc(ev: ^Comptime_Eval, ws: ^Workspace_S
 }
 
 comptime_can_publish :: proc(p: ^Program) -> bool {
-	return !p.suppress_errors && !p.checking_probe && !p.in_codegen && !p.parallel_mode && !(p.waiting_mode && p.waiting_hit)
+	return !p.suppress_errors && !p.checking_probe && p.codegen_mode == .None && !p.parallel_mode &&
+	!(p.waiting_mode && p.waiting_hit) && !constant_dependency_blocked(p)
 }
 
 workspace_forward_diagnostics :: proc(p: ^Program, ws: ^Workspace_State) {
@@ -189,12 +191,8 @@ comptime_fail_recursion :: proc(ev: ^Comptime_Eval, file_index: File_Id, tok: u3
 }
 
 comptime_fail_run_cycle :: proc(ev: ^Comptime_Eval, file_index: File_Id, token: u32, name: string) {
+	if !ev.had_error do ev.body_check_cycle = true
 	comptime_fail_subject(ev, file_index, token, "`#run` calls ", name, ", whose check is not done", "", "E7065")
-}
-
-comptime_fail_body_reported :: proc(ev: ^Comptime_Eval, file_index: File_Id, token: u32) {
-	comptime_fail(ev, file_index, token, "the body that `#run` calls has an error", "E7066")
-	ev.error_reported = true
 }
 
 // Pure-64-bit 128-bit integer and bit_set helpers for compile-time evaluation.
@@ -307,17 +305,7 @@ comptime_normalize_int :: proc(p: ^Program, tid: Type_Id, val: i64) -> i64 {
 	cur := type_unwrap_distinct(p, tid)
 	t   := p.types[cur]
 	if t.kind == .Bool || t.kind == .Untyped_Bool do return 1 if val != 0 else 0
-	if t.kind == .Bit_Set || t.kind == .Bit_Field {
-		if t.size == 1 do return i64(u8(val))
-		if t.size == 2 do return i64(u16(val))
-		if t.size == 4 do return i64(u32(val))
-		return val
-	}
-	if t.kind == .Enum {
-		cur = t.element_type
-		t   = p.types[cur]
-	}
-	if t.kind != .Int do return val
+	if t.kind != .Int && t.kind != .Enum && t.kind != .Bit_Set && t.kind != .Bit_Field do return val
 	return truncate_const(p, cur, val)
 }
 
@@ -381,7 +369,7 @@ comptime_coerce :: proc(ev: ^Comptime_Eval, v: Comptime_Value, dst_type: Type_Id
 		else if v.int_val != 0 do result.int_val += i64(offset)
 		return result
 	}
-	if v.kind == .Row && !p.checking_probe && !p.in_codegen {
+	if v.kind == .Row && !p.checking_probe && p.codegen_mode == .None {
 		row, ready := constant_object_materialize_row(p, v)
 		if !ready {
 			if p.table_full || p.parallel_abort {
@@ -397,6 +385,19 @@ comptime_coerce :: proc(ev: ^Comptime_Eval, v: Comptime_Value, dst_type: Type_Id
 	cur := type_unwrap_distinct(p, dst_type)
 	ensure_type_layout(p, cur)
 	dt := p.types[cur]
+	if dt.kind == .Any {
+		concrete := checker_any_concrete_type(p, v.type_id)
+		if concrete == TYPE_INVALID do return {}
+		if type_unwrap_distinct(p, concrete) == cur {
+			v.type_id = dst_type
+			return v
+		}
+		box := comptime_zero_value(ev, dst_type, file_index, tok)
+		if box.kind == .Invalid || concrete == TYPE_NIL do return box
+		if !constant_object_write_any(p, box.object_id, 0, concrete, v) do return comptime_object_failure(ev, file_index, tok)
+		constant_typeid_record(p, concrete)
+		return box
+	}
 	if dt.kind == .Rel_Pointer {
 		if v.kind == .Object {
 			out        := v
@@ -580,8 +581,9 @@ bind_comptime_value :: proc(p: ^Program, binding: ^u32, value: Comptime_Value) -
 // Outcome of a `#run` on the IR interpreter (`src/ir/interpret.fm`).
 Run_On_Ir_Outcome :: enum u8 {
 	Done = 0,
-	Gave_Up,
-	Failed,
+	Gave_Up, // Execution did not produce a value or a diagnostic.
+	Failed, // The run has its own diagnostic.
+	Blocked, // A dependency cannot supply a value.
 }
 
 Run_On_Ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, callee: u32, arguments: []Comptime_Value, result_type: Type_Id) -> (value: Comptime_Value, outcome: Run_On_Ir_Outcome)
@@ -589,6 +591,32 @@ run_on_ir: Run_On_Ir
 
 Run_Modify_On_Ir :: proc(p: ^Program, file_index: File_Id, block_node: u32, first_local: u32, local_count: u32, param_count: u32, values: []Comptime_Value, call_file: File_Id, call_tok: u32) -> (ok_bool: bool, err_msg: string, ran_ok: bool)
 run_modify_on_ir: Run_Modify_On_Ir
+
+Comptime_Run_Site :: struct {
+	file:    File_Id,
+	node:    u32,
+	object:  u32,
+	element: u32,
+}
+
+// A specialization owns its syntax. A computed element shares syntax but owns this part of its backing object.
+comptime_run_site :: proc(p: ^Program, file: File_Id, node: u32) -> (Comptime_Run_Site, bool) {
+	if binding := computed_element_scope(p, file, node); binding != nil {
+		fold := binding.fold
+		return {.file, .node, object = fold.object, element = fold.element}, fold.object != 0
+	}
+	return {.file, .node}, run_has_fixed_bindings(p, file, p.active_bc)
+}
+
+@(cold)
+@(private = "file")
+keep_failed_run :: proc(p: ^Program, key: Comptime_Run_Site, first: u32) {
+	if !retain_check_errors(p, first) do return
+	p.failed_runs.allocator = memory.arena_allocator(p.arena)
+	if collections.map_set(&p.failed_runs, key, true) != .None {
+		storage_error(p, key.file, p.files[key.file].ast.nodes[key.node].token, "the checker cannot save a failed `#run`", "E5004")
+	}
+}
 
 // Evaluates a compile-time expression for `#abi`, `#insert`, or `@(note)` via `constant_value_fold` first, and via the
 // IR `#run` interpreter when the expression is a `#run` or calls a procedure.
@@ -615,42 +643,79 @@ eval_constant_or_run :: proc(ev: ^Comptime_Eval, file_index: File_Id, expr_node:
 			ev.error_reported = true
 			return {}, false
 		}
-		rval, outcome := comptime_run_on_ir(ev, file_index, target_node, true)
+		rval, outcome := comptime_run_on_ir(ev, file_index, target_node, true, explicit_run = n.kind == .Expr_Run)
 		if outcome == .Done do return rval, true
-		if outcome == .Failed {
-			ev.had_error      = true
-			ev.error_reported = true
-			return {}, false
-		}
 	}
 	return {}, false
 }
 
 // Runs the `#run` expression `node` on the IR interpreter (`src/ir/interpret.fm`). Direct calls with constant arguments
 // invoke `callee` directly; any other expression lowers via `ir.lower_run_expression`.
-comptime_run_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, whole := false) -> (value: Comptime_Value, outcome: Run_On_Ir_Outcome) {
-	if ev.program.no_project_execution || ev.program.probing_declaration_condition do return {}, .Gave_Up
+comptime_run_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, whole := false, explicit_run := true) -> (value: Comptime_Value, outcome: Run_On_Ir_Outcome) {
+	p := ev.program
+	if p.codegen_mode == .Static_Data || p.no_project_execution || p.probing_declaration_condition || p.checking_probe ||
+	constant_dependency_blocked(p) do return {}, .Blocked
+	if p.failed_runs.count != 0 {
+		if key, concrete := comptime_run_site(p, file_index, node); concrete {
+			if _, failed := collections.map_get(&p.failed_runs, key); failed {
+				ev.had_error      = true
+				ev.error_reported = true
+				return {}, .Failed
+			}
+		}
+	}
+	invoked_ir    := false
+	diagnostics   := p.diagnostic_count
+	prior_failure := ev.had_error || ev.error_reported
+	errors        := p.error_count
+	cycles        := p.cycle_count
+	defer if outcome != .Done {
+		// A diagnostic emitted by a dependency does not belong to this call.
+		terminal := outcome == .Failed && ev.had_error && ev.error_reported && !ev.body_check_cycle
+		if ev.had_error || ev.error_reported || p.error_count != errors do outcome = .Failed
+		else if constant_dependency_blocked(p) || p.cycle_count != cycles || p.table_full || p.parallel_abort ||
+		(p.waiting_mode && p.waiting_hit) do outcome = .Blocked
+		if outcome == .Gave_Up && explicit_run {
+			operand := p.files[file_index]
+			program_error_typed(p, file_index, operand.ast.nodes[node].token, "`#run` cannot evaluate this expression of type ", operand.node_types[node], "", "E6321")
+			outcome  = .Failed
+			terminal = true
+		}
+		if outcome == .Failed do workspace_forward_failed_diagnostics(ev)
+		if invoked_ir && terminal && !prior_failure && p.cycle_count == cycles && p.diagnostic_count > diagnostics &&
+		!p.table_full && !p.parallel_abort && comptime_can_publish(p) {
+			if key, concrete := comptime_run_site(p, file_index, node); concrete do keep_failed_run(p, key, diagnostics)
+		}
+		if (outcome == .Failed || outcome == .Blocked) && !ev.had_error {
+			ev.had_error      = true
+			ev.error_reported = true
+		}
+	}
 	ran: bool
 	value, outcome, ran = comptime_run_call_on_ir(ev, file_index, node, whole)
 	if ran {
-		if outcome == .Failed do workspace_forward_failed_diagnostics(ev)
+		invoked_ir = outcome != .Blocked
 		return value, outcome
 	}
-	p := ev.program
+	if p.error_count != errors do return {}, .Failed
+	if constant_dependency_blocked(p) || p.cycle_count != cycles do return {}, .Blocked
 	result_type := p.files[file_index].node_types[node] if int(node) < len(p.files[file_index].node_types) else TYPE_INVALID
-	if result_type == TYPE_INVALID do return {}, .Gave_Up
-	if !comptime_expression_calls(p, file_index, node) {
+	if result_type == TYPE_INVALID do return {}, .Blocked
+	result_kind := p.types[type_unwrap_distinct(p, result_type)].kind
+	// A view must read the same storage as a procedure that returns it.
+	if result_kind != .Slice && result_kind != .String && !comptime_expression_calls(p, file_index, node) {
 		if folded, ok := constant_value_fold(ev, file_index, node, result_type); ok do return folded, .Done
 		if ev.had_error do return {}, .Failed
+		if constant_dependency_blocked(p) || p.cycle_count != cycles do return {}, .Blocked
 	}
 	ev.ir_whole_run = whole
+	invoked_ir      = true
 	value, outcome  = run_on_ir(ev, file_index, node, 0, nil, result_type)
 	ev.ir_whole_run = false
-	if outcome == .Failed do workspace_forward_failed_diagnostics(ev)
 	return value, outcome
 }
 
-// Fast path for a direct call with constant arguments: calls `callee` directly without lowering a wrapper expression.
+// Call directly with folded arguments. Once an argument reports a failure, the wrapper must not retry it.
 comptime_run_call_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, whole := false) -> (value: Comptime_Value, outcome: Run_On_Ir_Outcome, ran: bool) {
 	p := ev.program
 	f := p.files[file_index]
@@ -691,6 +756,7 @@ comptime_run_call_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 	raw_position := u32(0)
 	named        := false
 	scratch      := ev^
+	cycles       := p.cycle_count
 
 	for argument := n.b; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
 		argument_node := f.ast.nodes[argument]
@@ -722,9 +788,11 @@ comptime_run_call_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 		parameter   := &p.fields[procedure_type.first_field + index]
 		if .Variadic in parameter.flags || .C_Vararg in parameter.flags || .Caller_Location in parameter.flags do return {}, .Gave_Up, false
 		// Lower the full call to keep the borrowed address in the interpreter.
-		if has_expression_flag(f, value_node, .Borrow_Array) do return {}, .Gave_Up, false
+		kind := p.types[type_unwrap_distinct(p, parameter.type_id)].kind
+		if kind == .Slice || kind == .String || has_expression_flag(f, value_node, .Borrow_Array) do return {}, .Gave_Up, false
 		val_arg, folded := constant_value_fold(&scratch, file_index, value_node, parameter.type_id)
-		if !folded || scratch.had_error do return {}, .Gave_Up, false
+		if scratch.error_reported do return {}, .Blocked, true
+		if !folded || scratch.had_error || p.cycle_count != cycles do return {}, .Gave_Up, false
 		arguments[index] = comptime_coerce(&scratch, val_arg, parameter.type_id, file_index, argument_node.token)
 		if scratch.had_error do return {}, .Gave_Up, false
 	}
@@ -733,8 +801,11 @@ comptime_run_call_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 		if given[index] do continue
 		parameter := &p.fields[procedure_type.first_field + index]
 		if .Has_Default not_in parameter.flags || .Variadic in parameter.flags || .C_Vararg in parameter.flags || .Caller_Location in parameter.flags do return {}, .Gave_Up, false
+		kind := p.types[type_unwrap_distinct(p, parameter.type_id)].kind
+		if kind == .Slice || kind == .String do return {}, .Gave_Up, false
 		val_arg, folded := constant_value_fold(&scratch, parameter.file_index, parameter.default_node, parameter.type_id)
-		if !folded || scratch.had_error do return {}, .Gave_Up, false
+		if scratch.error_reported do return {}, .Blocked, true
+		if !folded || scratch.had_error || p.cycle_count != cycles do return {}, .Gave_Up, false
 		arguments[index] = comptime_coerce(&scratch, val_arg, parameter.type_id, parameter.file_index, p.files[parameter.file_index].ast.nodes[parameter.default_node].token)
 		if scratch.had_error do return {}, .Gave_Up, false
 	}
@@ -746,48 +817,100 @@ comptime_run_call_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 	return value, outcome, true
 }
 
-// The interpreter has no caller frame. Locals introduced inside this operand
-// belong to the run. Check a nested run against its own boundary.
-Run_Input :: struct {
+// A run or a static initializer has no caller frame. Locals introduced inside
+// the operand belong to that evaluation.
+Frame_Input :: struct {
 	first_local: u32,
 	file:        File_Id,
 	token:       u32,
 	local:       u32,
+	static_initializer: bool,
 }
 
-run_input_reference :: proc(bc: ^Body_Checker, local, token: u32) {
-	if local >= bc.run_input.first_local || bc.unevaluated_operand || bc.run_input.file != NO_FILE do return
+frame_input_reference :: proc(bc: ^Body_Checker, local, token: u32) {
+	input := &bc.frame_input
+	if local >= input.first_local || bc.unevaluated_operand || input.file != NO_FILE do return
 	if bc.program.locals[local].static_symbol != 0 do return
-	bc.run_input.file  = bc.file_index
-	bc.run_input.token = token
-	bc.run_input.local = local
+	input.file  = bc.file_index
+	input.token = token
+	input.local = local
 }
 
 check_run_input :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, locals: ^Run_Locals = nil) -> Type_Id {
+	return check_frame_input(bc, node, expected, false, locals)
+}
+
+check_static_input :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
+	// No control-flow target outside the initializer exists at startup.
+	loops, switches := bc.loop_depth, bc.switch_depth
+	labels         := bc.labels
+	bc.loop_depth   = 0
+	bc.switch_depth = 0
+	bc.labels       = {allocator = labels.allocator}
+	defer {
+		bc.loop_depth   = loops
+		bc.switch_depth = switches
+		bc.labels       = labels
+	}
+	return check_frame_input(bc, node, expected, true)
+}
+
+report_static_jump :: proc(bc: ^Body_Checker, token: u32) -> bool {
+	if !bc.frame_input.static_initializer do return false
+	program_error(bc.program, bc.file_index, token, "a jump cannot leave a static local initializer", "E6323")
+	return true
+}
+
+@(private = "file")
+check_frame_input :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, static_initializer: bool, locals: ^Run_Locals = nil) -> Type_Id {
 	p        := bc.program
-	previous := bc.run_input
-	bc.run_input = {first_local = p.local_count, file = NO_FILE}
-	defer bc.run_input = previous
+	previous := bc.frame_input
+	saved_type := bc.proc_type
+	saved_default_returns := bc.default_returns
+	saved_constant_check  := bc.constant_check
+	saved_threaded_switch := bc.threaded_switch
+	bc.frame_input         = {first_local = p.local_count, file = NO_FILE, .static_initializer}
+	bc.proc_type       = TYPE_INVALID
+	bc.default_returns = {}
+	// Each evaluation has its own threaded switch targets.
+	bc.threaded_switch = {}
+	if saved_constant_check == .Initializer do bc.constant_check = .None
+	defer {
+		bc.frame_input     = previous
+		bc.proc_type       = saved_type
+		bc.default_returns = saved_default_returns
+		bc.constant_check  = saved_constant_check
+		bc.threaded_switch = saved_threaded_switch
+	}
 	errors := p.error_count
 	result := check_expr(bc, node, expected)
-	input  := bc.run_input
+	input  := bc.frame_input
 	if locals != nil && p.local_count > input.first_local do locals^ = { input.first_local, p.local_count - input.first_local }
 	if input.file != NO_FILE && p.error_count == errors {
-		program_error_named(p, input.file, input.token, "`#run` cannot read the runtime value of ", p.locals[input.local].name, "", "E6320")
+		name := p.locals[input.local].name
+		if static_initializer {
+			program_error_named(p, input.file, input.token, "a static local initializer cannot use the enclosing local ", name, "", "E6322")
+		} else {
+			program_error_named(p, input.file, input.token, "`#run` cannot read the runtime value of ", name, "", "E6320")
+		}
 		return TYPE_INVALID
 	}
 	return result
 }
 
 check_run_operand :: proc(p: ^Program, file_index: File_Id, node: u32, expected: Type_Id, body: ^Body_Checker, locals: ^Run_Locals = nil) -> bool {
+	if constant_dependency_blocked(p) do return false
 	if p.parallel_mode do return true
 	f := p.files[file_index]
 	if p.poly_binding_count == 0 && int(node) < len(f.node_types) && f.node_types[node] != TYPE_INVALID do return true
 	errors := p.error_count
 	cycles := p.cycle_count
 	wanted := expected if expected != TYPE_VOID else TYPE_INVALID
+	dependency_failed := false
 	if body != nil && body.file_index == file_index {
+		dependencies := body.reported_dependency_failures
 		if check_run_input(body, node, wanted, locals) == TYPE_INVALID do return false
+		dependency_failed = body.reported_dependency_failures != dependencies
 	} else {
 		checker: Body_Checker = ---
 		body_checker_init(&checker, p, file_index, f.module_index)
@@ -800,9 +923,10 @@ check_run_operand :: proc(p: ^Program, file_index: File_Id, node: u32, expected:
 		previous   := p.active_bc
 		p.active_bc = &checker
 		_ = check_run_input(&checker, node, wanted, locals)
-		p.active_bc = previous
+		p.active_bc       = previous
+		dependency_failed = checker.reported_dependency_failures != 0
 	}
-	if p.waiting_mode && p.waiting_hit {
+	if dependency_failed || constant_dependency_blocked(p) || (p.waiting_mode && p.waiting_hit) {
 		// A partial type cannot prove that all names in the operand are bound.
 		f.node_types[node] = TYPE_INVALID
 		return false
@@ -810,15 +934,23 @@ check_run_operand :: proc(p: ^Program, file_index: File_Id, node: u32, expected:
 	return p.error_count == errors && p.cycle_count == cycles
 }
 
+// Check the source type before the interpreter converts the value to its destination.
+@(private)
+check_run_result :: proc(p: ^Program, file: File_Id, node: u32, actual, expected: Type_Id) -> bool {
+	if types_assignable(p, expected, actual) do return true
+	program_error_type(p, file, error_place_node(node), "value", actual, expected)
+	return false
+}
+
 module_bracket_literal_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
-	if !check_run_operand(p, file_index, node, TYPE_INVALID, nil) do return TYPE_INVALID
-	return p.files[file_index].node_types[node]
+	if type := p.files[file_index].node_types[node]; type != TYPE_INVALID do return type
+	return check_module_operand(p, file_index, node, unevaluated = false, constant_initializer = true)
 }
 
 // Public entry point: evaluates a compile-time constant (`constant_value = true`) via `constant_value_fold`, or a
 // `#run` expression via the IR interpreter (`run_on_ir`), and commits its result into `p.comptime_values`.
 eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expected: Type_Id, body: ^Body_Checker = nil, constant_value := false, run_locals := Run_Locals {}) -> (comptime_id: u32, result_type: Type_Id, ok: bool) {
-	if p.checking_probe && !constant_value do return 0, TYPE_INVALID, false
+	if p.codegen_mode == .Static_Data || constant_dependency_blocked(p) || (p.checking_probe && !constant_value) do return 0, TYPE_INVALID, false
 	saved := save_compile_bindings(p)
 	defer restore_compile_bindings(p, &saved)
 	// An expansion has already resolved its enclosing calls. A second check would lose the caller's scope.
@@ -838,6 +970,7 @@ eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expe
 	done := false
 	if constant_value || p.no_project_execution {
 		val, done = constant_value_fold(&ev, file_index, expr_node, expected)
+		if constant_dependency_blocked(p) do return 0, TYPE_INVALID, false
 		if !done {
 			if ev.had_error && !(p.waiting_mode && p.waiting_hit) && !ev.error_reported do comptime_error_report(p, &ev)
 			return 0, TYPE_INVALID, false
@@ -846,6 +979,7 @@ eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expe
 		outcome: Run_On_Ir_Outcome
 		val, outcome = comptime_run_on_ir(&ev, file_index, expr_node, true)
 		if outcome == .Done do done = true
+		if (ev.error_reported || outcome == .Blocked) && body != nil do body.reported_dependency_failures += 1
 	}
 	if done && !ev.had_error && expected != TYPE_INVALID && expected != TYPE_VOID {
 		val = comptime_coerce(&ev, val, expected, file_index, p.files[file_index].ast.nodes[expr_node].token)
@@ -1004,20 +1138,21 @@ comptime_check_polymorphic_calls :: proc(p: ^Program, file_index: File_Id, expr_
 	checker: Body_Checker = ---
 	if body != nil {
 		checker = body^
-		checker.argument_calls  = nil
-		checker.pending_globals = nil
+		checker.argument_calls        = nil
+		checker.default_field_request = nil
 	} else {
 		body_checker_init(&checker, p, file_index, p.files[file_index].module_index)
 		body_ensure_root_scope(&checker)
 	}
-	checker.proc_symbol    = 0
-	checker.proc_type      = TYPE_INVALID
-	checker.in_pure_proc   = false
-	checker.parallel_depth = 0
-	previous_body         := p.active_bc
-	p.active_bc = &checker
-	checked    := comptime_check_calls_in(&checker, file_index, expr_node, false)
-	p.active_bc = previous_body
+	checker.proc_symbol     = 0
+	checker.proc_type       = TYPE_INVALID
+	checker.default_returns = {}
+	checker.in_pure_proc    = false
+	checker.parallel_depth  = 0
+	previous_body := p.active_bc
+	p.active_bc    = &checker
+	checked       := comptime_check_calls_in(&checker, file_index, expr_node, false)
+	p.active_bc    = previous_body
 	return checked
 }
 

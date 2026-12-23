@@ -5,7 +5,6 @@
 
 #import "std:lang/lexer"
 #import "std:lang/parser"
-#import "std:memory"
 #import "../checker"
 
 // The value of `node` as the element type of an `Atomic(T)`: a read of another `Atomic(T)` is an atomic load (a
@@ -255,15 +254,15 @@ lower_assign_bit_field :: proc(lower: ^Lowerer, target: u32, backing: checker.Ty
 	field_id := f.node_symbols[target]
 	field    := &p.fields[field_id]
 	backing_type := &p.types[backing]
-	local_index  := lower.local_count
+	local_index  := NO_LOCAL
 	if !through_pointer && f.ast.nodes[base].kind == .Expr_Ident && f.node_symbols[base] >= checker.LOCAL_SYMBOL_BASE {
 		local := f.node_symbols[base] - checker.LOCAL_SYMBOL_BASE
-		index := local - lower.first_local
-		if index < lower.local_count && !lower.local_is_slot[index] && !p.locals[local].is_ref do local_index = index
+		index := lower_local_index(lower, local)
+		if index != NO_LOCAL && !lower.local_is_slot[index] && !p.locals[local].is_ref do local_index = index
 	}
 
 	address := NO_VALUE
-	if local_index == lower.local_count {
+	if local_index == NO_LOCAL {
 		address = lower_expr_scalar(lower, base) if through_pointer else lower_address(lower, base)
 		if lower.failed do return
 	}
@@ -466,8 +465,8 @@ lower_logical_assignment :: proc(lower: ^Lowerer, lhs: u32, rhs: u32, is_and: bo
 	}
 	variable := checker.NO_INDEX_U32
 	if symbol := f.node_symbols[lhs]; f.ast.nodes[lhs].kind == .Expr_Ident && symbol >= checker.LOCAL_SYMBOL_BASE {
-		rel := symbol - checker.LOCAL_SYMBOL_BASE - lower.first_local
-		if rel < lower.local_count && !lower.local_is_slot[rel] do variable = rel
+		rel := lower_local_index(lower, symbol - checker.LOCAL_SYMBOL_BASE)
+		if rel != NO_LOCAL && !lower.local_is_slot[rel] do variable = rel
 	}
 	address := NO_VALUE
 	current: Value_Id
@@ -502,6 +501,7 @@ lower_scope_enter :: proc(lower: ^Lowerer) #no_bounds_check {
 lower_push_defer :: proc(lower: ^Lowerer, entry: Lower_Defer) #no_bounds_check {
 	record         := entry
 	record.previous = lower.active_defer
+	record.local_frame = lower.local_frame
 	// A top-level expanded defer can outlive the path that registered it.
 	if !record.restores_context && lower.expand_frames.count > 0 &&
 	lower.expand_frames.items[lower.expand_frames.count - 1].entry_scope_depth == lower.scope_depth {
@@ -521,7 +521,8 @@ lower_pop_defers_down_to :: proc(lower: ^Lowerer, min_depth: u32) #no_bounds_che
 	for lower.active_defer > 0 {
 		entry := lower.defers.items[lower.active_defer - 1]
 		if entry.scope_depth < min_depth do break
-		lower.defers.count = lower.active_defer - 1
+		// A pending default can still return through the defer that this path pops.
+		if lower.default_arguments == nil do lower.defers.count = lower.active_defer - 1
 		lower.active_defer = entry.previous
 	}
 }
@@ -622,6 +623,8 @@ lower_emit_single_defer :: proc(lower: ^Lowerer, entry: Lower_Defer) #no_bounds_
 	lower.active_defer = entry.previous
 	saved_file        := lower.file_index
 	lower.file_index   = entry.file_index
+	saved_locals      := lower.local_frame
+	lower.local_frame  = entry.local_frame
 	lower_scope_enter(lower)
 	lower_stmt(lower, entry.stmt_node)
 	if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
@@ -631,6 +634,7 @@ lower_emit_single_defer :: proc(lower: ^Lowerer, entry: Lower_Defer) #no_bounds_
 	}
 	lower.scope_depth -= 1
 	lower.file_index   = saved_file
+	lower.local_frame  = saved_locals
 	lower.active_defer = saved_active
 }
 
@@ -692,12 +696,17 @@ lower_sync_named_returns_before_defer :: proc(lower: ^Lowerer, target: Lower_Ret
 	for index in u32(0)..<results.count {
 		field := &p.fields[results.first_field + index]
 		if len(field.name) == 0 do continue
-		rel   := named
+		rel   := lower_local_index_at(lower, target.local_frame, named)
 		named += 1
-		if rel >= lower.local_count do break
+		if rel == NO_LOCAL { lower_reject(lower); return }
 		if scalar != NO_VALUE {
 			if lower.local_is_slot[rel] {
-				lower_store(lower, lower.local_slots[rel], scalar, 0)
+				info := &p.types[checker.type_unwrap_distinct(p, field.type_id)]
+				if info.kind == .Rel_Pointer {
+					lower_rel_ptr_store(lower, lower.local_slots[rel], scalar, info.rel_base_size, 0)
+				} else {
+					lower_store(lower, lower.local_slots[rel], scalar, 0)
+				}
 			} else {
 				lower_write_variable(lower, rel, lower.current_block, scalar)
 			}
@@ -820,15 +829,6 @@ lower_if_join :: proc(lower: ^Lowerer, join_blk: Block_Id) {
 		lower_pop_defers_down_to(lower, lower.scope_depth)
 	}
 	lower.scope_depth -= 1
-}
-
-lower_startup_local :: proc(lower: ^Lowerer, symbol: u32, type_id: checker.Type_Id) -> Value_Id {
-	binding, ok := memory.arena_allocate(lower.arena, Startup_Local)
-	if !ok do return lower_fail(lower)
-	address := lower_slot_of(lower, type_id)
-	binding^ = Startup_Local {outer = lower.startup_locals, .symbol, .address}
-	lower.startup_locals = binding
-	return address
 }
 
 @(private = "file")
@@ -977,7 +977,8 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 				if sym == 0 do continue
 				if sym < checker.LOCAL_SYMBOL_BASE { lower_reject(lower, node); return }
 				lid := sym - checker.LOCAL_SYMBOL_BASE
-				rel := lid - lower.first_local
+				rel := lower_local_index(lower, lid)
+				if rel == NO_LOCAL { lower_reject(lower, node); return }
 				loc := &p.locals[lid]
 				if loc.static_symbol != 0 || loc.is_ref { lower_reject(lower, node); return }
 				source_type := loc.type_id
@@ -991,22 +992,17 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 				}
 				faddr := lower_add_offset(lower, slot, offset)
 				faddr, source_type = lower_result_address(lower, faddr, source_type, loc.type_id)
-				if rel >= lower.local_count {
-					destination := lower_startup_local(lower, sym, loc.type_id)
-					if lower.failed do return
-					lower_copy_aggregate(lower, destination, faddr, loc.type_id)
-				} else if lower.local_is_slot[rel] {
-					lower_copy_aggregate(lower, lower.local_slots[rel], faddr, loc.type_id)
+				if lower.local_is_slot[rel] {
+					lower_copy_result_into(lower, lower.local_slots[rel], loc.type_id, faddr, source_type, n.token)
 				} else if lower.local_is_i128[rel] {
 					lo := lower_load(lower, faddr, .Integer_64, 0)
 					hi := lower_load(lower, faddr, .Integer_64, 8)
 					lower_write_variable(lower, rel, lower.current_block, lo)
 					lower_write_variable(lower, lower.local_hi_idx[rel], lower.current_block, hi)
 				} else {
-					fk, fok := ir_type_from_checker(p, source_type)
-					if !fok { lower_reject(lower, node); return }
-					v := lower_load(lower, faddr, fk, 0)
-					v  = lower_convert(lower, v, source_type, loc.type_id)
+					v := lower_load_of_type(lower, faddr, source_type)
+					if lower.failed do return
+					v = lower_convert(lower, v, source_type, loc.type_id)
 					lower_write_variable(lower, rel, lower.current_block, v)
 				}
 				if lower.failed do return
@@ -1026,22 +1022,12 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			}
 			if sym < checker.LOCAL_SYMBOL_BASE { lower_reject(lower, node); return }
 			lid := sym - checker.LOCAL_SYMBOL_BASE
-			rel := lid - lower.first_local
 			loc := &p.locals[lid]
 			// The data of a static local has its first value from the checker: the declaration does nothing at run time.
 			if loc.static_symbol != 0 do continue
 			if loc.is_ref { lower_reject(lower, node); return }
-			if rel >= lower.local_count {
-				address := lower_startup_local(lower, sym, loc.type_id)
-				if lower.failed do return
-				if rhs_count == 0 {
-					lower_default_into(lower, address, loc.type_id)
-				} else if f.ast.nodes[rhs_nodes[i]].kind != .Expr_Undef {
-					lower_expr_into(lower, rhs_nodes[i], address, loc.type_id)
-				}
-				if lower.failed do return
-				continue
-			}
+			rel := lower_local_index(lower, lid)
+			if rel == NO_LOCAL { lower_reject(lower, node); return }
 			lower_scope_slot_record(lower, rel)
 			if rhs_count == 0 {
 				lower_zero_local(lower, rel, loc.type_id)
@@ -1138,18 +1124,17 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 				}
 				if ln.kind == .Expr_Ident && f.node_symbols[lhs] >= checker.LOCAL_SYMBOL_BASE {
 					lid := f.node_symbols[lhs] - checker.LOCAL_SYMBOL_BASE
-					rel := lid - lower.first_local
-					if rel < lower.local_count && !lower.local_is_slot[rel] {
+					rel := lower_local_index(lower, lid)
+					if rel != NO_LOCAL && !lower.local_is_slot[rel] {
 						if lower.local_is_i128[rel] {
 							lo := lower_load(lower, faddr, .Integer_64, 0)
 							hi := lower_load(lower, faddr, .Integer_64, 8)
 							lower_write_variable(lower, rel, lower.current_block, lo)
 							lower_write_variable(lower, lower.local_hi_idx[rel], lower.current_block, hi)
 						} else {
-							fk, fok := ir_type_from_checker(p, source_type)
-							if !fok { lower_reject(lower, node); return }
-							v := lower_load(lower, faddr, fk, 0)
-							v  = lower_convert(lower, v, source_type, lhs_tid)
+							v := lower_load_of_type(lower, faddr, source_type)
+							if lower.failed do return
+							v = lower_convert(lower, v, source_type, lhs_tid)
 							lower_write_variable(lower, rel, lower.current_block, v)
 						}
 						continue
@@ -1157,7 +1142,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 				}
 				dst := lower_address(lower, lhs)
 				if lower.failed do return
-				lower_copy_aggregate(lower, dst, faddr, lhs_tid)
+				lower_copy_result_into(lower, dst, lhs_tid, faddr, source_type, n.token)
 			}
 
 			return
@@ -1187,8 +1172,8 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 				lhs_tid := f.node_types[lhs]
 				if ln.kind == .Expr_Ident && f.node_symbols[lhs] >= checker.LOCAL_SYMBOL_BASE {
 					lid := f.node_symbols[lhs] - checker.LOCAL_SYMBOL_BASE
-					rel := lid - lower.first_local
-					if rel < lower.local_count && !lower.local_is_slot[rel] {
+					rel := lower_local_index(lower, lid)
+					if rel != NO_LOCAL && !lower.local_is_slot[rel] {
 						if lower.local_is_i128[rel] {
 							lo, hi := lower_expr_i128(lower, rhs, p.locals[lid].type_id)
 							lower_write_variable(lower, rel, lower.current_block, lo)
@@ -1254,13 +1239,13 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 				}
 				if ln.kind == .Expr_Ident && f.node_symbols[lhs] >= checker.LOCAL_SYMBOL_BASE {
 					lid := f.node_symbols[lhs] - checker.LOCAL_SYMBOL_BASE
-					rel := lid - lower.first_local
-					if rel < lower.local_count && lower.local_is_i128[rel] {
+					rel := lower_local_index(lower, lid)
+					if rel != NO_LOCAL && lower.local_is_i128[rel] {
 						lower_write_variable(lower, rel, lower.current_block, rhs_vals[i])
 						lower_write_variable(lower, lower.local_hi_idx[rel], lower.current_block, rhs_highs[i])
 						continue
 					}
-					if rel < lower.local_count && !lower.local_is_slot[rel] {
+					if rel != NO_LOCAL && !lower.local_is_slot[rel] {
 						lower_write_variable(lower, rel, lower.current_block, rhs_vals[i])
 						continue
 					}
@@ -1294,8 +1279,8 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			rel        := u32(0)
 			if ln.kind == .Expr_Ident && f.node_symbols[lhs] >= checker.LOCAL_SYMBOL_BASE {
 				lid       := f.node_symbols[lhs] - checker.LOCAL_SYMBOL_BASE
-				rel        = lid - lower.first_local
-				is_ssa_128 = rel < lower.local_count && !lower.local_is_slot[rel] && lower.local_is_i128[rel]
+				rel        = lower_local_index(lower, lid)
+				is_ssa_128 = rel != NO_LOCAL && !lower.local_is_slot[rel] && lower.local_is_i128[rel]
 			}
 			// The address first, then the right side, then the read of the target (`lower_assign_rhs`).
 			mem_addr := NO_VALUE
@@ -1360,8 +1345,8 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		ln := f.ast.nodes[lhs]
 		if ln.kind == .Expr_Ident && f.node_symbols[lhs] >= checker.LOCAL_SYMBOL_BASE {
 			lid := f.node_symbols[lhs] - checker.LOCAL_SYMBOL_BASE
-			rel := lid - lower.first_local
-			if rel < lower.local_count && !lower.local_is_slot[rel] {
+			rel := lower_local_index(lower, lid)
+			if rel != NO_LOCAL && !lower.local_is_slot[rel] {
 				cur_val := lower_read_variable(lower, rel, lower.current_block)
 				new_val := lower_assign_scalar_op(lower, tk, lhs_tid, cur_val, rhs, n.token)
 				lower_write_variable(lower, rel, lower.current_block, new_val)
@@ -1463,27 +1448,22 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		}
 		sym := f.node_symbols[node]
 		if sym < checker.LOCAL_SYMBOL_BASE { lower_reject(lower, node); return }
-		base_lid := sym - checker.LOCAL_SYMBOL_BASE
-		iter_nodes: [checker.ZIP_MAX_ITERABLES]u32
-		iter_count := u32(0)
-		icur       := n.b
-
-		for icur != parser.NO_NODE && iter_count < checker.ZIP_MAX_ITERABLES {
-			iter_nodes[iter_count] = icur
-			iter_count += 1
-			icur        = f.ast.nodes[icur].next
-		}
+		base_lid   := sym - checker.LOCAL_SYMBOL_BASE
+		iter_count := lower_node_count(lower, n.b)
 
 		if iter_count == 0 { lower_reject(lower, node); return }
 		ilid := base_lid + iter_count
-		if base_lid < lower.first_local || ilid >= lower.first_local + lower.local_count { lower_reject(lower, node); return }
-		irel := ilid - lower.first_local
+		irel := lower_loop_local(lower, ilid)
+		if lower.failed do return
 
-		base_ptrs: [checker.ZIP_MAX_ITERABLES]Value_Id
+		base_ptrs := lower_value_list(lower, iter_count)
+		if base_ptrs == nil do return
 		limit_val := NO_VALUE
+		input     := n.b
 
 		for ki in u32(0)..<iter_count {
-			inode   := iter_nodes[ki]
+			inode   := input
+			input    = f.ast.nodes[input].next
 			it_tid  := checker.type_unwrap_distinct(p, f.node_types[inode])
 			it_info := &p.types[it_tid]
 			if it_info.is_soa { lower_reject(lower, node); return }
@@ -1580,12 +1560,16 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			}
 		}
 
+		input = n.b
+
 		for ki in u32(0)..<iter_count {
-			vlid      := base_lid + ki
-			vrel      := vlid - lower.first_local
+			vlid := base_lid + ki
+			vrel := lower_loop_local(lower, vlid)
+			if lower.failed do return
 			vloc      := &p.locals[vlid]
 			elem_size := i64(p.types[checker.type_unwrap_distinct(p, vloc.type_id)].size)
-			iterable  := &p.types[checker.type_unwrap_distinct(p, f.node_types[iter_nodes[ki]])]
+			iterable  := &p.types[checker.type_unwrap_distinct(p, f.node_types[input])]
+			input      = f.ast.nodes[input].next
 			stride    := i64(iterable.kind_data.column_stride) if iterable.kind == .Column else elem_size
 			elem_off  := cur_i
 			if stride != 1 {
@@ -1752,7 +1736,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		if lower.expand_frames.count > 0 {
 			// A copy: the expression can push frames, and the stack then moves.
 			frame      := lower.expand_frames.items[lower.expand_frames.count - 1]
-			target     := Lower_Return_Target {proc_type = frame.proc_type, destination = frame.ret_slot, scalar_in_slot = frame.is_scalar_ret, first_named = frame.first_named_ret - lower.first_local}
+			target     := Lower_Return_Target {proc_type = frame.proc_type, destination = frame.ret_slot, scalar_in_slot = frame.is_scalar_ret, first_named = frame.first_named_ret, local_frame = frame.local_frame}
 			result, ok := lower_return_results(lower, n.a, target)
 			if !ok {
 				if !lower.failed do lower_reject(lower, node)
@@ -1797,7 +1781,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			}
 			return
 		}
-		target     := Lower_Return_Target {proc_type = lower.proc_type, destination = lower.function.return_slot, first_named = p.types[lower.proc_type].field_count}
+		target     := Lower_Return_Target {proc_type = lower.proc_type, destination = lower.function.return_slot, first_named = lower.first_local + p.types[lower.proc_type].field_count}
 		result, ok := lower_return_results(lower, n.a, target)
 		if !ok {
 			if !lower.failed do lower_reject(lower, node)
@@ -1824,8 +1808,9 @@ Lower_Return_Target :: struct {
 	proc_type:      checker.Type_Id,
 	destination:    Value_Id,
 	scalar_in_slot: bool,
-	// The first named result, relative to `first_local`.
+	// The first checked local ID and the projection for this return target.
 	first_named: u32,
+	local_frame: ^Lower_Local_Frame,
 }
 
 // Writes the results of `return values`, or of a bare `return` from the named results, into `target`: the one writer
@@ -1842,12 +1827,18 @@ lower_return_results :: proc(lower: ^Lowerer, values: u32, target: Lower_Return_
 	}
 	if values == parser.NO_NODE {
 		if procedure.kind_data.procedure_returns.count == 1 {
-			if len(p.fields[procedure.kind_data.procedure_returns.first_field].name) == 0 do return NO_VALUE, false
-			if target.destination == NO_VALUE do return lower_local_read(lower, target.first_named), !lower.failed
+			field := &p.fields[procedure.kind_data.procedure_returns.first_field]
+			if len(field.name) == 0 do return NO_VALUE, false
+			rel := lower_local_index_at(lower, target.local_frame, target.first_named)
+			if rel == NO_LOCAL do return NO_VALUE, false
+			if target.destination == NO_VALUE && p.types[checker.type_unwrap_distinct(p, field.type_id)].kind == .Rel_Pointer {
+				return lower_load_of_type(lower, lower_local_addr(lower, rel), field.type_id), !lower.failed
+			}
+			if target.destination == NO_VALUE do return lower_local_read(lower, rel), !lower.failed
 			if target.scalar_in_slot {
-				lower_store(lower, target.destination, lower_local_read(lower, target.first_named), 0)
+				lower_store(lower, target.destination, lower_local_read(lower, rel), 0)
 			} else {
-				lower_local_to_memory(lower, target.first_named, target.destination, procedure.kind_data.procedure_returns.type_id)
+				lower_local_to_memory(lower, rel, target.destination, procedure.kind_data.procedure_returns.type_id)
 			}
 			return NO_VALUE, !lower.failed
 		}
@@ -1861,7 +1852,9 @@ lower_return_results :: proc(lower: ^Lowerer, values: u32, target: Lower_Return_
 		for index in u32(0)..<procedure.kind_data.procedure_returns.count {
 			if len(p.fields[procedure.kind_data.procedure_returns.first_field + index].name) == 0 do continue
 			field := &p.fields[tuple.first_field + index]
-			lower_local_to_memory(lower, named, lower_add_offset(lower, target.destination, i64(field.offset)), field.type_id)
+			rel   := lower_local_index_at(lower, target.local_frame, named)
+			if rel == NO_LOCAL do return NO_VALUE, false
+			lower_local_to_memory(lower, rel, lower_add_offset(lower, target.destination, i64(field.offset)), field.type_id)
 			named += 1
 		}
 
@@ -1902,7 +1895,8 @@ lower_secure_assignment :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		sym := f.node_symbols[target]
 		if sym < checker.LOCAL_SYMBOL_BASE do continue
 		lid := sym - checker.LOCAL_SYMBOL_BASE
-		if lid < lower.first_local || lid >= lower.first_local + lower.local_count || !lower.local_is_slot[lid - lower.first_local] {
+		rel := lower_local_index(lower, lid)
+		if rel == NO_LOCAL || !lower.local_is_slot[rel] {
 			lower_reject(lower, node)
 			return
 		}
@@ -2070,7 +2064,9 @@ lower_return_values_into :: proc(lower: ^Lowerer, first: u32, return_target: Low
 		if len(member.name) == 0 do continue
 		if index == field && .Has_Default in member.flags {
 			address := lower_add_offset(lower, destination, i64(p.fields[tuple.first_field + index].offset))
-			lower_local_to_memory(lower, named, address, member.type_id)
+			rel     := lower_local_index_at(lower, return_target.local_frame, named)
+			if rel == NO_LOCAL do return false
+			lower_local_to_memory(lower, rel, address, member.type_id)
 			field += 1
 		}
 		named += 1

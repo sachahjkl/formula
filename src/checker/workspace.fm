@@ -379,7 +379,8 @@ program_read_load_file :: proc(allocator: Allocator, p: ^Program, file_index: Fi
 		return nil, false
 	}
 	if rel == "" || strings.index_byte(rel, 0) >= 0 do return nil, false
-	read_only := p.sealed_inputs || native_constant_fold(p)
+	// Lowering an early run can register a resource before the inputs are sealed.
+	read_only := p.sealed_inputs || p.codegen_mode == .Image || p.codegen_mode == .Static_Data
 	f         := p.files[file_index]
 	joined    := path_join_in(allocator, path_folder(f.path), rel)
 	full      := path_normalize_in(allocator, joined)
@@ -675,10 +676,12 @@ workspace_module_reported :: proc(sub: ^Program, module_index: Module_Id) -> boo
 
 workspace_symbol_is_user_decl :: proc(sub: ^Program, sid: u32) -> bool {
 	s := sub.symbols[sid]
-	if s.removed do return false
+	if s.removed || s.is_static_local || u32(s.file_index) >= sub.file_count do return false
 	if s.kind != .Const && s.kind != .Global && s.kind != .Proc && s.kind != .Proc_Group && s.kind != .Type do return false
 	if !workspace_module_reported(sub, s.module_index) do return false
 	if len(s.name) == 0 || s.name == "_" do return false
+	// A literal belongs to its owner. Each retry can create another procedure for the same expression.
+	if s.kind == .Proc && (s.decl_node == parser.NO_NODE || sub.files[s.file_index].ast.nodes[s.decl_node].kind == .Expr_Proc_Lit) do return false
 	return true
 }
 
@@ -742,7 +745,7 @@ workspace_collect_user_decls :: proc(ws: ^Workspace_State) -> bool {
 
 	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
 		file := sub.symbols[sid].file_index
-		if u32(file) >= sub.file_count || !workspace_symbol_is_user_decl(sub, sid) do continue
+		if !workspace_symbol_is_user_decl(sub, sid) do continue
 		cursors[file] += 1
 	}
 
@@ -763,7 +766,7 @@ workspace_collect_user_decls :: proc(ws: ^Workspace_State) -> bool {
 
 	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
 		file := sub.symbols[sid].file_index
-		if u32(file) >= sub.file_count || cursors[file] == 0xffff_ffff || !workspace_symbol_is_user_decl(sub, sid) do continue
+		if !workspace_symbol_is_user_decl(sub, sid) || cursors[file] == 0xffff_ffff do continue
 		decls[cursors[file]] = sid
 		cursors[file]       += 1
 	}
@@ -779,16 +782,16 @@ workspace_body_candidate :: proc(sub: ^Program, id, first: u32, recheck_waited: 
 	.Type_Waited not_in symbol.delivery && !symbol.checked && (id >= first || (recheck_waited && .Body_Waited in symbol.delivery))
 }
 
-// Workers leave the waiting list intact. The coordinator visits the same declarations even if scheduling fails.
+// A speculative reset clears the whole body. Keep earlier run results and literal bindings on the coordinator.
 @(private = "file")
-workspace_prepare_bodies :: proc(sub: ^Program, first: u32, recheck_waited: bool) {
-	if sub.thread_count < 2 || sub.symbol_count < PASS4_MIN_WAVE_PROCS do return
-	candidates, allocated := memory.arena_allocate_slice_uninitialized(sub.arena, u32, int(sub.symbol_count))
+workspace_prepare_bodies :: proc(sub: ^Program, first: u32) {
+	if sub.thread_count < 2 || first >= sub.symbol_count || sub.symbol_count - first < PASS4_MIN_WAVE_PROCS do return
+	candidates, allocated := memory.arena_allocate_slice_uninitialized(sub.arena, u32, int(sub.symbol_count - first))
 	if !allocated do return
 	count := 0
 
-	for id := u32(1); id < sub.symbol_count; id += 1 {
-		if !workspace_body_candidate(sub, id, first, recheck_waited) do continue
+	for id := first; id < sub.symbol_count; id += 1 {
+		if .Body_Waited in sub.symbols[id].delivery || !workspace_body_candidate(sub, id, first, false) do continue
 		candidates[count] = id
 		count += 1
 	}
@@ -823,7 +826,7 @@ resolve_workspace_type :: proc(p: ^Program, sid: u32) {
 	case .Proc_Group:
 		resolve_proc_group_members(p, sid)
 	case .Global:
-		_ = resolve_global_type(p, sid)
+		_ = resolve_global_type(p, sid, check_literals = true)
 	case .Const:
 		node := p.files[symbol.file_index].ast.nodes[symbol.decl_node]
 		if node.a == parser.NO_NODE {
@@ -888,7 +891,6 @@ workspace_retry_constants :: proc(sub: ^Program, first_new: u32) -> i64 {
 		errors         := sub.error_count
 		_ = eval_const_symbol(sub, sid)
 		if sub.error_count == errors do check_module_constant_initializer(sub, sid)
-		if sub.error_count == errors do check_typed_constant_value(sub, sid, true)
 		if sub.table_full do break
 		if sub.error_count > errors do sub.symbols[sid].delivery += { .Failed }
 		if .Constant_Waited not_in sub.symbols[sid].delivery && sub.symbols[sid].const_evaluated do checked += 1
@@ -898,14 +900,14 @@ workspace_retry_constants :: proc(sub: ^Program, first_new: u32) -> i64 {
 }
 
 workspace_check_decls_and_bodies :: proc(sub: ^Program, sym_start: u32, recheck_waited: bool) {
-	// A later pass can unlock an earlier one. Stop at the first pass with no new or completed unit.
+	// A retry can lift a fresh closure without resolving the name that its owner needs.
 	first := sym_start
 	retry := recheck_waited
 
 	for {
-		before := sub.workspace_checked_units
+		sub.workspace_progress = first < sub.symbol_count
 		workspace_check_units(sub, first, retry)
-		if sub.table_full || !sub.waiting_mode || sub.workspace_checked_units == before || !workspace_has_waits(sub) do break
+		if sub.table_full || !sub.waiting_mode || !sub.workspace_progress || !workspace_has_waits(sub) do break
 		first = sub.symbol_count
 		retry = true
 	}
@@ -937,8 +939,9 @@ workspace_check_units :: proc(sub: ^Program, sym_start: u32, recheck_waited: boo
 	sub.workspace_checked_units += i64(sub.symbol_count - sym_start)
 	retried := workspace_check_values(sub, sym_start, recheck_waited)
 	if sub.table_full do return
+	if retried > 0 do sub.workspace_progress = true
 	sub.workspace_checked_units += retried
-	workspace_prepare_bodies(sub, sym_start, recheck_waited)
+	workspace_prepare_bodies(sub, sym_start)
 
 	// A body can lift more procedures. Visit them after the declarations that were ready at the start of this wave.
 	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
@@ -1210,6 +1213,41 @@ workspace_declaration_waiting :: proc(state: Workspace_Delivery) -> bool {
 	return .Type_Waited in state || .Constant_Waited in state || .Value_Waited in state || .Body_Waited in state
 }
 
+@(private)
+workspace_record_literal :: proc(p: ^Program, symbol, owner: u32) -> bool {
+	if !p.waiting_mode || p.checking_probe || owner == 0 do return true
+	capacity := len(p.workspace_nesting)
+	if int(symbol) >= capacity && !reserve_entries(p, &p.workspace_nesting, u32(capacity), int(symbol) + 1 - capacity) {
+		entry := &p.symbols[symbol]
+		storage_error(p, entry.file_index, p.files[entry.file_index].ast.nodes[entry.decl_node].token,
+			"the checker cannot store the owner of the procedure literal", "E5004")
+		return false
+	}
+	p.workspace_nesting[symbol].owner = owner
+	return true
+}
+
+@(private = "file")
+workspace_delivery_pending :: proc(sub: ^Program, id: u32) -> bool {
+	symbol := &sub.symbols[id]
+	if .Failed in symbol.delivery || symbol.body_check_failed || workspace_declaration_waiting(symbol.delivery) do return true
+	return int(id) < len(sub.workspace_nesting) && sub.workspace_nesting[id].waiting
+}
+
+// Each literal follows its owner. Propagate waits from the inside out without rechecking completed bodies.
+@(private = "file")
+workspace_literal_waits :: proc(sub: ^Program) {
+	entries := sub.workspace_nesting[:min(len(sub.workspace_nesting), int(sub.symbol_count))]
+
+	for &entry in entries do entry.waiting = false
+
+	for index := len(entries) - 1; index > 0; index -= 1 {
+		owner := entries[index].owner
+		if owner == 0 || sub.symbols[index].removed do continue
+		if workspace_delivery_pending(sub, u32(index)) do entries[owner].waiting = true
+	}
+}
+
 workspace_has_waits :: proc(sub: ^Program) -> bool {
 	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
 		symbol := &sub.symbols[sid]
@@ -1236,14 +1274,12 @@ workspace_build_wave :: proc(ws: ^Workspace_State, parsed := false) -> bool {
 	wave, allocated := memory.arena_allocate_slice_uninitialized(ws.arena, u32, len(ws.decl_syms))
 	if !allocated do return workspace_storage_failure(ws, "cannot allocate the workspace declaration wave")
 	count := 0
+	workspace_literal_waits(ws.sub)
 
 	for id, index in ws.decl_syms {
 		symbol := &ws.sub.symbols[id]
-		if symbol.removed || .Delivered in symbol.delivery || .Failed in symbol.delivery || workspace_declaration_waiting(symbol.delivery) do continue
-		if symbol.alias_target != 0 {
-			target := &ws.sub.symbols[resolve_symbol_alias(ws.sub, id)]
-			if .Failed in target.delivery || workspace_declaration_waiting(target.delivery) do continue
-		}
+		if symbol.removed || .Delivered in symbol.delivery || workspace_delivery_pending(ws.sub, id) do continue
+		if symbol.alias_target != 0 && workspace_delivery_pending(ws.sub, resolve_symbol_alias(ws.sub, id)) do continue
 		symbol.delivery += {.Delivered}
 		wave[count]      = u32(index)
 		count += 1
@@ -1475,136 +1511,6 @@ comptime_make_u32_slice :: proc(ev: ^Comptime_Eval, vals: []u32, file_index: Fil
 	return slice
 }
 
-// Writes the name of a type. A constructor writes its prefix and goes on with its element in the same loop, so the
-// depth of a type is bounded by memory (src/md/infrastructure/compiler_architecture.md, "The job system").
-append_program_type_name :: proc(p: ^Program, b: ^strings.Builder, type_id: Type_Id) {
-	tid := type_id
-
-	for {
-		if tid == TYPE_INVALID || u32(tid) >= p.type_count {
-			_, _ = strings.builder_write_string(b, "invalid")
-			return
-		}
-		t    := p.types[tid]
-		name := type_declaration_name(&t)
-		if len(name) > 0 {
-			_, _ = strings.builder_write_string(b, name)
-			return
-		}
-		#partial switch t.kind {
-		case .Pointer:
-			if t.is_multi do _, _ = strings.builder_write_string(b, "[^]")
-			else do _ = strings.builder_write_byte(b, '^')
-			if t.is_volatile do _, _ = strings.builder_write_string(b, "volatile ")
-		case .Column:
-			_, _ = strings.builder_write_string(b, "column[")
-			_, _ = strings.builder_write_i64(b, i64(t.kind_data.column_stride))
-			_    = strings.builder_write_byte(b, ']')
-		case .Slice:
-			if t.index_enum != 0 {
-				_ = strings.builder_write_byte(b, '[')
-				append_program_type_name(p, b, t.index_enum)
-				_ = strings.builder_write_byte(b, ']')
-			}
-			if t.is_soa do _, _ = strings.builder_write_string(b, "#soa")
-			_, _ = strings.builder_write_string(b, "[]")
-		case .Array:
-			if t.is_aosoa do _, _ = strings.builder_write_string(b, "#aosoa")
-			else if t.is_soa do _, _ = strings.builder_write_string(b, "#soa")
-			_ = strings.builder_write_byte(b, '[')
-			if t.index_enum != 0 do append_program_type_name(p, b, t.index_enum)
-			else do _, _ = strings.builder_write_i64(b, i64(t.array_length))
-			_ = strings.builder_write_byte(b, ']')
-		case .Simd:
-			_, _ = strings.builder_write_string(b, "#simd[")
-			_, _ = strings.builder_write_i64(b, i64(t.array_length))
-			_    = strings.builder_write_byte(b, ']')
-		case .Bit_Field:
-			_, _ = strings.builder_write_string(b, "bit_field ")
-		case .Bit_Set:
-			_, _ = strings.builder_write_string(b, "bit_set[")
-			append_program_type_name(p, b, t.element_type)
-			_ = strings.builder_write_byte(b, ']')
-			return
-		case .Proc:
-			_, _ = strings.builder_write_string(b, "proc(...)")
-			return
-			// A record, a union or an enumeration with no name, as the program writes it: `struct {x: int}`.
-		case .Struct:
-			_, _ = strings.builder_write_string(b, "struct {")
-
-			for index in 0..<t.field_count {
-				if index > 0 do _, _ = strings.builder_write_string(b, ", ")
-				_, _ = strings.builder_write_string(b, p.fields[t.first_field + index].name)
-				_, _ = strings.builder_write_string(b, ": ")
-				append_program_type_name(p, b, p.fields[t.first_field + index].type_id)
-			}
-
-			_ = strings.builder_write_byte(b, '}')
-			return
-		case .Union:
-			_, _ = strings.builder_write_string(b, "union {")
-
-			for index in 0..<t.field_count {
-				if index > 0 do _, _ = strings.builder_write_string(b, ", ")
-				append_program_type_name(p, b, p.fields[t.first_field + index].type_id)
-			}
-
-			_ = strings.builder_write_byte(b, '}')
-			return
-		case .Enum:
-			_, _ = strings.builder_write_string(b, "enum {")
-
-			for index in 0..<t.field_count {
-				if index > 0 do _, _ = strings.builder_write_string(b, ", ")
-				_, _ = strings.builder_write_string(b, p.enum_values[t.first_field + index].name)
-			}
-
-			_ = strings.builder_write_byte(b, '}')
-			return
-		case .Nil:
-			_, _ = strings.builder_write_string(b, "nil")
-			return
-			// The values of a call that gives more than one, as its signature writes them.
-		case .Tuple:
-			_ = strings.builder_write_byte(b, '(')
-
-			for index in 0..<t.field_count {
-				if index > 0 do _, _ = strings.builder_write_string(b, ", ")
-				append_program_type_name(p, b, p.fields[t.first_field + index].type_id)
-			}
-
-			_ = strings.builder_write_byte(b, ')')
-			return
-		case .Untyped_Bool:
-			_, _ = strings.builder_write_string(b, "untyped bool")
-			return
-		case .Untyped_Int:
-			_, _ = strings.builder_write_string(b, "untyped int")
-			return
-		case .Untyped_Float:
-			_, _ = strings.builder_write_string(b, "untyped float")
-			return
-		case .Untyped_String:
-			_, _ = strings.builder_write_string(b, "untyped string")
-			return
-		case:
-			_, _ = strings.builder_write_string(b, "any")
-			return
-		}
-		tid = t.element_type
-	}
-}
-
-program_type_name :: proc(p: ^Program, tid: Type_Id) -> string {
-	if tid == TYPE_INVALID || u32(tid) >= p.type_count do return ""
-	name := type_declaration_name(&p.types[tid])
-	if len(name) > 0 do return name
-	b := strings.builder_make(0, memory.arena_allocator(p.arena))
-	append_program_type_name(p, &b, tid)
-	return strings.to_string(&b)
-}
-
 find_note_of_type :: proc(p: ^Program, first_note: u32, note_count: u32, note_tid: Type_Id) -> (comptime_id: u32, found: bool) {
 	if note_tid == TYPE_INVALID do return 0, false
 
@@ -1684,8 +1590,7 @@ workspace_error_place :: proc(ev: ^Comptime_Eval, place: Comptime_Value, file_in
 	return file_index, tok
 }
 
-// Evaluates a `base:compiler` host builtin from already-evaluated `args`, shared by the IR interpreter and the AST
-// interpreter (`src/md/infrastructure/one_ir.md`, step 5 sub-step 3).
+// The interpreter has evaluated each argument once. A host operation can observe or change the workspace.
 eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u32, args_in: []Comptime_Value, tok: u32) -> Comptime_Value {
 	p := ev.program
 	if p.sealed_inputs && (bi == BUILTIN_HOST_WORKSPACE_CREATE || bi == BUILTIN_HOST_OUTPUT_WRITE) {
@@ -2002,7 +1907,8 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 			sym = 0
 
 			for sid := u32(1); sid < limit; sid += 1 {
-				if reachable[sid] && ws.sub.symbols[sid].kind == .Global && ws.sub.symbols[sid].name == gname {
+				symbol := &ws.sub.symbols[sid]
+				if reachable[sid] && symbol.kind == .Global && !symbol.is_static_local && symbol.name == gname {
 					sym = sid
 					break
 				}

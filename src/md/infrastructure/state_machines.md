@@ -2,27 +2,29 @@
 
 ## Purpose
 
-The compiler has several state machines that its design implies and that no single function shows: the life of a unit, the phases of a workspace, the delivery of a wave, the windows of modification, a run of the interpreter, the life of the arenas. A fault of determinism hides in a transition that nobody wrote down. This file gives each machine as a table, so the code derives one enumeration and one transition procedure for each.
+These tables describe the ordering guarantees shared by the checker, the build program, the interpreter and the output writers.
+The workspace table uses `Workspace_Phase_State`. Unit and wave states describe the effects of the checks and delivery flags.
 
-## The rule for each machine
+## Transition rules
 
-- **One enumeration** holds the states, with explicit values.
-- **One procedure** makes each transition: `unit_move(unit, to)`, `workspace_move(w, to)`. No other code writes the state.
-- **The procedure checks the table.** A transition that the table does not hold is a fault of the compiler: it stops with the machine, the two states and the unit. The check stays in the release build of the compiler: it costs one load and one compare for each transition, and a transition is rare against the work of a phase.
-- **The test**: the shuffled schedules of the determinism test ([../features/metaprogramming.md](../features/metaprogramming.md), "Determinism") run each machine through each order that the job system can give. Each run counts each transition taken; a transition of a table that no test takes is a gap of the tests.
+- Give each transition one owner. Check its preconditions before publishing the result.
+- Distinguish a wait from a terminal error. Neither state can publish a partial result.
+- Preserve publication order across worker schedules. Compare the output and diagnostics with one and several workers.
 
 ## 1. The unit
 
-A unit is a top-level declaration, or a polymorphic instance.
+A declaration can own several checks. A concrete instance has its own signature, defaults and body.
+A nested literal can delay its enclosing unit. It has no independent delivery state.
 
 | State | Meaning |
 |---|---|
 | `Parsed` | Its tree exists |
-| `Held` | Modification mode only: its `Parsed` wave waits for the build program |
+| `Held` | Modification mode only: the initial declarations await the end of the `Parsed` wave |
 | `Checking` | A thread typechecks it |
-| `Waiting` | It needs a unit that is not `Typechecked`; its record holds that unit and its place in its own tree |
+| `Waiting` | A name, a dependency or a modification window blocks the current check |
 | `Typechecked` | Its type and the types of its nodes are known |
-| `Delivered` | Modification mode: the build program read it in a `Typechecked` wave. Addition mode: at once after `Typechecked`, because the build program cannot change it |
+| `Delivered` | The checker queued its only `Typechecked` message. The build program can still be reading earlier messages |
+| `Wave_Closed` | The build program finished the wave. It can no longer edit this declaration |
 | `Lowered` | Its SSA IR exists (procedures only) |
 | `Generated` | Its machine code exists, before placement |
 | `Failed` | A diagnostic names it |
@@ -30,48 +32,46 @@ A unit is a top-level declaration, or a polymorphic instance.
 
 | From | To | When |
 |---|---|---|
-| `Parsed` | `Held` | Modification mode: the wave of `Parsed` closes |
+| `Parsed` | `Held` | Modification mode: the initial `Parsed` wave opens |
 | `Parsed`, `Held` | `Checking` | A thread takes it. From `Held`: after the build program returns |
 | `Held` | `Removed` | `declaration_remove` |
 | `Held` | `Parsed` | `declaration_replace`: the new tree, parsed again |
 | `Checking` | `Waiting` | It reads a unit that is not `Typechecked` |
-| `Waiting` | `Checking` | That unit is `Typechecked` |
+| `Waiting` | `Checking` | A new declaration, completed dependency or closed modification window permits a retry |
 | `Checking` | `Typechecked` | The end of its tree |
-| `Typechecked` | `Delivered` | Modification mode: its `Typechecked` wave closes. Addition mode: at once |
-| `Delivered` | `Checking` | `body_replace` in its own `Typechecked` wave: the new body is typechecked against the same type |
-| `Delivered` | `Lowered` | On demand by a `#run`, or after `Typechecked_All` for each unit that an output reaches |
+| `Typechecked` | `Delivered` | The declaration and its nested literals are ready. The checker adds its index to the wave |
+| `Delivered` | `Wave_Closed` | The build program requests the message after the last declaration of the wave |
+| `Typechecked` | `Lowered` | The body is ready and execution is allowed |
 | `Lowered` | `Generated` | The phase of generation |
-| `Checking`, `Waiting` | `Failed` | A fault in its tree, or a cycle of `Waiting` units when no thread has work |
+| `Checking`, `Waiting` | `Failed` | A terminal error, an active dependency cycle or an unresolved use after the final retry |
 
-- **`#run` executes a procedure in `Lowered` only.** `Lowered` comes after `Delivered`, so the build program saw the body before any execution. That is the guarantee of the modification mode.
-- **A cycle** is found when the job system has no job left and units are `Waiting`. The diagnostic names the units of the cycle in the order of the stable key, not in the order of their waits.
+- **Checking and delivery have separate states.** `body_replace` in the current `Typechecked` window checks the new body against the existing signature.
+  A replacement can wait for another declaration. It keeps its delivery flags and receives no second message.
+- **`#run` needs a checked body.** In modification mode, a modifiable procedure also needs `Wave_Closed`.
+  In addition mode the body cannot change, so execution can precede its message.
+- **A wait alone does not prove a cycle.** A later addition can supply a missing name. Diagnose a constant cycle on the active dependency path.
 
 ## 2. The workspace
 
-| State | Meaning |
-|---|---|
-| `Created` | `workspace_create` |
-| `Configured` | Options and collections are set. `options_set` is refused after this state |
-| `Parsing` | Files are read and parsed |
-| `Typechecking` | Units are typechecked |
-| `Typechecked_All` | No unit is left; the phase message is delivered |
-| `Generating` | Units are lowered, optimised and generated |
-| `Placing` | Each output is placed, and its `Output` message is delivered |
-| `Complete` | `Complete` is delivered |
-| `Failed` | A diagnostic stops the compile, at the end of the current phase |
+`workspace_begin` starts a message workspace. `message_next` advances it until `Complete`.
+The phase records the next action. A phase message exposes a boundary where the build program can inspect the completed work.
 
 | From | To | When |
 |---|---|---|
-| `Created` | `Configured` | The first `source_module_add` or `output_add` |
-| `Configured` | `Parsing` | The build program reads its first message |
-| `Parsing` | `Typechecking` | No file is left to parse |
-| `Typechecking` | `Parsing` | Added text or code, or a new source module |
-| `Typechecking` | `Typechecked_All` | No unit is left |
-| `Typechecked_All` | `Parsing` | The build program queued code before or during `Typechecked_All`. Consume the pending text once. Only the build program can request another round. |
-| `Typechecked_All` | `Generating` | The build program added nothing. The layout of `Context` was closed at the first `Typechecked_All` |
-| `Generating` | `Placing` | No unit is left to generate |
-| `Placing` | `Complete` | Each output was delivered |
-| Each state but `Complete` | `Failed` | The end of a phase with a diagnostic of the error level |
+| `Idle` | `Parsed_Wave` | Modification mode registers the initial declarations |
+| `Idle` | `Typechecked_Wave` | Addition mode finishes the initial checks |
+| `Parsed_Wave` | `After_Parsed_All` | The build program receives `Parsed_All` |
+| `After_Parsed_All` | `Typechecked_Wave` | The checker consumes the initial edits and checks available declarations |
+| `Typechecked_Wave` | `Typechecked_Wave` | Closing a nonempty modification wave makes more declarations ready |
+| `Typechecked_Wave` | `After_Typechecked_All` | No more declarations are ready. Deliver `Typechecked_All` and close the context layout |
+| `After_Typechecked_All` | `Typechecked_Wave` | Consume queued additions once. Check the new declarations and retry outstanding work |
+| `After_Typechecked_All` | `After_Generated_All` | No additions remain. Final checks and code generation succeed. Deliver `Generated_All` |
+| `After_Generated_All` | `After_Output` | Deliver `Output` |
+| `After_Output` | `Finished` | Deliver `Complete` with the result |
+
+Before `workspace_begin`, `code_add` appends to the initial source.
+During checking, it queues text until the next round. From `Generated_All` onward it returns false.
+If startup fails, `workspace_begin` returns false. If a later step fails, `Complete` carries a failed result.
 
 - **Before delivery**, finish all declarations that the available inputs can resolve. A new constant can unlock a condition or a type.
   Repeat a check only after a new declaration or a completed unit. A successful `#run` keeps its value during retries.
@@ -94,21 +94,17 @@ A unit is a top-level declaration, or a polymorphic instance.
 
 ## 3. The wave
 
-| State | Meaning |
+A wave contains the declarations ready for delivery. A round can contain several waves.
+The checker collects the indices before delivery. File order and registration order within each file determine the list.
+
+| State | Transition |
 |---|---|
-| `Open` | Units finish a step and join the wave |
-| `Barrier` | No new unit starts the step; the threads finish the units that run |
-| `Delivering` | The wave is sorted by the stable key; the build program reads it while the compiler waits |
-| `Closed` | The build program asked for its next message. Its additions go to the next wave |
+| Collecting | Reserve the index list before marking declarations for delivery |
+| Delivering | Advance the cursor once per `Parsed` or `Typechecked` message |
+| Closing | After the last `Typechecked` message, mark each declaration in the wave with `Wave_Closed` |
+| Closed | Retry newly available work in modification mode. If no declaration becomes ready, deliver `Typechecked_All` |
 
-| From | To | When |
-|---|---|---|
-| `Open` | `Barrier` | The step has no more work, or the wave holds the count of units that the option gives |
-| `Barrier` | `Delivering` | No thread runs a unit of the step |
-| `Delivering` | `Closed` | The build program asks for its next message |
-| `Closed` | `Open` | The next wave starts |
-
-- **No interception, no wave.** A step whose message the build program does not intercept has no barrier inside the phase.
+A queued addition cannot change the list that the build program is reading.
 
 ## 4. The windows of modification
 
@@ -117,12 +113,13 @@ For each declaration, in the modification mode ([../features/metaprogramming.md]
 | State | What the build program can change |
 |---|---|
 | `Before` | Nothing: the declaration is not delivered yet |
-| `Parsed_Open` | Everything; it can remove the declaration |
+| `Parsed_Open` | Replace or remove the declaration, or replace its procedure body |
 | `Between` | Nothing |
-| `Typechecked_Open` | The body of a procedure and the attributes of the code |
+| `Typechecked_Open` | Replace a procedure body while preserving its signature |
 | `Closed` | Nothing, for the rest of the compile |
 
-The transitions follow the waves: `Before` to `Parsed_Open` when its `Parsed` wave is `Delivering`; to `Between` when that wave is `Closed`; to `Typechecked_Open` when its `Typechecked` wave is `Delivering`; to `Closed` when that wave is `Closed`. A change in any other state is refused.
+Delivery opens a window for the current declaration. The next message closes that window.
+Execution can use the procedure only after its whole `Typechecked` wave closes.
 
 A replacement keeps one edit record and one delivery even if its body waits across several additions.
 A wait can interrupt signature resolution for a later procedure literal in the same body.
@@ -131,23 +128,22 @@ Keep complete literals and completed `#run` results across attempts.
 
 ## 5. A run of the interpreter
 
-| State | Meaning |
+The interpreter lowers a procedure when execution reaches it. An untaken branch cannot initialize a global or force a call.
+Each run owns its frames, step count and writes. The checker owns the completed value.
+
+| State | Transition |
 |---|---|
-| `Asked` | A `#run` or the build program needs a run |
-| `Waiting` | A procedure that it calls is not `Lowered`; the unit of the `#run` is `Waiting` too |
-| `Running` | The interpreter executes it |
-| `Done` | Its value is copied out of its arena |
-| `Faulted` | A checked access failed, or a call of a procedure that does not exist |
-| `Spent` | It reached its bound of instructions |
+| Requested | Check the operand and lower it to IR. A waiting dependency leaves the request pending |
+| Running | Push a frame for a call. On return, continue at the saved instruction in the caller |
+| Waiting for a check | Resolve the dependency. Retry only a prefix that has no effects |
+| Waiting for a projection | Keep the frames, registers, memory and pending initializers. Resume the interrupted instruction |
+| Completed | Commit the result and retained storage together. Release temporary storage |
+| Failed | Report the fault or resource limit. Publish no partial result |
 
-| From | To | When |
-|---|---|---|
-| `Asked` | `Waiting` | A callee is not `Lowered` |
-| `Asked`, `Waiting` | `Running` | Each callee that it can reach is `Lowered` |
-| `Running` | `Waiting` | An indirect call reaches a procedure that is not `Lowered` |
-| `Running` | `Done`, `Faulted`, `Spent` | The end of the run |
-
-- **The build program is one run** that pauses at each message. Its pause is not a state of this machine: the build program waits in a call of the source module `compiler`, and the workspace machine moves on.
+A suspended projection belongs to one concrete call, constant request and entry procedure.
+If the call captures execution locals or lacks concrete bindings, resolve its dependencies synchronously.
+A probe cannot resume another run. Charge a suspended instruction to the step budget only when it completes.
+See [calls as data](one_ir.md#calls-as-data) for the separate call and execution limits.
 
 ## 6. The arenas
 
@@ -159,6 +155,7 @@ Keep complete literals and completed `#run` results across attempts.
 | Typecheck work | The end of each unit | The stack of work of a unit |
 | IR | `Generated` of its unit | The SSA IR of one procedure, unless a `#run` can execute it again: then until `Typechecked_All` |
 | Machine code | `Complete` | The bytes and relocations of each procedure, which each output copies |
-| Interpreter | The end of its run | The memory of one run; the value is copied out before the reset |
+| Interpreter | The end of its run, including suspensions | Frames, registers and target memory. Copy out the value before reset |
 
-- **A reset is a transition too.** An index into an arena after its reset is a fault. Under `-DFORMULA_SANITIZE` (`./build/formulatool sanitize`), `arena_reset` and `temp_end` poison the released byte range with AddressSanitizer, `arena_push` and `arena_push_uninitialized` unpoison the pushed range (including alignment padding), and `arena_destroy` unpoisons the touched range before `munmap`.
+A reset invalidates all allocations after the restored mark. A suspended run keeps its own arenas.
+The interpreter releases all reservations when the program closes, including those of suspended runs.

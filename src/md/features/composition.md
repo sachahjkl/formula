@@ -20,6 +20,9 @@
 - Simultaneous iteration reuses the named zip loop, including its shortest
   length rule. For implicit zip loops, `it.0` and `it.1` identify the
   elements. Share one index. Keep explicit names for mutable references.
+  Keep the full list of bindings and inputs. A trailing index has no input.
+  Parse the numeric selector as a decimal position and check it against the number of inputs before adding it to the first local.
+  Neither the number of names nor the selector width can truncate the loop. Check the counts before allocating the locals.
   Zip loops run forward. Reject `#reverse` during checking, before lowering.
   For reverse traversal, use a reverse range over the shorter length and
   index both inputs. This makes the paired range explicit.

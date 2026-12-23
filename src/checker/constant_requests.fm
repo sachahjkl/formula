@@ -1,0 +1,536 @@
+#module checker
+
+#import "std:collections"
+#import "std:memory"
+
+// A padded map key requires the field walk that the seed cannot compile.
+Constant_Request_Kind :: enum u32 {
+	Value,
+	Aggregate,
+	Element,
+	Array_Key,
+}
+
+Constant_Request :: struct {
+	kind:    Constant_Request_Kind,
+	symbol:  u32,
+	file:    File_Id,
+	node:    u32,
+	element: Type_Id,
+}
+
+Constant_Answer :: struct {
+	integer:      Constant_Int,
+	value:        Comptime_Value,
+	first, last:  i64,
+	known:        bool,
+	cycle:        bool,
+	waited:       bool,
+	probe_errors: u32,
+	priority_blocked: bool,
+}
+
+Constant_Dependency :: struct {
+	request:    Constant_Request,
+	answer:     Constant_Answer,
+	previous:   ^Constant_Dependency,
+	contextual: bool,
+	changes:    ^Probe_Change,
+}
+
+Constant_Run_Body :: struct {
+	symbol:   u32,
+	previous: ^Constant_Run_Body,
+}
+
+Constant_Request_Frame :: struct {
+	request:       Constant_Request,
+	evaluation:    Constant_Evaluation,
+	parent:        ^Constant_Request_Frame,
+	dependencies:  ^Constant_Dependency,
+	probe_changes: ^Probe_Change,
+	probe_contextual: bool,
+	borrowed:         bool,
+	suspended_bodies: ^Constant_Run_Body,
+	written: collections.Map(Constant_Written_Key, Constant_Written_Position),
+	aggregate_classified: bool,
+	aggregate_computed:   bool,
+	integer_checkpoints:  ^Constant_Chain_Checkpoint(Const_Int_Level),
+	float\ _checkpoints:  ^Constant_Chain_Checkpoint(Float_Chain_Frame),
+}
+
+Constant_Walk :: struct {
+	frame:         ^Constant_Request_Frame,
+	pending:       Constant_Request,
+	priority:      bool,
+	priority_live: bool,
+	priority_blocked: bool,
+	run_body_started: ^bool,
+	root:      Constant_Request_Node,
+	requests:  collections.Map(Constant_Request, ^Constant_Request_Node),
+	storage:   memory.Growing_Arena,
+	component: ^Constant_Request_Node,
+	request_count:    u32,
+	outer_evaluation: ^Constant_Evaluation,
+	external_cycle:   bool,
+}
+
+Constant_Written_Key :: struct {
+	file:    File_Id,
+	node:    u32,
+	type_id: Type_Id,
+}
+
+Constant_Written_Position :: struct {
+	entry: u32,
+	field: u32,
+}
+
+@(private)
+constant_written_position :: proc(p: ^Program, key: Constant_Written_Key, first: u32) -> Constant_Written_Position {
+	walk := p.constant_walk
+	if walk != nil && walk.frame.written.count != 0 {
+		if position, found := collections.map_get(&walk.frame.written, key); found do return position
+	}
+	return {entry = first}
+}
+
+@(private)
+constant_written_suspend :: proc(p: ^Program, key: Constant_Written_Key, position: Constant_Written_Position, first: u32) {
+	if position.entry == first || p.constant_walk == nil || !constant_dependency_blocked(p) do return
+	frame := p.constant_walk.frame
+	frame.written.allocator = memory.arena_allocator(p.arena)
+	if collections.map_set(&frame.written, key, position) != .None do constant_request_storage_error(p, frame.request)
+}
+
+constant_dependency_blocked :: proc(p: ^Program) -> bool #expand {
+	return (p.constant_walk != nil && (p.constant_walk.pending.symbol != 0 || p.constant_walk.priority_blocked)) ||
+	(p.run_projection_yield != nil && p.run_projection_yield^)
+}
+
+constant_suspend_run_body :: proc(p: ^Program, symbol: u32) {
+	frame := p.constant_walk.frame
+	body, allocated := memory.arena_allocate(p.arena, Constant_Run_Body)
+	if !allocated {
+		constant_request_storage_error(p, frame.request)
+		return
+	}
+	// Children must still detect a call to a body that is waiting for them.
+	body^ = {.symbol, previous = frame.suspended_bodies}
+	frame.suspended_bodies = body
+	p.symbols[symbol].body_checking = true
+}
+
+@(private = "file")
+constant_release_run_bodies :: proc(p: ^Program, frame: ^Constant_Request_Frame) {
+	for body := frame.suspended_bodies; body != nil; body = body.previous {
+		p.symbols[body.symbol].body_checking = false
+	}
+
+	frame.suspended_bodies = nil
+}
+
+// Only an unfinished computed element can reuse its own reads of the shared syntax.
+@(private = "file")
+constant_projection_table :: proc(p: ^Program, request: Constant_Request) -> ^collections.Map(Constant_Request, Constant_Answer) {
+	if binding := computed_element_scope(p, request.file, request.node); binding != nil do return &binding.fold.projections
+	return &p.constant_answers
+}
+
+@(private)
+constant_projection_answer :: proc(p: ^Program, request: Constant_Request) -> (Constant_Answer, bool) {
+	// Native static folding has the resolved element syntax, even through an alias.
+	key       := request
+	key.symbol = 0
+	table     := constant_projection_table(p, request)
+	if table.count == 0 do return {}, false
+	return collections.map_get(table, key)
+}
+
+@(private)
+publish_constant_answer :: proc(p: ^Program, request: Constant_Request, answer: Constant_Answer, share_projection := false) -> bool {
+	key   := request
+	table := &p.constant_answers
+	if share_projection {
+		key.symbol = 0
+		table      = constant_projection_table(p, request)
+	}
+	table.allocator = memory.arena_allocator(p.arena)
+	if collections.map_set(table, key, answer) == .None do return true
+	constant_request_storage_error(p, request)
+	return false
+}
+
+constant_order_interrupted :: proc(p: ^Program) -> bool {
+	evaluation := p.constant_evaluation
+	return evaluation != nil && evaluation.walk.priority_blocked
+}
+
+constant_order_can_suspend :: proc(p: ^Program) -> bool {
+	if p.checking_probe || p.suppress_errors do return false
+
+	for frame := p.constant_evaluation; frame != nil; frame = frame.walk.outer_evaluation {
+		if frame.walk.priority_live do return true
+	}
+
+	return false
+}
+
+@(private)
+constant_yield_order :: proc(p: ^Program, target: ^Constant_Evaluation) -> bool {
+	start := p.constant_evaluation
+
+	for frame := start; frame != nil && frame != target; frame = frame.previous {
+		order := frame.walk
+		if !order.priority_live || order == target.walk do continue
+		if p.constant_walk != order && p.run_projection_yield == nil do return false
+
+		for blocked := start; blocked != order.outer_evaluation; blocked = blocked.previous {
+			blocked.walk.priority_blocked = true
+		}
+
+		if p.run_projection_yield != nil do p.run_projection_yield^ = true
+		return true
+	}
+
+	return false
+}
+
+@(private = "file")
+constant_request_external_cycle :: proc(p: ^Program, request: Constant_Request) -> bool {
+	// A synchronous interpreter call can temporarily put the outer walk aside.
+	outer := p.constant_evaluation
+	if walk := p.constant_walk; walk != nil do outer = walk.outer_evaluation
+
+	for frame := outer; frame != nil; frame = frame.walk.outer_evaluation {
+		node := constant_graph_find(frame.walk, request)
+		if node == nil || node.finished do continue
+		if constant_yield_order(p, node.evaluation) do return true
+		p.cycle_count += 1
+		report_external_constant_cycle(p, node.evaluation)
+		return true
+	}
+
+	return false
+}
+
+@(private)
+resolve_constant_request :: proc(p: ^Program, request: Constant_Request, priority := false) -> Constant_Answer {
+	projected := request.kind == .Element
+	if !p.checking_probe && !p.suppress_errors && p.constant_answers.count != 0 {
+		if answer, found := collections.map_get(&p.constant_answers, request); found {
+			if answer.cycle && !priority do p.cycle_count += 1
+			return answer
+		}
+	}
+	if projected && !p.checking_probe && !p.suppress_errors {
+		if answer, found := constant_projection_answer(p, request); found {
+			if answer.cycle do p.cycle_count += 1
+			return answer
+		}
+	}
+	if walk := p.constant_walk; walk != nil {
+		node := constant_graph_find(walk, request)
+		if node != nil && node.open {
+			constant_graph_read(walk.frame.evaluation.request_node, node)
+			if !node.finished {
+				p.cycle_count += 1
+				return {cycle = true}
+			}
+		}
+
+		for item := walk.frame.dependencies; item != nil; item = item.previous {
+			if item.request != request do continue
+			if item.contextual {
+				probe_dependency_borrow(p, item)
+				walk.frame.probe_contextual = true
+			}
+			if item.answer.cycle && !priority do p.cycle_count += 1
+			if item.answer.waited do p.waiting_hit = true
+			if p.suppress_errors do p.error_count += item.answer.probe_errors
+			return item.answer
+		}
+
+		if node != nil && node.finished && node.answer.cycle && !p.checking_probe {
+			if !priority do p.cycle_count += 1
+			return node.answer
+		}
+	}
+	if constant_request_external_cycle(p, request) do return { cycle = true }
+	if walk := p.constant_walk; walk != nil && (!priority || walk.outer_evaluation == nil) &&
+	(walk.run_body_started == nil || !walk.run_body_started^) {
+		if walk.pending.symbol == 0 {
+			walk.pending  = request
+			walk.priority = priority
+		}
+		return {}
+	}
+	return walk_constant_requests(p, request, priority = priority)
+}
+
+@(private)
+constant_request_storage_error :: proc(p: ^Program, request: Constant_Request) {
+	info := &p.symbols[request.symbol]
+	storage_error(p, info.file_index, p.files[info.file_index].ast.nodes[info.decl_node].token,
+		"the checker cannot store a constant dependency", "E5004")
+}
+
+@(private = "file")
+constant_request_activate :: proc(p: ^Program, request: Constant_Request, active: bool) {
+	info := &p.symbols[request.symbol]
+	if request.kind == .Aggregate do info.const_settling = active
+	else if request.kind == .Value do info.const_busy = active
+}
+
+@(private = "file")
+release_constant_frame :: proc(p: ^Program, frame: ^Constant_Request_Frame) {
+	for dependency := frame.dependencies; dependency != nil; dependency = dependency.previous {
+		if dependency.contextual do probe_dependency_release(p, dependency)
+	}
+
+	for checkpoint := frame.integer_checkpoints; checkpoint != nil; checkpoint = checkpoint.next {
+		collections.stack_release(&checkpoint.stack)
+	}
+
+	for checkpoint := frame.float_checkpoints; checkpoint != nil; checkpoint = checkpoint.next {
+		collections.stack_release(&checkpoint.stack)
+	}
+}
+
+@(private = "file")
+realize_priority_aggregate :: proc(p: ^Program, walk: ^Constant_Walk, request: Constant_Request) -> Constant_Answer {
+	// The reader has not acquired a dependency on the whole aggregate. Hide
+	// its suspended value requests so the literal can read their projections.
+	for frame := walk.frame; frame != nil; frame = frame.parent {
+		constant_request_activate(p, frame.request, false)
+	}
+
+	evaluation := p.constant_evaluation
+	p.constant_evaluation = nil
+	p.constant_walk       = nil
+	answer := walk_constant_requests(p, request)
+	p.constant_evaluation = evaluation
+	p.constant_walk       = walk
+
+	for frame := walk.frame; frame != nil; frame = frame.parent {
+		if !p.symbols[frame.request.symbol].const_evaluated {
+			constant_request_activate(p, frame.request, true)
+		}
+	}
+
+	return answer
+}
+
+@(private = "file")
+walk_constant_requests :: proc(p: ^Program, request: Constant_Request, priority := false) -> Constant_Answer {
+	top := Constant_Request_Frame {.request, evaluation = {symbol = request.symbol, previous = p.constant_evaluation}}
+	walk := Constant_Walk {
+		frame = &top,
+		root  = {.request, index = 1, lowest = 1, open = true},
+		request_count    = 1,
+		outer_evaluation = p.constant_evaluation,
+		priority_live    = priority && p.constant_evaluation != nil,
+	}
+	walk.component = &walk.root
+	top.evaluation.request_node = &walk.root
+	top.evaluation.walk         = &walk
+	top.evaluation.aggregate_dependency = request.kind != .Value ||
+	(walk.outer_evaluation != nil && walk.outer_evaluation.aggregate_dependency)
+	walk.root.evaluation = &top.evaluation
+	defer if walk.requests.allocator.procedure != nil do memory.growing_arena_destroy(&walk.storage)
+	previous_walk       := p.constant_walk
+	previous_evaluation := p.constant_evaluation
+	waiting_before      := p.waiting_hit
+	p.constant_walk      = &walk
+	defer {
+		for walk.frame != nil {
+			frame     := walk.frame
+			walk.frame = frame.parent
+			constant_request_activate(p, frame.request, false)
+			constant_release_run_bodies(p, frame)
+			release_constant_frame(p, frame)
+			if frame != &top {
+				frame.parent = p.constant_frame_free
+				p.constant_frame_free = frame
+			}
+		}
+
+		p.constant_walk       = previous_walk
+		p.constant_evaluation = previous_evaluation
+		p.waiting_hit         = p.waiting_hit || waiting_before
+	}
+	if p.checking_probe && request.kind == .Value && !probe_declaration_save(p, request.symbol) do return {}
+	constant_request_activate(p, request, true)
+
+	for {
+		frame := walk.frame
+		constant_release_run_bodies(p, frame)
+		current := frame.request
+		p.constant_evaluation = &frame.evaluation
+		// A retry reads its dependencies again with the completed values.
+		frame.evaluation.failed_dependency = false
+		snapshot := p.symbols[current.symbol]
+		cycles   := p.cycle_count
+		before   := check_attempt_begin(p)
+		// The probe checks its own operand. The declaration checks the selected initializer
+		// and its dependencies. Keep their source references even when the probe fails.
+		borrowed := frame.borrowed || ((current.kind == .Element || current.kind == .Array_Key) && p.checking_probe && !p.suppress_errors)
+		saved: Suppressed_Errors
+		if borrowed do saved = suppress_begin(p, keep_syntax = true)
+		answer := attempt_constant_request(p, frame)
+		if borrowed && !suppress_end(p, saved) do answer = { probe_errors = 1 }
+		if p.table_full || p.parallel_abort do return {}
+		if walk.priority_blocked {
+			if p.cycle_count == cycles do check_attempt_restore(p, before)
+			info := &p.symbols[current.symbol]
+			snapshot.cycle_reported = snapshot.cycle_reported || info.cycle_reported
+			info^ = snapshot
+			return {priority_blocked = true}
+		}
+		if pending := walk.pending; pending.symbol != 0 {
+			// A partial check can guess a type or emit a secondary diagnostic.
+			check_attempt_restore(p, before)
+			if p.checking_probe do p.cycle_count = cycles
+			info := &p.symbols[current.symbol]
+			if info.cycle_reported {
+				snapshot.cycle_reported = true
+				if p.waiting_mode do snapshot.delivery += { .Failed }
+			}
+			info^        = snapshot
+			walk.pending = {}
+			if walk.priority {
+				walk.priority    = false
+				priority_answer := realize_priority_aggregate(p, &walk, pending)
+				if p.table_full do return {}
+				if !priority_answer.known {
+					item, allocated := memory.arena_allocate(p.arena, Constant_Dependency)
+					if !allocated {
+						constant_request_storage_error(p, pending)
+						return {}
+					}
+					item^ = {request = pending, answer = priority_answer, previous = frame.dependencies}
+					frame.dependencies = item
+				}
+				continue
+			}
+			probe_changes := p.probe_changes
+			if p.checking_probe && pending.kind == .Value && !probe_declaration_save(p, pending.symbol) do return {}
+			child := p.constant_frame_free
+			if child != nil {
+				p.constant_frame_free = child.parent
+			} else if frame_storage, allocated := memory.growing_arena_allocate(&p.auxiliary_arena, Constant_Request_Frame); allocated {
+				child = frame_storage
+			} else {
+				constant_request_storage_error(p, pending)
+				return {}
+			}
+			node := constant_graph_add(p, &walk, pending)
+			if node == nil {
+				child.parent = p.constant_frame_free
+				p.constant_frame_free = child
+				return {}
+			}
+			child^ = {
+				request    = pending,
+				parent     = frame,
+				evaluation = {symbol = pending.symbol, previous = &frame.evaluation, request_node = node, walk = &walk},
+				.probe_changes,
+				.borrowed,
+			}
+			child.evaluation.aggregate_dependency = pending.kind != .Value || frame.evaluation.aggregate_dependency
+			node.evaluation = &child.evaluation
+			constant_request_activate(p, pending, true)
+			walk.frame = child
+			continue
+		}
+		if current.kind == .Value {
+			answer.integer.ok = constant_evaluation_finish(p, current.symbol, before, cycles, answer.integer.ok)
+		}
+		answer.cycle = p.cycle_count != cycles
+		if answer.cycle {
+			answer.known      = false
+			answer.integer.ok = false
+		}
+		answer.waited = p.waiting_mode && p.waiting_hit
+		constant_graph_finish(p, &walk, frame, answer)
+		if p.table_full do return {}
+		constant_request_activate(p, current, false)
+		release_constant_frame(p, frame)
+		walk.frame = frame.parent
+		if p.checking_probe && frame.parent != nil {
+			// A child finished outside its requesting operand. Replay the failure at
+			// the read, where a nested probe can consume it without rejecting its caller.
+			p.cycle_count = cycles
+			if p.suppress_errors {
+				answer.probe_errors = p.error_count - before.errors
+				check_attempt_restore(p, before)
+			}
+			if answer.cycle || answer.probe_errors != 0 do probe_restore_changes(p, frame.probe_changes)
+		}
+		// A resolved value is visible through its declaration. Keep other answers on the requesting frame.
+		info      := &p.symbols[current.symbol]
+		projected := current.kind == .Element
+		if projected && answer.known && comptime_can_publish(p) {
+			if !publish_constant_answer(p, current, answer, share_projection = true) do return {}
+		} else if frame.parent != nil && (frame.probe_contextual || answer.waited || (p.checking_probe && (answer.cycle || answer.probe_errors != 0)) ||
+			(current.kind == .Value && !info.const_evaluated && info.alias_target == 0) ||
+			(current.kind == .Aggregate && !info.const_settled) || current.kind == .Array_Key || projected) {
+			item, allocated := memory.arena_allocate(p.arena, Constant_Dependency)
+			if !allocated {
+				constant_request_storage_error(p, current)
+				return {}
+			}
+			item^ = {request = current, .answer, previous = frame.parent.dependencies, contextual = frame.probe_contextual}
+			if item.contextual do probe_dependency_detach(p, item, frame.probe_changes)
+			frame.parent.dependencies = item
+		}
+		if frame.parent == nil do return answer
+		frame.parent = p.constant_frame_free
+		p.constant_frame_free = frame
+	}
+}
+
+@(private)
+enter_constant_declaration_scope :: proc(p: ^Program) -> Saved_Nested_Scope {
+	saved         := save_compile_bindings(p, replace = p.poly_binding_count != 0 || p.local_const_count != 0)
+	saved.computed = p.computed_binding
+	saved.enum_type     = p.current_enum_type
+	p.computed_binding  = nil
+	p.current_enum_type = TYPE_INVALID
+	return saved
+}
+
+@(private)
+leave_constant_declaration_scope :: proc(p: ^Program, saved: ^Saved_Nested_Scope) {
+	restore_compile_bindings(p, saved)
+	p.computed_binding  = saved.computed
+	p.current_enum_type = saved.enum_type
+}
+
+@(private = "file")
+attempt_constant_request :: proc(p: ^Program, frame: ^Constant_Request_Frame) -> Constant_Answer {
+	// The reader supplies the selected initializer. Its bindings belong to the index.
+	scope := enter_constant_declaration_scope(p)
+	defer leave_constant_declaration_scope(p, &scope)
+	request := frame.request
+	switch request.kind {
+	case .Aggregate:
+		p.symbols[request.symbol].const_settling = false
+		return {known = settle_constant_aggregate(p, frame)}
+	case .Element:
+		value, known := fold_projection_value(p, request.file, request.node, request.element)
+		return {.value, .known}
+	case .Array_Key:
+		first, last, known := array_key_bounds(p, request.file, request.node, &p.types[request.element])
+		return {.first, .last, .known}
+	case .Value:
+		info := &p.symbols[request.symbol]
+		value, known := if info.const_evaluated || info.alias_target != 0 {
+			eval_const_symbol(p, request.symbol)
+		} else {
+			const_symbol_evaluate(p, request.symbol)
+		}
+		return {integer = {.value, ok = known}}
+	}
+	return {}
+}

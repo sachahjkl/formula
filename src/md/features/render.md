@@ -57,6 +57,16 @@ frame. The first coherent memory type can favor writes and make those reads expe
 Keep the upload buffer independent. A device without cached coherent memory can still
 provide readback through coherent memory.
 
+## Vulkan presentation under Xvfb
+
+Debug and release run concurrently on one screen. GetImage leaves obscured window pixels
+undefined. Move both windows away from the shared map position and each other before
+attaching XCB. GetGeometry on the owning connection confirms the move and size.
+
+Vulkan readback draws to a separate target. QueuePresentKHR can return before X11 shows
+the frame. Read the actual window until both rows match the last frame or the deadline
+expires. Only the last frame has 56 red pixels followed by eight blue pixels.
+
 ## X11 window size
 
 The requested size is only the initial size. A window manager can resize an owner while its modal child has focus.

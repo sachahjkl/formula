@@ -306,6 +306,8 @@ Lift the literal in its declaration scope before binding arguments.
 Each step retains the constants and removes the bound parameters.
 Even with no parameters left, the lambda still needs result inference.
 Keep it as a template until a call or a procedure type selects its instance.
+The local binding keeps the procedure symbol even when the template has no concrete signature.
+Resolve that symbol before treating a missing type as a failed local constant.
 Infer results from that body, so a first use cannot impose its result type.
 Inside the body, `#this` takes only the remaining arguments.
 Both parser paths must check for the arrow before opening a group.
@@ -417,6 +419,26 @@ can refer to the template arguments after layout has discarded its bindings.
 Resolve member aliases after registration. The first alias walk releases
 its scratch arena and cannot retain instances allocated during that walk.
 
+An inference request returns a checked type without evaluating its operand.
+An ordinary request retains the declarations and layouts that give the type
+its identity. Restoring the operand annotations lets a later value check
+bind and evaluate it in its own context. Do not rebuild an inferred type:
+its fields, element types and signature defaults can refer to the same
+declarations. A speculative caller still owns rollback for its requests.
+An instance built only to inspect a signature keeps its type metadata.
+It has no checked body and cannot become an output root.
+An executable call can reuse only a checked instance. Keep signature
+queries out of the cache of repeated executable calls.
+
+A record can request a declaration type while resolving a field. If
+the request suspends the declaration check, keep the record identity
+and retry its layout when that type is ready. Do not publish a layout
+with unresolved fields.
+
+When a probe releases files or symbols, discard the record instances
+it created. Even a record with no members can hold a signature with a
+default expression in a released file.
+
 Resolve a generic parameter from the instance key before looking for a
 namespace declaration. A qualified parameter has the same value in a
 signature, a constant and a procedure body. Reject a field or declaration
@@ -455,12 +477,22 @@ A local run must finish during checking, even if its enclosing procedure
 never runs. The native body must not replay the call or block.
 A `compiles` probe checks a standalone call in statement position, including
 a call with no result. It never invokes the callee.
+The result type of an operation does not prove that its required operands
+check. A dependency can leave an operand without a type and emit no new
+diagnostic. The probe must still reject the operation.
+An in-scope procedure signature can be checked before its ordinary pass.
+Use the declaration type check, without checking the body. A projection can
+also use type information alone. A reference that needs an unsettled
+compile-time value cannot start a run to obtain it.
 
 Chapters 17.9 and 22.6 ask whether a checked value is constant.
 `is_constant` uses the same isolated scope as `compiles` but reports
 operand errors. Only the constant folder and resolved constant bindings
 can supply the value. A procedure reference such as `#this` names a
 constant. A call or an unevaluated `#run` supplies no result to inspect.
+A direct reference to a mutable global is not constant, even before its
+type is known. The query checks that the name is bound without forcing
+the type or initializer. Operations on the global still need valid operands.
 Inside a `$$` specialization the binding decides the answer. Inspecting
 the binding must neither evaluate the argument nor capture a runtime input.
 
@@ -523,6 +555,10 @@ A call can name a procedure even when it returns no result. Inspect the
 outer call as a statement. Its arguments still need values. For example,
 `#procedure_of_call operator []=(&box, 0, 42)` selects a setter without
 storing the value. `typeid_of` still requires a value.
+A procedure value needs a checked body for its selected callee. Check
+only the signatures of calls inside its unevaluated arguments. If a
+type query inspects the procedure value itself, it needs only the
+selected callee's signature.
 
 Only a call that specializes a template supplies its compile-time arguments.
 A constant from `#procedure_of_call` already holds the selected instance.

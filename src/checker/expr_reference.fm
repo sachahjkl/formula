@@ -2,6 +2,7 @@
 
 #import "std:lang/lexer"
 #import "std:lang/parser"
+#import "std:text/strconv"
 
 resolve_untyped_string_type :: proc(p: ^Program, expected: Type_Id, is_load: bool) -> Type_Id {
 	if expected != TYPE_INVALID {
@@ -16,6 +17,8 @@ resolve_untyped_string_type :: proc(p: ^Program, expected: Type_Id, is_load: boo
 
 named_constant_type :: proc(p: ^Program, declared: Type_Id, expected: Type_Id, is_load: bool, default_boolean: bool) -> (result: Type_Id, check_range: bool) {
 	switch declared {
+	case TYPE_NIL:
+		return nil_initializer_type(p, expected), false
 	case TYPE_UNTYPED_INT:
 		if expected != TYPE_INVALID {
 			if type_is_integer(p, expected) do return expected, true
@@ -32,18 +35,52 @@ named_constant_type :: proc(p: ^Program, declared: Type_Id, expected: Type_Id, i
 }
 
 check_module_constant_reference :: proc(bc: ^Body_Checker, node: u32, symbol: u32, expected: Type_Id, default_boolean: bool) -> Type_Id {
-	p        := bc.program
-	f        := p.files[bc.file_index]
-	_         = eval_const_symbol(p, symbol)
-	constant := &p.symbols[symbol]
+	p := bc.program
+	f := p.files[bc.file_index]
+	if bc.infer_call_result && bc.constant_check == .Initializer {
+		target := resolve_symbol_alias(p, symbol)
+		f.node_symbols[node] = target
+		type := infer_constant_reference_type(p, target)
+		return nil_initializer_type(p, expected) if type == TYPE_NIL else type
+	}
+	target   := evaluated_constant_target(p, symbol)
+	constant := &p.symbols[target]
+	f.node_symbols[node] = target
+	// A probe cannot settle every constant. Its enclosing expression can still have a result type.
+	if constant.const_reference_cycle || (constant.type_id == TYPE_INVALID && (constant.const_evaluated || p.checking_probe)) {
+		bc.reported_dependency_failures += 1
+		if p.checking_probe && constant.const_evaluated do bc.probe_failed_binding = true
+		return TYPE_INVALID
+	}
 	if constant.const_evaluated && constant.type_id == TYPE_VOID && u32(constant.kind_data.constant.value) >= BUILTIN_SYMBOL_BASE {
 		f.node_symbols[node] = u32(constant.kind_data.constant.value)
 		return TYPE_VOID
 	}
 	result, check_range := named_constant_type(p, constant.type_id, expected, constant.const_is_load, default_boolean)
-	if check_range do check_const_symbol_fits_int(p, bc.file_index, node, symbol, expected)
+	if check_range do check_const_symbol_fits_int(p, bc.file_index, node, target, expected)
 	if result != constant.type_id && type_is_float(p, result) do check_float_argument(p, bc.file_index, node, constant.type_id, result)
 	return result
+}
+
+// A constant can supply a zero without evaluating an expression or reading storage.
+expression_is_nil_value :: proc(p: ^Program, f: ^Source_File, node: u32) -> bool {
+	kind := f.ast.nodes[node].kind
+	if kind == .Expr_Nil do return true
+	if int(node) >= len(f.node_symbols) do return false
+	symbol := f.node_symbols[node]
+	if node_sym_is_comptime(symbol) {
+		value := symbol - COMPTIME_SYMBOL_BASE
+		return value < p.comptime_value_count && p.comptime_values[value].type_id == TYPE_NIL
+	}
+	if symbol == 0 || symbol >= p.symbol_count do return false
+	if kind == .Expr_Selector {
+		base := f.ast.nodes[node].a
+		if base == parser.NO_NODE || (f.node_types[base] != TYPE_INVALID && !node_sym_is_type(f.node_symbols[base])) do return false
+	} else if kind != .Expr_Ident {
+		return false
+	}
+	constant := &p.symbols[symbol]
+	return constant.kind == .Const && constant.const_evaluated && constant.type_id == TYPE_NIL
 }
 
 check_local_constant_reference :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, index: int, caller_scope: bool) -> (Type_Id, bool) {
@@ -52,6 +89,7 @@ check_local_constant_reference :: proc(bc: ^Body_Checker, node: u32, expected: T
 	constant := bc.local_consts[index]
 	if caller_scope do rewrite_scope_reference(&f.ast.nodes[node])
 	syntax_record_local_binding(p, bc.file_index, node, constant.name)
+	// A template can have a symbol before a call or an expected procedure type selects its signature.
 	if constant.proc_sym != 0 {
 		// This token names the local alias, even when its value is a module procedure of the same name.
 		syntax_record_use(p, bc.file_index, node, SYNTAX_AMBIGUOUS_NODE)
@@ -61,6 +99,11 @@ check_local_constant_reference :: proc(bc: ^Body_Checker, node: u32, expected: T
 			return specialized, true
 		}
 		return constant.type_id, true
+	}
+	if constant.type_id == TYPE_INVALID {
+		bc.reported_dependency_failures += 1
+		if p.checking_probe do bc.probe_failed_binding = true
+		return TYPE_INVALID, true
 	}
 
 	f.node_symbols[node]        = COMPTIME_SYMBOL_BASE + constant.comptime_id
@@ -73,11 +116,32 @@ check_local_constant_reference :: proc(bc: ^Body_Checker, node: u32, expected: T
 	return constant_type, true
 }
 
+// A type query can yield to its declaration walk. A running initializer needs the signature before it continues.
+@(private)
+procedure_reference_type :: proc(bc: ^Body_Checker, symbol: u32) -> Type_Id {
+	p    := bc.program
+	info := &p.symbols[symbol]
+	if info.type_id != TYPE_INVALID || info.kind != .Proc || info.is_polymorphic || info.is_expand do return info.type_id
+	if bc.unevaluated_operand || p.checking_probe {
+		_ = require_declaration_type(p, symbol)
+	} else {
+		resolve_single_proc_decl(p, symbol)
+	}
+	if p.checking_probe && info.type_id == TYPE_INVALID do bc.reported_dependency_failures += 1
+	return info.type_id
+}
+
 // A qualified reference can spell a module member or name one through a caller scope.
 check_module_reference :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, symbol: u32, qualified: bool) -> (Type_Id, bool) {
 	p     := bc.program
 	f     := p.files[bc.file_index]
 	token := f.ast.nodes[node].token
+	syntax_record_use(p, bc.file_index, node, symbol)
+	// A bare global is mutable even when its type needs a later evaluation.
+	if node == bc.constant_probe_operand && p.symbols[symbol].kind == .Global {
+		bc.constant_global_operand = true
+		return TYPE_INVALID, false
+	}
 	if p.waiting_mode && (.Type_Waited in p.symbols[symbol].delivery || .Constant_Waited in p.symbols[symbol].delivery) {
 		p.waiting_hit = true
 		return TYPE_INVALID, false
@@ -90,12 +154,13 @@ check_module_reference :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, 
 
 	f.node_symbols[node] = symbol
 	if (p.symbols[symbol].marks & SYMBOL_MARK_WEAK_IMPORT) != 0 do import_reference(bc, node, symbol)
-	if !p.suppress_errors do syntax_record_use(p, bc.file_index, node, symbol)
 	if specialized, handled := maybe_instantiate_poly_proc_value(bc, node, symbol, expected, token); handled {
 		if specialized == TYPE_INVALID do return TYPE_INVALID, false
 		return specialized, true
 	}
 	#partial switch p.symbols[symbol].kind {
+	case .Proc:
+		return procedure_reference_type(bc, symbol), true
 	case .Const:
 		return check_module_constant_reference(bc, node, symbol, expected, !qualified), true
 	case .Type:
@@ -108,28 +173,62 @@ check_module_reference :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, 
 	if qualified && bc.in_pure_proc && !bc.unevaluated_operand && p.symbols[symbol].kind == .Global {
 		program_error(p, bc.file_index, token, "#pure procedure cannot access mutable global", "E4083")
 	}
-	result := p.symbols[symbol].type_id
-	if result == TYPE_INVALID && (bc.unevaluated_operand || p.symbols[symbol].kind == .Global) {
-		// A layout can call a procedure before the global type pass.
-		result = resolve_type_query_declaration(p, symbol)
+	info   := &p.symbols[symbol]
+	result := info.type_id
+	if result == TYPE_INVALID && info.kind == .Global {
+		if bc.unevaluated_operand {
+			result = resolve_type_query_declaration(p, symbol)
+		} else {
+			result = resolve_global_type(p, symbol)
+		}
+		if p.checking_probe && result == TYPE_INVALID do bc.reported_dependency_failures += 1
 	}
 	return result, true
 }
 
 bind_local_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, local: u32) #expand {
-	if #unlikely(local < bc.run_input.first_local) do run_input_reference(bc, local, f.ast.nodes[node].token)
+	if #unlikely(local < bc.frame_input.first_local) do frame_input_reference(bc, local, f.ast.nodes[node].token)
 	p := bc.program
-	if bc.in_pure_proc && !bc.unevaluated_operand && p.locals[local].static_symbol != 0 {
+	if p.syntax_probe != nil do syntax_record_local_binding(p, bc.file_index, node, p.locals[local].name)
+	if p.locals[local].type_id == TYPE_INVALID {
+		bc.reported_dependency_failures += 1
+		if p.checking_probe do bc.probe_failed_binding = true
+	}
+	static_symbol := p.locals[local].static_symbol
+	if bc.in_pure_proc && !bc.unevaluated_operand && static_symbol != 0 {
 		program_error(p, bc.file_index, f.ast.nodes[node].token, "#pure procedure cannot access mutable global", "E4083")
 	}
 	f.node_symbols[node] = LOCAL_SYMBOL_BASE + local
-	if local < bc.run_input.first_local && p.locals[local].static_symbol != 0 do f.node_symbols[node] = p.locals[local].static_symbol
+	// Startup has no local slot for a static, even when the initializer declares it.
+	if static_symbol != 0 && (local < bc.frame_input.first_local || bc.frame_input.static_initializer) {
+		f.node_symbols[node] = static_symbol
+	}
 }
 
 check_builtin_reference :: proc(bc: ^Body_Checker, node: u32, name: string, builtin: u32) -> (Type_Id, bool) {
 	if !check_builtin_name(bc, node, name) do return TYPE_INVALID, false
 	bc.program.files[bc.file_index].node_symbols[node] = BUILTIN_SYMBOL_BASE + builtin
 	return TYPE_VOID, true
+}
+
+body_using_field :: proc(bc: ^Body_Checker, name: string) -> (u32, u32, Type_Id, bool) {
+	p := bc.program
+
+	for index := int(bc.using_count) - 1; index >= 0; index -= 1 {
+		entry := bc.local_usings[index]
+		if !body_scope_is_ancestor(bc, entry.scope, bc.current_scope) do continue
+		local := entry.local
+		type  := p.locals[local].type_id
+		if p.types[type].kind == .Pointer do type = p.types[type].element_type
+		if p.types[type].kind == .Struct {
+			field: u32
+			field_type, _, found := lookup_using_path(p, type, name, true, reference = &field)
+			if p.table_full || p.parallel_abort do break
+			if found do return local, field, field_type, true
+		}
+	}
+
+	return 0, 0, TYPE_INVALID, false
 }
 
 // The second result controls the common finish even when the type is invalid.
@@ -171,12 +270,12 @@ check_ident_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, exp
 				program_error(p, bc.file_index, n.token, "implicit zip element requires a selector such as it.0", "E4081")
 				return TYPE_INVALID, false
 			}
-			selector := node_tok_text(p, bc.file_index, n.b)
-			if len(selector) != 1 || selector[0] < '0' || selector[0] - '0' >= zip_count {
+			selector, parsed := strconv.parse_u64(node_tok_text(p, bc.file_index, n.b), 10)
+			if !parsed || selector >= u64(zip_count) || selector > u64(~u32(0) - local) {
 				program_error(p, bc.file_index, n.b, "implicit zip selector is out of range", "E4082")
 				return TYPE_INVALID, false
 			}
-			local += u32(selector[0] - '0')
+			local += u32(selector)
 		}
 		bind_local_reference(bc, f, node, local)
 		bc.untyped_answer_node = node
@@ -185,23 +284,13 @@ check_ident_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, exp
 		return p.locals[local].type_id, true
 	}
 
-	for index := int(bc.using_count) - 1; index >= 0; index -= 1 {
-		entry := bc.local_usings[index]
-		if !body_scope_is_ancestor(bc, entry.scope, bc.current_scope) do continue
-		local := entry.local
-		type  := p.locals[local].type_id
-		if p.types[type].kind == .Pointer do type = p.types[type].element_type
-		if p.types[type].kind == .Struct {
-			field: u32
-			field_type, _, found := lookup_using_path(p, type, name, true, reference = &field)
-			if p.table_full || p.parallel_abort do return TYPE_INVALID, false
-			if found {
-				run_input_reference(bc, local, n.token)
-				f.ast.nodes[node].a  = local + 1
-				f.node_symbols[node] = node_sym_encode_using_field(field)
-				return field_type, true
-			}
-		}
+	local, field, field_type, promoted := body_using_field(bc, name)
+	if p.table_full || p.parallel_abort do return TYPE_INVALID, false
+	if promoted {
+		frame_input_reference(bc, local, n.token)
+		f.ast.nodes[node].a  = local + 1
+		f.node_symbols[node] = node_sym_encode_using_field(field)
+		return field_type, true
 	}
 
 	if index, found := body_lookup_local_const(bc, name); found {
@@ -417,9 +506,9 @@ check_selector_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, 
 	}
 	if bt == TYPE_CODE && (member == "text" || member == "arguments") {
 		if projected, found := stored_projection(p, bc.file_index, node); found {
-			if p.checking_probe || p.in_codegen {
+			if p.checking_probe || p.codegen_mode != .None {
 				result = projected.type_id
-				if p.checking_probe && !p.in_codegen && projected.kind == .Code_Arguments && result == TYPE_INVALID {
+				if p.checking_probe && p.codegen_mode == .None && projected.kind == .Code_Arguments && result == TYPE_INVALID {
 					result = type_array(p, TYPE_CODE, u32(projected.int_val))
 				}
 				return result, result != TYPE_INVALID
@@ -539,7 +628,7 @@ check_selector_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, 
 				// Only fold fields of inline `#run` expressions (`node_sym_is_comptime(bsym)`), which never run
 				// in `parallel_mode`. Fields of module constants (`C.field`) keep `fid` so 1-thread and
 				// multi-thread builds emit identical IR.
-				if !p.checking_probe && !p.in_codegen && node_sym_is_comptime(bsym) && base_cid != 0 &&
+				if !p.checking_probe && p.codegen_mode == .None && node_sym_is_comptime(bsym) && base_cid != 0 &&
 				base_cid < p.comptime_value_count && p.comptime_values[base_cid].kind == .Object {
 					rel := fid - p.types[bt].first_field
 					if fv, fok := constant_object_field(p, p.comptime_values[base_cid], rel); fok {

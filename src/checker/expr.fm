@@ -399,18 +399,114 @@ callee_needs_context :: proc(p: ^Program, called_sym: u32, callee_type: Type_Id)
 	return (kind == .Proc || kind == .Closure) && abi_has_context(p, p.types[callee_type].abi_id)
 }
 
-// Type-checks an inline `Type_Proc` default parameter expression on demand (kept out-of-line so `bind_call_args_checked`
+// Checks a signature field on demand (kept out-of-line so `bind_call_args_checked`
 // does not reserve a `Body_Checker` frame on the hot recursive call-checking stack).
 @(cold)
-check_inline_proc_default :: proc(p: ^Program, field_index: u32) {
-	pf := p.fields[field_index]
+check_inline_proc_default :: proc(bc: ^Body_Checker, field_index: u32) -> bool {
+	if bc.default_field_request != nil {
+		if bc.default_field_request^ == 0 do bc.default_field_request^ = field_index + 1
+		return false
+	}
+	p := bc.program
+	storage: [8]u32 = ---
+	pending        := collections.stack_make(storage, memory.arena_allocator(p.arena))
+	cycles         := p.reported_default_cycle_hits
+	defer collections.stack_release(&pending)
+	defer {
+		// A later declaration can stop at this failed dependency instead of walking its suffix again.
+		failed := p.reported_default_cycle_hits != cycles && comptime_can_publish(p)
+
+		for index in pending.items[:pending.count] {
+			field := p.fields[index]
+			if failed do _ = record_expression_flag(p, field.file_index, field.default_node, .Default_Cycle)
+			leave_parameter_default(p, field)
+		}
+	}
+	next := field_index + 1
+
+	for {
+		if next != 0 {
+			field := &p.fields[next - 1]
+			if p.checking_probe && !probe_default_save(p, next - 1) do return false
+			if !enter_parameter_default(p, field^) do return false
+			if !collections.stack_push(&pending, next - 1) {
+				leave_parameter_default(p, field^)
+				storage_error(p, field.file_index, field.name_token, "the checker cannot store a default value dependency", "E5004")
+				return false
+			}
+			next = 0
+		}
+		field := pending.items[pending.count - 1]
+		if !check_inline_proc_default_value(bc, field, &next) do return false
+		if next != 0 {
+			// A nested check can finish this field before the current attempt suspends.
+			if .Default_Checked in p.fields[next - 1].flags do next = 0
+			continue
+		}
+		leave_parameter_default(p, p.fields[field])
+		pending.count -= 1
+		if pending.count == 0 do return true
+	}
+}
+
+@(private = "file")
+check_inline_proc_default_value :: proc(caller: ^Body_Checker, field_index: u32, next: ^u32) -> bool {
+	p     := caller.program
+	pf    := p.fields[field_index]
+	scope := pf.metadata.default_scope if pf.metadata != nil else nil
+	saved: Saved_Nested_Scope = ---
+	ready := nested_scope_enter(p, scope, &saved, parameter_default = true)
+	defer nested_scope_leave(p, &saved, parameter_default = true)
+	if !ready do return false
 	dbc: Body_Checker = ---
 	body_checker_init(&dbc, p, pf.file_index, p.files[pf.file_index].module_index, 0, 0)
+	if scope != nil && !nested_scope_bind_constants(&dbc, scope) do return false
+	dbc.default_returns.collect = true
+	dbc.default_field_request   = next
+	file   := p.files[pf.file_index]
+	before := Check_Attempt {p.error_count, p.diagnostic_count, p.note_open}
+	cycles := p.reported_default_cycle_hits
+	previous_type := file.node_types[pf.default_node]
+	p.active_bc    = &dbc
 	dt := check_expr(&dbc, pf.default_node, pf.type_id)
-	if dt != TYPE_INVALID && !types_assignable(p, pf.type_id, dt) {
-		program_error_type(p, pf.file_index, error_place_node(pf.default_node), "default value", dt, pf.type_id)
+	if p.table_full || p.parallel_abort || p.waiting_hit do return false
+	if next^ != 0 {
+		check_attempt_restore(p, before)
+		file.node_types[pf.default_node] = previous_type
+		return p.reported_default_cycle_hits == cycles
 	}
+	if p.reported_default_cycle_hits != cycles do return false
+	caller.reported_dependency_failures += dbc.reported_dependency_failures
+	if !finish_parameter_default(&dbc, pf, dt, before.errors) {
+		record_parameter_default_failure(p, field_index, before)
+		return false
+	}
+	if !store_default_return_statuses(p, &p.fields[field_index], dbc.default_returns.statuses) do return false
 	if dbc.saw_context_read do p.fields[field_index].flags += { .Default_Uses_Context }
+	p.fields[field_index].flags -= {.Default_Waited}
+	p.fields[field_index].flags += {.Default_Checked}
+	return true
+}
+
+// A typed default expression can belong to more than one signature.
+check_call_default :: proc(bc: ^Body_Checker, field_index: u32) -> bool {
+	p     := bc.program
+	field := &p.fields[field_index]
+	if p.waiting_mode && .Default_Waited in field.flags {
+		p.waiting_hit = true
+		return false
+	}
+	if bc.unevaluated_operand || .Has_Default not_in field.flags || field.default_node == parser.NO_NODE ||
+	.Caller_Location in field.flags || .Scope_Caller in field.flags || .Default_Checked in field.flags do return true
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return false
+	}
+	if !p.checking_probe && .Default_Failed in field.flags {
+		bc.reported_dependency_failures += 1
+		return false
+	}
+	return check_inline_proc_default(bc, field_index)
 }
 
 // Borrow only a variable of an ordinary fixed array type, and keep the element type unchanged.
@@ -442,7 +538,7 @@ reserve_expression_flags :: proc(p: ^Program, file: ^Source_File) -> bool {
 // Workers own disjoint nodes. Only the coordinator can publish a new table.
 @(cold)
 record_expression_flag :: proc(p: ^Program, file_index: File_Id, node: u32, flag: Expression_Flag, replace: Expression_Flags = {}) -> bool {
-	if p.checking_probe && flag != .Checked_Argument do return true
+	if p.checking_probe && flag != .Checked_Argument && flag != .Default_In_Progress do return true
 	file := p.files[file_index]
 	if int(node) >= len(file.expression_flags) {
 		if p.parallel_mode {
@@ -675,18 +771,19 @@ bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: Typ
 				program_error(p, bc.file_index, cn.token, "missing required argument in call", "E4009")
 				return false
 			}
-			if p.waiting_mode && .Default_Waited in pf.flags {
-				p.waiting_hit = true
+			constant_call := bc.constant_check == .Initializer && !bc.unevaluated_operand
+			failures      := body_failure_count(bc) if constant_call else 0
+			if !check_call_default(bc, first_field + i) {
+				// The omitted argument failed before constant evaluation could reject the call.
+				if constant_call && body_failure_count(bc) > failures {
+					if callee := call_name(p, bc.file_index, call_node); len(callee) != 0 {
+						const_value_call_error(p, 0, bc.file_index, cn.token, callee)
+					}
+				}
 				return false
 			}
-			if .Has_Default in pf.flags && pf.default_node != parser.NO_NODE && .Caller_Location not_in pf.flags && p.files[pf.file_index].node_types[pf.default_node] == TYPE_INVALID {
-				if p.parallel_mode {
-					p.parallel_abort = true
-					return false
-				}
-				check_inline_proc_default(p, first_field + i)
-				pf = &p.fields[first_field + i]
-			}
+			if .Has_Default in pf.flags && pf.metadata != nil &&
+			!check_default_return_statuses(bc, call_node, pf.metadata.default_returns) do return false
 			if .Has_Default in pf.flags && .Default_Uses_Context in pf.flags {
 				p.has_context_use   = true
 				bc.saw_context_read = true
@@ -904,7 +1001,7 @@ probe_group_member :: proc(bc: ^Body_Checker, candidate, call: u32, iterator: ^I
 select_group_member :: proc(bc: ^Body_Checker, group_sym, call_node: u32, arg_nodes: []u32, arg_types: []Type_Id, argument_contexts: []Argument_Context, iterator: ^Iterator_Expansion = nil) -> (winner: u32, ok: bool) {
 	p  := bc.program
 	cn := p.files[bc.file_index].ast.nodes[call_node]
-	if !p.symbols[group_sym].checked do resolve_proc_group_members(p, group_sym)
+	if !prepare_group_selection(bc, group_sym) do return 0, false
 	gsym         := p.symbols[group_sym]
 	exact_count  := 0
 	exact_winner := u32(0)
@@ -1143,7 +1240,8 @@ procedure_literal_lift :: proc(p: ^Program, owner: u32, members: []Comptime_For_
 	name    := procedure_literal_name(p, owner, module_index, file_index, node, members)
 	type_id := TYPE_VOID
 	if !is_polymorphic {
-		type_id = resolve_proc_signature_abi(p, file_index, n.a, n.b, convention, abi_id, false, is_pure)
+		type_id = resolve_proc_signature_masked(p, file_index, n.a, n.b, nil, convention, abi_id, false, is_pure,
+			declaring_scope = &nested_scope)
 		// A later workspace wave must resolve an incomplete signature in its enclosing scope.
 		if type_id == TYPE_INVALID do return TYPE_INVALID
 		validate_proc_scope_rules(p, file_index, n.token, type_id, is_expand)
@@ -1164,7 +1262,7 @@ procedure_literal_lift :: proc(p: ^Program, owner: u32, members: []Comptime_For_
 			.abi_id,
 			kind_data = {procedure = {.nested_scope}},
 		})
-	if symbol == 0 do return TYPE_INVALID
+	if symbol == 0 || !workspace_record_literal(p, symbol, owner) do return TYPE_INVALID
 	f = p.files[file_index]
 	f.node_symbols[node] = symbol
 	if !is_polymorphic {
@@ -1174,31 +1272,38 @@ procedure_literal_lift :: proc(p: ^Program, owner: u32, members: []Comptime_For_
 	return type_id
 }
 
-capture_nested_scope :: proc(p: ^Program, bc: ^Body_Checker) -> ^Nested_Scope {
-	static_count := u32(0)
+capture_nested_scope :: proc(p: ^Program, bc: ^Body_Checker, file := NO_FILE) -> ^Nested_Scope {
+	static\ _count := u32(0)
+	constant_count := u32(0)
+	scope_file     := file
 
-	for i in u32(0)..<bc.scope_count {
-		lid := body_bindings(bc)[i].local_id
-		if p.locals[lid].static_symbol != 0 do static_count += 1
+	if bc != nil {
+		scope_file     = bc.file_index
+		constant_count = bc.local_const_count
+
+		for i in u32(0)..<bc.scope_count {
+			lid := body_bindings(bc)[i].local_id
+			if p.locals[lid].static_symbol != 0 do static_count += 1
+		}
 	}
 
-	if p.poly_binding_count == 0 && bc.local_const_count == 0 && static_count == 0 do return nil
+	if p.poly_binding_count == 0 && constant_count == 0 && static_count == 0 do return nil
 	ns, allocated := memory.arena_allocate(p.arena, Nested_Scope)
 	if !allocated {
-		storage_error(p, bc.file_index, p.place_token, "the arena of the checker is exhausted", "E5004")
+		storage_error(p, scope_file, p.place_token, "the arena of the checker is exhausted", "E5004")
 		return nil
 	}
 	if p.poly_binding_count > 0 {
 		bindings, ready := memory.arena_allocate_slice_uninitialized(p.arena, Poly_Binding, int(p.poly_binding_count))
 		if !ready {
-			storage_error(p, bc.file_index, p.place_token, "the arena of the checker is exhausted", "E5004")
+			storage_error(p, scope_file, p.place_token, "the arena of the checker is exhausted", "E5004")
 			return nil
 		}
 		_ = copy(bindings, p.poly_bindings[:p.poly_binding_count])
 		ns.poly_bindings = bindings
 	}
-	if bc.local_const_count > 0 {
-		constants, ready := memory.arena_allocate_slice_uninitialized(p.arena, Local_Const_Snap, int(bc.local_const_count))
+	if constant_count > 0 {
+		constants, ready := memory.arena_allocate_slice_uninitialized(p.arena, Local_Const_Snap, int(constant_count))
 		if !ready {
 			storage_error(p, bc.file_index, p.place_token, "the arena of the checker is exhausted", "E5004")
 			return nil
@@ -1243,7 +1348,7 @@ is_callee :: proc(bc: ^Body_Checker, node: u32) -> bool {
 @(private)
 group_procedure_value :: proc(bc: ^Body_Checker, group: u32, expected: Type_Id, node, token: u32) -> u32 {
 	p := bc.program
-	if !p.symbols[group].checked do resolve_proc_group_members(p, group)
+	if !prepare_group_selection(bc, group) do return 0
 	members := p.symbols[group].kind_data.group
 	winner  := u32(0)
 
@@ -1267,12 +1372,21 @@ group_procedure_value :: proc(bc: ^Body_Checker, group: u32, expected: Type_Id, 
 		answer, valid := probe_expression(p, bc.file_index, node, bc, false, token, expected, candidate)
 		if p.table_full || p.parallel_abort do return 0
 		if !valid || answer == 0 do continue
-		instance, matched := instantiate_poly_proc_from_type(bc, candidate, expected, token)
+		instance, matched := instantiate_poly_proc_from_type(bc, candidate, expected, token, signature_only = bc.unevaluated_operand)
 		return instance if matched else 0
 	}
 
 	program_error(p, bc.file_index, token, "no member matches the expected procedure type", "E6127")
 	return 0
+}
+
+@(private)
+prepare_group_selection :: proc(bc: ^Body_Checker, group: u32) -> bool {
+	p := bc.program
+	if p.symbols[group].checked do return true
+	if bc.unevaluated_operand do return require_declaration_type(p, group)
+	resolve_proc_group_members(p, group)
+	return p.symbols[group].checked
 }
 
 // Specializes a polymorphic procedure symbol when used as a value with an expected procedure type.
@@ -1377,6 +1491,10 @@ check_expr_chain :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, defer_
 			if !body_check_level_push(bc, Check_Level { node = current, expected = current_expected, .compound }) {
 				if compound != 0 do bc.compound_states.count -= 1
 				result = TYPE_INVALID
+				break
+			}
+			if compound == 0 && bc.program.files[bc.file_index].ast.nodes[operand].kind == .Expr_Run {
+				result = check_operand_with_hint(bc, operand, operand_expected)
 				break
 			}
 			current = operand
@@ -1795,7 +1913,7 @@ selector_record_base :: proc(p: ^Program, type_id: Type_Id) -> Type_Id {
 // the same type below `distinct`, `nil`, a variant to its union, a slice to a slice of the same element, a string and a
 // slice of bytes, a `cstring` or an untyped string to a string, an array from one scalar, and a vector by its lanes.
 // Each other one passed the check, and the lowering stopped with an internal error (found by `formulatool fuzz` in a
-// mutant: `([]u8)(text)` of a `cstring`). A struct has no numeric conversion. A 128-bit integer needs an operand
+// mutant: `([]u8)(text)` of a `cstring`). A 128-bit integer needs an operand
 // that fits the scalar or two-word lowering.
 // A slice needs explicit data extraction with `raw_data` before it can be used as a pointer.
 conversion_shape_allowed :: proc(p: ^Program, source_type: Type_Id, target_type: Type_Id) -> bool {
@@ -1804,13 +1922,16 @@ conversion_shape_allowed :: proc(p: ^Program, source_type: Type_Id, target_type:
 	t      := &p.types[target]
 	#partial switch t.kind {
 	case .String, .Array, .Struct, .Union, .Simd, .Slice:
-	case .Pointer, .Rawptr:
-		source_kind := p.types[type_unwrap_distinct(p, source_type)].kind
-		return source_kind != .Slice && source_kind != .Rel_Slice
-	case .Int, .Float, .Enum:
+	case .Int, .Float, .Enum, .Pointer, .Rawptr, .Cstring:
 		source := type_unwrap_distinct(p, source_type)
-		if p.types[source].kind == .Struct do return false
-		if t.kind == .Float do return true
+		// Scalar lowering must never use the address of the source's storage as its value.
+		#partial switch p.types[source].kind {
+		case .String, .Untyped_String:
+			return t.kind == .Cstring
+		case .Struct, .Array, .Slice, .Rel_Slice, .Column, .Union, .Any, .Closure:
+			return false
+		}
+		if t.kind != .Int && t.kind != .Enum do return true
 		if t.kind == .Enum do ensure_type_layout(p, target)
 		if t.size != 16 do return true
 		ensure_type_layout(p, source)
@@ -1831,9 +1952,9 @@ conversion_shape_allowed :: proc(p: ^Program, source_type: Type_Id, target_type:
 		return true
 	}
 	source := type_unwrap_distinct(p, source_type)
-	if source == target || source == TYPE_NIL do return true
+	if source == target do return true
 	s := &p.types[source]
-	if s.kind == .Nil do return true
+	if s.kind == .Nil do return t.kind != .Union || !t.is_no_nil
 	if t.is_soa do return false
 	if t.kind == .Simd {
 		// A `#simd` vector converts from another `#simd` of the same lane count, or broadcasts one scalar element.
@@ -1881,14 +2002,32 @@ conversion_shape_allowed :: proc(p: ^Program, source_type: Type_Id, target_type:
 	return false
 }
 
-// A distinct target takes the conversion rules of its base.
-CONVERSION_SHAPE_KINDS :: u64(1) << u64(Type_Kind.String) | u64(1) << u64(Type_Kind.Slice) | u64(1) << u64(Type_Kind.Array) | u64(1) << u64(Type_Kind.Struct) | u64(1) << u64(Type_Kind.Union) | u64(1) << u64(Type_Kind.Simd) | u64(1) << u64(Type_Kind.Distinct) | u64(1) << u64(Type_Kind.Int) | u64(1) << u64(Type_Kind.Float) | u64(1) << u64(Type_Kind.Enum) | u64(1) << u64(Type_Kind.Pointer) | u64(1) << u64(Type_Kind.Rawptr)
-
-// Reports a conversion that `conversion_shape_allowed` refuses, at `node`.
-conversion_shape_check :: proc(p: ^Program, file_index: File_Id, node: u32, source_type: Type_Id, target_type: Type_Id) -> bool {
-	if conversion_shape_allowed(p, source_type, target_type) do return true
-	program_error_message(p, file_index, error_place_node(node), message_two("a value of the type ", subject_type(source_type), " does not convert to ", subject_type(target_type), ""), "E4020")
-	return false
+// Both spellings use the same checks after argument binding. A polymorphic call can defer the operand type.
+check_explicit_conversion :: proc(bc: ^Body_Checker, node, operand: u32, source, target: Type_Id) -> bool {
+	p := bc.program
+	f := p.files[bc.file_index]
+	if source == TYPE_INVALID && !bc.hit_polymorphic_call do return false
+	if !bc.hit_polymorphic_call && source != TYPE_INVALID && p.types[source].kind == .Tuple {
+		prefix := "`cast` to " if f.ast.nodes[node].kind == .Expr_Cast else "a conversion to "
+		program_error_typed_two(p, bc.file_index, error_place_node(node), prefix, target, " takes one value, not ", source, "", "E4115")
+		return false
+	}
+	if allowed, _ := check_callable_context_conversion(p, bc.file_index, node, operand, target, source, explicit = true); !allowed do return false
+	if !bc.hit_polymorphic_call && source != TYPE_INVALID && target != TYPE_INVALID {
+		if p.types[type_unwrap_distinct(p, target)].kind == .Bool {
+			if !type_is_boolean(p, source) && p.types[type_unwrap_distinct(p, source)].kind != .Simd {
+				program_error(p, bc.file_index, error_place_node(node), "cannot convert non-boolean value to bool", "E4133")
+				return false
+			}
+		} else if !conversion_shape_allowed(p, source, target) {
+			program_error_message(p, bc.file_index, error_place_node(node), message_two("a value of the type ", subject_type(source), " does not convert to ", subject_type(target), ""), "E4020")
+			return false
+		}
+		check_vector_conversion(p, bc.file_index, f.ast.nodes[operand].token, source, target)
+	}
+	checker_record_any_coercion(bc, operand, target, source)
+	maybe_register_closure_coercion(p, target, source, bc.file_index, operand, bc.module_index)
+	return true
 }
 
 is_bracket_literal :: proc(f: ^Source_File, node: u32) -> bool {
@@ -2107,7 +2246,7 @@ check_compound_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, de
 				if source == TYPE_INVALID do return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
 			}
 		}
-		tid = resolve_compound_const_type(p, bc.file_index, node)
+		tid = resolve_compound_const_type(p, bc.file_index, node, bc)
 		if tid == TYPE_INVALID do return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
 	}
 	ensure_type_layout(p, tid)
@@ -2115,6 +2254,8 @@ check_compound_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, de
 	if !check_contextual_array(p, bc.file_index, node, tid) do return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
 	state := Compound_State {type_id = tid, next_element = n.b}
 	if n.c != parser.NO_NODE {
+		// Bounds and the element type determine the array type before the first yield.
+		if bc.constant_check == .Probe_Type do return check_expr_finish(bc, node, expected, tid), parser.NO_NODE, TYPE_INVALID, false, 0
 		body_push_scope(bc)
 		defer body_pop_scope(bc)
 		binding_type := TYPE_INT
@@ -2136,6 +2277,9 @@ check_compound_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, de
 
 		value := n.b
 		actual: Type_Id
+		previous_check := bc.constant_check
+		if previous_check == .Initializer do bc.constant_check = .Computed_Element
+		defer bc.constant_check = previous_check
 		if f.ast.nodes[n.b].kind == .Expr_Yield_Block {
 			value  = f.ast.nodes[n.b].b
 			actual = check_yield_block(bc, n.b, t.element_type)
@@ -2259,7 +2403,7 @@ check_compound_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound_State
 		} else if t.kind == .Bit_Field {
 			program_error(p, bc.file_index, en.token, "too many initializers in bit_field literal", "E4036")
 			return .Fail, parser.NO_NODE, TYPE_INVALID
-		} else if t.kind == .Struct {
+		} else if t.kind == .Struct || t.kind == .Any {
 			// A value past the last field has no place: `Point{1, 2, 3}` passed the check, and the lowering stopped with
 			// an internal error (found by the audit of the lowering).
 			program_error_typed(p, bc.file_index, error_place_node(cur), "a literal of ", tid, " takes one value for each field, and this value has no field", "E4036")
@@ -2296,23 +2440,15 @@ check_compound_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound_State
 			if t.kind == .Simd && !check_unkeyed_literal_entry(p, bc.file_index, cur, .Simd) do return .Fail, parser.NO_NODE, TYPE_INVALID
 			errors_before_key := p.error_count
 			range\       _key := en.b != parser.NO_NODE && f.ast.nodes[en.b].kind == .Switch_Range
-			if (en.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
-				key_exp := t.index_enum if t.index_enum != 0 else TYPE_INT
-				if range_key {
-					if t.kind != .Array {
-						program_error(p, bc.file_index, error_place_node(en.b), "a range key needs a fixed array", "E4038")
-						return .Fail, parser.NO_NODE, TYPE_INVALID
-					}
-					_ = check_operand(bc, f.ast.nodes[en.b].a, key_exp)
-					_ = check_operand(bc, f.ast.nodes[en.b].b, key_exp)
-				} else {
-					_ = check_operand(bc, en.b, key_exp)
-				}
+			if range_key && t.kind != .Array {
+				program_error(p, bc.file_index, error_place_node(en.b), "a range key needs a fixed array", "E4038")
+				return .Fail, parser.NO_NODE, TYPE_INVALID
 			}
-			kv, last, kok := array_key_bounds(p, bc.file_index, cur, t.index_enum)
+			kv, last, kok := array_key_bounds(p, bc.file_index, cur, t, bc)
+			if p.error_count != errors_before_key do return .Fail, parser.NO_NODE, TYPE_INVALID
 			// The key of an element is a constant index: a key that is a variable (`{pairs[1].first = 30}`) passed the
 			// check, and the lowering stopped (found by `formulatool fuzz` in a mutant).
-			if !kok && p.error_count == errors_before_key {
+			if !kok {
 				if p.waiting_mode {
 					p.waiting_hit = true
 					return .Fail, parser.NO_NODE, TYPE_INVALID
@@ -2327,47 +2463,26 @@ check_compound_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound_State
 				program_error_message(p, bc.file_index, error_place_node(key), message_one("the key of an element of an array literal is ", subject, ", not a constant"), "E4039")
 				return .Fail, parser.NO_NODE, TYPE_INVALID
 			}
-			if kok {
-				if p.parallel_mode {
-					p.parallel_abort = true
-					return .Fail, parser.NO_NODE, TYPE_INVALID
-				}
-				cid := comptime_value_add(p, 2 if range_key else 1)
-				if cid == 0 do return .Fail, parser.NO_NODE, TYPE_INVALID
-				p.comptime_values[cid] = Comptime_Value {kind = .Int, type_id = TYPE_INT, int_val = kv}
-				f.node_symbols[cur]    = COMPTIME_SYMBOL_BASE + cid
-				if range_key {
-					end_id := cid + 1
-					p.comptime_values[end_id] = Comptime_Value {kind = .Int, type_id = TYPE_INT, int_val = last}
-					f.node_symbols[en.b]      = COMPTIME_SYMBOL_BASE + end_id
-				}
-				if t.kind == .Slice && kv >= 0 {
-					if u64(kv) >= U32_MAX {
-						array_length_error(p, bc.file_index, en.token)
-						return .Fail, parser.NO_NODE, TYPE_INVALID
-					}
-					idx := u32(kv)
-					if idx + 1 > state.max_len do state.max_len = idx + 1
-					state.pos_idx = idx + 1
-				} else if t.kind == .Slice {
-					// A slice literal counts its elements from 0: `[]int{-1 = 5}` passed the check, and the lowering
-					// stopped with an internal error (found by the audit of the lowering).
+			if p.parallel_mode {
+				p.parallel_abort = true
+				return .Fail, parser.NO_NODE, TYPE_INVALID
+			}
+			if t.kind == .Slice {
+				if kv < 0 {
 					program_error_message(p, bc.file_index, en.token, message_two("the key ", subject_value(kv), " is no index of ", subject_type(tid), ": an index is 0 or more"), "E4040")
 					return .Fail, parser.NO_NODE, TYPE_INVALID
-				} else if t.kind == .Array {
-					// The key of an enumerated array counts from its least member, and the next positional element
-					// follows it, as the lowering reads it: the check did not follow the key, so `{.Blue = 1, 2}` passed
-					// and the lowering stopped past the end (found by the audit of the lowering).
-					index      := kv - t.kind_data.array_low if t.index_enum != 0 else kv
-					last_index := last - t.kind_data.array_low if t.index_enum != 0 else last
-					if index < 0 || last_index < index || last_index >= i64(t.array_length) {
-						program_error(p, bc.file_index, en.token, "array literal index out of bounds", "E4041")
-						return .Fail, parser.NO_NODE, TYPE_INVALID
-					}
-					state.pos_idx = u32(last_index) + 1
 				}
+				if u64(kv) >= U32_MAX {
+					array_length_error(p, bc.file_index, en.token)
+					return .Fail, parser.NO_NODE, TYPE_INVALID
+				}
+				state.max_len = max(state.max_len, u32(kv) + 1)
+			} else if kv < 0 || last < kv || last >= i64(t.array_length) {
+				program_error(p, bc.file_index, en.token, "array literal index out of bounds", "E4041")
+				return .Fail, parser.NO_NODE, TYPE_INVALID
 			}
-			val_node = en.a
+			state.pos_idx = u32(last) + 1
+			val_node      = en.a
 		} else if t.kind == .Slice || t.kind == .Array {
 			if t.kind == .Array && state.pos_idx >= t.array_length {
 				program_error(p, bc.file_index, en.token, "too many elements in array literal", "E4042")
@@ -2411,6 +2526,8 @@ check_compound_resume :: proc(bc: ^Body_Checker, level: Check_Level, value_type:
 	state := bc.compound_states.items[index]
 	t     := &p.types[type_unwrap_distinct(p, state.type_id)]
 	en    := &f.ast.nodes[state.element]
+	// A rejected set member has already produced its diagnostic. Do not fold it again for the bounds check.
+	if state.form == .Set && value_type == TYPE_INVALID do return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
 	switch state.value_kind {
 	case .Field:
 		field_type := p.fields[state.field].type_id
@@ -2465,15 +2582,13 @@ check_compound_resume :: proc(bc: ^Body_Checker, level: Check_Level, value_type:
 			program_error(p, bc.file_index, en.token, "incompatible range bound type in bit_set literal", "E4046")
 			return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
 		}
-		// The members of a range are known when the set is built, as the lowering sets each bit: `{a..=b}` of two
-		// variables passed the check, and the lowering stopped with an internal error (found by the audit of the
-		// lowering).
+		// The lowering needs constant bounds to build the mask.
 		lo_v, lo_ok := set_range_bound_constant(bc, en.a, t.element_type)
 		if !lo_ok do return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
 		hi_v, hi_ok := set_range_bound_constant(bc, en.b, t.element_type)
 		if !hi_ok do return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
-		end_v := hi_v if (en.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 else hi_v - 1
-		if lo_v <= end_v {
+		end_v, nonempty := bit_set_literal_range_last(lo_v, hi_v, (en.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0)
+		if nonempty {
 			if !check_set_member_in_range(bc, en.a, state.type_id, lo_v) || !check_set_member_in_range(bc, en.b, state.type_id, end_v) {
 				return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
 			}
@@ -2515,7 +2630,7 @@ index_container_type :: proc(p: ^Program, base: Type_Id) -> Type_Id {
 
 check_slice_bound :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> bool {
 	if node == parser.NO_NODE do return true
-	bound := check_expr(bc, node, expected)
+	bound := check_operand_with_hint(bc, node, expected)
 	return check_index_type(bc, node, bound, SLICE_BOUND_TYPES, "E4176")
 }
 
@@ -2523,12 +2638,17 @@ check_slice_bound :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> bo
 // the lowering converts to `int`; else an error that names the type, then `after`. A record, a float or a string there
 // passed the check and stopped the lowering (`formulatool fuzz`, seed 475000305: `array[soa:1]` of a `#soa` array).
 SLICE_BOUND_TYPES :: " is no bound of a slice: a bound is an integer or a member of an enumeration"
+INDEX\     _TYPES :: " is no index: an index is an integer or a member of an enumeration"
+
+valid_index_type :: proc(p: ^Program, index_type: Type_Id) -> bool {
+	if index_type == TYPE_INVALID do return true
+	kind := p.types[type_unwrap_distinct(p, index_type)].kind
+	return kind == .Int || kind == .Untyped_Int || kind == .Enum
+}
 
 check_index_type :: proc(bc: ^Body_Checker, node: u32, index_type: Type_Id, after: string, id: string) -> bool {
 	p := bc.program
-	if index_type == TYPE_INVALID do return true
-	kind := p.types[type_unwrap_distinct(p, index_type)].kind
-	if kind == .Int || kind == .Untyped_Int || kind == .Enum do return true
+	if valid_index_type(p, index_type) do return true
 	program_error_typed(p, bc.file_index, error_place_node(node), "", index_type, after, id)
 	return false
 }
@@ -2728,11 +2848,7 @@ check_set_member_in_range :: proc(bc: ^Body_Checker, node: u32, set_type: Type_I
 	p := bc.program
 	t := &p.types[type_unwrap_distinct(p, set_type)]
 	if t.kind != .Bit_Set do return true
-	limit        := i64(t.array_length)
-	backing_bits := i64(t.size) * 8
-	if backing_bits > 0 && backing_bits < limit do limit = backing_bits
-	bit := value - t.kind_data.bit_set_layout.low
-	if bit < 0 || bit >= limit {
+	if _, ok := bit_set_literal_member_index(t, value); !ok {
 		program_error_message(p, bc.file_index, error_place_node(node), message_two("the member ", subject_value(value), " is outside the range of ", subject_type(set_type), ""), "E4056")
 		return false
 	}
@@ -2787,7 +2903,7 @@ shift_operand :: proc(bc: ^Body_Checker, count: u32, shifted: Type_Id) -> Type_I
 	expected := TYPE_UINT
 	if left.kind == .Array && (inferred_element_needs_context(f, count) || is_bracket_literal(f, count)) do expected = shifted
 	if p.operators != nil && left.kind == .Struct do expected = TYPE_INVALID
-	return check_expr(bc, count, expected)
+	return check_operand_with_hint(bc, count, expected)
 }
 
 check_shift_count :: proc(bc: ^Body_Checker, count: u32, shifted: Type_Id, operator: u32) -> Type_Id {
@@ -2831,6 +2947,18 @@ assign_binary_operator :: proc "contextless" (assign: lexer.Token_Kind) -> (oper
 	return .Invalid, false
 }
 
+// The expected type guides inference. The caller checks whether the result type is valid for this operand.
+check_operand_with_hint :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, descend := false) -> Type_Id {
+	if bc.program.files[bc.file_index].ast.nodes[node].kind == .Expr_Run {
+		depth := u32(descend)
+		bc.chain_depth += depth
+		defer bc.chain_depth -= depth
+		return check_expr_body(bc, node, expected, expected_is_hint = true)
+	}
+	if descend do return check_operand(bc, node, expected)
+	return check_expr(bc, node, expected)
+}
+
 check_binary_arithmetic :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, left_type: Type_Id, left_untyped: Untyped_Answer) -> (result_type: Type_Id, untyped: Untyped_Answer) {
 	p      := bc.program
 	f      := p.files[bc.file_index]
@@ -2840,7 +2968,7 @@ check_binary_arithmetic :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id,
 	lt     := left_type
 	// The right operand by plain recursion: the parser bounds a nest of right operands (`EXPRESSION_NEST_LIMIT`).
 	deferred := lt == TYPE_UNTYPED_INT && expected != TYPE_INVALID && operator_left_context(p, f, n.a, expected) == TYPE_INVALID
-	rt       := check_expr(bc, n.b, expected if deferred else lt)
+	rt       := check_operand_with_hint(bc, n.b, expected if deferred else lt)
 	if p.operators != nil {
 		if value, found := check_operator(bc, node, expected, n.token, n.a, n.b, lt, rt); found do return value, .No
 		if deferred do lt = check_operand(bc, n.a, expected)
@@ -2971,6 +3099,7 @@ check_binary_arithmetic :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id,
 	}
 	// No operator allocates (src/md/features/language.md), so `+` of strings joins constants only, at compile time.
 	if tk == .Plus && result != TYPE_INVALID && (p.types[type_unwrap_distinct(p, result)].kind == .String || p.types[type_unwrap_distinct(p, result)].kind == .Untyped_String) {
+		if lt == TYPE_INVALID || rt == TYPE_INVALID do return TYPE_INVALID, .Unknown
 		if _, constant := eval_const_string(p, bc.file_index, node); !constant {
 			if p.parallel_mode {
 				p.parallel_abort = true
@@ -3082,7 +3211,7 @@ closure_literal_lift :: proc(bc: ^Body_Checker, node: u32, convention: Calling_C
 				if !found_outer {
 					program_error_named(p, bc.file_index, cn.token, "cannot capture ", cname, ": it is not a local variable of an enclosing scope", "E4070")
 				} else {
-					run_input_reference(bc, outer_lid, cn.token)
+					frame_input_reference(bc, outer_lid, cn.token)
 					cap_t := p.locals[outer_lid].type_id
 					ensure_type_layout(p, cap_t)
 					p.closure_captures[first_cap + cap_count] = Closure_Capture {
@@ -3098,6 +3227,9 @@ closure_literal_lift :: proc(bc: ^Body_Checker, node: u32, convention: Calling_C
 		}
 		cap_cur = cn.next
 	}
+
+	// An incomplete capture list cannot provide the body's lexical bindings.
+	if int(cap_count) != capture_slots do return TYPE_INVALID
 
 	// Synthesize stack-allocated anonymous env struct in the enclosing frame if captures > 0.
 	env_type := TYPE_INVALID
@@ -3160,7 +3292,7 @@ closure_literal_lift :: proc(bc: ^Body_Checker, node: u32, convention: Calling_C
 			.abi_id,
 			kind_data = {procedure = {.nested_scope, closure_info_id = ci_idx + 1}},
 		})
-	if asid == 0 do return TYPE_INVALID
+	if asid == 0 || !workspace_record_literal(p, asid, bc.owner_symbol) do return TYPE_INVALID
 	p.closures[ci_idx] = Closure_Info {
 		proc_sym = asid,
 		.env_type,
@@ -3202,7 +3334,7 @@ closure_literal_kept :: proc(bc: ^Body_Checker, node: u32) -> Type_Id {
 			}
 			held         := p.closure_captures[info.first_capture + count]
 			local, found := body_lookup_local(bc, node_tok_text(p, bc.file_index, f.ast.nodes[capture].token))
-			if found do run_input_reference(bc, local, f.ast.nodes[capture].token)
+			if found do frame_input_reference(bc, local, f.ast.nodes[capture].token)
 			if !found || local != held.outer_local_id || ((f.ast.nodes[capture].flags & parser.NODE_FLAG_BY_REF) != 0) != held.is_by_ref {
 				kept = false
 				break
@@ -3212,7 +3344,7 @@ closure_literal_kept :: proc(bc: ^Body_Checker, node: u32) -> Type_Id {
 
 		if kept && count == info.capture_count do return info.closure_type
 	}
-	// A closure of an earlier check of the body, or one that `#run` made before the check (`comptime_eval_expr`).
+	// An earlier check or an early `#run` can leave a closure with different captures.
 	procedure_retire(p, previous)
 	return TYPE_INVALID
 }
@@ -3235,12 +3367,16 @@ check_comparison :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, tk: le
 	n     := &f.ast.nodes[node]
 	left  := TYPE_INVALID
 	right := TYPE_INVALID
-	if (f.ast.nodes[n.a].kind == .Expr_Compound && f.ast.nodes[n.a].a == parser.NO_NODE) || (f.ast.nodes[n.a].kind == .Expr_Selector && f.ast.nodes[n.a].a == parser.NO_NODE) {
+	first := &f.ast.nodes[n.a]
+	if first.kind == .Expr_Nil || ((first.kind == .Expr_Compound || first.kind == .Expr_Selector) && first.a == parser.NO_NODE) {
 		right = check_expr(bc, n.b, TYPE_INVALID)
 		left  = check_expr(bc, n.a, right)
 	} else {
 		left  = check_expr(bc, n.a, TYPE_INVALID)
-		right = check_expr(bc, n.b, left)
+		right = check_operand_with_hint(bc, n.b, left)
+		if left == TYPE_NIL && expression_is_nil_value(p, f, n.a) && right != TYPE_INVALID && right != TYPE_NIL {
+			left = check_expr(bc, n.a, right)
+		}
 	}
 	if p.operators != nil {
 		if value, found := check_operator(bc, node, expected, n.token, n.a, n.b, left, right); found do return value
@@ -3272,7 +3408,7 @@ check_comparison :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, tk: le
 	if compared != TYPE_INVALID {
 		underlying  := &p.types[type_unwrap_distinct(p, compared)]
 		ordered     := tk != .Equal_Equal && tk != .Bang_Equal
-		is_nil_side := left == TYPE_NIL || right == TYPE_NIL || f.ast.nodes[n.a].kind == .Expr_Nil || f.ast.nodes[n.b].kind == .Expr_Nil
+		is_nil_side := left == TYPE_NIL || right == TYPE_NIL || expression_is_nil_value(p, f, n.a) || expression_is_nil_value(p, f, n.b)
 		unsupported := false
 		if ordered {
 			if underlying.kind == .Union || underlying.kind == .Struct || underlying.kind == .Array || underlying.kind == .Slice || underlying.kind == .Rel_Slice || underlying.kind == .Any || underlying.kind == .Closure || underlying.is_big_endian {
@@ -3307,11 +3443,26 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, defer_infere
 	return check_expr_body(bc, node, expected, defer_inference = defer_inference)
 }
 
+Constant_Check :: enum u8 {
+	None,
+	Initializer,
+	Probe_Type,
+	Computed_Element,
+}
+
 @(private)
-check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, template_declaration := false, defer_inference := false) -> Type_Id {
+check_constant_expression :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
+	previous := bc.constant_check
+	if previous == .None do bc.constant_check = .Initializer
+	defer bc.constant_check = previous
+	return check_expr(bc, node, expected)
+}
+
+@(private)
+check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, template_declaration := false, defer_inference := false, expected_is_hint := false) -> Type_Id {
 	if #unlikely(node == parser.NO_NODE) do return TYPE_VOID
 	p := bc.program
-	if #unlikely(p.parallel_abort) do return TYPE_INVALID
+	if #unlikely(p.parallel_abort || constant_dependency_blocked(p)) do return TYPE_INVALID
 	f      := p.files[bc.file_index]
 	n      := &f.ast.nodes[node]
 	result := TYPE_INVALID
@@ -3381,8 +3532,7 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 		if expected == TYPE_CSTRING do result = TYPE_CSTRING
 		else do result = TYPE_STRING
 	case .Expr_Nil:
-		if expected != TYPE_INVALID do result = expected
-		else do result = TYPE_NIL
+		result = nil_initializer_type(p, expected)
 	case .Expr_Undef:
 		if expected != TYPE_INVALID do result = expected
 		else do result = TYPE_VOID
@@ -3405,12 +3555,15 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 			if dname == "#procedure_of_call" {
 				procedure = 0
 				if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Call {
-					errors   := p.error_count
-					previous := bc.statement_call
-					bc.statement_call = n.a
+					errors := p.error_count
+					previous_statement := bc.statement_call
+					previous_value     := bc.procedure_value_call
+					bc.statement_call   = n.a
+					if !bc.unevaluated_operand do bc.procedure_value_call = { file = bc.file_index, node = n.a }
 					_ = resolve_type_of_value(p, bc.file_index, n.a, bc)
-					bc.statement_call = previous
-					if p.error_count != errors || p.waiting_hit do return TYPE_INVALID
+					bc.procedure_value_call = previous_value
+					bc.statement_call       = previous_statement
+					if p.error_count != errors || p.waiting_hit || declaration_type_blocked(p) do return TYPE_INVALID
 					procedure = f.node_symbols[n.a]
 				}
 			}
@@ -3532,10 +3685,7 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 		if !allocated do return TYPE_INVALID
 		if _, slot_ready := body_add_local(bc, "_", TYPE_RAWPTR, false, 0); !slot_ready do return TYPE_INVALID
 		f.node_symbols[node] = LOCAL_SYMBOL_BASE + subj_lid
-		dummy_names: [PATTERN_MAX_BINDINGS]string
-		dummy_lids: [PATTERN_MAX_BINDINGS]u32
-		dummy_cnt := 0
-		check_pattern(bc, n.b, subj_t, dummy_names, dummy_lids, &dummy_cnt, false)
+		check_pattern(bc, n.b, subj_t)
 		result = TYPE_BOOL
 	case .Expr_Maybe_Unwrap:
 		raw_ut := check_expr(bc, n.a, TYPE_INVALID)
@@ -3642,7 +3792,7 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 		if bc.chain_depth >= CHECK_RECURSION_DEPTH do return check_expr_chain(bc, node, expected)
 		unary_result, operand, operand_expected, descend := check_unary_enter(bc, node, expected)
 		if !descend do return unary_result
-		result, _ = check_unary_leave(bc, node, expected, check_operand(bc, operand, operand_expected), .Unknown)
+		result, _ = check_unary_leave(bc, node, expected, check_operand_with_hint(bc, operand, operand_expected, true), .Unknown)
 		return result
 	case .Expr_Binary:
 		tk := f.ast.tokens[n.token].kind
@@ -3679,7 +3829,7 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 				result = expected
 			} else {
 				context_type := operator_left_context(p, f, n.a, expected)
-				lt := check_expr(bc, n.a, context_type)
+				lt := check_operand_with_hint(bc, n.a, context_type)
 				rt := shift_operand(bc, n.b, lt)
 				if p.operators != nil {
 					if value, found := check_operator(bc, node, expected, n.token, n.a, n.b, lt, rt); found do return value
@@ -3720,7 +3870,7 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 			if bc.chain_depth >= CHECK_RECURSION_DEPTH do return check_expr_chain(bc, node, expected)
 			binary_result, descend := check_binary_enter(bc, node, expected)
 			if !descend do return binary_result
-			left_type := check_operand(bc, n.a, operator_left_context(p, f, n.a, expected))
+			left_type := check_operand_with_hint(bc, n.a, operator_left_context(p, f, n.a, expected), true)
 			// Whether the left operand is an untyped integer constant, when its check just learned it: a chain then
 			// asks `expr_is_untyped_const_int` once for each level, not a walk of its spine at each one.
 			left_untyped := bc.untyped_answer if bc.untyped_answer_node == n.a && bc.untyped_answer_file == bc.file_index else Untyped_Answer.Unknown
@@ -3730,20 +3880,16 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 	case .Expr_Block:
 		result = check_value_block(bc, node, expected)
 	case .Expr_Ternary:
-		if !p.checking_probe && int(node) < len(f.expression_flags) do f.expression_flags[node] -= CONDITIONAL_BRANCH_FLAGS
 		holds_local_closure := false
 		if (n.flags & parser.NODE_FLAG_WHEN) != 0 {
-			if bc.comptime_for_count > 0 {
+			if bc.comptime_for_count > 0 && checked_conditional_branch(f, node) == parser.NO_NODE {
 				_ = check_expr(bc, n.a, TYPE_BOOL)
 			}
 			taken := check_conditional_branch(p, bc.file_index, node)
 			if taken == parser.NO_NODE do return TYPE_INVALID
-			result = check_expr(bc, taken, expected)
-			holds_local_closure = expr_holds_local_closure(bc, taken)
-			if node_sym_is_comptime(f.node_symbols[taken]) || node_sym_is_type(f.node_symbols[taken]) {
-				f.node_symbols[node] = f.node_symbols[taken]
-			}
+			result, holds_local_closure = check_selected_value(bc, node, taken, expected)
 		} else {
+			if !p.checking_probe && int(node) < len(f.expression_flags) do f.expression_flags[node] -= CONDITIONAL_BRANCH_FLAGS
 			if condition_type := check_expr(bc, n.a, TYPE_BOOL); condition_type != TYPE_BOOL do condition_check(bc, "if", n.a, condition_type)
 			comptime_short := false
 			if bc.comptime_for_count > 0 {
@@ -3751,11 +3897,7 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 					comptime_short = true
 					taken         := record_conditional_branch(p, bc.file_index, node, cv != 0)
 					if taken == parser.NO_NODE do return TYPE_INVALID
-					result = check_expr(bc, taken, expected)
-					holds_local_closure = expr_holds_local_closure(bc, taken)
-					if node_sym_is_comptime(f.node_symbols[taken]) || node_sym_is_type(f.node_symbols[taken]) {
-						f.node_symbols[node] = f.node_symbols[taken]
-					}
+					result, holds_local_closure = check_selected_value(bc, node, taken, expected)
 				}
 			}
 			if !comptime_short {
@@ -3781,17 +3923,11 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 					flow_branch_end(bc, &branches)
 					flow_branches_end(bc, &branches, true)
 				}
-				tt_is_variant := false
-				et_is_variant := false
-				if exp_is_union {
-					_, _, tt_is_variant = union_find_variant(p, expected, tt)
-					_, _, et_is_variant = union_find_variant(p, expected, et)
-				}
 				if exp_is_any {
 					checker_record_any_coercion(bc, n.b, expected, tt)
 					checker_record_any_coercion(bc, n.c, expected, et)
 					result = expected
-				} else if exp_is_union && tt != et && (tt == TYPE_INVALID || tt == TYPE_NIL || tt == expected || tt_is_variant || types_assignable(p, expected, tt)) && (et == TYPE_INVALID || et == TYPE_NIL || et == expected || et_is_variant || types_assignable(p, expected, et)) {
+				} else if exp_is_union && tt != et && types_assignable(p, expected, tt) && types_assignable(p, expected, et) {
 					result = expected
 				} else if (tt == TYPE_UNTYPED_INT || tt == TYPE_UNTYPED_FLOAT || tt == TYPE_NIL) && et != TYPE_INVALID && et != tt && (types_assignable(p, et, tt) || (tt == TYPE_UNTYPED_INT && et == TYPE_UNTYPED_FLOAT)) {
 					_      = check_expr(bc, n.b, et)
@@ -3859,29 +3995,37 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 		container := &p.types[index_container_type(p, base)]
 		key       := TYPE_INT
 		if (container.kind == .Array || container.kind == .Slice) && container.index_enum != 0 do key = container.index_enum
-		index := check_expr(bc, n.b, key)
-		if !check_index_type(bc, n.b, index, " is no index: an index is an integer or a member of an enumeration", "E4048") do return TYPE_INVALID
+		failures := body_failure_count(bc)
+		cycles   := p.cycle_count
+		index    := check_operand_with_hint(bc, n.b, key)
+		if !check_index_type(bc, n.b, index, INDEX_TYPES, "E4048") do return TYPE_INVALID
 		if source == TYPE_INVALID do return TYPE_INVALID
 		if container.kind == .Slice && container.index_enum != 0 && index != TYPE_INVALID && index != key && index != TYPE_UNTYPED_INT {
 			program_error(p, bc.file_index, f.ast.nodes[n.b].token, "slice index must match typed key", "E4111")
 		}
 		#partial switch container.kind {
 		case .Array, .Slice, .Column, .Rel_Slice, .Simd, .Pointer:
-			if p.types[base].kind == .Array && container.index_enum == 0 {
-				value, known := eval_const_int(p, bc.file_index, n.b)
-				if known && (value < 0 || value >= i64(container.array_length)) {
-					program_error_value_typed(p, bc.file_index, f.ast.nodes[n.b].token, "the index ", value, " is past the end of ", source, "", "E4112")
+			if p.types[base].kind == .Array {
+				// A failed check can still give the index an integer type.
+				if index == TYPE_INVALID || body_failure_count(bc) != failures || p.cycle_count != cycles ||
+				p.waiting_hit || declaration_type_blocked(p) do return TYPE_INVALID
+				value := constant_array_index(p, bc.file_index, n.b, container.index_enum)
+				if body_failure_count(bc) != failures || p.cycle_count != cycles ||
+				p.waiting_hit || declaration_type_blocked(p) do return TYPE_INVALID
+				position := array_index_position(p, value, container)
+				if value.ok && position >= u64(container.array_length) {
+					program_error_array_index(p, bc.file_index, f.ast.nodes[n.b].token, value, source)
 					if container.element_type == TYPE_CODE do return TYPE_INVALID
 				}
 				if container.element_type == TYPE_CODE {
 					if arguments, found := stored_projection(p, bc.file_index, n.a); found {
-						if !known {
+						if !value.ok {
 							program_error(p, bc.file_index, error_place_node(n.b), "a Code argument index must be constant", "E6211")
 							return TYPE_INVALID
 						}
-						argument, valid := constant_object_index(p, arguments, u64(value))
+						argument, valid := constant_object_index(p, arguments, position)
 						if !valid do return TYPE_INVALID
-						if !p.checking_probe && !p.in_codegen && bind_comptime_value(p, &f.node_symbols[node], argument) == TYPE_INVALID do return TYPE_INVALID
+						if !p.checking_probe && p.codegen_mode == .None && bind_comptime_value(p, &f.node_symbols[node], argument) == TYPE_INVALID do return TYPE_INVALID
 					}
 				}
 			}
@@ -3918,15 +4062,7 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 	case .Expr_Cast:
 		target_type := resolve_type_node(p, bc.file_index, n.a)
 		src_t       := check_expr(bc, n.b, TYPE_INVALID)
-		if !bc.hit_polymorphic_call && src_t != TYPE_INVALID && p.types[src_t].kind == .Tuple {
-			program_error_typed_two(p, bc.file_index, error_place_node(node), "`cast` to ", target_type, " takes one value, not ", src_t, "", "E4115")
-			return TYPE_INVALID
-		}
-		if allowed, _ := check_callable_context_conversion(p, bc.file_index, node, n.b, target_type, src_t, explicit = true); !allowed do return TYPE_INVALID
-		if (CONVERSION_SHAPE_KINDS >> u64(p.types[target_type].kind)) & 1 != 0 && !conversion_shape_check(p, bc.file_index, node, src_t, target_type) do return TYPE_INVALID
-		check_vector_conversion(p, bc.file_index, f.ast.nodes[n.b].token, src_t, target_type)
-		checker_record_any_coercion(bc, n.b, target_type, src_t)
-		maybe_register_closure_coercion(p, target_type, src_t, bc.file_index, n.b, bc.module_index)
+		if !check_explicit_conversion(bc, node, n.b, src_t, target_type) do return TYPE_INVALID
 		result = target_type
 	case .Expr_Transmute:
 		target_type := resolve_type_node(p, bc.file_index, n.a)
@@ -3963,16 +4099,28 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 		if compound != 0 do bc.compound_states.count -= 1
 		return literal_type
 	case .Expr_Run:
+		// An untyped hint cannot constrain the result of a run.
+		run_expected := TYPE_INVALID if type_is_untyped(p, expected) else expected
 		if bc.unevaluated_operand {
+			// A repeated type query must keep the value that supplied a record argument.
+			if saved_run_value(bc, node) != 0 do return f.node_types[node]
 			// A later constant check, such as an array bounds check, must not execute this operand.
 			f.node_symbols[node] = UNEVALUATED_RUN_SYMBOL
-			return check_expr_finish(bc, node, expected, check_expr(bc, n.a, expected))
+			if bc.in_expand_default do return check_expr_finish(bc, node, run_expected, check_run_input(bc, n.a, run_expected))
+			return check_expr_finish(bc, node, run_expected, check_expr(bc, n.a, run_expected))
 		}
 		// The call of a `#run` statement is a statement too.
 		if node == bc.statement_call do bc.statement_call = n.a
 		if p.checking_probe {
 			if saved_run_value(bc, node) != 0 do return f.node_types[node]
-			return check_run_input(bc, n.a, expected)
+			return check_run_input(bc, n.a, run_expected)
+		}
+		if bc.constant_check == .Computed_Element {
+			// The folder supplies the element's bindings. This check also covers an empty array.
+			if !record_expression_flag(p, bc.file_index, node, .Deferred_Computed_Run) do return TYPE_INVALID
+			actual := check_run_input(bc, n.a, run_expected)
+			if !expected_is_hint && run_expected != TYPE_VOID && !check_run_result(p, bc.file_index, node, actual, run_expected) do return TYPE_INVALID
+			return check_expr_finish(bc, node, run_expected, actual)
 		}
 		if p.parallel_mode {
 			p.parallel_abort = true
@@ -3980,22 +4128,25 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 		}
 		if comptime_id := saved_run_value(bc, node); comptime_id != 0 {
 			run_value_record(p, bc.proc_symbol, f.node_types[node], comptime_id)
-			return check_expr_finish(bc, node, expected, f.node_types[node])
+			return check_expr_finish(bc, node, run_expected, f.node_types[node])
 		}
 		locals: Run_Locals
-		if !check_run_operand(p, bc.file_index, n.a, expected, bc, &locals) do return TYPE_INVALID
-		errors_before  := p.error_count
-		cid, rtid, rok := eval_comptime_run(p, bc.file_index, n.a, expected, bc, run_locals = locals)
+		if !check_run_operand(p, bc.file_index, n.a, run_expected, bc, &locals) do return TYPE_INVALID
+		actual := f.node_types[n.a]
+		if !expected_is_hint && run_expected != TYPE_VOID && !check_run_result(p, bc.file_index, node, actual, run_expected) do return TYPE_INVALID
+		// Operand checks and ordinary boxing both need the original result type.
+		destination    := actual if expected_is_hint || run_expected == TYPE_ANY else run_expected
+		cid, rtid, rok := eval_comptime_run(p, bc.file_index, n.a, destination, bc, run_locals = locals)
 		if !rok {
 			// A check can use the operand type even when it cannot compute the value.
-			if p.no_project_execution do return check_expr_finish(bc, node, expected, f.node_types[n.a])
-			// A refused interpretation leaves no value for native lowering.
-			if p.error_count == errors_before && !p.table_full && !bc.hit_polymorphic_call && !(p.waiting_mode && p.waiting_hit) {
-				program_error_typed(p, bc.file_index, n.token, "`#run` cannot evaluate this expression of type ", f.node_types[n.a], "", "E6321")
-			}
+			if p.no_project_execution do return check_expr_finish(bc, node, run_expected, f.node_types[n.a])
 			return TYPE_INVALID
 		}
-		f.node_symbols[node] = COMPTIME_SYMBOL_BASE + cid
+		if computed_element_scope(p, bc.file_index, node) != nil {
+			keep_declaration_run(p, bc.file_index, node, cid, rtid)
+		} else {
+			f.node_symbols[node] = COMPTIME_SYMBOL_BASE + cid
+		}
 		run_value_record(p, bc.proc_symbol, rtid, cid)
 		result = rtid
 	case .Expr_Bake_Arguments:
@@ -4119,23 +4270,7 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 			checker_record_any_coercion(bc, n.b, value_type, fb_t)
 			result = value_type
 		} else if n.kind == .Expr_Or_Return {
-			if bc.defer_depth > 0 {
-				program_error(p, bc.file_index, error_place_node(node), "`or_return` is not allowed inside `defer`", "E4126")
-				return TYPE_INVALID
-			}
-			pt := &p.types[bc.proc_type]
-			if pt.kind_data.procedure_returns.count == 0 {
-				program_error(p, bc.file_index, error_place_node(node), "or_return requires an enclosing procedure with a return value", "E4127")
-				return TYPE_INVALID
-			}
-			proc_last  := p.fields[pt.kind_data.procedure_returns.first_field + pt.kind_data.procedure_returns.count - 1].type_id
-			compatible := type_is_boolean(p, proc_last) if type_is_boolean(p, failure_type) else
-			proc_last == failure_type || types_assignable(p, proc_last, failure_type)
-			if !compatible {
-				program_error_typed_two(p, bc.file_index, error_place_node(node), "`or_return` cannot propagate ", failure_type, " into the last result of type ", proc_last, "", "E4128")
-				program_note(p, .Help, "handle the status with `or status { ... }` and return a matching value")
-				return TYPE_INVALID
-			}
+			if !check_return_status(bc, node, failure_type) do return TYPE_INVALID
 			result = value_type
 		} else if n.kind == .Expr_Or_Block {
 			f.node_symbols[node]  = 0
@@ -4174,11 +4309,13 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 			result = value_type
 		} else {
 			if bc.loop_depth == 0 {
+				if report_static_jump(bc, n.token) do return TYPE_INVALID
 				program_error(p, bc.file_index, error_place_node(node), "or_break / or_continue must appear inside a loop", "E4130")
 				return TYPE_INVALID
 			}
 			// A switch is no loop: `or_continue` in a switch with no loop passed the check, and the lowering stopped.
 			if n.kind == .Expr_Or_Continue && bc.loop_depth <= bc.switch_depth {
+				if report_static_jump(bc, n.token) do return TYPE_INVALID
 				program_error(p, bc.file_index, error_place_node(node), "`or_continue` needs a loop around it, and a switch is no loop", "E4131")
 				return TYPE_INVALID
 			}

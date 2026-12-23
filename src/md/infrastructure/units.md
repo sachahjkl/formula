@@ -4,9 +4,9 @@ The typecheck by units of [compiler_architecture.md](compiler_architecture.md), 
 
 ## The state of today
 
-- **Bodies check speculatively on the jobs** ([compiler_architecture.md](compiler_architecture.md), "The parallel check of bodies"): a body that writes shared state fails and checks again on one thread.
-- **The declarations of the files resolve on one thread**, in the order of the entities, each one resolving the ones it reads first. On the corpus: 61 to 92 ms, and the scopes of the files 35 to 51 ms.
-- **A missing name is a wait in a workspace that gives messages**, and an error in a plain compile. A round checks only its new units and the units that it wakes ([../features/metaprogramming.md](../features/metaprogramming.md), "A missing name waits"; "The state of layer 3").
+- **Parallel checks are provisional.** A body that needs shared writes returns to the coordinator. Keep completed effects when retrying a waiting body.
+- **Declaration order sets publication order.** The checker resolves dependencies on demand. Independent signatures can run on workers. See the measurements for layer 2 below.
+- **A missing name can wait in a message workspace.** A direct check reports the missing name at its use. See [message rounds](#message-rounds).
 
 ## The problem that decides the form
 
@@ -36,22 +36,52 @@ The typecheck by units of [compiler_architecture.md](compiler_architecture.md), 
 - **It was slower**: the jobs took 49 ms on 16 threads (215 ms on one), but the join, on one thread, took about 150 ms: for each unit it interns its signature again (the pending procedure type that each unit made of its own), gives its procedure its index and rewrites its facts. The check went from 143 to 231 ms to 301 to 500 ms on 16 threads. The resolution of one declaration on one thread is about 300 ns, the cost of the join of one unit.
 - **What would change it**: a join that costs less than a resolution, so signatures that pend once for a shape and not once for each unit; and claims of many jobs at a time (the counter of 230,769 small jobs was 5.6% of the profile). Until a program measures the resolution above a tenth of its build, the declarations stay on one thread, and the units of layer 3 wait on names there.
 
-## The state of layer 3
+## Message rounds
 
-- **The check stays between the rounds.** `check` is `check_begin` then `check_end` (`src/check_declaration.c`); a workspace that gives messages keeps its `Checker` in its arena, calls `check_continue` for the texts of each round, and `check_end` and the code once, after the last round. A plain compile has no waits, and its output bytes are the ones of the compiler before the layer.
-- **The units** (`src/check_unit.c`): the resolution of a declaration of a file, the body of a procedure that no other body holds, and a directive statement of a file. A nested literal, a local declaration and an instance are parts of the unit around them. A unit that waits leaves its declaration `ENTITY_WAITING` or its body `procedure_waiting`; a unit that reads it waits on it, and the unit around a nested unit that waits waits on it.
-- **A wait** holds its unit, its target (a name and the file whose scope lacks it, an entity or a body) and a place in the text of its unit. The place decides which declaration has no Typechecked message yet.
-- **The wake of a round**: a unit is ready when each of its waits is a name that the scope of its file has now, or a unit that is ready, until no unit becomes ready. A ready declaration returns to unresolved, a ready body to not done; then the round resolves the declarations that are unresolved, checks the statements that woke and the new ones, and checks the bodies that are not done, in the order of the first check, on one thread.
-- **What a unit that checks again keeps**: a record keeps its type, because a unit read it while it waited; a procedure literal takes back the procedure that its first check registered (`procedure_register` while `rechecking`), so no copy of a procedure stays. Its entities, constants and the types of its first check stay unused.
-- **The speculation**: a missing name or a read of a waiting declaration fails the speculation of a body, as a diagnostic does; the body then checks on one thread, where it waits. A body whose declaration waits does not speculate.
-- **The test**: `tests/messages_wait.fm` reads `message.checked`. The first round includes the implicit modules. The second checks the added `MISSING` and the body that waited on it.
-- **With no addition**, the waiting units check again with no waits, so the diagnostics are the ones of a plain compile of the same sources.
+`workspace_begin_impl` keeps the child program and its arena alive across rounds.
+`workspace_check_decls_and_bodies` checks new declarations and retries outstanding work in declaration order.
+A wait can belong to a signature, a value, a body or a file directive. A reader inherits the wait of its dependency.
+
+- **Make progress observable.** Retry while a declaration or a completed check can unblock another unit.
+  Creating another copy of a procedure literal does not complete its owner. A fixed retry count can reject a finite program.
+- **Commit completed work once.** Keep resolved types, checked dependencies, completed `#run` results and their diagnostics.
+  Restore an incomplete attempt to its diagnostic boundary. Preserve terminal errors from completed nested checks in emission order.
+- **Deliver a declaration once.** Its signature alone does not make an incomplete body ready.
+  An embedded procedure literal belongs to its enclosing expression. It has no separate message or edit window.
+- **Count checks separately from messages.** At `Typechecked_All`, `message.checked` counts new declarations, completed retries and published bodies for the whole round.
+  An interrupted body contributes nothing until publication. Internal waves share this count. Consuming a new batch of text resets it.
+- **Finish with waiting disabled.** If the build program adds no text, the checker diagnoses unresolved uses as in a direct check.
+  The shared final passes then validate the program before emission.
+
+`tests/messages_wait.fm` checks the counts. `tests/workspace_directive_waits.fm` covers additions that start with no new symbol.
 
 ## Declarations in message workspaces
 
 The identity of a named record survives a wait. Its layout stays incomplete until the layout walk can resolve every field.
 A missing name in a signature also stops the publication of the signature, including nested procedure types.
 Keep this wait separate from a body wait. A caller needs the signature before it can check its arguments.
+Resolve forward signature and global type dependencies with a stack of declarations.
+An unresolved read records the next dependency and stops the current attempt.
+Resume the declaration after its dependency completes. Keep the order of reads and the serial publication order.
+Keep a global active until the walk can record its completed type. An allocation failure clears every active mark and restores the global types that this walk published.
+On a wait, keep the types and pending literal checks of completed dependencies. Discard the pending literal checks of incomplete declarations.
+On a terminal error, mark the active declarations as failed. Keep the types of completed dependencies.
+An expression probe owns its saved declaration state. Its exit restores that state, including completed global types that the probe inferred.
+A group needs the signatures of its concrete candidates before it can select an overload.
+The query only checks types. It leaves default values, procedure bodies and their compile-time effects to their own checks.
+The ordinary global declaration pass checks the literals that type inference read.
+When a value check needs an omitted argument, that check resolves the default with its own stack.
+An active default can depend on itself through other calls. Report the first back edge once.
+Mark the pending expressions that depend on the cycle. Clear the active marks when the walk ends, including on an error.
+A speculative check cannot mark an expression as failed.
+A `compiles` probe checks omitted arguments on a separate dependency stack.
+It restores the field flags, return status types and expression annotations of defaults outside its operand when it ends.
+An omitted argument inside another default passes its return status types to the outer default.
+The enclosing call checks these types against its own return target only if it omits that argument.
+It can read a completed default or a saved `#run` result. It cannot publish a new default or execute its `#run`.
+A layout that needs the value of an unevaluated run still rejects the probe.
+Check the default in its declaration scope, including any arguments to a generic type.
+Only completed declarations publish types. A back edge reports the declaration it reaches and stops its pending users.
 An unused generic declaration keeps its normal lazy check.
 A concrete instance enters the cache before its body check so recursive calls can see its signature.
 If the body or a parameter default waits, retain the concrete bindings. Resume each check in the scope of the instance.
@@ -68,20 +98,43 @@ This avoids a second list of symbols and a separate allocation during recovery.
 
 After registration, retry waiting types before constants, other initializers and bodies.
 A constant can unlock a signature, a branch or an insert in the same round.
-Repeat the checks of waiting declarations while a declaration completes or an expansion registers new symbols.
+Retry while a declaration arrives, a directive expands, or a waiting unit completes.
+Each selected top-level `#if` consumes one pending condition. A chain in reverse declaration order can require one pass per condition.
+The number of passes says nothing about recursion. Stop when no directive expands.
+Bound a generated declaration by the enclosing `#insert` directives in its file ancestry.
+A workspace retry cannot reset that depth. An unrelated condition or sibling insertion cannot consume it.
+Count completed work separately. A waiting body can recreate a closure each time its captures get new local indices.
+Checking that closure cannot supply the missing declaration. Using the work count to decide when to retry prevents the next public phase.
 An unresolved name must not force another addition just to publish a declaration that is already ready.
 At `Typechecked_All`, report the work since the previous public boundary. Count new declarations, completed retries and checked bodies.
 The program owns this count. A `#run` can finish a body before the ordinary body pass reaches it.
 Count the completion on the coordinator, including publication from a worker. A worker can discard a speculative check.
+A `#run` can leave a body waiting before the first worker pass. Resume that body on the coordinator.
+Discarding a worker attempt clears the body's annotations. This erases the earlier literal bindings and completed `#run` values.
 Internal waves in modification mode add to the same round. A wave with no progress cannot erase earlier work.
 A declaration has one delivery record. A procedure can finish its body while a default still waits.
 Keep the type, constant, default or global initializer, and body waits independent.
 Use the same flag set as the checker uses for fields. The seed can compile this representation.
 Only the close of its delivery wave permits a modifiable procedure to run at compile time.
+A procedure literal belongs to its enclosing expression. It has no declaration window of its own.
+The image lists the surviving procedure. The message stream must not expose temporary copies or wait for their delivery.
+Record the owner when a workspace lifts a literal. Before delivery, propagate waits from live literals to their owners in reverse symbol order.
+The owner exists before the literal. This walk also covers nested literals without rechecking the enclosing body or using the thread stack.
+An ordinary call needs the callee's signature. Only execution needs its body.
 A provisional error can follow an unresolved operand. Restore the error count, diagnostic count and note state together when a check waits.
 Keep earlier diagnostics and terminal storage errors. Nested constant reads propagate their wait to the enclosing check.
+A parameter default can prove a cycle before another operand causes the enclosing check to wait.
+Keep the errors of completed checks across diagnostic checkpoints. Publish a failure only after retaining its errors.
+A body reached by a run decides whether to publish its failure before it marks the body checked.
+Only publication clears the body wait, signals progress and counts the completed body.
+Apply the same rule to a body that rejects its declaration before checking statements.
+An enclosing attempt can include several checks that already own their errors. Replace their retained suffix in source emission order.
+Keep provisional diagnostics reversible, including diagnostics from probes and from checks that had already started waiting.
+Remember ordinary defaults that depend on a reported cycle as the dependency walk unwinds. This avoids walking the same failed suffix for every declaration.
 Only a completed check can publish a value. Reuse completed values, including successful runs in a body that still waits.
 The early declaration probe must leave calls in a `#if` to the ordinary wave. A suppressed body error can otherwise outlive the probe.
+The condition owns its terminal failure. A later wave must skip it even when an unrelated insertion adds declarations.
+Keep a diagnostic from a rejected operand. Only an unresolved condition with no other diagnostic needs its own error.
 When a condition reads an aggregate before its initializer check, attribute missing element names to the aggregate. The condition inherits its wait.
 An unresolved condition inside a procedure holds the body. Check its operands before the interpreter reads them.
 In modification mode, a replacement can refer to an addition from the next round.
@@ -121,5 +174,5 @@ On the last pass, disable waiting. A missing name then gets its ordinary diagnos
 
 1. **Done: pending types and fields for the bodies.** A speculative body that makes a structural type or `any` coercion passes even with `typeid_of`/`type_info`; the canonical join interns its types and rewrites its facts.
 2. **Done: parallel Pass 2 procedure declarations with zero-copy cheap join.** Chunked 64-proc claims, atomic 1,024-field slabs, pending `^T`/`[]T`, and canonical ascending `Symbol_Id` join give 2.94x Pass 2 speedup on the 1M-line corpus with bit-identical output at 1 and 16 threads.
-3. **Done: a missing name as a wait**, and the rounds of the messages replaced by the units that wait (see "The state of layer 3"). Test: `tests/messages_wait.fm` with no check of the whole module again; a count of the units that each round checks.
+3. **Done: message rounds.** Keep the program between rounds. Retry pending work and count completed units. See [message rounds](#message-rounds).
 4. **Deferred by measurement: the checker that yields in place.** Measured Pass 4 restarts on `src/driver` are 3.35% unique / 5.26% total at 4 and 16 threads (below 10%).

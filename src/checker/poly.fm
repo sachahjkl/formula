@@ -679,14 +679,14 @@ poly_cache_lookup :: proc(p: ^Program, template_sym: u32, is_proc: bool, args: [
 POLY_MAX_DEPTH :: u32(32)
 
 instantiate_record :: proc(p: ^Program, template_sym: u32, input_types: []Type_Id, is_val: []bool, input_values: []i64, call_file: File_Id, call_tok: u32, failure: ^Interface_Failure = nil) -> Type_Id {
-	tsym  := p.symbols[template_sym]
-	tf    := p.files[tsym.file_index]
-	tdecl := tf.ast.nodes[tsym.decl_node]
 	args, vals, ok := normalize_record_arguments(p, template_sym, input_types, is_val, input_values, call_file, call_tok)
 	if !ok {
 		if failure != nil do failure.reason = .Application
 		return TYPE_INVALID
 	}
+	tsym  := p.symbols[template_sym]
+	tf    := p.files[tsym.file_index]
+	tdecl := tf.ast.nodes[tsym.decl_node]
 	param_count := len(args)
 	cached, hit := poly_cache_lookup_full(p, template_sym, false, args, is_val, vals)
 	if hit {
@@ -1786,7 +1786,7 @@ check_instance_body :: proc(p: ^Program, symbol, first_binding: u32, scope: ^Nes
 }
 
 @(private)
-bind_instance_arguments :: proc(bc: ^Body_Checker, instance, token: u32, comptime_mask: []bool, var_idx: u32, cargs: []u32, has_arg: []bool, variadic_form: Variadic_Argument_Form = .None, before_modify: []Type_Id = nil, borrow_check: ^Call_Borrow_Check = nil, original_element := TYPE_INVALID) -> (u32, bool) {
+bind_instance_arguments :: proc(bc: ^Body_Checker, instance, call_node: u32, comptime_mask: []bool, var_idx: u32, cargs: []u32, has_arg: []bool, variadic_form: Variadic_Argument_Form = .None, before_modify: []Type_Id = nil, borrow_check: ^Call_Borrow_Check = nil, original_element := TYPE_INVALID, signature_only := false) -> (u32, bool) {
 	p := bc.program
 	// Use the checked signature for contextual conversions.
 	inst_pt := p.types[p.symbols[instance].type_id]
@@ -1810,16 +1810,22 @@ bind_instance_arguments :: proc(bc: ^Body_Checker, instance, token: u32, comptim
 				modifiable := len(before_modify) != 0 && before_modify[i] != TYPE_INVALID && types_modify_convertible(p, expected_pt, actual_t)
 				if !bind_argument_type(bc, cargs[i], expected_pt, actual_t, modifiable, borrow_check) do return 0, false
 			}
-		} else if p.waiting_mode && .Default_Waited in p.fields[inst_pt.first_field + rt_idx].flags {
-			p.waiting_hit = true
-			return 0, false
-		} else if .Has_Default in p.fields[inst_pt.first_field + rt_idx].flags && .Default_Uses_Context in p.fields[inst_pt.first_field + rt_idx].flags {
-			p.has_context_use   = true
-			bc.saw_context_read = true
-			if bc.push_context_depth == 0 && bc.proc_symbol != 0 && !p.symbols[bc.proc_symbol].uses_context {
-				p.symbols[bc.proc_symbol].uses_context = true
-				p.symbols[bc.proc_symbol].kind_data.procedure.context_use_file = bc.file_index
-				p.symbols[bc.proc_symbol].kind_data.procedure.context_use_tok  = token
+		} else {
+			field_index := inst_pt.first_field + rt_idx
+			field       := &p.fields[field_index]
+			if .Has_Default in field.flags {
+				if !signature_only && !check_call_default(bc, field_index) do return 0, false
+				if !signature_only && field.metadata != nil &&
+				!check_default_return_statuses(bc, call_node, field.metadata.default_returns) do return 0, false
+				if .Default_Uses_Context in field.flags {
+					p.has_context_use   = true
+					bc.saw_context_read = true
+					if bc.push_context_depth == 0 && bc.proc_symbol != 0 && !p.symbols[bc.proc_symbol].uses_context {
+						p.symbols[bc.proc_symbol].uses_context = true
+						p.symbols[bc.proc_symbol].kind_data.procedure.context_use_file = bc.file_index
+						p.symbols[bc.proc_symbol].kind_data.procedure.context_use_tok  = p.files[bc.file_index].ast.nodes[call_node].token
+					}
+				}
 			}
 		}
 		rt_idx += 1
@@ -1847,9 +1853,20 @@ bind_specialization_argument :: proc(bc: ^Body_Checker, file: File_Id, parameter
 		}
 	} else {
 		optional := tf.ast.nodes[parameter].flags & parser.NODE_FLAG_OPTIONAL_BAKE != 0
-		val_t    := TYPE_INVALID
-		actual   := TYPE_INVALID
-		pattern  := tf.ast.nodes[pt_node]
+		previous_unevaluated := bc.unevaluated_operand
+		previous_inference   := bc.infer_call_result
+		// A required specialization argument is part of the type, even inside a fixed length.
+		if bc.length_operand && !optional && !p.checking_probe {
+			bc.unevaluated_operand = false
+			bc.infer_call_result   = false
+		}
+		defer {
+			bc.unevaluated_operand = previous_unevaluated
+			bc.infer_call_result   = previous_inference
+		}
+		val_t   := TYPE_INVALID
+		actual  := TYPE_INVALID
+		pattern := tf.ast.nodes[pt_node]
 		if pattern.kind == .Type_Named && pattern.flags & parser.NODE_FLAG_POLYMORPHIC != 0 {
 			actual = check_expr(bc, argument, TYPE_INVALID)
 			if actual == TYPE_INVALID do return TYPE_INVALID, false
@@ -2117,12 +2134,15 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 		variadic = check_variadic_inference_arguments(bc, tsym.file_index, tparams[var_idx], cargs[var_idx], variadic_form) or_return
 	}
 
-	repeatable := !p.parallel_mode && scope == nil && !has_variadic && !named && pos_idx == tparam_count &&
+	value_target      := bc.procedure_value_call
+	selects_procedure := value_target.file == bc.file_index && value_target.node == call_node
+	inspect_signature := signature_only || bc.infer_call_result || (bc.unevaluated_operand && !selects_procedure)
+	repeatable        := !inspect_signature && !p.parallel_mode && scope == nil && !has_variadic && !named && pos_idx == tparam_count &&
 	len(comptime_mask) == 0 && borrow_check == nil && !p.checking_probe && !p.suppress_errors && !p.waiting_mode &&
 	!p.table_full && p.error_count == 0 && bc.expand_depth == 0 && bc.proc_symbol != 0 && !slice.contains(deferred_arg, true)
 	if repeatable && bc.repeated_call.template == template_sym && slice.equal(bc.repeated_call.arguments, arg_types) {
 		if p.semantic_queries != nil do p.semantic_queries.stats.repeated_calls += 1
-		return bind_instance_arguments(bc, bc.repeated_call.instance, cn.token, nil, NO_INDEX_U32, cargs[:tparam_count], has_arg[:tparam_count])
+		return bind_instance_arguments(bc, bc.repeated_call.instance, call_node, nil, NO_INDEX_U32, cargs[:tparam_count], has_arg[:tparam_count])
 	}
 
 	// Two-pass unification: concrete argument types first, then untyped literals.
@@ -2151,9 +2171,9 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 	if has_modify && variadic_form == .Elements {
 		original_element = original_variadic_element(p, tsym.file_index, tparams[var_idx], ordered_names, key_types, ordered_is_val)
 	}
-	new_sid       := specialize_procedure(p, template_sym, bc.file_index, cn.token, ordered_names, key_types, ordered_is_val, ordered_vals, comptime_mask, signature_only = signature_only) or_return
+	new_sid       := specialize_procedure(p, template_sym, bc.file_index, cn.token, ordered_names, key_types, ordered_is_val, ordered_vals, comptime_mask, signature_only = inspect_signature) or_return
 	before_modify := arg_types if has_modify else nil
-	result, bound := bind_instance_arguments(bc, new_sid, cn.token, comptime_mask, var_idx, cargs[:tparam_count], has_arg[:tparam_count], variadic_form, before_modify, borrow_check, original_element)
+	result, bound := bind_instance_arguments(bc, new_sid, call_node, comptime_mask, var_idx, cargs[:tparam_count], has_arg[:tparam_count], variadic_form, before_modify, borrow_check, original_element, inspect_signature)
 	if bound && repeatable && !has_modify && !borrows_array && p.error_count == 0 do remember_inference(bc, template_sym, result, tparams[:tparam_count], arg_types[:tparam_count])
 	return result, bound
 }
@@ -2243,8 +2263,13 @@ specialize_procedure :: proc(p: ^Program, template_sym: u32, file: File_Id, tok:
 		}
 		mangled_name := strings.to_string(&nb)
 
-		inst_abi_id, _ := resolve_proc_abi(p, inst_file_id, inst_tdecl.flags, parser.attribute_abi_expr(p.files[inst_file_id].ast.nodes, inst_tdecl.attribute_metadata), inst_tdecl.token)
-		inst_proc_type := resolve_proc_signature_masked(p, inst_file_id, inst_tdecl.a, inst_tdecl.b, comptime_mask, tsym.calling_convention, inst_abi_id, false, tsym.is_pure, specialization)
+		inst_abi_id    := resolve_proc_abi(p, inst_file_id, inst_tdecl.flags, parser.attribute_abi_expr(p.files[inst_file_id].ast.nodes, inst_tdecl.attribute_metadata), inst_tdecl.token) or_return
+		inst_proc_type := TYPE_INVALID
+		if scope == nil {
+			inst_proc_type = resolve_proc_signature_masked(p, inst_file_id, inst_tdecl.a, inst_tdecl.b, comptime_mask, tsym.calling_convention, inst_abi_id, false, tsym.is_pure, specialization)
+		} else {
+			inst_proc_type = resolve_nested_instance_signature(p, inst_file_id, inst_tdecl, tsym, inst_abi_id, comptime_mask, specialization)
+		}
 		if inst_proc_type == TYPE_INVALID do return 0, false
 		new_sid = symbol_add(p) or_return
 		p.symbols[new_sid] = Symbol_Info {
@@ -2271,14 +2296,34 @@ specialize_procedure :: proc(p: ^Program, template_sym: u32, file: File_Id, tok:
 			if token != 0 do check_simd_bytes(p, new_sid, token, true)
 		}
 		// A group matches the signature. Only its winner can publish the instance and execute its defaults and body.
-		if signature_only do return new_sid, !p.table_full
+		if signature_only {
+			// A real inference request keeps signature metadata but cannot publish an unchecked body.
+			if !p.checking_probe do procedure_retire(p, new_sid)
+			return new_sid, !p.table_full
+		}
 		cache_procedure(p, &instance, template_sym, key_types, ordered_is_val, ordered_vals, new_sid, operator_scope)
 		if p.table_full do return 0, false
+		errors_before_defaults := p.error_count
 		check_proc_defaults(p, new_sid)
+		if p.error_count != errors_before_defaults || p.table_full || p.parallel_abort do return 0, false
 		if !check_instance_body(p, new_sid, first_binding, scope, specialization, comptime_mask, expected_result) do return 0, false
 	}
 	if p.table_full do return 0, false
 	return new_sid, true
+}
+
+// Inner procedure types also use the constants of this specialization's enclosing scope.
+@(cold)
+@(private = "file")
+resolve_nested_instance_signature :: proc(p: ^Program, file: File_Id, declaration: parser.Ast_Node, template: Symbol_Info,
+	abi: Abi_Id, mask: []bool, specialization: ^Specialization) -> Type_Id {
+	body: Body_Checker = ---
+	body_checker_init(&body, p, file, template.module_index)
+	if !nested_scope_bind_constants(&body, template.kind_data.procedure.nested_scope) do return TYPE_INVALID
+	previous   := p.active_bc
+	p.active_bc = &body
+	defer p.active_bc = previous
+	return resolve_proc_signature_masked(p, file, declaration.a, declaration.b, mask, template.calling_convention, abi, false, template.is_pure, specialization)
 }
 
 // Instantiates a polymorphic procedure from an expected concrete procedure type (`held: Grow = grow_by`).
@@ -2436,7 +2481,7 @@ expansion_parameters_match :: proc(count: u32, marks: []bool, fields: u32) -> bo
 }
 
 @(private = "file")
-expand_code_argument :: proc(bc: ^Body_Checker, parameter: Field_Info, argument: u32, supplied: bool, call_node: u32, macro_bindings: ^Saved_Nested_Scope) -> (Comptime_Value, bool) {
+expand_code_argument :: proc(bc: ^Body_Checker, parameter, original: Field_Info, argument: u32, supplied: bool, call_node: u32, macro_bindings: ^Saved_Nested_Scope, signature: Type_Id, specialization: ^Default_Specialization) -> (Comptime_Value, bool) {
 	p := bc.program
 	caller_file     := bc.file_index
 	default_present := parameter.default_node != parser.NO_NODE && .Has_Default in parameter.flags
@@ -2464,6 +2509,7 @@ expand_code_argument :: proc(bc: ^Body_Checker, parameter: Field_Info, argument:
 			return {}, false
 		}
 		restore_compile_bindings(p, macro_bindings)
+		if !check_expansion_default(bc, call_node, original, parameter, signature, specialization) do return {}, false
 		arg_body = nil
 		arg_file = parameter.file_index
 		arg_node = parameter.default_node
@@ -2476,6 +2522,7 @@ expand_code_argument :: proc(bc: ^Body_Checker, parameter: Field_Info, argument:
 		}
 		if !bind_argument_type(bc, argument, TYPE_CODE, argument_type) do return {}, false
 	}
+	if bc.unevaluated_operand do return {}, true
 	token         := p.files[arg_file].ast.nodes[arg_node].token
 	value, failed := eval_code_operand(p, arg_body, arg_file, arg_node, token, TYPE_CODE)
 	if failed do return {}, false
@@ -2503,7 +2550,7 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 	cf := p.files[caller_file]
 	cn := cf.ast.nodes[call_node]
 
-	if bc.proc_symbol == 0 && !bc.in_modify_block && !signature_only {
+	if bc.proc_symbol == 0 && !bc.in_modify_block && !bc.in_expand_default && !signature_only {
 		program_error_named(p, caller_file, error_place_node(call_node), "`#expand` procedure ", p.symbols[macro_sym].name, " can only be called inside a procedure body", "E6129")
 		return TYPE_INVALID
 	}
@@ -2650,6 +2697,7 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 	// compiler_architecture.md, "Determinism", rule 8).
 	inst_file_id     := NO_FILE
 	cloned_decl_node := parser.NO_NODE
+	pending_instance := NO_INDEX_U32
 	if p.parallel_mode {
 		inst_file_id = clone_worker_expansion(p, macro_sym, caller_file, call_node)
 		if inst_file_id == NO_FILE {
@@ -2662,6 +2710,7 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 		if held.macro_sym == macro_sym && held.call_file == caller_file && held.call_token == cn.token {
 			inst_file_id     = held.body_file
 			cloned_decl_node = p.files[held.body_file].ast.root
+			if held.body_node == parser.NO_NODE do pending_instance = previous - EXPAND_SYMBOL_BASE
 		}
 	}
 	if inst_file_id == NO_FILE {
@@ -2670,6 +2719,11 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 		if !clone_ok do return TYPE_INVALID
 		p.files[inst_file_id].place_file  = u32(caller_file) + 1
 		p.files[inst_file_id].place_token = cn.token
+	}
+	// A wait can interrupt the arguments before an instance is ready for lowering.
+	defer if !positional && !signature_only && !p.parallel_mode && !p.checking_probe && !bc.unevaluated_operand &&
+	!p.table_full && (p.waiting_hit || (bc.default_field_request != nil && bc.default_field_request^ != 0)) {
+		keep_waiting_expansion(p, macro_sym, caller_file, call_node, inst_file_id)
 	}
 	p.files[inst_file_id].operator_scope = operator_call_scope(p, caller_file, tsym.module_index)
 	cdecl := p.files[inst_file_id].ast.nodes[cloned_decl_node]
@@ -2803,23 +2857,33 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 	// Restore caller's poly/const bindings temporarily while checking caller's argument expressions.
 	macro_bindings := save_compile_bindings(p)
 	restore_compile_bindings(p, &caller_bindings)
+	default_specialization := Default_Specialization {types = ordered_val_types, is_value = ordered_is_val, values = ordered_vals}
+	default_key := &default_specialization if tsym.is_polymorphic else nil
 
 	rt_idx := u32(0)
 
 	for raw_i in 0..<tparam_count {
 		if iterator != nil && raw_i > 0 do break
 		if parameter_marked(comptime_mask, raw_i) do continue
-		pf     := p.fields[mpt.first_field + rt_idx]
-		rt_idx += 1
+		pf       := p.fields[mpt.first_field + rt_idx]
+		rt_idx   += 1
+		original := pf
+		if !has_arg[raw_i] && .Has_Default in pf.flags {
+			original.file_index   = tsym.file_index
+			original.default_node = tf.ast.nodes[tparams[raw_i]].b
+			pf.file_index         = inst_file_id
+			pf.default_node       = p.files[inst_file_id].ast.nodes[cloned_tparams[raw_i]].b
+		}
 
 		if pf.type_id == TYPE_CODE {
 			if p.parallel_mode {
 				p.parallel_abort = true
 				return TYPE_INVALID
 			}
-			value, valid := expand_code_argument(bc, pf, cargs[raw_i], has_arg[raw_i], call_node, &macro_bindings)
+			if signature_only && !has_arg[raw_i] && .Has_Default in pf.flags do continue
+			value, valid := expand_code_argument(bc, pf, original, cargs[raw_i], has_arg[raw_i], call_node, &macro_bindings, macro_proc_type, default_key)
 			if !valid do return TYPE_INVALID
-			if signature_only do continue
+			if signature_only || bc.unevaluated_operand do continue
 			constant := comptime_commit_value(p, value)
 			if constant == 0 do return TYPE_INVALID
 			if len(code_bindings) == 0 {
@@ -2871,7 +2935,7 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 				if !bind_variadic_argument(bc, argument, vslice, variadic_form, original_element, borrow_check) do return TYPE_INVALID
 			}
 
-			if signature_only do continue
+			if signature_only || bc.unevaluated_operand do continue
 			velem := p.types[vslice].element_type
 			vlid, allocated := body_alloc_local_only(bc, pf.name, vslice, false, 0)
 			if !allocated do return TYPE_INVALID
@@ -2942,19 +3006,16 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 				is_cloc   = true
 			} else if .Has_Default in pf.flags {
 				restore_compile_bindings(p, &macro_bindings)
-				def_bc: Body_Checker = ---
-				body_checker_init(&def_bc, p, inst_file_id, tsym.module_index, bc.proc_symbol, macro_proc_type)
-				def_node := p.files[inst_file_id].ast.nodes[cloned_tparams[raw_i]].b
-				body_ensure_root_scope(&def_bc)
-				_ = check_expr(&def_bc, def_node, pf.type_id)
+				valid := check_expansion_default(bc, call_node, original, pf, macro_proc_type, default_key)
 				restore_compile_bindings(p, &caller_bindings)
-				bind_file = inst_file_id
-				bind_node = def_node
+				if !valid do return TYPE_INVALID
+				bind_file = pf.file_index
+				bind_node = pf.default_node
 			} else {
 				program_error(p, caller_file, cn.token, "missing required argument in #expand call", "E6140")
 				return TYPE_INVALID
 			}
-			if signature_only do continue
+			if signature_only || bc.unevaluated_operand do continue
 			vlid, allocated := body_alloc_local_only(bc, pf.name, pf.type_id, false, 0)
 			if !allocated do return TYPE_INVALID
 			val_param_names[val_param_count] = pf.name
@@ -2970,6 +3031,7 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 	}
 
 	if signature_only do return macro_proc_type
+	if bc.unevaluated_operand do return mpt.kind_data.procedure_returns.type_id
 
 	// Commit argument bindings contiguously before recursively expanding nested `#expand` calls.
 	if !reserve_expansion(p, 1, int(val_param_count)) {
@@ -3045,16 +3107,20 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 	saved_fi := bc.file_index
 	saved_mi := bc.module_index
 	saved_pt := bc.proc_type
-	saved_ld := bc.loop_depth
+	saved_default_returns := bc.default_returns
+	saved_yield := bc.in_yield_block
+	saved_ld    := bc.loop_depth
 	saved_switch_depth := bc.switch_depth
-	saved_dd        := bc.defer_depth
-	bc.file_index    = inst_file_id
-	bc.module_index  = tsym.module_index
-	bc.proc_type     = macro_proc_type
-	bc.loop_depth    = 0
-	bc.switch_depth  = 0
-	bc.defer_depth   = 0
-	bc.expand_depth += 1
+	saved_dd       := bc.defer_depth
+	bc.file_index   = inst_file_id
+	bc.module_index = tsym.module_index
+	bc.proc_type    = macro_proc_type
+	bc.default_returns = {}
+	bc.in_yield_block  = false
+	bc.loop_depth      = 0
+	bc.switch_depth    = 0
+	bc.defer_depth     = 0
+	bc.expand_depth   += 1
 	previous_iterator := bc.iterator
 	bc.iterator        = iterator
 	if iterator != nil {
@@ -3079,14 +3145,16 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 		check_stmt(bc, cdecl.c)
 	}
 
-	bc.iterator      = previous_iterator
-	bc.expand_depth -= 1
-	bc.file_index    = saved_fi
-	bc.module_index  = saved_mi
-	bc.proc_type     = saved_pt
-	bc.loop_depth    = saved_ld
-	bc.switch_depth  = saved_switch_depth
-	bc.defer_depth   = saved_dd
+	bc.iterator        = previous_iterator
+	bc.expand_depth   -= 1
+	bc.file_index      = saved_fi
+	bc.module_index    = saved_mi
+	bc.proc_type       = saved_pt
+	bc.default_returns = saved_default_returns
+	bc.in_yield_block  = saved_yield
+	bc.loop_depth      = saved_ld
+	bc.switch_depth    = saved_switch_depth
+	bc.defer_depth     = saved_dd
 	body_pop_scope(bc)
 
 	if mpt.kind_data.procedure_returns.type_id != TYPE_VOID && mpt.kind_data.procedure_returns.type_id != TYPE_INVALID && named_ret_count == 0 {
@@ -3103,8 +3171,11 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 		else do storage_error(p, caller_file, cn.token, "the compiler cannot store the #expand call", "E6143")
 		return TYPE_INVALID
 	}
-	inst_idx := p.expand_instance_count
-	p.expand_instance_count += 1
+	inst_idx := pending_instance
+	if inst_idx == NO_INDEX_U32 {
+		inst_idx = p.expand_instance_count
+		p.expand_instance_count += 1
+	}
 	p.expand_instances[inst_idx] = Expand_Instance {
 		.macro_sym,
 		body_file = inst_file_id,
@@ -3123,6 +3194,56 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 	p.files[caller_file].node_symbols[call_node] = EXPAND_SYMBOL_BASE + inst_idx
 	p.files[caller_file].node_types[call_node]   = mpt.kind_data.procedure_returns.type_id
 	return mpt.kind_data.procedure_returns.type_id
+}
+
+@(cold)
+@(private = "file")
+keep_waiting_expansion :: proc(p: ^Program, macro_symbol: u32, file: File_Id, node: u32, copy: File_Id) {
+	source   := p.files[file]
+	token    := source.ast.nodes[node].token
+	previous := source.node_symbols[node]
+	if previous >= EXPAND_SYMBOL_BASE && previous < BUILTIN_SYMBOL_BASE && previous - EXPAND_SYMBOL_BASE < p.expand_instance_count &&
+	p.expand_instances[previous - EXPAND_SYMBOL_BASE].body_file == copy do return
+	if !reserve_expansion(p, 1, 0) {
+		storage_error(p, file, token, "the compiler cannot store the #expand call", "E6143")
+		return
+	}
+	index := p.expand_instance_count
+	p.expand_instance_count += 1
+	p.expand_instances[index] = {
+		macro_sym  = macro_symbol,
+		body_file  = copy,
+		body_node  = parser.NO_NODE,
+		call_file  = file,
+		call_node  = node,
+		call_token = token,
+	}
+	source.node_symbols[node] = EXPAND_SYMBOL_BASE + index
+}
+
+@(cold)
+@(private = "file")
+check_expansion_default :: proc(bc: ^Body_Checker, call_node: u32, original, field: Field_Info, signature: Type_Id, specialization: ^Default_Specialization) -> bool {
+	p := bc.program
+	if !enter_parameter_default(p, original, specialization) do return false
+	defer leave_parameter_default(p, original, specialization)
+	checker: Body_Checker = ---
+	body_checker_init(&checker, p, field.file_index, p.files[field.file_index].module_index, bc.proc_symbol, signature)
+	checker.owner_symbol = bc.owner_symbol
+	checker.default_returns.collect = true
+	checker.default_field_request   = bc.default_field_request
+	checker.in_expand_default       = true
+	checker.unevaluated_operand     = bc.unevaluated_operand
+	checker.expand_depth = bc.expand_depth + 1
+	body_ensure_root_scope(&checker)
+	previous   := p.active_bc
+	p.active_bc = &checker
+	defer p.active_bc = previous
+	errors := p.error_count
+	actual := check_expr(&checker, field.default_node, field.type_id)
+	if p.waiting_hit || checker.hit_polymorphic_call || (checker.default_field_request != nil && checker.default_field_request^ != 0) do return false
+	if !finish_parameter_default(&checker, field, actual, errors) do return false
+	return check_default_return_statuses(bc, call_node, checker.default_returns.statuses)
 }
 
 // Writes the part of a mangled name for the constant `constant_id`, by its value, as the cache of the instances compares
@@ -3225,7 +3346,7 @@ bake_resolve_proc_expr :: proc(p: ^Program, bc: ^Body_Checker, file_index: File_
 	}
 	symbol := namespace_reference(p, file_index, expr_node, bc)
 	if symbol == 0 || p.symbols[symbol].kind != .Proc do return 0, false
-	if !p.suppress_errors do syntax_record_use(p, file_index, expr_node, symbol)
+	syntax_record_use(p, file_index, expr_node, symbol)
 	return symbol, true
 }
 
@@ -3571,15 +3692,24 @@ resolve_bake_arguments :: proc(p: ^Program, bc: ^Body_Checker, file_index: File_
 
 	inst_file_id, inst_decl_node, clone_ok := clone_subtree_for_expand(p, tsym.file_index, tsym.decl_node, file_index, n.token)
 	if !clone_ok do return 0, false
-	inst_tdecl := p.files[inst_file_id].ast.nodes[inst_decl_node]
+	inst_tdecl   := p.files[inst_file_id].ast.nodes[inst_decl_node]
+	ns, scope_ok := memory.arena_allocate(p.arena, Nested_Scope)
+	if !scope_ok {
+		storage_error(p, file_index, n.token, "the checker cannot allocate the #bake_arguments scope", "E5004")
+		return 0, false
+	}
 
 	// Build specialized signature omitting baked parameters.
-	before_signature := save_compile_bindings(p)
+	before_signature := save_compile_bindings(p, replace = true)
 	if poly_bcount > 0 {
 		p.poly_bindings      = poly_bindings[:poly_bcount]
 		p.poly_binding_count = poly_bcount
 	}
-	inst_abi_id, _ := resolve_proc_abi(p, inst_file_id, inst_tdecl.flags, parser.attribute_abi_expr(p.files[inst_file_id].ast.nodes, inst_tdecl.attribute_metadata), inst_tdecl.token)
+	inst_abi_id, abi_ok := resolve_proc_abi(p, inst_file_id, inst_tdecl.flags, parser.attribute_abi_expr(p.files[inst_file_id].ast.nodes, inst_tdecl.attribute_metadata), inst_tdecl.token)
+	if !abi_ok {
+		restore_compile_bindings(p, &before_signature)
+		return 0, false
+	}
 	inst_proc_type := TYPE_INVALID
 	// A later bake reads the declaration even when the signature is concrete.
 	nodes := p.files[inst_file_id].ast.nodes
@@ -3605,14 +3735,14 @@ resolve_bake_arguments :: proc(p: ^Program, bc: ^Body_Checker, file_index: File_
 			}
 		}
 	} else {
-		inst_proc_type = resolve_proc_signature_abi(p, inst_file_id, nodes[inst_decl_node].a, inst_tdecl.b, tsym.calling_convention, inst_abi_id, false, tsym.is_pure)
+		inst_proc_type = resolve_proc_signature_masked(p, inst_file_id, nodes[inst_decl_node].a, inst_tdecl.b, nil, tsym.calling_convention, inst_abi_id, false, tsym.is_pure,
+			declaring_scope = &ns)
 	}
 	restore_compile_bindings(p, &before_signature)
 	if (!remaining && inst_proc_type == TYPE_INVALID) || p.table_full do return 0, false
 
-	ns, scope_ok := memory.arena_allocate(p.arena, Nested_Scope)
 	constants, constants_ok := memory.arena_allocate_slice_uninitialized(p.arena, Local_Const_Snap, len(previous.local_consts) + int(baked_count - type_count))
-	if !scope_ok || !constants_ok {
+	if !constants_ok {
 		storage_error(p, file_index, n.token, "the checker cannot allocate the #bake_arguments scope", "E5004")
 		return 0, false
 	}

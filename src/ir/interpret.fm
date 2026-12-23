@@ -1,9 +1,7 @@
 #module ir
 
-// The interpreter of the IR for `#run` (src/md/infrastructure/one_ir.md, "Step 5: `#run` on the IR"), sub-step 1: the
-// memory of bytes with the addresses of the target, the frames as a list, and the scalar and memory operations. A run
-// gives up on each other operation, on a fault and at the end of its budget, and the interpreter of the AST runs the
-// same call again (`checker.run_on_ir`); compile-time code is pure, so a run that gave up changed nothing.
+// The IR interpreter executes `#run` with the target's memory layout. A blocked request keeps its
+// completed effects. Replaying a call can repeat a workspace edit or change a retained global.
 
 #import "base:intrinsics"
 #import "std:collections"
@@ -28,16 +26,8 @@ INTERPRET_MEMORY\ _SIZE :: 4 * 1024 * 1024 * 1024
 INTERPRET_ARENA\  _SIZE :: 4 * 1024 * 1024 * 1024
 // The address space of the expression of a run, lowered for that run only.
 INTERPRET_EXPRESSION_SIZE :: 256 * 1024 * 1024
-// The operations of a run, as the budget of the interpreter of the AST counts its steps (`checker.COMPTIME_MAX_STEPS`).
-INTERPRET_STEP_BUDGET :: u64(1) << 32
 // Maximum nesting of an IR `#run` triggered on demand (such as a constant/global `#run` initializer) inside an outer run.
 INTERPRET_MAX_NESTED :: u32(8)
-
-Interpret_Saved_Symbol :: struct {
-	symbol:  u32,
-	address: u64,
-	run:     u32,
-}
 
 Interpret_Allocation :: struct {
 	start:       u64,
@@ -46,7 +36,8 @@ Interpret_Allocation :: struct {
 	symbol:      u32,
 	object:      u32,
 	loaded_file: u32,
-	text:        bool,
+	text:        string,
+	is_text:     bool,
 }
 
 // A procedure as the interpreter runs it: its IR, lowered once for the compile, and the values that do not change
@@ -84,41 +75,50 @@ Interpreter :: struct {
 	pointer_kind:      Ir_Type,
 	program:    ^checker.Program,
 	arena:      memory.Arena, // the procedures that the interpreter lowered, for the whole compile
-	memory:     memory.Arena, // the frames of the run that runs
-	data:       memory.Arena, // the data of the run that runs, which lives to its end
-	expression: memory.Arena, // the expression of the run that runs, lowered for it only
 	procedures: [^]^Interpret_Function,
-	procedure_count:   u32,
+	procedure_count: u32,
+	next_run:        u32,
+	nested_depth:    u32,
+	initializer_depth: u32,
+	active:   Interpret_Run_State,
+	parked:   ^Interpret_Continuation,
+	reusable: ^Interpret_Continuation,
+	// The values of `Allocator_Mode` and `Allocator_Error` of `std:memory`, in the order of `Run_Allocator_Mode` and
+	// `Run_Allocator_Error`, read by name at the first call of the allocator of a run.
+	allocator_modes:  [8]i64,
+	allocator_errors: [4]i64,
+	allocator_names:  bool,
+}
+
+@(private)
+Interpret_Stack :: struct {
 	registers:         [^]u64,
 	register_capacity: u32,
 	register_count:    u32,
-	frames:   collections.Stack(Interpret_Frame),
-	run:      u32,
-	next_run: u32,
-	nested\    _depth: u32,
-	initializer_depth: u32,
-	steps: u64,
-	// Symbols whose `symbol_addresses`/`symbol_runs` were overwritten during a nested run, restored when it returns.
-	symbol_journal:       [64]Interpret_Saved_Symbol,
-	symbol_journal_count: u32,
+	frames: collections.Stack(Interpret_Frame),
+}
+
+@(private)
+Interpret_Run_State :: struct {
+	memory:     memory.Arena, // Target frames return their storage on exit.
+	data:       memory.Arena, // Addresses of globals and arguments survive a return.
+	expression: memory.Arena, // Lowered expressions and register tables survive a suspension.
+	stack:      Interpret_Stack,
+	run:        u32,
+	steps:      u64,
 	// The evaluation that the run serves, which gives the initial value of a global, and whether the run owns the
 	// globals (`checker.Comptime_Eval.ir_whole_run`).
 	evaluation:   ^checker.Comptime_Eval,
 	owns_globals: bool,
-	// A procedure that the run calls has an error in its body, which its check reported: the run fails, and the
-	// interpreter of the AST does not run it again, which would check the body again and report the error twice.
+	// A diagnosed failure must not receive a second error at the call site.
 	failed: bool,
-	// For each symbol of a constant or a global that a run reads: its address in the data of the run whose number
-	// `symbol_runs` holds.
-	symbol_addresses: [^]u64,
-	symbol_runs:      [^]u32,
-	symbol_capacity:  u32,
-	object_addresses: collections.Map(u32, u64),
+	symbol\    _addresses: collections.Map(u32, u64),
+	object\    _addresses: collections.Map(u32, u64),
 	loaded_file_addresses: collections.Map(u32, u64),
 	text\      _addresses: collections.Map(string, u64),
 	uses_retained_storage: bool,
 	descriptor_addresses:  []u64,
-	// Sorted log of every `interpreter.data` allocation during the current run, for O(log N) relocation during commit.
+	// Sorted log of every `interpreter.active.data` allocation during the current run, for O(log N) relocation during commit.
 	data_allocations:       []Interpret_Allocation,
 	data_allocation_count:  u32,
 	data_allocation_start:  u32,
@@ -126,13 +126,69 @@ Interpreter :: struct {
 	frame_allocation_start: int,
 	// The address of the context of the run, as the register of the code holds it, and of its default record; 0 until
 	// the first use in the run (`interpret_context_ready`).
-	context_address: u64,
-	default_context: u64,
-	// The values of `Allocator_Mode` and `Allocator_Error` of `std:memory`, in the order of `Run_Allocator_Mode` and
-	// `Run_Allocator_Error`, read by name at the first call of the allocator of a run.
-	allocator_modes:  [8]i64,
-	allocator_errors: [4]i64,
-	allocator_names:  bool,
+	context_address:      u64,
+	default_context:      u64,
+	continuation:         ^Interpret_Continuation,
+	projection_suspended: bool,
+}
+
+@(private)
+Interpret_Run_Site :: struct {
+	call: checker.Comptime_Run_Site,
+	// The same call site can be reached by another request or through a different entry form.
+	owner:  u32,
+	callee: u32,
+}
+
+@(private)
+Interpret_Continuation :: struct {
+	site:        Interpret_Run_Site,
+	state:       Interpret_Run_State,
+	initializer: ^Interpret_Initializer,
+	return_buffer: u64,
+	next: ^Interpret_Continuation,
+}
+
+@(private)
+Interpret_Patch_Job :: struct {
+	obj_id:   u32,
+	src_off:  u32,
+	src_size: u32,
+	dst_addr: u64,
+}
+
+// A suspended initializer keeps its storage and its own IR stack. The outer
+// instruction resumes first and reopens its children in request order.
+@(private)
+Interpret_Initializer :: struct {
+	symbol:     u32,
+	address:    u64,
+	position:   int,
+	jobs:       []Interpret_Patch_Job,
+	relocation: u32,
+	stack:      Interpret_Stack,
+	next:       ^Interpret_Initializer,
+}
+
+@(private)
+interpret_initializer :: proc(interpreter: ^Interpreter, symbol: u32, local: ^Interpret_Initializer) -> (state: ^Interpret_Initializer, ok: bool) {
+	continuation := interpreter.active.continuation
+	if continuation == nil do return local, true
+	state = continuation.initializer
+	if state != nil {
+		if state.symbol != symbol do return nil, false
+		continuation.initializer = state.next
+		return state, true
+	}
+	state        = memory.arena_allocate(&interpreter.active.expression, Interpret_Initializer) or_return
+	state.symbol = symbol
+	return state, true
+}
+
+@(private)
+interpret_suspend_initializer :: proc(interpreter: ^Interpreter, state: ^Interpret_Initializer) {
+	state.next = interpreter.active.continuation.initializer
+	interpreter.active.continuation.initializer = state
 }
 
 // The modes and the errors of `Allocator_Proc` that the allocator of a run answers, by their names in `std:memory`.
@@ -155,8 +211,12 @@ interpreter_of :: proc(program: ^checker.Program) -> ^Interpreter {
 	if program.run_interpreter != nil do return (^Interpreter)(program.run_interpreter)
 	arena, arena_ok := checker.scratch_reserve(program, INTERPRET_ARENA_SIZE)
 	if !arena_ok do return nil
-	data_base       := u64(INTERPRET_MEMORY_SIZE)
-	data_size       := INTERPRET_MEMORY_SIZE
+	interpreter, allocated := memory.arena_allocate(&arena, Interpreter)
+	if !allocated {
+		os.arena_release(arena)
+		return nil
+	}
+	data\    _base  := u64(INTERPRET_MEMORY_SIZE)
 	procedure_base  := INTERPRET_PROCEDURE_BASE
 	procedure_shift := u64(4)
 	pointer_kind    := interpret_ir_kind(program, checker.TYPE_RAWPTR)
@@ -164,35 +224,20 @@ interpreter_of :: proc(program: ^checker.Program) -> ^Interpreter {
 		data_base       = INTERPRET_32BIT_DATA_BASE
 		procedure_base  = INTERPRET_32BIT_PROCEDURE_BASE
 		procedure_shift = 0
-		data_size       = int(procedure_base - 1 - data_base)
 	}
-	run_memory, memory_ok     := checker.scratch_reserve(program, int(data_base - INTERPRET_MEMORY_BASE))
-	run_data, data_ok         := checker.scratch_reserve(program, data_size)
-	expression, expression_ok := checker.scratch_reserve(program, INTERPRET_EXPRESSION_SIZE)
-	if !memory_ok || !data_ok || !expression_ok {
-		os.arena_release(arena)
-		os.arena_release(run_memory)
-		os.arena_release(run_data)
-		os.arena_release(expression)
-		return nil
-	}
-	raw, ok := memory.arena_allocate_bytes(&arena, size_of(Interpreter), align_of(Interpreter))
-	if !ok do return nil
-	interpreter        := (^Interpreter)(raw_data(raw))
-	interpreter.program = program
-	interpreter.data_base         = data_base
-	interpreter.procedure_base    = procedure_base
-	interpreter.procedure_shift   = procedure_shift
+	interpreter.program         = program
+	interpreter.data_base       = data_base
+	interpreter.procedure_base  = procedure_base
+	interpreter.procedure_shift = procedure_shift
 	interpreter.allocator_address = procedure_base - (u64(1) << procedure_shift)
 	interpreter.pointer_kind      = pointer_kind
-	interpreter.arena      = arena
-	interpreter.memory     = run_memory
-	interpreter.data       = run_data
-	interpreter.expression = expression
-	interpreter.frame_allocations.allocator = memory.arena_allocator(&interpreter.arena)
-	interpreter.frames       = collections.stack_make([]Interpret_Frame {}, memory.arena_allocator(&interpreter.arena))
-	program.run_interpreter  = rawptr(interpreter)
-	program.run_reservations = {arena, run_memory, run_data, expression}
+	interpreter.arena = arena
+	if !interpret_reserve_run(interpreter, &interpreter.active) {
+		os.arena_release(arena)
+		return nil
+	}
+	program.run_interpreter = rawptr(interpreter)
+	program.run_cleanup     = interpreter_destroy
 	return interpreter
 }
 
@@ -216,17 +261,18 @@ interpret_procedure_symbol :: proc(interpreter: ^Interpreter, address: u64) -> (
 	return u32(index), true
 }
 
-// `checker.run_on_ir`: calls `callee` with `arguments`, or runs the expression `node` with `callee` 0, and gives the
-// result as a value of the interpreter of the AST.
+// The checker supplies an expression when the call needs its surrounding bindings.
+// A direct call can pass already evaluated arguments instead.
 interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, node: u32, callee: u32, arguments: []checker.Comptime_Value, result_type: checker.Type_Id) -> (value: checker.Comptime_Value, outcome: checker.Run_On_Ir_Outcome) {
 	program := ev.program
+	if checker.constant_dependency_blocked(program) do return {}, .Blocked
 	profile := program.native_profile
 	observation: checker.Profile_Run = ---
 	sample: ^checker.Profile_Run
 	start: i64
 	executed        := false
 	previous_sample := program.active_profile_run
-	if profile != nil && profile.receive_run != nil && !program.parallel_mode && (previous_sample != nil || !program.in_codegen) {
+	if profile != nil && profile.receive_run != nil && !program.parallel_mode && (previous_sample != nil || program.codegen_mode == .None) {
 		observation = {}
 		sample      = &observation
 		program.active_profile_run = sample
@@ -241,162 +287,114 @@ interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, n
 	}
 	interpreter := interpreter_of(program)
 	if interpreter == nil do return {}, .Gave_Up
-	nested := interpreter.evaluation != nil
-	if nested && interpreter.nested_depth >= INTERPRET_MAX_NESTED do return {}, .Gave_Up
-	// Save outer run state and arena marks when a constant/global `#run` initializer triggers inside an active run.
-	saved_run      := interpreter.run
-	saved_eval     := interpreter.evaluation
-	saved_owns     := interpreter.owns_globals
-	saved_objects  := interpreter.object_addresses
-	saved_loads    := interpreter.loaded_file_addresses
-	saved_text     := interpreter.text_addresses
-	saved_retained := interpreter.uses_retained_storage
-	interpreter.object_addresses      = {allocator = memory.arena_allocator(&interpreter.data)}
-	interpreter.loaded_file_addresses = {allocator = memory.arena_allocator(&interpreter.data)}
-	interpreter.text_addresses        = {allocator = memory.arena_allocator(&interpreter.data)}
-	interpreter.uses_retained_storage = false
-	defer {
-		interpreter.object_addresses      = saved_objects
-		interpreter.loaded_file_addresses = saved_loads
-		interpreter.text_addresses        = saved_text
-		interpreter.uses_retained_storage = saved_retained
+	parent_active := interpreter.active.evaluation != nil
+	token         := program.files[file_index].ast.nodes[node].token
+	if parent_active && interpreter.nested_depth >= INTERPRET_MAX_NESTED {
+		interpret_nesting_error(ev, file_index, token)
+		return {}, .Failed
 	}
-	saved_failed  := interpreter.failed
-	saved_context := interpreter.context_address
-	saved_default_context := interpreter.default_context
-	saved_steps         := interpreter.steps
-	saved_reg_count     := interpreter.register_count
-	saved_frames        := interpreter.frames
-	saved_journal_count := interpreter.symbol_journal_count
-	saved_alloc\ _count := interpreter.data_allocation_count
-	saved_data_start    := interpreter.data_allocation_start
-	saved_frame_count   := interpreter.frame_allocations.count
-	saved_frame_start   := interpreter.frame_allocation_start
-	saved_mem\  _mark   := memory.arena_mark(&interpreter.memory)
-	saved_data\ _mark   := memory.arena_mark(&interpreter.data)
-	saved_expr\ _mark   := memory.arena_mark(&interpreter.expression)
-	if sample != nil && nested do sample.inherited_bytes = i64(saved_mem_mark.used + saved_data_mark.used)
-	nested_frame_storage: [16]Interpret_Frame = ---
-	interpreter.next_run += 1
-	interpreter.run       = interpreter.next_run
-	saved_descriptors    := interpreter.descriptor_addresses
-	interpreter.descriptor_addresses = nil
-	defer interpreter.descriptor_addresses = saved_descriptors
-	interpreter.evaluation   = ev
-	interpreter.owns_globals = ev.ir_whole_run
-	interpreter.failed       = false
-	interpreter.context_address = 0
-	interpreter.default_context = 0
-	interpreter.steps = 0
-	if nested {
-		interpreter.data_allocation_start  = saved_alloc_count
-		interpreter.frame_allocation_start = saved_frame_count
-		interpreter.nested_depth += 1
-		interpreter.frames        = collections.stack_make(nested_frame_storage, memory.arena_allocator(&interpreter.expression))
-	} else {
-		interpreter.register_count       = 0
-		interpreter.frames.count         = 0
-		interpreter.symbol_journal_count = 0
-		interpreter.data_allocation_count   = 0
-		interpreter.data_allocation_start   = 0
-		interpreter.frame_allocations.count = 0
-		interpreter.frame_allocation_start  = 0
-		memory.arena_reset(&interpreter.memory, memory.Arena_Mark {used = 0})
-		interpreter.memory = os.arena_discard(interpreter.memory)
-		memory.arena_reset(&interpreter.data, memory.Arena_Mark {used = 0})
-		interpreter.data = os.arena_discard(interpreter.data)
-		memory.arena_reset(&interpreter.expression, memory.Arena_Mark {used = 0})
+	walk  := program.constant_walk
+	owner := u32(0)
+	if frame := program.constant_evaluation; frame != nil do owner = frame.symbol
+	call, concrete := checker.comptime_run_site(program, file_index, node)
+	site         := Interpret_Run_Site {.call, .owner, .callee}
+	continuation := interpret_take_continuation(interpreter, site) if concrete else nil
+	resuming     := continuation != nil
+	if resuming && (program.checking_probe || program.suppress_errors) {
+		continuation.next  = interpreter.parked
+		interpreter.parked = continuation
+		return {}, .Blocked
 	}
+	if !resuming && concrete && parent_active && ev.run_locals.count == 0 && checker.constant_order_can_suspend(program) {
+		continuation = interpret_continuation_create(interpreter, site)
+		if continuation == nil do return {}, .Gave_Up
+	}
+	activation := interpret_activate(interpreter, ev, continuation, resuming)
+	defer interpret_deactivate(interpreter, &activation)
+	previous_evaluation := activation.parent.evaluation if continuation == nil else nil
+	if sample != nil && parent_active && continuation == nil {
+		sample.inherited_bytes = i64(activation.parent.memory.used + activation.parent.data.used)
+	}
+	program.constant_walk = nil
 	defer {
-		if nested {
-			for interpreter.symbol_journal_count > saved_journal_count {
-				interpreter.symbol_journal_count -= 1
-				saved := interpreter.symbol_journal[interpreter.symbol_journal_count]
-				interpreter.symbol_addresses[saved.symbol] = saved.address
-				interpreter.symbol_runs[saved.symbol]      = saved.run
-			}
-
-			memory.arena_reset(&interpreter.memory, saved_mem_mark)
-			interpreter.data_allocation_count   = saved_alloc_count
-			interpreter.data_allocation_start   = saved_data_start
-			interpreter.frame_allocations.count = saved_frame_count
-			interpreter.frame_allocation_start  = saved_frame_start
-			memory.arena_reset(&interpreter.data, saved_data_mark)
-			memory.arena_reset(&interpreter.expression, saved_expr_mark)
-			interpreter.frames         = saved_frames
-			interpreter.register_count = saved_reg_count
-			interpreter.steps = saved_steps
-			interpreter.context_address = saved_context
-			interpreter.default_context = saved_default_context
-			interpreter.failed       = saved_failed
-			interpreter.owns_globals = saved_owns
-			interpreter.run        = saved_run
-			interpreter.evaluation = saved_eval
-			interpreter.nested_depth -= 1
-		} else {
-			interpreter.evaluation = nil
+		program.constant_walk = walk
+		if walk != nil {
+			if walk.pending.symbol != 0 do executed = false
+			else if executed && walk.run_body_started != nil do walk.run_body_started^ = true
 		}
 	}
+	suspend_walk := walk
+	if walk != nil && walk.run_body_started != nil && walk.run_body_started^ do suspend_walk = nil
 	procedure: ^Interpret_Function
-	if callee == 0 {
-		loaded := false
-		locals: checker.Run_Locals
-		if ev != saved_eval do locals = ev.run_locals
-		procedure, loaded = interpret_expression(interpreter, file_index, node, result_type, locals)
-		if !loaded do return {}, .Gave_Up
-	} else {
-		loaded: checker.Run_On_Ir_Outcome
-		procedure, loaded = interpret_procedure(interpreter, callee, file_index, program.files[file_index].ast.nodes[node].token)
-		if loaded == .Failed do return {}, .Failed
-		if loaded != .Done do return {}, .Gave_Up
-	}
-	// The arguments in the memory of the run: a scalar of at most 8 bytes is a value, a wider type (`i128`, `u128`,
-	// 16-byte `bit_set`/`bit_field`) or aggregate is passed by its address, matching `lower_procedure`.
-	argument_values, arguments_ready := memory.arena_allocate_slice_uninitialized(&interpreter.expression, u64, len(arguments))
-	if !arguments_ready do return {}, .Gave_Up
-
-	for argument, index in arguments {
-		procedure_type := &program.types[program.symbols[callee].type_id]
-		parameter_type := program.fields[procedure_type.first_field + u32(index)].type_id
-		parameter_size := program.types[checker.type_unwrap_distinct(program, parameter_type)].size
-		if checker.type_is_register_kind(program, parameter_type) && parameter_size <= 8 {
-			bits, scalar_ok := interpret_scalar_for_run(interpreter, parameter_type, argument)
-			if !scalar_ok do return {}, .Gave_Up
-			argument_values[index] = bits
-		} else {
-			address, allocated := interpret_allocate(interpreter, max(parameter_size, 1), 16, true)
-			if !allocated || !interpret_write_value(interpreter, address, parameter_type, argument) do return {}, .Gave_Up
-			argument_values[index] = address
-		}
-	}
-
 	return_buffer := u64(0)
-	if procedure.returns_in_memory {
-		size := program.types[checker.type_unwrap_distinct(program, result_type)].size
-		address, allocated := interpret_allocate(interpreter, max(size, 1), 16, true)
-		if !allocated do return {}, .Gave_Up
-		return_buffer = address
+	if resuming {
+		procedure     = interpreter.active.stack.frames.items[0].procedure
+		return_buffer = continuation.return_buffer
+		suspend_walk  = nil
+	} else {
+		if callee == 0 {
+			loaded: checker.Run_On_Ir_Outcome
+			locals: checker.Run_Locals
+			if ev != previous_evaluation do locals = ev.run_locals
+			procedure, loaded = interpret_expression(interpreter, file_index, node, result_type, locals)
+			if loaded != .Done do return {}, loaded
+		} else {
+			loaded: checker.Run_On_Ir_Outcome
+			procedure, loaded = interpret_procedure(interpreter, callee, file_index, token, suspend_walk)
+			if loaded != .Done do return {}, loaded
+			suspend_walk = nil
+		}
+		// The arguments in the memory of the run: a scalar of at most 8 bytes is a value, a wider type (`i128`, `u128`,
+		// 16-byte `bit_set`/`bit_field`) or aggregate is passed by its address, matching `lower_procedure`.
+		argument_values, arguments_ready := memory.arena_allocate_slice_uninitialized(&interpreter.active.expression, u64, len(arguments))
+		if !arguments_ready do return {}, .Gave_Up
+
+		for argument, index in arguments {
+			procedure_type := &program.types[program.symbols[callee].type_id]
+			parameter_type := program.fields[procedure_type.first_field + u32(index)].type_id
+			parameter_size := program.types[checker.type_unwrap_distinct(program, parameter_type)].size
+			if checker.type_is_register_kind(program, parameter_type) && parameter_size <= 8 {
+				bits, scalar_ok := interpret_scalar_for_run(interpreter, parameter_type, argument)
+				if !scalar_ok do return {}, .Gave_Up
+				argument_values[index] = bits
+			} else {
+				address, allocated := interpret_allocate(interpreter, max(parameter_size, 1), 16, true)
+				if !allocated || !interpret_write_value(interpreter, address, parameter_type, argument) do return {}, .Gave_Up
+				argument_values[index] = address
+			}
+		}
+
+		if procedure.returns_in_memory {
+			size := program.types[checker.type_unwrap_distinct(program, result_type)].size
+			address, allocated := interpret_allocate(interpreter, max(size, 1), 16, true)
+			if !allocated do return {}, .Gave_Up
+			return_buffer = address
+		}
+		if !interpret_enter(interpreter, procedure, argument_values, return_buffer, NO_VALUE, file_index, token, callee) do return {}, interpret_failure(ev, interpreter.active.failed)
+		if continuation != nil do continuation.return_buffer = return_buffer
 	}
-	if !interpret_enter(interpreter, procedure, argument_values, return_buffer, NO_VALUE, file_index, program.files[file_index].ast.nodes[node].token, callee) do return {}, .Failed if interpreter.failed else .Gave_Up
 	executed = true
-	result, finished := interpret_loop(interpreter)
-	if !finished do return {}, .Failed if interpreter.failed else .Gave_Up
+	result, finished := interpret_loop(interpreter, suspend_walk)
+	if !finished {
+		if interpreter.active.projection_suspended do return {}, .Blocked
+		return {}, interpret_failure(ev, interpreter.active.failed)
+	}
 	commit := commit_state(interpreter, ev)
 	defer commit_destroy(&commit)
-	if interpreter.uses_retained_storage && interpreter.owns_globals && ev != saved_eval && checker.comptime_can_publish(program) {
+	if interpreter.active.uses_retained_storage && interpreter.active.owns_globals && ev != previous_evaluation && checker.comptime_can_publish(program) {
 		// Two roots can share a pointee even when this run only names one of them.
 		for previous := program.retained_globals; previous != nil; previous = previous.next {
-			if _, ready := interpret_symbol_address(interpreter, previous.symbol); !ready do return {}, .Gave_Up
+			if _, ready := interpret_symbol_address(interpreter, previous.symbol); !ready do return {}, interpret_failure(ev, interpreter.active.failed)
 		}
 
 		commit.publish_retained  = true
 		commit.snapshot_retained = true
 
-		for allocation in interpreter.data_allocations[interpreter.data_allocation_start:interpreter.data_allocation_count] {
+		for allocation in interpreter.active.data_allocations[interpreter.active.data_allocation_start:interpreter.active.data_allocation_count] {
 			symbol := allocation.symbol
 			if symbol == 0 || program.symbols[symbol].kind != .Global || !program.symbols[symbol].kind_data.global.no_reset do continue
 			snapshot, ready := interpret_commit_object(&commit, allocation.start, program.symbols[symbol].type_id)
-			if !ready do return {}, .Failed if interpreter.failed else .Gave_Up
+			if !ready do return {}, interpret_failure(ev, interpreter.active.failed)
 			item, allocated := memory.arena_allocate(program.arena, checker.Retained_Global)
 			if !allocated do return {}, .Gave_Up
 			item.value = checker.comptime_commit_value(program, snapshot)
@@ -406,26 +404,41 @@ interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, n
 			commit.retained_globals = item
 		}
 
-		if !commit_retained_backings(&commit) do return {}, .Failed if interpreter.failed else .Gave_Up
+		if !commit_retained_backings(&commit) do return {}, interpret_failure(ev, interpreter.active.failed)
 		commit.snapshot_retained = false
 	}
 	converted    := checker.Comptime_Value {kind = .Int, type_id = checker.TYPE_VOID}
 	converted_ok := true
 	if result_type != checker.TYPE_INVALID && program.types[result_type].kind != .Void {
 		if procedure.returns_in_memory {
-			converted, converted_ok = interpret_read_value(&commit, return_buffer, result_type)
+			converted, converted_ok = interpret_read_value(&commit, return_buffer, result_type, preserve_string_storage = true)
 		} else if program.types[checker.type_unwrap_distinct(program, result_type)].kind == .Simd {
 			converted, converted_ok = interpret_read_value(&commit, result, result_type)
 		} else {
 			converted, converted_ok = interpret_read_scalar_result(&commit, result_type, result)
 		}
 	}
-	if !converted_ok || !commit_finish(&commit) do return {}, .Failed if interpreter.failed else .Gave_Up
+	if !converted_ok || !commit_finish(&commit) do return {}, interpret_failure(ev, interpreter.active.failed)
 	if commit.publish_retained {
 		ev.retained         = commit.retained_globals
 		ev.retained_objects = commit.retained_updates
 	}
 	return converted, .Done
+}
+
+@(private = "file")
+interpret_failure :: proc(ev: ^checker.Comptime_Eval, blocked: bool) -> checker.Run_On_Ir_Outcome {
+	if ev.had_error || ev.error_reported do return .Failed
+	return .Blocked if blocked else .Gave_Up
+}
+
+@(cold)
+@(private = "file")
+interpret_nesting_error :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, token: u32) {
+	if ev.had_error do return
+	checker.comptime_fail(ev, file_index, token, "nested `#run` execution reached its depth limit", "E7064")
+	checker.comptime_error_report(ev.program, ev)
+	ev.error_reported = true
 }
 
 // `checker.run_modify_on_ir`: lowers and executes a `#modify` block on the IR interpreter, updating `values` in place
@@ -436,8 +449,7 @@ interpret_run_modify :: proc(program: ^checker.Program, file_index: checker.File
 	defer if previous_sample != nil do program.active_profile_run = previous_sample
 	interpreter := interpreter_of(program)
 	if interpreter == nil do return false, "", false
-	nested := interpreter.evaluation != nil
-	if nested && interpreter.nested_depth >= INTERPRET_MAX_NESTED do return false, "", false
+	nested := interpreter.active.evaluation != nil
 	ev := checker.Comptime_Eval {
 		.program,
 		forbid_globals = true,
@@ -445,112 +457,29 @@ interpret_run_modify :: proc(program: ^checker.Program, file_index: checker.File
 		run_file       = call_file,
 		run_token      = call_tok,
 	}
-	saved_run      := interpreter.run
-	saved_eval     := interpreter.evaluation
-	saved_owns     := interpreter.owns_globals
-	saved_objects  := interpreter.object_addresses
-	saved_loads    := interpreter.loaded_file_addresses
-	saved_text     := interpreter.text_addresses
-	saved_retained := interpreter.uses_retained_storage
-	interpreter.object_addresses      = {allocator = memory.arena_allocator(&interpreter.data)}
-	interpreter.loaded_file_addresses = {allocator = memory.arena_allocator(&interpreter.data)}
-	interpreter.text_addresses        = {allocator = memory.arena_allocator(&interpreter.data)}
-	interpreter.uses_retained_storage = false
-	defer {
-		interpreter.object_addresses      = saved_objects
-		interpreter.loaded_file_addresses = saved_loads
-		interpreter.text_addresses        = saved_text
-		interpreter.uses_retained_storage = saved_retained
+	if nested && interpreter.nested_depth >= INTERPRET_MAX_NESTED {
+		interpret_nesting_error(&ev, call_file, call_tok)
+		return false, "", false
 	}
-	saved_failed  := interpreter.failed
-	saved_context := interpreter.context_address
-	saved_default_context := interpreter.default_context
-	saved_steps         := interpreter.steps
-	saved_reg_count     := interpreter.register_count
-	saved_frames        := interpreter.frames
-	saved_journal_count := interpreter.symbol_journal_count
-	saved_alloc\ _count := interpreter.data_allocation_count
-	saved_data_start    := interpreter.data_allocation_start
-	saved_frame_count   := interpreter.frame_allocations.count
-	saved_frame_start   := interpreter.frame_allocation_start
-	saved_mem\  _mark   := memory.arena_mark(&interpreter.memory)
-	saved_data\ _mark   := memory.arena_mark(&interpreter.data)
-	saved_expr\ _mark   := memory.arena_mark(&interpreter.expression)
-	nested_frame_storage: [16]Interpret_Frame = ---
-	interpreter.next_run += 1
-	interpreter.run       = interpreter.next_run
-	saved_descriptors    := interpreter.descriptor_addresses
-	interpreter.descriptor_addresses = nil
-	defer interpreter.descriptor_addresses = saved_descriptors
-	interpreter.evaluation   = &ev
-	interpreter.owns_globals = false
-	interpreter.failed       = false
-	interpreter.context_address = 0
-	interpreter.default_context = 0
-	interpreter.steps = 0
-	if nested {
-		interpreter.data_allocation_start  = saved_alloc_count
-		interpreter.frame_allocation_start = saved_frame_count
-		interpreter.nested_depth += 1
-		interpreter.frames        = collections.stack_make(nested_frame_storage, memory.arena_allocator(&interpreter.expression))
-	} else {
-		interpreter.register_count       = 0
-		interpreter.frames.count         = 0
-		interpreter.symbol_journal_count = 0
-		interpreter.data_allocation_count   = 0
-		interpreter.data_allocation_start   = 0
-		interpreter.frame_allocations.count = 0
-		interpreter.frame_allocation_start  = 0
-		memory.arena_reset(&interpreter.memory, memory.Arena_Mark {used = 0})
-		interpreter.memory = os.arena_discard(interpreter.memory)
-		memory.arena_reset(&interpreter.data, memory.Arena_Mark {used = 0})
-		interpreter.data = os.arena_discard(interpreter.data)
-		memory.arena_reset(&interpreter.expression, memory.Arena_Mark {used = 0})
-	}
-	defer {
-		if nested {
-			for interpreter.symbol_journal_count > saved_journal_count {
-				interpreter.symbol_journal_count -= 1
-				saved := interpreter.symbol_journal[interpreter.symbol_journal_count]
-				interpreter.symbol_addresses[saved.symbol] = saved.address
-				interpreter.symbol_runs[saved.symbol]      = saved.run
-			}
-
-			memory.arena_reset(&interpreter.memory, saved_mem_mark)
-			interpreter.data_allocation_count   = saved_alloc_count
-			interpreter.data_allocation_start   = saved_data_start
-			interpreter.frame_allocations.count = saved_frame_count
-			interpreter.frame_allocation_start  = saved_frame_start
-			memory.arena_reset(&interpreter.data, saved_data_mark)
-			memory.arena_reset(&interpreter.expression, saved_expr_mark)
-			interpreter.frames         = saved_frames
-			interpreter.register_count = saved_reg_count
-			interpreter.steps = saved_steps
-			interpreter.context_address = saved_context
-			interpreter.default_context = saved_default_context
-			interpreter.failed       = saved_failed
-			interpreter.owns_globals = saved_owns
-			interpreter.run        = saved_run
-			interpreter.evaluation = saved_eval
-			interpreter.nested_depth -= 1
-		} else {
-			interpreter.evaluation = nil
-		}
-	}
-	raw, allocated := memory.arena_allocate_bytes(&interpreter.expression, size_of(Interpret_Function), align_of(Interpret_Function))
+	if checker.constant_dependency_blocked(program) do return false, "", false
+	walk := program.constant_walk
+	if walk != nil && walk.run_body_started != nil do walk.run_body_started^ = true
+	program.constant_walk = nil
+	defer program.constant_walk = walk
+	activation := interpret_activate(interpreter, &ev)
+	defer interpret_deactivate(interpreter, &activation)
+	raw, allocated := memory.arena_allocate_bytes(&interpreter.active.expression, size_of(Interpret_Function), align_of(Interpret_Function))
 	if !allocated do return false, "", false
-	procedure         := (^Interpret_Function)(raw_data(raw))
-	saved_in_codegen  := program.in_codegen
-	program.in_codegen = true
-	program.lowering_for_run = true
-	function, failure       := lower_modify_block(&interpreter.expression, program, file_index, block_node, first_local, local_count, param_count)
-	program.in_codegen       = saved_in_codegen
-	program.lowering_for_run = false
+	procedure  := (^Interpret_Function)(raw_data(raw))
+	saved_mode := program.codegen_mode
+	program.codegen_mode = .Run
+	function, failure   := lower_modify_block(&interpreter.active.expression, program, file_index, block_node, first_local, local_count, param_count)
+	program.codegen_mode = saved_mode
 	if failure.refused do return false, "", false
 	procedure.function = function
-	if !interpret_prepare(interpreter, procedure, &interpreter.expression) do return false, "", false
+	if !interpret_prepare(interpreter, procedure, &interpreter.active.expression) do return false, "", false
 
-	param_ptrs, pointers_ready := memory.arena_allocate_slice_uninitialized(&interpreter.expression, u64, int(param_count))
+	param_ptrs, pointers_ready := memory.arena_allocate_slice_uninitialized(&interpreter.active.expression, u64, int(param_count))
 	if !pointers_ready do return false, "", false
 
 	for i in u32(0)..<param_count {
@@ -585,40 +514,70 @@ interpret_run_modify :: proc(program: ^checker.Program, file_index: checker.File
 	return ok_bits != 0, msg_val.str_val, true
 }
 
-// Evaluates a `#context_default`, constant, or global initializer into `dst_addr` without using `comptime_eval_expr`:
-// folds constants directly via `constant_value_fold`, and runs non-constant expressions on the IR interpreter.
-interpret_eval_init :: proc(interpreter: ^Interpreter, file_index: checker.File_Id, node: u32, target_type: checker.Type_Id, dst_addr: u64, allow_run: bool) -> bool {
+// A suspended initializer resumes its object write or IR stack. Only a new initializer needs folding.
+interpret_eval_init :: proc(interpreter: ^Interpreter, file_index: checker.File_Id, node: u32, target_type: checker.Type_Id, dst_addr: u64, allow_run: bool, state: ^Interpret_Initializer) -> bool {
 	program := interpreter.program
-	ev      := interpreter.evaluation
+	ev      := interpreter.active.evaluation
 	if ev == nil do return false
-	scratch := ev^
-	scratch.constant_value = !allow_run
-	val, folded := checker.constant_value_fold(&scratch, file_index, node, target_type)
-	if folded && !scratch.had_error {
-		val = checker.comptime_coerce(&scratch, val, target_type, file_index, program.files[file_index].ast.nodes[node].token)
-		if !scratch.had_error {
+	token := program.files[file_index].ast.nodes[node].token
+	procedure: ^Interpret_Function
+	if state.stack.frames.count == 0 {
+		if pending, found := interpret_pending_value(interpreter); found do return interpret_write_value(interpreter, dst_addr, target_type, pending)
+		errors  := program.error_count
+		cycles  := program.cycle_count
+		scratch := ev^
+		scratch.constant_value = !allow_run
+		val, folded := checker.constant_value_fold(&scratch, file_index, node, target_type)
+		if interpreter.active.projection_suspended do return false
+		if folded && !scratch.had_error {
+			val = checker.comptime_coerce(&scratch, val, target_type, file_index, program.files[file_index].ast.nodes[node].token)
+		}
+		waited := program.waiting_mode && program.waiting_hit
+		if scratch.had_error || program.error_count != errors || program.cycle_count != cycles || program.table_full || waited {
+			if scratch.had_error && !scratch.error_reported && !waited do checker.comptime_error_report(program, &scratch)
+			interpreter.active.failed = true
+			return false
+		}
+		if folded {
 			ev.steps = scratch.steps
 			return interpret_write_value(interpreter, dst_addr, target_type, val)
 		}
+		if !allow_run do return false
+		locals: checker.Run_Locals
+		if !checker.check_run_operand(program, file_index, node, target_type, nil, &locals) {
+			if interpreter.active.projection_suspended do return false
+			interpreter.active.failed = true
+			return false
+		}
+		loaded: checker.Run_On_Ir_Outcome
+		procedure, loaded = interpret_expression(interpreter, file_index, node, target_type, locals)
+		if interpreter.active.projection_suspended do return false
+		if loaded != .Done {
+			if loaded == .Blocked || loaded == .Failed do interpreter.active.failed = true
+			return false
+		}
+	} else {
+		procedure = state.stack.frames.items[0].procedure
 	}
-	if !allow_run do return false
-	locals: checker.Run_Locals
-	if !checker.check_run_operand(program, file_index, node, target_type, nil, &locals) do return false
-	// An initializer shares its caller's globals, allocations and publication boundary.
-	if interpreter.initializer_depth >= INTERPRET_MAX_NESTED do return false
+	if interpreter.initializer_depth >= INTERPRET_MAX_NESTED {
+		interpret_nesting_error(ev, file_index, token)
+		interpreter.active.failed = true
+		return false
+	}
 	interpreter.initializer_depth += 1
 	defer interpreter.initializer_depth -= 1
-	procedure    := interpret_expression(interpreter, file_index, node, target_type, locals) or_return
-	saved_frames := interpreter.frames
-	saved_count  := interpreter.register_count
-	storage: [16]Interpret_Frame = ---
-	interpreter.frames = collections.stack_make(storage, memory.arena_allocator(&interpreter.expression))
+	parent := interpreter.active.stack
 	defer {
-		interpreter.frames         = saved_frames
-		interpreter.register_count = saved_count
+		if interpreter.active.projection_suspended do state.stack = interpreter.active.stack
+		interpreter.active.stack = parent
 	}
-	token := program.files[file_index].ast.nodes[node].token
-	if !interpret_enter(interpreter, procedure, nil, dst_addr, NO_VALUE, file_index, token, 0) do return false
+	if state.stack.frames.count != 0 {
+		interpreter.active.stack = state.stack
+		state.stack = {}
+	} else {
+		interpreter.active.stack.frames = collections.stack_make([]Interpret_Frame {}, memory.arena_allocator(&interpreter.active.expression))
+		if !interpret_enter(interpreter, procedure, nil, dst_addr, NO_VALUE, file_index, token, 0) do return false
+	}
 	result := interpret_loop(interpreter) or_return
 	if procedure.returns_in_memory do return true
 	kind := interpret_ir_kind(program, target_type)
@@ -626,9 +585,8 @@ interpret_eval_init :: proc(interpreter: ^Interpreter, file_index: checker.File_
 	return interpret_store(interpreter, dst_addr, kind, result)
 }
 
-// Gives the procedure of `symbol`, lowered at its first call: its body is checked first, as the interpreter of the AST
-// checks it. `.Failed` when the body has an error, which the check reported; `.Gave_Up` when it cannot run here.
-interpret_procedure :: proc(interpreter: ^Interpreter, symbol: u32, call_file: checker.File_Id, call_token: u32) -> (procedure: ^Interpret_Function, outcome: checker.Run_On_Ir_Outcome) {
+// A body with a failed check or an unresolved dependency cannot enter the procedure cache.
+interpret_procedure :: proc(interpreter: ^Interpreter, symbol: u32, call_file: checker.File_Id, call_token: u32, walk: ^checker.Constant_Walk = nil) -> (procedure: ^Interpret_Function, outcome: checker.Run_On_Ir_Outcome) {
 	program := interpreter.program
 	if symbol == 0 || symbol >= program.symbol_count do return nil, .Gave_Up
 	if symbol >= interpreter.procedure_count {
@@ -654,107 +612,136 @@ interpret_procedure :: proc(interpreter: ^Interpreter, symbol: u32, call_file: c
 		defer program.symbols[symbol] = saved
 		return interpret_uncached_procedure(interpreter, symbol, call_file, call_token)
 	}
-	return interpret_uncached_procedure(interpreter, symbol, call_file, call_token)
+	return interpret_uncached_procedure(interpreter, symbol, call_file, call_token, walk)
 }
 
 @(private = "file")
-interpret_uncached_procedure :: proc(interpreter: ^Interpreter, symbol: u32, call_file: checker.File_Id, call_token: u32) -> (procedure: ^Interpret_Function, outcome: checker.Run_On_Ir_Outcome) {
+interpret_uncached_procedure :: proc(interpreter: ^Interpreter, symbol: u32, call_file: checker.File_Id, call_token: u32, walk: ^checker.Constant_Walk = nil) -> (procedure: ^Interpret_Function, outcome: checker.Run_On_Ir_Outcome) {
 	program := interpreter.program
 	sym     := &program.symbols[symbol]
 	if sym.is_foreign {
-		if ev := interpreter.evaluation; ev != nil {
+		if ev := interpreter.active.evaluation; ev != nil {
 			checker.comptime_fail_subject(ev, call_file, call_token, "`#run` cannot call ", sym.name, ", a foreign procedure", checker.COMPTIME_IMPURE_HELP, "E7074")
 			checker.comptime_error_report(program, ev)
 			ev.error_reported = true
 		}
-		interpreter.failed = true
+		interpreter.active.failed = true
 		return nil, .Failed
 	}
 	if sym.is_asm {
-		if ev := interpreter.evaluation; ev != nil {
+		if ev := interpreter.active.evaluation; ev != nil {
 			checker.comptime_fail_subject(ev, call_file, call_token, "`#run` cannot call ", sym.name, ", an `#asm` procedure", "", "E7075")
 			checker.comptime_error_report(program, ev)
 			ev.error_reported = true
 		}
-		interpreter.failed = true
+		interpreter.active.failed = true
 		return nil, .Failed
 	}
-	if program.modify_mode && program.waiting_mode && .Wave_Closed not_in sym.delivery && !sym.is_foreign && !sym.is_polymorphic {
+	if program.modify_mode && program.waiting_mode && .Wave_Closed not_in sym.delivery && !sym.is_polymorphic && checker.workspace_symbol_is_user_decl(program, symbol) {
 		program.waiting_hit = true
-		return nil, .Failed
+		return nil, .Blocked
 	}
 	if !sym.checked {
 		// A procedure whose check runs (a `#run` in its body calls it): report the cycle directly.
 		if sym.body_checking {
-			if ev := interpreter.evaluation; ev != nil {
+			if ev := interpreter.active.evaluation; ev != nil {
 				checker.comptime_fail_run_cycle(ev, call_file, call_token, sym.name)
 				checker.comptime_error_report(program, ev)
 				ev.error_reported = true
 			}
-			interpreter.failed = true
+			interpreter.active.failed = true
 			return nil, .Failed
 		}
 		errors_before := program.error_count
-		checker.check_single_proc_body(program, symbol)
-		if program.waiting_mode && program.waiting_hit do return nil, .Failed
+		if walk == nil {
+			checker.check_single_proc_body(program, symbol, from_run = true)
+		} else {
+			// A body can itself have a `#run`. Do not replay its check after that run executes.
+			started  := false
+			previous := walk.run_body_started
+			if previous == nil do walk.run_body_started = &started
+			program.constant_walk = walk
+			defer {
+				program.constant_walk = nil
+				walk.run_body_started = previous
+			}
+			checker.check_single_proc_body(program, symbol, from_run = true)
+			if checker.constant_dependency_blocked(program) {
+				checker.constant_suspend_run_body(program, symbol)
+				return nil, .Blocked
+			}
+		}
+		if program.waiting_mode && program.waiting_hit do return nil, .Blocked
+		if interpreter.active.projection_suspended do return nil, .Blocked
 		if program.error_count > errors_before do return nil, .Failed
-		if !program.symbols[symbol].checked do return nil, .Gave_Up
+		if !program.symbols[symbol].checked do return nil, .Blocked
 	}
-	if sym.body_check_failed do return nil, .Failed
+	if sym.body_check_failed do return nil, .Blocked
 
 	for root := program.replacement_roots; root != nil; root = root.next {
 		if root.symbol != symbol || root.file != sym.file_index do continue
 		checker.program_error(program, root.file, root.token, "a replacement binding cannot run at compile time", "E5612")
-		interpreter.failed = true
+		interpreter.active.failed = true
 		return nil, .Failed
 	}
 
 	raw, ok := memory.arena_allocate_bytes(&interpreter.arena, size_of(Interpret_Function), align_of(Interpret_Function))
 	if !ok do return nil, .Gave_Up
-	procedure := (^Interpret_Function)(raw_data(raw))
-	if !program.checking_probe do interpreter.procedures[symbol] = procedure
-	saved_in_codegen        := program.in_codegen
-	program.in_codegen       = true
-	program.lowering_for_run = true
-	function, failure       := lower_procedure(&interpreter.arena, program, symbol)
-	program.in_codegen       = saved_in_codegen
-	program.lowering_for_run = false
+	procedure  := (^Interpret_Function)(raw_data(raw))
+	saved_mode := program.codegen_mode
+	program.codegen_mode = .Run
+	function, failure   := lower_procedure(&interpreter.arena, program, symbol)
+	program.codegen_mode = saved_mode
+	if interpreter.active.projection_suspended do return nil, .Blocked
 	if failure.refused {
+		outcome = interpret_lowering_outcome(program, failure)
+		if outcome == .Blocked do return nil, outcome
 		procedure.refused = true
-		return nil, .Gave_Up
+	} else {
+		procedure.function = function
+		procedure.refused  = !interpret_prepare(interpreter, procedure, &interpreter.arena)
 	}
-	procedure.function = function
-	if !interpret_prepare(interpreter, procedure, &interpreter.arena) {
-		procedure.refused = true
-		return nil, .Gave_Up
-	}
+	if !program.checking_probe do interpreter.procedures[symbol] = procedure
+	if procedure.refused do return nil, .Gave_Up
 	return procedure, .Done
 }
 
+// A checked reference can have its type before its initializer has a value.
+@(private = "file")
+interpret_lowering_outcome :: proc(program: ^checker.Program, failure: Lower_Failure) -> checker.Run_On_Ir_Outcome {
+	if failure.node == parser.NO_NODE || u32(failure.file_index) >= program.file_count do return .Gave_Up
+	file := program.files[failure.file_index]
+	node := failure.node
+	n    := file.ast.nodes[node]
+	if n.kind != .Expr_Ident && (n.kind != .Expr_Selector || n.a == parser.NO_NODE || file.node_types[n.a] != checker.TYPE_INVALID) do return .Gave_Up
+	symbol := file.node_symbols[node]
+	if symbol == 0 || symbol >= program.symbol_count do return .Gave_Up
+	dependency := &program.symbols[checker.resolve_symbol_alias(program, symbol)]
+	if dependency.type_id == checker.TYPE_INVALID || (dependency.kind == .Const && (!dependency.const_evaluated || dependency.cycle_reported)) do return .Blocked
+	return .Gave_Up
+}
+
 // The expression `node` of a `#run` as a procedure of the run (`lower_run_expression`), lowered for this run only.
-interpret_expression :: proc(interpreter: ^Interpreter, file_index: checker.File_Id, node: u32, result_type: checker.Type_Id, locals: checker.Run_Locals) -> (procedure: ^Interpret_Function, ok: bool) {
+interpret_expression :: proc(interpreter: ^Interpreter, file_index: checker.File_Id, node: u32, result_type: checker.Type_Id, locals: checker.Run_Locals) -> (procedure: ^Interpret_Function, outcome: checker.Run_On_Ir_Outcome) {
 	program        := interpreter.program
-	raw, allocated := memory.arena_allocate_bytes(&interpreter.expression, size_of(Interpret_Function), align_of(Interpret_Function))
-	if !allocated do return nil, false
-	procedure         = (^Interpret_Function)(raw_data(raw))
-	saved_in_codegen := program.in_codegen
-	program.in_codegen       = true
-	program.lowering_for_run = true
-	function, failure       := lower_run_expression(&interpreter.expression, program, file_index, node, result_type, locals.first, locals.count)
-	program.in_codegen       = saved_in_codegen
-	program.lowering_for_run = false
-	if failure.refused do return nil, false
+	raw, allocated := memory.arena_allocate_bytes(&interpreter.active.expression, size_of(Interpret_Function), align_of(Interpret_Function))
+	if !allocated do return nil, .Gave_Up
+	procedure   = (^Interpret_Function)(raw_data(raw))
+	saved_mode := program.codegen_mode
+	program.codegen_mode = .Run
+	function, failure   := lower_run_expression(&interpreter.active.expression, program, file_index, node, result_type, locals.first, locals.count)
+	program.codegen_mode = saved_mode
+	if failure.refused do return nil, interpret_lowering_outcome(program, failure)
 	procedure.function = function
-	if !interpret_prepare(interpreter, procedure, &interpreter.expression) do return nil, false
-	return procedure, true
+	if !interpret_prepare(interpreter, procedure, &interpreter.active.expression) do return nil, .Gave_Up
+	return procedure, .Done
 }
 
 // Lays out the slots of `procedure` in a frame and checks that each operation is one that the interpreter runs. Its
 // tables go to `arena`, the arena of its lowering.
 interpret_prepare :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Function, arena: ^memory.Arena) -> bool {
 	function := &procedure.function
-	ir_resolve_inputs(function, false)
-	count := int(function.value_count)
+	count    := int(function.value_count)
 	offsets, offsets_ok := memory.arena_allocate_bytes(arena, max(count, 1) * 4, 4)
 	statics, statics_ok := memory.arena_allocate_bytes(arena, max(count, 1) * 8, 8)
 	if !offsets_ok || !statics_ok do return false
@@ -798,13 +785,11 @@ interpret_prepare :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 				if function.constants[v] != 1 && function.constants[v] != 2 && function.constants[v] != 4 && function.constants[v] != 8 do return false
 			}
 		case .Global_Address:
-			// A constant and a global: the value is written at the first use in a run, which gives up on a value that it
-			// cannot write (an address of the interpreter of the AST).
+			// A run owns its globals and constant storage. It cannot access foreign storage.
 			symbol := function.operand_a[v]
 			if symbol == 0 || symbol >= interpreter.program.symbol_count do return false
 			s := &interpreter.program.symbols[symbol]
 			if s.kind == .Global {
-				// The initial value is written at the first use in a run, which gives up on a value that it cannot write.
 				if s.is_foreign do return false
 			} else if s.kind != .Const || !s.const_is_array {
 				return false
@@ -833,7 +818,7 @@ interpret_prepare :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 
 // Only cache values that cannot trigger an initializer.
 interpret_statics :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Function) -> bool {
-	if procedure.statics_run == interpreter.run do return true
+	if procedure.statics_run == interpreter.active.run do return true
 	function := &procedure.function
 
 	for index in u32(0)..<function.value_count {
@@ -856,66 +841,69 @@ interpret_statics :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 		}
 	}
 
-	procedure.statics_run = interpreter.run
+	procedure.statics_run = interpreter.active.run
 	return true
 }
 
 // Keep the checked bytes as the key so the table never reads through a pointer of the run.
 interpret_text_address :: proc(interpreter: ^Interpreter, text: string) -> (address: u64, ok: bool) {
 	if u64(len(text)) >= checker.U32_MAX do return 0, false
-	if existing, found := collections.map_get(&interpreter.text_addresses, text); found do return existing, true
-	size   := u32(len(text))
-	address = interpret_allocate(interpreter, size + 1, 1, true) or_return
-	interpreter.data_allocations[interpreter.data_allocation_count - 1].text = true
+	if existing, found := collections.map_get(&interpreter.active.text_addresses, text); found do return existing, true
+	size       := u32(len(text))
+	address     = interpret_allocate(interpreter, size + 1, 1, true) or_return
+	allocation := &interpreter.active.data_allocations[interpreter.active.data_allocation_count - 1]
+	allocation.text    = text
+	allocation.is_text = true
 	if size != 0 {
 		place := interpret_host(interpreter, address, size) or_return
 		_      = memory.bytes_copy(([^]u8)(place)[:size], transmute([]u8) text)
 	}
-	if collections.map_set(&interpreter.text_addresses, text, address) != .None do return 0, false
+	if collections.map_set(&interpreter.active.text_addresses, text, address) != .None do return 0, false
 	return address, true
 }
 
 // Each run owns its resource bytes. The checker keeps the original build input.
 interpret_loaded_file_address :: proc(interpreter: ^Interpreter, identifier: u32) -> (address: u64, ok: bool) {
-	if existing, found := collections.map_get(&interpreter.loaded_file_addresses, identifier); found do return existing, true
+	if existing, found := collections.map_get(&interpreter.active.loaded_file_addresses, identifier); found do return existing, true
 	program   := interpreter.program
 	bytes     := program.loaded_files[identifier - 1].bytes
 	size      := u32(len(bytes))
 	alignment := checker.program_loaded_file_alignment(program)
 	address    = interpret_allocate(interpreter, size + 1, alignment, true) or_return
-	interpreter.data_allocations[interpreter.data_allocation_count - 1].loaded_file = identifier
+	interpreter.active.data_allocations[interpreter.active.data_allocation_count - 1].loaded_file = identifier
 	place := interpret_host(interpreter, address, size) or_return
 	_      = memory.bytes_copy(([^]u8)(place)[:size], bytes)
-	if collections.map_set(&interpreter.loaded_file_addresses, identifier, address) != .None do return 0, false
+	if collections.map_set(&interpreter.active.loaded_file_addresses, identifier, address) != .None do return 0, false
 	return address, true
 }
 
-// Makes the default record of the context of the run at its first use, in the data of the run: the allocator of the run in
-// `allocator` and `temp_allocator`, and each other `#context_default` as the interpreter of the AST evaluates it
-// (`checker.comptime_default_context`). The context of the run starts there, as the entry of a program sets its register.
+// A run publishes its default context only after all program defaults and both allocators are ready.
 interpret_context_ready :: proc(interpreter: ^Interpreter) -> bool {
-	if interpreter.default_context != 0 do return true
+	if interpreter.active.default_context != 0 do return true
 	program := interpreter.program
-	ev      := interpreter.evaluation
+	ev      := interpreter.active.evaluation
 	if ev == nil || program.context_type == checker.TYPE_INVALID do return false
-	record  := &program.types[program.context_type]
-	address := interpret_allocate(interpreter, max(record.size, 1), 16, true) or_return
-	scratch := ev^
+	record := &program.types[program.context_type]
+	local: Interpret_Initializer
+	state := interpret_initializer(interpreter, 0, &local) or_return
+	defer if interpreter.active.projection_suspended do interpret_suspend_initializer(interpreter, state)
+	if state.address == 0 do state.address = interpret_allocate(interpreter, max(record.size, 1), 16, true) or_return
+	address := state.address
 
-	for index in 0..<int(program.context_default_count) {
-		default := program.context_defaults[index]
+	for index in state.position..<int(program.context_default_count) {
+		state.position = index
+		default       := program.context_defaults[index]
 		// The fields 0 and 1 are `allocator` and `temp_allocator` (`checker.check_add_context_decls`). Compile-time code
 		// has no handler of the system: its failed check is an error of the compiler (src/md/features/context.md).
 		if default.field_index < 2 || default.field_index >= record.field_count || default.source != .Program do continue
 		field := &program.fields[record.first_field + default.field_index]
-		if !interpret_eval_init(interpreter, default.file_index, default.value_node, field.type_id, address + u64(field.offset), true) do return false
+		if !interpret_eval_init(interpreter, default.file_index, default.value_node, field.type_id, address + u64(field.offset), true, state) do return false
 	}
 
-	_ = scratch
 	if !interpret_store(interpreter, address, interpreter.pointer_kind, interpreter.allocator_address) do return false
 	if !interpret_store(interpreter, address + u64(checker.CONTEXT_OFFSET_TEMP_ALLOCATOR), interpreter.pointer_kind, interpreter.allocator_address) do return false
-	interpreter.default_context = address
-	interpreter.context_address = address
+	interpreter.active.default_context = address
+	interpreter.active.context_address = address
 	return true
 }
 
@@ -1038,63 +1026,50 @@ interpret_initial_value :: proc(program: ^checker.Program, s: ^checker.Symbol_In
 	return declaration.c if s.is_static_local else declaration.b
 }
 
-// The address of the constant or the global `symbol` in the data of the run, made at its first use in the run: with the
-// value of the constant, or the initial value of the global as the interpreter of the AST evaluates it at its first use in
-// an evaluation (`checker.comptime_get_or_init_global`). Each procedure of the run reads and writes the same bytes.
-interpret_symbol_address :: proc(interpreter: ^Interpreter, symbol: u32) -> (address: u64, ok: bool) #no_bounds_check {
+// Each run initializes a symbol on first use. All procedures in the run share its address.
+interpret_symbol_address :: proc(interpreter: ^Interpreter, requested: u32) -> (address: u64, ok: bool) #no_bounds_check {
 	program := interpreter.program
+	symbol  := requested
 	if symbol == 0 || symbol >= program.symbol_count do return 0, false
-	if symbol >= interpreter.symbol_capacity {
-		capacity := max(program.symbol_count, interpreter.symbol_capacity * 2, 1024)
-		addresses, addresses_ok := memory.arena_allocate_bytes(&interpreter.arena, int(capacity) * 8, 8)
-		runs, runs_ok := memory.arena_allocate_bytes(&interpreter.arena, int(capacity) * 4, 4)
-		if !addresses_ok || !runs_ok do return 0, false
-		new_addresses := ([^]u64)(raw_data(addresses))
-		new_runs      := ([^]u32)(raw_data(runs))
-
-		for index in 0..<interpreter.symbol_capacity {
-			new_addresses[index] = interpreter.symbol_addresses[index]
-			new_runs[index]      = interpreter.symbol_runs[index]
-		}
-
-		interpreter.symbol_addresses = new_addresses
-		interpreter.symbol_runs      = new_runs
-		interpreter.symbol_capacity  = capacity
+	symbol = checker.resolve_symbol_alias(program, symbol)
+	if stored, found := collections.map_get(&interpreter.active.symbol_addresses, symbol); found do return stored, true
+	s := &program.symbols[symbol]
+	if s.type_id == checker.TYPE_INVALID {
+		interpreter.active.failed = true
+		return 0, false
 	}
-	if interpreter.symbol_runs[symbol] == interpreter.run do return interpreter.symbol_addresses[symbol], true
-	s         := &program.symbols[symbol]
-	size      := program.types[checker.type_unwrap_distinct(program, s.type_id)].size
-	allocated := false
-	address, allocated = interpret_allocate(interpreter, max(size, 1), 16, true)
-	if !allocated do return 0, false
-	interpreter.data_allocations[interpreter.data_allocation_count - 1].symbol = symbol
+	if s.kind == .Const {
+		if checker.run_aggregate_address_cycle(program, symbol) {
+			interpreter.active.failed = true
+			return 0, false
+		}
+		if !s.const_settled && checker.comptime_can_publish(program) && !checker.const_aggregate_settle(program, symbol) {
+			interpreter.active.failed = true
+			return 0, false
+		}
+	}
+	size := program.types[checker.type_unwrap_distinct(program, s.type_id)].size
+	local: Interpret_Initializer
+	state := interpret_initializer(interpreter, symbol, &local) or_return
+	defer if interpreter.active.projection_suspended do interpret_suspend_initializer(interpreter, state)
+	if state.address == 0 {
+		state.address = interpret_allocate(interpreter, max(size, 1), 16, true) or_return
+		interpreter.active.data_allocations[interpreter.active.data_allocation_count - 1].symbol = symbol
+	}
+	address = state.address
 	// A reference back to the same object must see its reserved address.
-	if interpreter.nested_depth > 0 {
-		if int(interpreter.symbol_journal_count) >= len(interpreter.symbol_journal) do return 0, false
-		interpreter.symbol_journal[interpreter.symbol_journal_count] = Interpret_Saved_Symbol {
-			.symbol,
-			address = interpreter.symbol_addresses[symbol],
-			run     = interpreter.symbol_runs[symbol],
-		}
-		interpreter.symbol_journal_count += 1
-	}
-	interpreter.symbol_addresses[symbol] = address
-	interpreter.symbol_runs[symbol]      = interpreter.run
-	// A literal nested inside another constant must use the settled backing of each named member.
-	if s.kind == .Const && !s.const_busy && !s.const_settled && checker.comptime_can_publish(program) {
-		checker.const_aggregate_settle(program, symbol)
-		s = &program.symbols[symbol]
-	}
+	if collections.map_set(&interpreter.active.symbol_addresses, symbol, address) != .None do return 0, false
+	defer if interpreter.active.projection_suspended do _ = collections.map_remove(&interpreter.active.symbol_addresses, symbol)
 	if s.kind == .Const && s.kind_data.constant.comptime_id != 0 {
 		if !interpret_write_value(interpreter, address, s.type_id, program.comptime_values[s.kind_data.constant.comptime_id]) do return 0, false
 	} else if s.kind == .Const {
 		initial := program.files[s.file_index].ast.nodes[s.decl_node].b
-		if !interpret_eval_init(interpreter, s.file_index, initial, s.type_id, address, false) do return 0, false
+		if !interpret_eval_init(interpreter, s.file_index, initial, s.type_id, address, false, state) do return 0, false
 	} else {
-		ev := interpreter.evaluation
-		if !interpreter.owns_globals || ev == nil do return 0, false
+		ev := interpreter.active.evaluation
+		if !interpreter.active.owns_globals || ev == nil do return 0, false
 		if program.has_retained_globals {
-			if s.kind_data.global.no_reset do interpreter.uses_retained_storage = true
+			if s.kind_data.global.no_reset do interpreter.active.uses_retained_storage = true
 			if value := s.kind_data.global.retained_value; value != 0 {
 				object := program.comptime_values[value]
 				if !interpret_write_object_slice(interpreter, address, object.object_id, object.byte_offset, size) do return 0, false
@@ -1103,9 +1078,13 @@ interpret_symbol_address :: proc(interpreter: ^Interpreter, symbol: u32) -> (add
 		}
 		initial := interpret_initial_value(program, s)
 		if initial != parser.NO_NODE {
-			if !interpret_eval_init(interpreter, s.file_index, initial, s.type_id, address, true) do return 0, false
+			if !interpret_eval_init(interpreter, s.file_index, initial, s.type_id, address, true, state) do return 0, false
 		} else {
-			for write in checker.aggregate_defaults(program, s.type_id) {
+			defaults := checker.aggregate_defaults(program, s.type_id)
+
+			for index in state.position..<len(defaults) {
+				state.position = index
+				write         := defaults[index]
 				cell := address + u64(write.offset)
 				if write.value != 0 {
 					if !interpret_write_value(interpreter, cell, write.type_id, program.comptime_values[write.value]) do return 0, false
@@ -1126,34 +1105,35 @@ interpret_symbol_address :: proc(interpreter: ^Interpreter, symbol: u32) -> (add
 
 // Allocates `size` bytes in the frames of the run, or in its data with `data`.
 interpret_allocate :: proc(interpreter: ^Interpreter, size: u32, alignment: u32, data := false) -> (address: u64, ok: bool) {
-	region    := &interpreter.data if data else &interpreter.memory
+	region    := &interpreter.active.data if data else &interpreter.active.memory
 	eff_size  := max(size, 1)
 	eff_align := max(alignment, 1)
-	bytes, allocated := memory.arena_allocate_bytes(region, int(eff_size), int(eff_align))
+	// A slice at the end of this allocation must not resolve to the next allocation.
+	bytes, allocated := memory.arena_allocate_bytes(region, int(eff_size) + 1, int(eff_align))
 	if !allocated do return 0, false
 	if sample := interpreter.program.active_profile_run; sample != nil {
-		used := i64(interpreter.memory.used + interpreter.data.used) - sample.inherited_bytes
+		used := i64(interpreter.active.memory.used + interpreter.active.data.used) - sample.inherited_bytes
 		sample.peak_bytes = max(sample.peak_bytes, used)
 	}
 	base   := interpreter.data_base if data else INTERPRET_MEMORY_BASE
 	address = base + u64(uintptr(raw_data(bytes)) - uintptr(raw_data(region.buffer)))
 	if data {
-		if int(interpreter.data_allocation_count) >= len(interpreter.data_allocations) {
-			capacity     := max(2 * len(interpreter.data_allocations), 256)
+		if int(interpreter.active.data_allocation_count) >= len(interpreter.active.data_allocations) {
+			capacity     := max(2 * len(interpreter.active.data_allocations), 256)
 			raw, grow_ok := memory.arena_allocate_bytes_uninitialized(&interpreter.arena, capacity * size_of(Interpret_Allocation), align_of(Interpret_Allocation))
 			if !grow_ok do return 0, false
 			grown := ([^]Interpret_Allocation)(raw_data(raw))[:capacity]
 
-			for i in u32(0)..<interpreter.data_allocation_count do grown[i] = interpreter.data_allocations[i]
+			for i in u32(0)..<interpreter.active.data_allocation_count do grown[i] = interpreter.active.data_allocations[i]
 
-			interpreter.data_allocations = grown
+			interpreter.active.data_allocations = grown
 		}
-		interpreter.data_allocations[interpreter.data_allocation_count] = Interpret_Allocation {
+		interpreter.active.data_allocations[interpreter.active.data_allocation_count] = Interpret_Allocation {
 			start = address,
 			size  = eff_size,
 			align = eff_align,
 		}
-		interpreter.data_allocation_count += 1
+		interpreter.active.data_allocation_count += 1
 	}
 	return address, true
 }
@@ -1161,7 +1141,7 @@ interpret_allocate :: proc(interpreter: ^Interpreter, size: u32, alignment: u32,
 // The host place of `size` bytes at `address` of the run, when the whole range is in the used part of its region.
 interpret_host :: proc(interpreter: ^Interpreter, address: u64, size: u32) -> (place: rawptr, ok: bool) #no_bounds_check {
 	if address < INTERPRET_MEMORY_BASE do return nil, false
-	region := &interpreter.data if address >= interpreter.data_base else &interpreter.memory
+	region := &interpreter.active.data if address >= interpreter.data_base else &interpreter.active.memory
 	offset := address - (interpreter.data_base if address >= interpreter.data_base else INTERPRET_MEMORY_BASE)
 	if offset + u64(size) > u64(region.used) || offset + u64(size) < offset do return nil, false
 	return rawptr(uintptr(raw_data(region.buffer)) + uintptr(offset)), true
@@ -1171,28 +1151,28 @@ interpret_host :: proc(interpreter: ^Interpreter, address: u64, size: u32) -> (p
 interpret_enter :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Function, arguments: []u64, return_buffer: u64, result: Value_Id, call_file: checker.File_Id, call_token: u32, symbol: u32) -> bool #no_bounds_check {
 	if !interpret_statics(interpreter, procedure) do return false
 	function := &procedure.function
-	base     := interpreter.register_count
+	base     := interpreter.active.stack.register_count
 	needed   := base + function.value_count
-	if needed > interpreter.register_capacity {
-		capacity := max(needed, interpreter.register_capacity * 2, 1024)
-		raw      := memory.arena_allocate_bytes_uninitialized(&interpreter.arena, int(capacity) * 8, 8) or_return
+	if needed > interpreter.active.stack.register_capacity {
+		capacity := max(needed, interpreter.active.stack.register_capacity * 2, 1024)
+		raw      := memory.arena_allocate_bytes_uninitialized(&interpreter.active.expression, int(capacity) * 8, 8) or_return
 		grown    := ([^]u64)(raw_data(raw))
 
-		for index in u32(0)..<interpreter.register_count do grown[index] = interpreter.registers[index]
+		for index in u32(0)..<interpreter.active.stack.register_count do grown[index] = interpreter.active.stack.registers[index]
 
-		interpreter.registers         = grown
-		interpreter.register_capacity = capacity
+		interpreter.active.stack.registers         = grown
+		interpreter.active.stack.register_capacity = capacity
 	}
-	registers := interpreter.registers[base:]
+	registers := interpreter.active.stack.registers[base:]
 
 	for index in u32(0)..<function.value_count do registers[index] = procedure.statics[index]
 
-	mark := memory.arena_mark(&interpreter.memory)
-	allocation_count := interpreter.frame_allocations.count
+	mark := memory.arena_mark(&interpreter.active.memory)
+	allocation_count := interpreter.active.frame_allocations.count
 	vectors := procedure.has_vectors
 	if procedure.frame_size > 0 {
 		frame := interpret_allocate(interpreter, procedure.frame_size, procedure.frame_align) or_return
-		if collections.array_append(&interpreter.frame_allocations, { start = frame, size = procedure.frame_size, align = procedure.frame_align }) != .None do return false
+		if collections.array_append(&interpreter.active.frame_allocations, { start = frame, size = procedure.frame_size, align = procedure.frame_align }) != .None do return false
 		if vectors {
 			for index in u32(0)..<function.value_count {
 				if function.ops[index] == .Slot || ir_type_is_vector(function.types[index]) do registers[index] = frame + u64(procedure.slot_offsets[index])
@@ -1220,18 +1200,18 @@ interpret_enter :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Functio
 		registers[index] = arguments[position] if int(position) < len(arguments) else 0
 	}
 
-	interpreter.register_count = needed
-	if interpreter.frames.count >= u32(checker.COMPTIME_MAX_DEPTH) {
-		if ev := interpreter.evaluation; ev != nil && symbol > 0 {
+	interpreter.active.stack.register_count = needed
+	if interpreter.active.stack.frames.count >= u32(checker.COMPTIME_MAX_DEPTH) {
+		if ev := interpreter.active.evaluation; ev != nil && symbol > 0 {
 			checker.comptime_fail_recursion(ev, call_file, call_token, symbol)
 			checker.comptime_error_report(interpreter.program, ev)
 			ev.error_reported = true
 		}
-		interpreter.failed = true
+		interpreter.active.failed = true
 		return false
 	}
-	if !collections.stack_push(&interpreter.frames, Interpret_Frame { .procedure, values = base, block = Block_Id(0), memory_mark = mark, .allocation_count, .result }) do return false
-	if sample := interpreter.program.active_profile_run; sample != nil && symbol != 0 && interpreter.frames.count > 1 {
+	if !collections.stack_push(&interpreter.active.stack.frames, Interpret_Frame { .procedure, values = base, block = Block_Id(0), memory_mark = mark, .allocation_count, .result }) do return false
+	if sample := interpreter.program.active_profile_run; sample != nil && symbol != 0 && interpreter.active.stack.frames.count > 1 {
 		program := interpreter.program
 		callee  := &program.symbols[symbol]
 		checker.profile_run_dependency(sample, {kind = .Procedure, module = program.modules[callee.module_index].path, name = callee.name})
@@ -1239,26 +1219,39 @@ interpret_enter :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Functio
 	return true
 }
 
-// Runs the frames until the first one returns: its scalar result, or false when the run gave up.
-interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: bool) #no_bounds_check {
+// The operand can retry its pure prefix until the first direct call is ready.
+interpret_loop :: proc(interpreter: ^Interpreter, suspend_walk: ^checker.Constant_Walk = nil) -> (result: u64, finished: bool) #no_bounds_check {
 	program := interpreter.program
+	walk    := suspend_walk
+	previous_yield := program.run_projection_yield
+	if interpreter.active.continuation != nil do program.run_projection_yield = &interpreter.active.projection_suspended
+	defer {
+		program.run_projection_yield = previous_yield
+		if interpreter.active.projection_suspended {
+			// The request did not complete. Charge its instruction only when it succeeds.
+			interpreter.active.stack.frames.items[interpreter.active.stack.frames.count - 1].index -= 1
+			interpreter.active.steps -= 1
+		} else if !finished && interpreter.active.continuation != nil {
+			interpreter.active.continuation.initializer = nil
+		}
+	}
 
-	for interpreter.frames.count > 0 {
-		frame     := &interpreter.frames.items[interpreter.frames.count - 1]
+	for interpreter.active.stack.frames.count > 0 {
+		frame     := &interpreter.active.stack.frames.items[interpreter.active.stack.frames.count - 1]
 		function  := &frame.procedure.function
-		registers := interpreter.registers[frame.values:]
+		registers := interpreter.active.stack.registers[frame.values:]
 		list      := &function.block_instructions[frame.block]
 		if frame.index >= list.count do return 0, false
 		v := list.items[frame.index]
-		frame.index       += 1
-		interpreter.steps += 1
-		if interpreter.steps > INTERPRET_STEP_BUDGET {
-			if ev := interpreter.evaluation; ev != nil {
+		frame.index += 1
+		interpreter.active.steps += 1
+		if interpreter.active.steps > checker.COMPTIME_MAX_STEPS {
+			if ev := interpreter.active.evaluation; ev != nil {
 				checker.comptime_fail(ev, ev.run_file, ev.run_token, "#run exceeded compile-time step budget", "E7076")
 				checker.comptime_error_report(program, ev)
 				ev.error_reported = true
 			}
-			interpreter.failed = true
+			interpreter.active.failed = true
 			return 0, false
 		}
 		kind   := function.types[v]
@@ -1270,11 +1263,13 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 		#partial switch op {
 		case .Nop, .Constant, .Parameter, .Slot, .Rodata_Address, .Procedure_Address, .Slot_End, .Phi:
 		case .Global_Address:
+			// A global initializer can execute code before the next direct call.
+			walk         = nil
 			destination := frame.values + u32(v)
 			address, ok := interpret_symbol_address(interpreter, function.operand_a[v])
 			if !ok do return 0, false
 			// A nested initializer can grow the register table.
-			interpreter.registers[destination] = address
+			interpreter.active.stack.registers[destination] = address
 		case .Add, .Subtract, .Multiply, .Divide, .Remainder, .Bit_And, .Bit_Or, .Bit_Xor, .And_Not:
 			value, ok := interpret_binary(op, kind, function.flags[v], read_a, read_b)
 			if !ok {
@@ -1357,13 +1352,16 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 			if amount != 0 do value = ((value >> amount) | (value << (width - amount))) & (0xFFFF_FFFF if width == 32 else ~u64(0))
 			registers[v] = interpret_normalize(kind, value)
 		case .Intrinsic:
+			walk = nil
 			if !interpret_intrinsic(interpreter, function, registers, v) do return 0, false
 		case .Context_Address, .Context_Default_Address:
+			walk = nil
 			if !interpret_context_ready(interpreter) do return 0, false
-			registers[v] = interpreter.context_address if op == .Context_Address else interpreter.default_context
+			interpreter.active.stack.registers[frame.values + u32(v)] = interpreter.active.context_address if op == .Context_Address else interpreter.active.default_context
 		case .Context_Set:
+			walk = nil
 			if !interpret_context_ready(interpreter) do return 0, false
-			interpreter.context_address = read_a
+			interpreter.active.context_address = read_a
 		case .Vector_Load, .Vector_Store, .Vector_Value, .Vector_Broadcast, .Vector_Pair, .Vector_Extract, .Vector_Mask, .Vector_Pack_Words, .Vector_Permute_Words, .Vector_Rotate_Words:
 			if !interpret_vector_step(interpreter, function, registers, v) do return 0, false
 		case .Select:
@@ -1441,7 +1439,8 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 			target := Block_Id(function.operand_b[v]) if read_a >= count else Block_Id(function.extra.items[targets + 1 + u32(read_a)])
 			if !interpret_go(interpreter, frame, target) do return 0, false
 		case .Call:
-			if !interpret_call(interpreter, frame, v) do return 0, false
+			if !interpret_call(interpreter, frame, v, walk) do return 0, false
+			walk = nil
 		case .Return:
 			value        := read_a if a != NO_VALUE else 0
 			result_value := frame.result
@@ -1451,26 +1450,26 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 			if frame.procedure.has_vectors && a != NO_VALUE && ir_type_is_vector(function.types[a]) do vector_size = ir_type_size(function.types[a])
 			if vector_size > 0 {
 				target := u64(0)
-				if interpreter.frames.count == 1 {
+				if interpreter.active.stack.frames.count == 1 {
 					allocated        := false
 					target, allocated = interpret_allocate(interpreter, vector_size, 16, true)
 					if !allocated do return 0, false
 				} else if result_value != NO_VALUE {
-					target = interpreter.registers[interpreter.frames.items[interpreter.frames.count - 2].values + u32(result_value)]
+					target = interpreter.active.stack.registers[interpreter.active.stack.frames.items[interpreter.active.stack.frames.count - 2].values + u32(result_value)]
 				}
 				if target != 0 && !interpret_move(interpreter, target, value, vector_size) do return 0, false
 				value = target
 			}
 			// Keep the top frame's stack memory readable until `interpret_read_value` copies out returned slices.
-			if interpreter.frames.count > 1 {
-				memory.arena_reset(&interpreter.memory, frame.memory_mark)
-				interpreter.frame_allocations.count = frame.allocation_count
+			if interpreter.active.stack.frames.count > 1 {
+				memory.arena_reset(&interpreter.active.memory, frame.memory_mark)
+				interpreter.active.frame_allocations.count = frame.allocation_count
 			}
-			interpreter.register_count = frame.values
-			interpreter.frames.count  -= 1
-			if interpreter.frames.count == 0 do return value, true
-			caller := &interpreter.frames.items[interpreter.frames.count - 1]
-			if result_value != NO_VALUE && vector_size == 0 do interpreter.registers[caller.values + u32(result_value)] = interpret_normalize(caller.procedure.function.types[result_value], value)
+			interpreter.active.stack.register_count = frame.values
+			interpreter.active.stack.frames.count  -= 1
+			if interpreter.active.stack.frames.count == 0 do return value, true
+			caller := &interpreter.active.stack.frames.items[interpreter.active.stack.frames.count - 1]
+			if result_value != NO_VALUE && vector_size == 0 do interpreter.active.stack.registers[caller.values + u32(result_value)] = interpret_normalize(caller.procedure.function.types[result_value], value)
 		case:
 			return 0, false
 		}
@@ -1483,13 +1482,13 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 // or division by zero) so `#run` always fails with a diagnostic instead of silently returning `.Gave_Up`.
 @(cold)
 interpret_runtime_fault :: proc(interpreter: ^Interpreter, message: string, diagnostic_id: string) {
-	if interpreter.failed do return
-	if ev := interpreter.evaluation; ev != nil && !ev.error_reported {
+	if interpreter.active.failed do return
+	if ev := interpreter.active.evaluation; ev != nil && !ev.error_reported {
 		checker.comptime_fail(ev, ev.run_file, ev.run_token, message, diagnostic_id)
 		checker.comptime_error_report(interpreter.program, ev)
 		ev.error_reported = true
 	}
-	interpreter.failed = true
+	interpreter.active.failed = true
 }
 
 // The high 64 bits of the product of two unsigned 64-bit values, from four products of 32 bits.
@@ -1527,13 +1526,13 @@ interpret_invoke_assertion_handler :: proc(interpreter: ^Interpreter, file_index
 	if use_default_context {
 		if !program.context_default_handler do return false
 		if !interpret_context_ready(interpreter) do return false
-		ctx_addr = interpreter.default_context
+		ctx_addr = interpreter.active.default_context
 	} else {
-		if interpreter.context_address == 0 {
+		if interpreter.active.context_address == 0 {
 			if !interpret_context_ready(interpreter) do return false
-			interpreter.context_address = interpreter.default_context
+			interpreter.active.context_address = interpreter.active.default_context
 		}
-		ctx_addr = interpreter.context_address
+		ctx_addr = interpreter.active.context_address
 	}
 	if ctx_addr == 0 do return false
 	handler_addr       := interpret_load(interpreter, ctx_addr + u64(handler_offset), interpreter.pointer_kind) or_return
@@ -1576,24 +1575,20 @@ interpret_invoke_assertion_handler :: proc(interpreter: ^Interpreter, file_index
 	}
 
 	// Run the handler on a fresh frame stack so `interpret_loop` returns cleanly when the handler finishes.
-	saved_frames    := interpreter.frames
-	saved_reg_count := interpreter.register_count
+	parent := interpreter.active.stack
+	defer interpreter.active.stack = parent
 	handler_frame_storage: [16]Interpret_Frame = ---
-	interpreter.frames = collections.stack_make(handler_frame_storage, memory.arena_allocator(&interpreter.expression))
-	defer {
-		interpreter.frames         = saved_frames
-		interpreter.register_count = saved_reg_count
-	}
+	interpreter.active.stack.frames = collections.stack_make(handler_frame_storage, memory.arena_allocator(&interpreter.active.expression))
 	args := [msg_addr, place_addr]
 	if !interpret_enter(interpreter, procedure, args, 0, NO_VALUE, file_index, token, handler_sym) do return false
 	_, _ = interpret_loop(interpreter)
-	return interpreter.failed
+	return interpreter.active.failed
 }
 
 // Reports a `#run` fault at its exact source place with Option A's subject-named message and a note naming the `#run`.
 interpret_report_fault :: proc(interpreter: ^Interpreter, file_index: checker.File_Id, token: u32, message: string, diagnostic_id: string) {
 	program := interpreter.program
-	ev      := interpreter.evaluation
+	ev      := interpreter.active.evaluation
 	if ev == nil || ev.error_reported do return
 	target_file  := file_index if u32(file_index) < program.file_count else ev.run_file
 	target_token := token if u32(file_index) < program.file_count && int(token) < len(program.files[target_file].ast.tokens) else ev.run_token
@@ -1610,9 +1605,9 @@ interpret_report_fault :: proc(interpreter: ^Interpreter, file_index: checker.Fi
 			checker.program_note(program, .Note, strings.to_string(&nb))
 		}
 	}
-	ev.had_error       = true
-	ev.error_reported  = true
-	interpreter.failed = true
+	ev.had_error      = true
+	ev.error_reported = true
+	interpreter.active.failed = true
 }
 
 interpret_bounds_fault :: proc(interpreter: ^Interpreter, function: ^Ir_Function, v: Value_Id, index: u64, limit: u64) {
@@ -1655,7 +1650,7 @@ interpret_bounds_fault :: proc(interpreter: ^Interpreter, function: ^Ir_Function
 
 interpret_trap_fault :: proc(interpreter: ^Interpreter, function: ^Ir_Function, v: Value_Id) {
 	program    := interpreter.program
-	ev         := interpreter.evaluation
+	ev         := interpreter.active.evaluation
 	file_index := ev.run_file if ev != nil else checker.File_Id(0)
 	proc_sym   := u32(0)
 	token      := ev.run_token if ev != nil else u32(0)
@@ -1687,7 +1682,7 @@ interpret_trap_fault :: proc(interpreter: ^Interpreter, function: ^Ir_Function, 
 
 // Runs a `base:compiler` host builtin on the IR interpreter via `checker.eval_host_builtin_values`.
 interpret_host_builtin :: proc(interpreter: ^Interpreter, function: ^Ir_Function, registers: [^]u64, v: Value_Id, list: u32, count: u32) -> bool #no_bounds_check {
-	ev := interpreter.evaluation
+	ev := interpreter.active.evaluation
 	if ev == nil || count < 3 do return false
 	program     := interpreter.program
 	packed      := u64(function.constants[v])
@@ -1703,7 +1698,7 @@ interpret_host_builtin :: proc(interpreter: ^Interpreter, function: ^Ir_Function
 				checker.comptime_error_report(program, ev)
 				ev.error_reported = true
 			}
-			interpreter.failed = true
+			interpreter.active.failed = true
 			return false
 		}
 		registers[v] = u64(res.int_val)
@@ -1735,7 +1730,7 @@ interpret_host_builtin :: proc(interpreter: ^Interpreter, function: ^Ir_Function
 			checker.comptime_error_report(program, ev)
 			ev.error_reported = true
 		}
-		interpreter.failed = true
+		interpreter.active.failed = true
 		return false
 	}
 	if dst_addr != 0 {
@@ -1795,6 +1790,8 @@ interpret_intrinsic :: proc(interpreter: ^Interpreter, function: ^Ir_Function, r
 	if list + count >= function.extra.count do return false
 	kind := Intrinsic_Kind(function.operand_a[v])
 	if kind == .Host_Builtin do return interpret_host_builtin(interpreter, function, registers, v, list, count)
+	if kind == .Constant_Projection do return interpret_constant_projection(interpreter, function, registers, v, list, count)
+	if kind == .Constant_Projection_Base do return interpret_constant_projection_base(interpreter, function, registers, v, list, count)
 	arguments: [4]u64
 
 	for index in 0..<min(count, 4) do arguments[index] = registers[function.extra.items[list + 1 + index]]
@@ -1823,7 +1820,7 @@ interpret_intrinsic :: proc(interpreter: ^Interpreter, function: ^Ir_Function, r
 		.Read_Control, .Write_Control, .Read_Debug, .Write_Debug,
 		.Interrupts_Off, .Interrupts_On, .User_Access_On, .User_Access_Off,
 		.Invalidate_Page, .Flush_Cache_Line, .Load_Interrupt_Table, .Load_Task_Register, .Load_Through_Gs:
-		if ev := interpreter.evaluation; ev != nil {
+		if ev := interpreter.active.evaluation; ev != nil {
 			place_file  := ev.run_file
 			place_token := ev.run_token
 			if place, found := ir_vector_place(function, v); found {
@@ -1835,7 +1832,7 @@ interpret_intrinsic :: proc(interpreter: ^Interpreter, function: ^Ir_Function, r
 			checker.comptime_error_report(interpreter.program, ev)
 			ev.error_reported = true
 		}
-		interpreter.failed = true
+		interpreter.active.failed = true
 		return false
 	}
 	// The atomic operations, on the bytes that `constants` gives.
@@ -2062,68 +2059,56 @@ interpret_go :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, target:
 	for edge < predecessors.count && predecessors.items[edge] != from do edge += 1
 
 	if edge == predecessors.count do return false
-	registers := interpreter.registers[frame.values:]
-	if frame.procedure.has_vectors do return interpret_go_vectors(interpreter, frame, list, edge)
-	// The values of the edge first, then the phis: a phi may read another phi of the block.
-	pending: [64]u64 = ---
-	count := u32(0)
-
-	for count < list.count && function.ops[list.items[count]] == .Phi {
-		if count == 64 do return false
-		phi      := list.items[count]
-		operands := function.operand_c[phi]
-		if operands == IR_NO_INDEX || edge >= function.extra.items[operands] do return false
-		pending[count] = registers[function.extra.items[operands + 1 + edge]]
-		count         += 1
-	}
-
-	for index in u32(0)..<count do registers[list.items[index]] = pending[index]
-
-	frame.index = count
-	return true
+	return interpret_go_phis(interpreter, frame, list, edge)
 }
 
-// `interpret_go` in a procedure with a vector value: a vector phi keeps its place and takes the bytes of its value, read,
-// as each value of the edge, before any phi of the block is written.
-interpret_go_vectors :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, list: ^Value_List, edge: u32) -> bool #no_bounds_check {
-	function        := &frame.procedure.function
-	registers       := interpreter.registers[frame.values:]
-	pending: [64]u64 = ---
-	count := u32(0)
+@(private = "file")
+interpret_go_phis :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, list: ^Value_List, edge: u32) -> bool #no_bounds_check {
+	function := &frame.procedure.function
+	count    := u32(0)
+	bytes    := u64(0)
 
 	for count < list.count && function.ops[list.items[count]] == .Phi {
-		if count == 64 do return false
-		phi      := list.items[count]
-		operands := function.operand_c[phi]
-		if operands == IR_NO_INDEX || edge >= function.extra.items[operands] do return false
-		pending[count] = registers[function.extra.items[operands + 1 + edge]]
-		count         += 1
+		kind  := function.types[list.items[count]]
+		bytes += u64(ir_type_size(kind)) if ir_type_is_vector(kind) else size_of(u64)
+		count += 1
 	}
 
-	vector_bytes: [64 * 16]u8 = ---
-	used := u32(0)
+	// Both the count and each width fit in u32. Check the conversion to the arena's size type.
+	size := int(bytes)
+	if size < 0 || u64(size) != bytes do return false
+	mark := memory.arena_mark(&interpreter.active.expression)
+	defer memory.arena_reset(&interpreter.active.expression, mark)
+	pending   := memory.arena_allocate_bytes_uninitialized(&interpreter.active.expression, size, 1) or_return
+	registers := interpreter.active.stack.registers[frame.values:]
 
-	for index in u32(0)..<count {
-		kind := function.types[list.items[index]]
-		if !ir_type_is_vector(kind) do continue
-		size := ir_type_size(kind)
-		if used + size > len(vector_bytes) do return false
-		from := interpret_host(interpreter, pending[index], size) or_return
-		_     = memory.bytes_copy(vector_bytes[used:used + size], ([^]u8)(from)[:size])
-		pending[index] = u64(used)
-		used += size
-	}
+	// Snapshot each input before committing any output. Vector registers name slots that another phi can overwrite.
+	for commit in ([2]bool { false, true }) {
+		offset := 0
 
-	for index in u32(0)..<count {
-		phi  := list.items[index]
-		kind := function.types[phi]
-		if !ir_type_is_vector(kind) {
-			registers[phi] = pending[index]
-			continue
+		for index in u32(0)..<count {
+			phi   := list.items[index]
+			value := phi
+			if !commit {
+				operands := function.operand_c[phi]
+				if operands >= function.extra.count || edge >= function.extra.items[operands] ||
+				edge >= function.extra.count - operands - 1 do return false
+				value = Value_Id(function.extra.items[operands + 1 + edge])
+				if u32(value) >= function.value_count do return false
+			}
+			kind  := function.types[phi]
+			width := size_of(u64)
+			place := rawptr(&registers[value])
+			if ir_type_is_vector(kind) {
+				vector_size := ir_type_size(kind)
+				place        = interpret_host(interpreter, registers[value], vector_size) or_return
+				width        = int(vector_size)
+			}
+			snapshot := &pending[offset]
+			if commit do intrinsics.mem_copy(place, snapshot, width)
+			else do intrinsics.mem_copy(snapshot, place, width)
+			offset += width
 		}
-		size := ir_type_size(kind)
-		to   := interpret_host(interpreter, registers[phi], size) or_return
-		_     = memory.bytes_copy(([^]u8)(to)[:size], vector_bytes[pending[index]:pending[index] + u64(size)])
 	}
 
 	frame.index = count
@@ -2132,15 +2117,17 @@ interpret_go_vectors :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame,
 
 // Calls the procedure of the call `v` of `frame`: a direct call names its symbol, an indirect one gives its address as
 // its first argument.
-interpret_call :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, v: Value_Id) -> bool #no_bounds_check {
+interpret_call :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, v: Value_Id, suspend_walk: ^checker.Constant_Walk) -> bool #no_bounds_check {
 	function  := &frame.procedure.function
-	registers := interpreter.registers[frame.values:]
+	registers := interpreter.active.stack.registers[frame.values:]
 	list      := function.operand_c[v]
 	if list == IR_NO_INDEX || list >= function.extra.count do return false
 	count  := function.extra.items[list]
 	first  := u32(0)
 	symbol := function.operand_a[v]
+	walk   := suspend_walk
 	if (function.flags[v] & FLAG_CALL_INDIRECT) != 0 {
+		walk = nil
 		if count == 0 do return false
 		address := registers[function.extra.items[list + 1]]
 		if address == interpreter.allocator_address {
@@ -2159,7 +2146,7 @@ interpret_call :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, v: Va
 	inline_arguments: [32]u64 = ---
 	arguments := inline_arguments[:arg_count] if arg_count <= len(inline_arguments) else nil
 	if arg_count > len(inline_arguments) {
-		raw      := memory.arena_allocate_bytes_uninitialized(&interpreter.expression, int(arg_count) * 8, 8) or_return
+		raw      := memory.arena_allocate_bytes_uninitialized(&interpreter.active.expression, int(arg_count) * 8, 8) or_return
 		arguments = ([^]u64)(raw_data(raw))[:arg_count]
 	}
 
@@ -2174,14 +2161,15 @@ interpret_call :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, v: Va
 	}
 	return_buffer := u64(0)
 	if buffer := Value_Id(function.operand_b[v]); buffer != NO_VALUE do return_buffer = registers[buffer]
-	call_file  := interpreter.evaluation.run_file if interpreter.evaluation != nil else checker.File_Id(0)
-	call_token := interpreter.evaluation.run_token if interpreter.evaluation != nil else u32(0)
+	call_file  := interpreter.active.evaluation.run_file if interpreter.active.evaluation != nil else checker.File_Id(0)
+	call_token := interpreter.active.evaluation.run_token if interpreter.active.evaluation != nil else u32(0)
 	if place, found := ir_vector_place(function, v); found {
 		call_file  = place.file
 		call_token = place.token
 	}
-	procedure, outcome := interpret_procedure(interpreter, symbol, call_file, call_token)
-	if outcome == .Failed do interpreter.failed = true
+	procedure, outcome := interpret_procedure(interpreter, symbol, call_file, call_token, walk)
+	if interpreter.active.projection_suspended do return false
+	if outcome == .Failed || outcome == .Blocked do interpreter.active.failed = true
 	if outcome != .Done do return false
 	result := v if function.types[v] != .Void else NO_VALUE
 	return interpret_enter(interpreter, procedure, arguments, return_buffer, result, call_file, call_token, symbol)
@@ -2192,16 +2180,16 @@ interpret_call :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, v: Va
 interpret_descriptor :: proc(interpreter: ^Interpreter, symbol: u32, id: u64) -> (address: u64, ok: bool) {
 	program := interpreter.program
 	if id == 0 || id >= u64(program.type_count) do return 0, true
-	if id >= u64(len(interpreter.descriptor_addresses)) {
-		previous := interpreter.descriptor_addresses
-		addresses, allocated := memory.arena_allocate_slice(&interpreter.data, u64, max(int(program.type_count), 2 * len(previous)))
+	if id >= u64(len(interpreter.active.descriptor_addresses)) {
+		previous := interpreter.active.descriptor_addresses
+		addresses, allocated := memory.arena_allocate_slice(&interpreter.active.data, u64, max(int(program.type_count), 2 * len(previous)))
 		if !allocated do return 0, false
 
 		for entry, index in previous do addresses[index] = entry
 
-		interpreter.descriptor_addresses = addresses
+		interpreter.active.descriptor_addresses = addresses
 	}
-	if cached := interpreter.descriptor_addresses[id]; cached != 0 do return cached, true
+	if cached := interpreter.active.descriptor_addresses[id]; cached != 0 do return cached, true
 	result        := program.types[program.symbols[symbol].type_id].kind_data.procedure_returns.type_id
 	descriptor    := program.types[result].element_type
 	object, built := checker.type_descriptor_object(program, descriptor, checker.Type_Id(id), true)
@@ -2209,7 +2197,7 @@ interpret_descriptor :: proc(interpreter: ^Interpreter, symbol: u32, id: u64) ->
 	layout     := &program.types[descriptor]
 	address, ok = interpret_allocate(interpreter, layout.size, layout.align, true)
 	if !ok || !interpret_write_object_slice(interpreter, address, object, 0, layout.size) do return 0, false
-	interpreter.descriptor_addresses[id] = address
+	interpreter.active.descriptor_addresses[id] = address
 	return address, true
 }
 
@@ -2267,8 +2255,7 @@ interpret_binary :: proc(op: Ir_Op, kind: Ir_Type, flags: u8, a: u64, b: u64) ->
 	case .Bit_Xor: return interpret_normalize(kind, a ~ b), true
 	case .And_Not: return interpret_normalize(kind, ~a & b), true
 	case .Divide, .Remainder:
-		// A divisor of 0, and the least value over -1, are the faults that the lowering checks before; the run
-		// gives up on them, so the interpreter of the AST reports them.
+		// Even an unchecked operation must not trap in the host compiler.
 		if b == 0 do return 0, false
 		if signed {
 			x := i64(interpret_normalize(kind, a))
@@ -2396,29 +2383,7 @@ interpret_store :: proc(interpreter: ^Interpreter, address: u64, kind: Ir_Type, 
 	return true
 }
 
-// True when a value of `type_id` is bytes with no address: integers, floats, booleans, enumerations and records and
-// arrays of them, which the interpreter of the AST and the memory of the run hold the same way.
-interpret_type_is_data :: proc(program: ^checker.Program, type_id: checker.Type_Id) -> bool {
-	if type_id == checker.TYPE_INVALID do return false
-	t := &program.types[checker.type_unwrap_distinct(program, type_id)]
-	#partial switch t.kind {
-	case .Int, .Float, .Bool, .Enum:
-		return t.size <= 8 && t.size > 0
-	case .Array, .Simd:
-		return interpret_type_is_data(program, t.element_type)
-	case .Struct:
-		if t.field_count == 0 do return false
-
-		for index in u32(0)..<t.field_count {
-			if !interpret_type_is_data(program, program.fields[t.first_field + index].type_id) do return false
-		}
-
-		return true
-	}
-	return false
-}
-
-// The bits in a register of a scalar value of the interpreter of the AST.
+// A scalar constant must use the same register representation as a value loaded by the IR.
 interpret_scalar_of :: proc(interpreter: ^Interpreter, type_id: checker.Type_Id, value: checker.Comptime_Value) -> (bits: u64, ok: bool) {
 	program := interpreter.program
 	t       := &program.types[checker.type_unwrap_distinct(program, type_id)]
@@ -2433,15 +2398,22 @@ interpret_scalar_of :: proc(interpreter: ^Interpreter, type_id: checker.Type_Id,
 		if value.kind == .Float do return interpret_f32_bits(f32(value.float_val)) if t.size == 4 else interpret_f64_bits(value.float_val), true
 		if value.kind == .Int do return interpret_f32_bits(f32(value.int_val)) if t.size == 4 else interpret_f64_bits(f64(value.int_val)), true
 	case .Proc:
-		// The interpreter of the AST holds a procedure as its symbol.
+		// Procedure constants store a symbol. IR calls use its encoded address.
 		if value.kind != .Int do return 0, false
 		symbol := u64(value.int_val)
 		if symbol == 0 do return 0, true
 		return interpret_procedure_address(interpreter, symbol)
+	case .Rel_Pointer:
+		return 0, value.kind == .Int && value.int_val == 0 && value.int_hi == 0
 	case .Rawptr, .Pointer:
-		// Nil only: an address of the interpreter of the AST is a cell of its pool.
-		if value.kind != .Int || value.int_val != 0 do return 0, false
-		return 0, true
+		if value.kind != .Int do return 0, false
+		address := u64(value.int_val)
+		if interpret_normalize(interpreter.pointer_kind, address) != address do return 0, false
+		// A numeric argument must not alias even a future allocation or procedure of this run.
+		if address >= INTERPRET_MEMORY_BASE && address < interpreter.data_base + u64(len(interpreter.active.data.buffer)) do return 0, false
+		procedure_end := interpreter.procedure_base + (u64(checker.SYMBOL_LIMIT) << interpreter.procedure_shift)
+		if address >= interpreter.allocator_address && address < procedure_end do return 0, false
+		return address, true
 	}
 	return 0, false
 }
@@ -2483,23 +2455,37 @@ interpret_write_object_slice :: proc(interpreter: ^Interpreter, dst_addr: u64, r
 	root := &program.constant_objects[root_obj_id]
 	if u64(root_off) + u64(size) > u64(len(root.bytes)) do return false
 	dst_host := interpret_host(interpreter, dst_addr, size) or_return
-	_         = memory.bytes_copy(([^]u8)(dst_host)[:size], root.bytes[root_off:root_off + size])
-	if root.reloc_count == 0 do return true
-
-	Patch_Job :: struct {
-		obj_id:   u32,
-		src_off:  u32,
-		src_size: u32,
-		dst_addr: u64,
+	if root.reloc_count == 0 {
+		_ = memory.bytes_copy(([^]u8)(dst_host)[:size], root.bytes[root_off:root_off + size])
+		return true
 	}
-	mark := memory.arena_mark(&interpreter.expression)
-	defer memory.arena_reset(&interpreter.expression, mark)
 
-	queue_inline: [64]Patch_Job
-	queue   := queue_inline[:]
-	q_head  := 0
-	q_tail  := 1
-	queue[0] = Patch_Job {obj_id = root_obj_id, src_off = root_off, src_size = size, .dst_addr}
+	mark := memory.arena_mark(&interpreter.active.expression)
+	defer if !interpreter.active.projection_suspended do memory.arena_reset(&interpreter.active.expression, mark)
+	local: Interpret_Initializer
+	state := interpret_initializer(interpreter, 0, &local) or_return
+	queue_inline: [64]Interpret_Patch_Job
+	queue  := queue_inline[:]
+	q_head := 0
+	q_tail := 1
+	first_relocation := u32(0)
+	if len(state.jobs) != 0 {
+		queue  = state.jobs
+		q_head = state.position
+		q_tail = len(queue)
+		first_relocation = state.relocation
+		if queue[0].obj_id != root_obj_id || queue[0].dst_addr != dst_addr ||
+		queue[0].src_off != root_off || queue[0].src_size != size do return false
+
+		for index in max(1, q_head)..<q_tail {
+			job := queue[index]
+			if collections.map_set(&interpreter.active.object_addresses, job.obj_id, job.dst_addr) != .None do return false
+		}
+	} else {
+		_ = memory.bytes_copy(([^]u8)(dst_host)[:size], root.bytes[root_off:root_off + size])
+		if interpreter.active.continuation != nil do queue = memory.arena_allocate_slice_uninitialized(&interpreter.active.expression, Interpret_Patch_Job, 4) or_return
+		queue[0] = {obj_id = root_obj_id, src_off = root_off, src_size = size, .dst_addr}
+	}
 
 	for q_head < q_tail {
 		job     := queue[q_head]
@@ -2507,7 +2493,7 @@ interpret_write_object_slice :: proc(interpreter: ^Interpreter, dst_addr: u64, r
 		obj     := &program.constant_objects[job.obj_id]
 		src_end := job.src_off + job.src_size
 
-		for ri in u32(0)..<obj.reloc_count {
+		for ri in first_relocation..<obj.reloc_count {
 			rel := obj.relocs[ri]
 			if rel.offset < job.src_off || rel.offset >= src_end do continue
 			if ir_type_size(interpreter.pointer_kind) > src_end - rel.offset do return false
@@ -2518,6 +2504,17 @@ interpret_write_object_slice :: proc(interpreter: ^Interpreter, dst_addr: u64, r
 				target_addr = interpret_procedure_address(interpreter, u64(rel.target)) or_return
 			case .Global:
 				base, gok := interpret_symbol_address(interpreter, rel.target)
+				if interpreter.active.projection_suspended {
+					// Keep the reserved addresses for back references, but hide unfinished objects until their patches resume.
+					state.jobs       = queue[:q_tail]
+					state.position   = q_head - 1
+					state.relocation = ri
+
+					for index in max(1, state.position)..<q_tail do _ = collections.map_remove(&interpreter.active.object_addresses, queue[index].obj_id)
+
+					interpret_suspend_initializer(interpreter, state)
+					return false
+				}
 				if !gok do return false
 				target_addr = base + u64(rel.addend)
 			case .Object:
@@ -2533,33 +2530,31 @@ interpret_write_object_slice :: proc(interpreter: ^Interpreter, dst_addr: u64, r
 					if !interpret_store(interpreter, patch_addr, interpreter.pointer_kind, target_addr + u64(rel.addend)) do return false
 					continue
 				}
-				caddr, found := collections.map_get(&interpreter.object_addresses, rel.target)
+				caddr, found := collections.map_get(&interpreter.active.object_addresses, rel.target)
 				if !found {
 					child := &program.constant_objects[rel.target]
-					if child.retained_scan != nil do interpreter.uses_retained_storage = true
+					if child.retained_scan != nil do interpreter.active.uses_retained_storage = true
 					csize    := u32(len(child.bytes))
 					alloc_ok := false
 					caddr, alloc_ok = interpret_allocate(interpreter, max(csize, 1), max(child.align, 1), true)
 					if !alloc_ok do return false
-					interpreter.data_allocations[interpreter.data_allocation_count - 1].object = rel.target
+					interpreter.active.data_allocations[interpreter.active.data_allocation_count - 1].object = rel.target
 					if csize > 0 {
 						chost, ch_ok := interpret_host(interpreter, caddr, csize)
 						if !ch_ok do return false
 						_ = memory.bytes_copy(([^]u8)(chost)[:csize], child.bytes)
 					}
-					if collections.map_set(&interpreter.object_addresses, rel.target, caddr) != .None do return false
+					if collections.map_set(&interpreter.active.object_addresses, rel.target, caddr) != .None do return false
 					if child.reloc_count > 0 {
 						if q_tail >= len(queue) {
-							nc       := len(queue) * 2
-							raw, gok := memory.arena_allocate_bytes_uninitialized(&interpreter.expression, nc * size_of(Patch_Job), align_of(Patch_Job))
-							if !gok do return false
-							grown := ([^]Patch_Job)(raw_data(raw))[:nc]
+							nc    := len(queue) * 2
+							grown := memory.arena_allocate_slice_uninitialized(&interpreter.active.expression, Interpret_Patch_Job, nc) or_return
 
 							for qi in 0..<q_tail do grown[qi] = queue[qi]
 
 							queue = grown
 						}
-						queue[q_tail] = Patch_Job {obj_id = rel.target, src_off = 0, src_size = csize, dst_addr = caddr}
+						queue[q_tail] = {obj_id = rel.target, src_off = 0, src_size = csize, dst_addr = caddr}
 						q_tail       += 1
 					}
 				}
@@ -2568,9 +2563,21 @@ interpret_write_object_slice :: proc(interpreter: ^Interpreter, dst_addr: u64, r
 			if interpret_normalize(interpreter.pointer_kind, target_addr) != target_addr do return false
 			if !interpret_store(interpreter, patch_addr, interpreter.pointer_kind, target_addr) do return false
 		}
+
+		first_relocation = 0
 	}
 
 	return true
+}
+
+// The first job keeps the source even when a child object caused the suspension.
+@(private)
+interpret_pending_value :: proc(interpreter: ^Interpreter) -> (checker.Comptime_Value, bool) {
+	if interpreter.active.continuation == nil do return {}, false
+	state := interpreter.active.continuation.initializer
+	if state == nil || len(state.jobs) == 0 do return {}, false
+	root := state.jobs[0]
+	return {kind = .Object, object_id = root.obj_id, byte_offset = root.src_off}, true
 }
 
 // Writes `value` of `type_id` at `address` in the memory of the run.
@@ -2593,7 +2600,7 @@ interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: 
 			}
 			return interpret_store(interpreter, address, .Integer_64, data + u64(offset) + u64(text.offset)) && interpret_store(interpreter, address + 8, .Integer_64, u64(count))
 		}
-		if text.has_backing && t.kind == .String {
+		if text.has_backing || t.kind == .String && len(text.backing) > 0 {
 			data := interpret_text_address(interpreter, text.backing) or_return
 			return interpret_store(interpreter, address, .Integer_64, data + u64(text.offset)) && interpret_store(interpreter, address + 8, .Integer_64, u64(len(text.visible)))
 		}
@@ -2627,6 +2634,11 @@ interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: 
 		bits, ok := interpret_scalar_of(interpreter, type_id, value)
 		if !ok do return false
 		return interpret_store(interpreter, address, interpret_ir_kind(program, type_id), bits)
+	case .Rel_Pointer, .Rel_Slice:
+		if value.kind != .Int || value.int_val != 0 || value.int_hi != 0 do return false
+		target := interpret_host(interpreter, address, t.size) or_return
+		memory.bytes_zero(([^]u8)(target)[:t.size])
+		return true
 	case .Slice:
 		if value.kind == .Int && value.int_val == 0 {
 			target := interpret_host(interpreter, address, t.size) or_return
@@ -2692,24 +2704,12 @@ Commit_Work :: struct {
 Commit_Backing :: struct {
 	object: u32,
 	target: u32,
-	// One-based index into text_ranges. A typed reference can require the full allocation.
-	text_range: u32,
-}
-
-@(private = "file")
-Commit_Text_Range :: struct {
-	allocation: Interpret_Allocation,
-	object:     u32,
-	first:      u32,
-	end:        u32,
-	full:       bool,
 }
 
 @(private = "file")
 Commit_Patch :: struct {
 	source:     u32,
 	width:      u32,
-	text_range: u32,
 	relocation: checker.Constant_Reloc,
 }
 
@@ -2727,8 +2727,7 @@ Commit_State :: struct {
 	interpreter:         ^Interpreter,
 	ev:       ^checker.Comptime_Eval,
 	backings: collections.Map(u64, Commit_Backing),
-	text_ranges: collections.Array(Commit_Text_Range),
-	patches:     collections.Array(Commit_Patch),
+	patches:  collections.Array(Commit_Patch),
 	retained_globals: ^checker.Retained_Global,
 	retained_updates: ^checker.Retained_Object_Update,
 	visits: collections.Map(Commit_Visit_Key, u32),
@@ -2739,28 +2738,27 @@ Commit_State :: struct {
 @(private = "file")
 commit_state :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime_Eval) -> Commit_State {
 	allocator := os.heap_allocator()
-	if interpreter.program.scratch_limit > 0 do allocator = memory.arena_allocator(&interpreter.expression)
+	if interpreter.program.scratch_limit > 0 do allocator = memory.arena_allocator(&interpreter.active.expression)
 	return {
-		.interpreter, .ev, backings = {.allocator}, text_ranges = {.allocator},
+		.interpreter, .ev, backings = {.allocator},
 		patches = {.allocator}, visits = {.allocator}, work = {.allocator},
-		expression_mark = memory.arena_mark(&interpreter.expression),
+		expression_mark = memory.arena_mark(&interpreter.active.expression),
 	}
 }
 
 @(private = "file")
 commit_destroy :: proc(state: ^Commit_State) {
 	interpreter := state.interpreter
-	defer memory.arena_reset(&interpreter.expression, state.expression_mark)
+	defer memory.arena_reset(&interpreter.active.expression, state.expression_mark)
 	if interpreter.program.scratch_limit > 0 do return
 	collections.map_destroy(&state.backings)
-	collections.array_destroy(&state.text_ranges)
 	collections.array_destroy(&state.patches)
 	collections.map_destroy(&state.visits)
 	collections.queue_destroy(&state.work)
 }
 
 @(private = "file")
-commit_find_allocation :: proc "contextless" (allocations: []Interpret_Allocation, address: u64) -> (allocation: Interpret_Allocation, found: bool) #no_bounds_check {
+commit_find_allocation :: proc "contextless" (allocations: []Interpret_Allocation, address: u64, allow_end := false) -> (allocation: Interpret_Allocation, found: bool) #no_bounds_check {
 	first := 0
 	last  := len(allocations)
 
@@ -2775,7 +2773,8 @@ commit_find_allocation :: proc "contextless" (allocations: []Interpret_Allocatio
 
 	if first == 0 do return {}, false
 	allocation = allocations[first - 1]
-	return allocation, address < allocation.start + u64(allocation.size)
+	end       := allocation.start + u64(allocation.size)
+	return allocation, address < end || (allow_end && address == end)
 }
 
 @(private = "file")
@@ -2830,12 +2829,12 @@ commit_queue_target :: proc(state: ^Commit_State, object_id: u32, offset: u32, t
 }
 
 @(private = "file")
-commit_copy_backing :: proc(state: ^Commit_State, object: u32, address: u64, size: u32, extra: int = 0) -> bool {
+commit_copy_backing :: proc(state: ^Commit_State, object: u32, address: u64, size: u32) -> bool {
 	program := state.interpreter.program
 	place   := interpret_host(state.interpreter, address, size) or_return
 	storage := &program.constant_objects[object]
 	if size == 0 do return true
-	data, ready := memory.arena_allocate_bytes(program.arena, int(size) + extra, int(storage.align))
+	data, ready := memory.arena_allocate_bytes(program.arena, int(size), int(storage.align))
 	if !ready {
 		checker.constant_object_storage_error(program)
 		return false
@@ -2843,6 +2842,14 @@ commit_copy_backing :: proc(state: ^Commit_State, object: u32, address: u64, siz
 	_ = memory.bytes_copy(data[:size], ([^]u8)(place)[:size])
 	storage.bytes = data
 	return true
+}
+
+@(private = "file")
+commit_literal_unchanged :: proc(interpreter: ^Interpreter, allocation: Interpret_Allocation) -> bool {
+	place  := interpret_host(interpreter, allocation.start, allocation.size) or_return
+	actual := ([^]u8)(place)[:allocation.size]
+	last   := len(actual) - 1
+	return actual[last] == 0 && transmute(string) actual[:last] == allocation.text
 }
 
 // A file result keeps the resource identity only while it still has the checked bytes.
@@ -2866,12 +2873,6 @@ commit_patch_less :: proc "contextless" (left, right: Commit_Patch) -> bool {
 commit_finish :: proc(state: ^Commit_State) -> bool {
 	program := state.interpreter.program
 
-	for text in state.text_ranges.data[:state.text_ranges.count] {
-		if text.full do continue
-		// Copy the span once so all views retain the same address differences.
-		if !commit_copy_backing(state, text.object, text.allocation.start + u64(text.first), text.end - text.first, 1) do return false
-	}
-
 	patches := state.patches.data[:state.patches.count]
 	sort.heap_sort(patches, commit_patch_less)
 
@@ -2885,8 +2886,7 @@ commit_finish :: proc(state: ^Commit_State) -> bool {
 			patch.width = max(patch.width, other.width)
 			if patch.relocation.target == 0 {
 				patch.relocation = other.relocation
-				patch.text_range = other.text_range
-			} else if other.relocation.target != 0 && (patch.relocation != other.relocation || patch.text_range != other.text_range) {
+			} else if other.relocation.target != 0 && patch.relocation != other.relocation {
 				commit_fail(state, "`#run` result holds incompatible relocations at the same address", "E7088")
 				return false
 			}
@@ -2896,10 +2896,6 @@ commit_finish :: proc(state: ^Commit_State) -> bool {
 		relocation := patch.relocation
 		checker.constant_object_put_scalar(program.constant_objects[patch.source].bytes, relocation.offset, patch.width, 0)
 		if relocation.target == 0 do continue
-		if patch.text_range != 0 {
-			text := &state.text_ranges.data[patch.text_range - 1]
-			if !text.full do relocation.addend -= text.first
-		}
 		if !checker.constant_object_reloc_add(program, patch.source, relocation) do return false
 	}
 
@@ -2913,7 +2909,7 @@ commit_fail :: proc(state: ^Commit_State, reason: string, diagnostic_id: string)
 		checker.comptime_error_report(state.interpreter.program, state.ev)
 		state.ev.error_reported = true
 	}
-	state.interpreter.failed = true
+	state.interpreter.active.failed = true
 }
 
 @(private = "file")
@@ -2924,7 +2920,7 @@ commit_storage_ok :: proc(state: ^Commit_State, error: memory.Allocator_Error) -
 }
 
 @(private = "file")
-commit_backing :: proc(state: ^Commit_State, allocation: Interpret_Allocation, offset: u32, size: u32) -> (backing: Commit_Backing, ok: bool) {
+commit_backing :: proc(state: ^Commit_State, allocation: Interpret_Allocation) -> (backing: Commit_Backing, ok: bool) {
 	interpreter     := state.interpreter
 	program         := interpreter.program
 	existing, found := collections.map_get(&state.backings, allocation.start)
@@ -2936,11 +2932,9 @@ commit_backing :: proc(state: ^Commit_State, allocation: Interpret_Allocation, o
 		object := &program.constant_objects[backing.object]
 		object.loaded_file = allocation.loaded_file
 		object.bytes       = raw_data(bytes)[:len(bytes) + 1]
-	} else if allocation.text {
-		if !commit_storage_ok(state, collections.array_append(&state.text_ranges, { .allocation, object = backing.object, first = offset, end = offset + size })) do return {}, false
-		backing.text_range = u32(state.text_ranges.count)
 	} else {
 		if !commit_copy_backing(state, backing.object, allocation.start, allocation.size) do return {}, false
+		program.constant_objects[backing.object].string_storage = allocation.is_text && commit_literal_unchanged(interpreter, allocation)
 		if state.snapshot_retained {
 			plan := memory.arena_allocate(program.arena, collections.Array(checker.Retained_Scan)) or_return
 			plan.allocator = memory.arena_allocator(program.arena)
@@ -2962,11 +2956,11 @@ commit_retained_backings :: proc(state: ^Commit_State) -> bool {
 	interpreter := state.interpreter
 	program     := interpreter.program
 
-	for allocation in interpreter.data_allocations[interpreter.data_allocation_start:interpreter.data_allocation_count] {
+	for allocation in interpreter.active.data_allocations[interpreter.active.data_allocation_start:interpreter.active.data_allocation_count] {
 		if allocation.object == 0 do continue
 		plan := program.constant_objects[allocation.object].retained_scan
 		if plan == nil do continue
-		backing := commit_backing(state, allocation, 0, allocation.size) or_return
+		backing := commit_backing(state, allocation) or_return
 
 		// The old plan also covers objects that this run detached from a retained root.
 		for entry in plan.data[:plan.count] {
@@ -2979,21 +2973,21 @@ commit_retained_backings :: proc(state: ^Commit_State) -> bool {
 
 // Returns the staged object to scan. The relocation itself names the canonical target.
 @(private = "file")
-commit_address :: proc(state: ^Commit_State, source, offset, address_size: u32, address: u64, size: u32, full_backing := false) -> (object: u32, addend: u32, ok: bool) #no_bounds_check {
+commit_address :: proc(state: ^Commit_State, source, offset, address_size: u32, address: u64, size: u32, allow_end := false) -> (object: u32, addend: u32, ok: bool) #no_bounds_check {
 	interpreter := state.interpreter
 	program     := interpreter.program
 	allocation: Interpret_Allocation
 	if address >= INTERPRET_MEMORY_BASE && address < interpreter.data_base {
-		frames := &interpreter.frame_allocations
+		frames := &interpreter.active.frame_allocations
 		found: bool
-		allocation, found = commit_find_allocation(frames.data[interpreter.frame_allocation_start:frames.count], address)
+		allocation, found = commit_find_allocation(frames.data[interpreter.active.frame_allocation_start:frames.count], address, allow_end)
 		if !found || u64(size) > allocation.start + u64(allocation.size) - address {
 			commit_fail(state, "`#run` result holds a pointer into a popped stack frame", "E7087")
 			return 0, 0, false
 		}
 	} else if address >= interpreter.data_base && address < interpreter.procedure_base {
 		found: bool
-		allocation, found = commit_find_allocation(interpreter.data_allocations[interpreter.data_allocation_start:interpreter.data_allocation_count], address)
+		allocation, found = commit_find_allocation(interpreter.active.data_allocations[interpreter.active.data_allocation_start:interpreter.active.data_allocation_count], address, allow_end)
 		if !found {
 			commit_fail(state, "`#run` result holds an address outside live compile-time memory", "E7085")
 			return 0, 0, false
@@ -3017,20 +3011,8 @@ commit_address :: proc(state: ^Commit_State, source, offset, address_size: u32, 
 		patch.relocation.target = allocation.object
 		return 0, addend, commit_storage_ok(state, collections.array_append(&state.patches, patch))
 	}
-	backing := commit_backing(state, allocation, addend, size) or_return
+	backing := commit_backing(state, allocation) or_return
 	patch.relocation.target = backing.target
-	patch.text_range        = backing.text_range
-	if backing.text_range != 0 {
-		text      := &state.text_ranges.data[backing.text_range - 1]
-		text.first = min(text.first, addend)
-		text.end   = max(text.end, addend + size)
-		if full_backing && !text.full {
-			if !commit_copy_backing(state, backing.object, allocation.start, allocation.size) do return 0, 0, false
-			backing_bytes := program.constant_objects[backing.object].bytes
-			program.constant_objects[backing.object].string_storage = backing_bytes[len(backing_bytes) - 1] == 0
-			text.full = true
-		}
-	}
 	return backing.object, addend, commit_storage_ok(state, collections.array_append(&state.patches, patch))
 }
 
@@ -3043,7 +3025,11 @@ commit_sequence :: proc(state: ^Commit_State, object_id, offset: u32, type_id: c
 		bytes      := program.constant_objects[object_id].bytes
 		address, _ := checker.constant_object_get_scalar(bytes, offset, address_size)
 		if length == 0 {
-			return commit_storage_ok(state, collections.array_append(&state.patches, {source = object_id, width = address_size, relocation = {.offset}}))
+			if address == 0 {
+				return commit_storage_ok(state, collections.array_append(&state.patches, {source = object_id, width = address_size, relocation = {.offset}}))
+			}
+			_, _ = commit_address(state, object_id, offset, address_size, address, 0, allow_end = true) or_return
+			return true
 		}
 		element := checker.type_unwrap_distinct(program, type_id)
 		checker.ensure_type_layout(program, element)
@@ -3053,7 +3039,7 @@ commit_sequence :: proc(state: ^Commit_State, object_id, offset: u32, type_id: c
 			return false
 		}
 		size := u32(length * u64(info.size))
-		object, addend := commit_address(state, object_id, offset, address_size, address, size, scan) or_return
+		object, addend := commit_address(state, object_id, offset, address_size, address, size) or_return
 		if object == 0 || !scan || info.size == 0 do return true
 		return commit_queue_target(state, object, addend, type_id, u32(length))
 	}
@@ -3131,7 +3117,7 @@ commit_walk :: proc(state: ^Commit_State) -> bool #no_bounds_check {
 					if !commit_storage_ok(state, collections.array_append(&state.patches, { source = item.object_id, width = 8, relocation = { offset = at } })) do return false
 					continue
 				}
-				_, _ = commit_address(state, item.object_id, at, 8, ptr, u32(length), full_backing = true) or_return
+				_, _ = commit_address(state, item.object_id, at, 8, ptr, u32(length), allow_end = length == 0) or_return
 			case .Cstring:
 				ptr, _ := checker.constant_object_get_scalar(obj.bytes, at, it.size)
 				if ptr == 0 || ptr < INTERPRET_MEMORY_BASE do continue
@@ -3139,11 +3125,11 @@ commit_walk :: proc(state: ^Commit_State) -> bool #no_bounds_check {
 				clen     := u32(0)
 				max_scan := u32(0)
 				if ptr >= interpreter.data_base {
-					allocations := interpreter.data_allocations[interpreter.data_allocation_start:interpreter.data_allocation_count]
+					allocations := interpreter.active.data_allocations[interpreter.active.data_allocation_start:interpreter.active.data_allocation_count]
 					if allocation, found := commit_find_allocation(allocations, ptr); found do max_scan = u32(allocation.start + u64(allocation.size) - ptr)
 				} else {
-					frames := &interpreter.frame_allocations
-					if allocation, found := commit_find_allocation(frames.data[interpreter.frame_allocation_start:frames.count], ptr); found do max_scan = u32(allocation.start + u64(allocation.size) - ptr)
+					frames := &interpreter.active.frame_allocations
+					if allocation, found := commit_find_allocation(frames.data[interpreter.active.frame_allocation_start:frames.count], ptr); found do max_scan = u32(allocation.start + u64(allocation.size) - ptr)
 				}
 				cplace, cinside := interpret_host(interpreter, ptr, max_scan)
 				if max_scan == 0 || !cinside {
@@ -3159,7 +3145,7 @@ commit_walk :: proc(state: ^Commit_State) -> bool #no_bounds_check {
 					return false
 				}
 				// The first NUL limits cstring operations, not the backing bytes of the literal.
-				_, _ = commit_address(state, item.object_id, at, it.size, ptr, clen + 1, full_backing = true) or_return
+				_, _ = commit_address(state, item.object_id, at, it.size, ptr, clen + 1) or_return
 			case .Array, .Slice:
 				indirect     := it.kind == .Slice
 				columns      := it.field_count if it.is_soa else u32(1)
@@ -3201,7 +3187,7 @@ commit_walk :: proc(state: ^Commit_State) -> bool #no_bounds_check {
 					min_bytes = max(program.types[ecur].size, 1)
 					scan      = checker.type_needs_object_scan(program, it.element_type)
 				}
-				target, addend := commit_address(state, item.object_id, at, it.size, ptr, min_bytes, scan || it.is_multi || it.kind == .Rawptr) or_return
+				target, addend := commit_address(state, item.object_id, at, it.size, ptr, min_bytes) or_return
 				if target != 0 && scan {
 					scan_count := u32(1)
 					if it.is_multi {
@@ -3221,7 +3207,7 @@ commit_walk :: proc(state: ^Commit_State) -> bool #no_bounds_check {
 						checker.ensure_type_layout(program, ccur)
 						ct   := &program.types[ccur]
 						scan := checker.type_needs_object_scan(program, concrete)
-						target, addend := commit_address(state, item.object_id, at, 8, data_ptr, max(ct.size, 1), scan) or_return
+						target, addend := commit_address(state, item.object_id, at, 8, data_ptr, max(ct.size, 1)) or_return
 						if target != 0 && scan {
 							if !commit_queue_target(state, target, addend, concrete, 1) do return false
 						}
@@ -3244,7 +3230,7 @@ commit_walk :: proc(state: ^Commit_State) -> bool #no_bounds_check {
 					if env_type == checker.TYPE_INVALID do return false
 					size := program.types[env_type].size
 					scan := checker.type_needs_object_scan(program, env_type)
-					target, addend := commit_address(state, item.object_id, at + 8, 8, env_ptr, size, scan) or_return
+					target, addend := commit_address(state, item.object_id, at + 8, 8, env_ptr, size) or_return
 					if target != 0 && scan && !commit_queue_target(state, target, addend, env_type, 1) do return false
 				}
 			case .Union:
@@ -3318,6 +3304,9 @@ interpret_read_scalar_result :: proc(state: ^Commit_State, type_id: checker.Type
 		if bits == 0 do return checker.Comptime_Value { kind = .Int, .type_id }, true
 		symbol := interpret_procedure_symbol(interpreter, bits) or_return
 		return checker.Comptime_Value {kind = .Int, .type_id, int_val = i64(symbol)}, true
+	case .Rel_Pointer:
+		if bits != 0 do return {}, false
+		return checker.Comptime_Value {kind = .Int, .type_id}, true
 	case .Pointer, .Rawptr, .Cstring:
 		if bits == 0 || bits < INTERPRET_MEMORY_BASE {
 			return checker.Comptime_Value {kind = .Int, .type_id, int_val = i64(bits)}, true
@@ -3330,7 +3319,7 @@ interpret_read_scalar_result :: proc(state: ^Commit_State, type_id: checker.Type
 }
 
 // Immediate scalars and string values unpack directly. Other values keep their relocations.
-interpret_read_value :: proc(state: ^Commit_State, address: u64, type_id: checker.Type_Id) -> (value: checker.Comptime_Value, ok: bool) {
+interpret_read_value :: proc(state: ^Commit_State, address: u64, type_id: checker.Type_Id, preserve_string_storage := false) -> (value: checker.Comptime_Value, ok: bool) {
 	interpreter := state.interpreter
 	program     := interpreter.program
 	t := &program.types[checker.type_unwrap_distinct(program, type_id)]
@@ -3345,36 +3334,38 @@ interpret_read_value :: proc(state: ^Commit_State, address: u64, type_id: checke
 		bits, loaded := interpret_load(interpreter, address, interpret_ir_kind(program, type_id))
 		if !loaded do return {}, false
 		return interpret_read_scalar_result(state, type_id, bits)
+	case .Rel_Pointer, .Rel_Slice:
+		// A nonzero offset needs its original storage address and target.
+		place := interpret_host(interpreter, address, t.size) or_return
+
+		for byte in ([^]u8)(place)[:t.size] {
+			if byte != 0 do return {}, false
+		}
+
+		return checker.Comptime_Value {kind = .Int, .type_id}, true
 	case .String:
 		data, data_ok     := interpret_load(interpreter, address, .Integer_64)
 		length, length_ok := interpret_load(interpreter, address + 8, .Integer_64)
 		if !data_ok || !length_ok || length > checker.U32_MAX do return {}, false
 		if data == 0 && length == 0 do return checker.Comptime_Value { kind = .String, .type_id }, true
 		if data >= interpreter.data_base {
-			allocations := interpreter.data_allocations[interpreter.data_allocation_start:interpreter.data_allocation_count]
-			if allocation, found := commit_find_allocation(allocations, data); found {
+			allocations := interpreter.active.data_allocations[interpreter.active.data_allocation_start:interpreter.active.data_allocation_count]
+			if allocation, found := commit_find_allocation(allocations, data, length == 0); found {
 				offset := int(data - allocation.start)
 				if bytes, unchanged := commit_loaded_text(interpreter, allocation); unchanged && offset + int(length) <= len(bytes) {
 					return checker.constant_text_value({visible = bytes[offset:offset + int(length)], backing = bytes, .offset, has_backing = true}, type_id), true
 				}
-				if allocation.text || allocation.loaded_file != 0 {
-					if length > u64(allocation.size) - u64(offset) do return {}, false
-					place := interpret_host(interpreter, allocation.start, allocation.size) or_return
-					bytes := ([^]u8)(place)[:allocation.size]
-					// Text storage supplies its own terminator unless the view includes that byte.
-					if offset + int(length) < len(bytes) && bytes[len(bytes) - 1] == 0 do bytes = bytes[:len(bytes) - 1]
-					backing := memory.arena_allocate_bytes_uninitialized(program.arena, len(bytes), 1) or_return
-					_        = memory.bytes_copy(backing, bytes)
-					text    := transmute(string) backing
+				if allocation.is_text && offset + int(length) <= len(allocation.text) && commit_literal_unchanged(interpreter, allocation) {
+					text := allocation.text
 					return checker.constant_text_value({visible = text[offset:offset + int(length)], backing = text, .offset, has_backing = true}, type_id), true
 				}
 			}
 		}
-		place, inside := interpret_host(interpreter, data, u32(length))
-		if !inside do return {}, false
-		copy, copy_ok := memory.arena_allocate_bytes_uninitialized(program.arena, int(length), 1)
-		if !copy_ok do return {}, false
-		_ = memory.bytes_copy(copy, ([^]u8)(place)[:length])
+		if preserve_string_storage do return interpret_commit_object(state, address, type_id)
+		// Host calls consume text and cannot use a target address.
+		place := interpret_host(interpreter, data, u32(length)) or_return
+		copy  := memory.arena_allocate_bytes_uninitialized(program.arena, int(length), 1) or_return
+		_      = memory.bytes_copy(copy, ([^]u8)(place)[:length])
 		return checker.Comptime_Value {kind = .String, .type_id, str_val = string(copy)}, true
 	case .Slice, .Union, .Array, .Simd, .Struct, .Tuple, .Any, .Closure:
 		return interpret_commit_object(state, address, type_id)

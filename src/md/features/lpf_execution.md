@@ -15,6 +15,11 @@ Source `#load` directives cannot read files in this mode. This prevents a
 project from reading arbitrary data or blocking the check on a special file.
 The loader still reads source imports and project configuration.
 
+A checked conversion can keep its result type when a blocked `#load` leaves
+its value unknown. The constant keeps no value, even through nested conversions
+or references to the constant. A condition that needs this value cannot select
+a compile-time branch. Keep diagnostics for invalid paths, operands, and types.
+
 Built-in rule packs ship with the compiler and can inspect the resulting
 checked syntax. Project rule callbacks are native code, so the default provider
 does not register them.

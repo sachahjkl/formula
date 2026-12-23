@@ -8,6 +8,46 @@
 #import "std:slice"
 #import "std:sort"
 
+@(private)
+Syntax_Probe :: struct {
+	file:  File_Id,
+	nodes: []u32,
+	// A temporary symbol number can name a different declaration after rollback.
+	symbol_limit: u32,
+}
+
+@(private = "file")
+syntax_probe_contains :: proc(probe: ^Syntax_Probe, file: File_Id, node: u32) -> bool {
+	if probe.file != file do return false
+	position := sort.lower_bound(probe.nodes, node, proc(left, right: u32) -> bool { return left < right })
+	return position < len(probe.nodes) && probe.nodes[position] == node
+}
+
+// Reuse the operand walk so deferred checks of declarations and defaults cannot contribute unrelated names.
+@(private)
+prepare_syntax_probe :: proc(program: ^Program, file: File_Id, call: u32, annotations: []Probe_Annotation,
+	nodes: ^collections.Stack(u32)) -> (probe: Syntax_Probe, ok: bool) {
+	if len(program.syntax_uses) == 0 || call == parser.NO_NODE do return {}, true
+	limit := program.symbol_count
+	if parent := program.syntax_probe; parent != nil {
+		if !syntax_probe_contains(parent, file, call) do return {}, true
+		limit = parent.symbol_limit
+	} else if program.checking_probe || program.syntax_suppressed {
+		return {}, true
+	}
+
+	for annotation in annotations {
+		if !collections.stack_push(nodes, annotation.node) {
+			storage_error(program, file, program.files[file].ast.nodes[call].token, "the checker cannot store the syntax of the expression probe", "E5004")
+			return {}, false
+		}
+	}
+
+	members := nodes.items[:nodes.count]
+	sort.sort_slice(members, proc(left, right: u32) -> bool { return left < right })
+	return {.file, nodes = members, symbol_limit = limit}, true
+}
+
 track_syntax_uses :: proc(program: ^Program) -> bool {
 	if !program.syntax_loaded || program.thread_count != 1 do return false
 	program.syntax_uses = memory.arena_allocate_slice(program.arena, []u32, int(program.syntax_file_count)) or_return
@@ -23,36 +63,63 @@ track_syntax_uses :: proc(program: ^Program) -> bool {
 
 @(private)
 eval_bound_constant :: proc(program: ^Program, file: File_Id, node, symbol: u32) -> (value: i64, ok: bool) {
-	value, ok = eval_const_symbol(program, symbol)
-	if ok do syntax_record_use(program, file, node, symbol)
-	return
+	// A retry can skip this read after resolving a different part of the expression.
+	syntax_record_use(program, file, node, symbol)
+	return eval_const_symbol(program, symbol)
 }
 
 @(private)
-syntax_record_use :: proc(program: ^Program, file: File_Id, node, symbol: u32, qualifier := false) {
-	if len(program.syntax_uses) == 0 || program.checking_probe || u32(file) >= program.file_count do return
+syntax_use_location :: proc(program: ^Program, file: File_Id, node: u32, qualifier := false) -> (origin: File_Id, token: u32, ok: bool) {
+	if len(program.syntax_uses) == 0 || program.codegen_mode != .None || u32(file) >= program.file_count do return
+	if probe := program.syntax_probe; probe != nil {
+		if !syntax_probe_contains(probe, file, node) do return
+	} else if program.checking_probe || program.syntax_suppressed {
+		return
+	}
 	source := program.files[file]
-	origin := source.origin_file
+	origin  = source.origin_file
 	if u32(origin) >= u32(len(program.syntax_uses)) || node >= source.ast.node_count do return
 	// Specializations clone nodes but share the original token table.
 	if raw_data(source.ast.tokens) != raw_data(program.files[origin].ast.tokens) do return
+	use  := source.ast.nodes[node]
+	token = use.a - 1 if qualifier else use.token
+	return origin, token, int(token) < len(program.syntax_uses[origin])
+}
+
+@(private)
+syntax_reference_binding :: proc(program: ^Program, file: File_Id, use: parser.Ast_Node, token, target: u32, qualifier := false) -> u32 {
+	source      := program.files[file]
+	name        := node_tok_text(program, file, token)
+	declaration := u32(0)
+	if qualifier {
+		declaration = lookup_file_declaration(program, source.module_index, file, name)
+	} else if (use.kind == .Expr_Ident && use.flags & CHECKED_SCOPE_REFERENCE == 0) || (use.kind == .Type_Named && use.a == 0) {
+		declaration = lexical_declaration(program, file, token, name)
+	} else if (use.kind == .Type_Named && use.a != 0) ||
+	(use.kind == .Expr_Selector && use.a != parser.NO_NODE && source.ast.nodes[use.a].kind == .Expr_Ident) {
+		prefix        := use.a - 1 if use.kind == .Type_Named else source.ast.nodes[use.a].token
+		module, found := lookup_import(program, file, node_tok_text(program, file, prefix), mark_used = false)
+		if found do declaration = lookup_module_declaration(program, module, name)
+	}
+	// A resolved target is evidence for an alias only in the namespace that supplied the name.
+	if declaration != 0 && (declaration == target || resolve_published_alias(program, declaration) == target) do return declaration
+	return target
+}
+
+@(private)
+syntax_record_use :: proc(program: ^Program, file: File_Id, node, symbol: u32, qualifier := false, immediate := false) {
+	origin, token, tracked := syntax_use_location(program, file, node, qualifier)
+	if !tracked do return
 	entries := program.syntax_uses[origin]
-	use     := source.ast.nodes[node]
-	token   := use.a - 1 if qualifier else use.token
-	if int(token) >= len(entries) do return
 	binding := symbol
-	if symbol != 0 && symbol < program.symbol_count && program.symbols[symbol].kind == .Type {
-		// The checker consumes the final type. The editor needs the immediate declaration, even for an alias with the same spelling.
-		name        := node_tok_text(program, file, token)
-		declaration := u32(0)
-		if !qualifier && ((use.kind == .Type_Named && use.a != 0) || (use.kind == .Expr_Selector && use.a != parser.NO_NODE)) {
-			prefix        := use.a - 1 if use.kind == .Type_Named else source.ast.nodes[use.a].token
-			module, found := lookup_import(program, file, node_tok_text(program, file, prefix), mark_used = false)
-			if found do declaration = lookup_module_declaration(program, module, name)
-		} else {
-			declaration = lookup_file_declaration(program, source.module_index, file, name)
+	if symbol != SYNTAX_AMBIGUOUS_NODE {
+		if symbol == 0 || symbol >= program.symbol_count do return
+		if !immediate {
+			use    := program.files[file].ast.nodes[node]
+			binding = syntax_reference_binding(program, file, use, token, symbol, qualifier)
 		}
-		if declaration != 0 && resolve_symbol_alias(program, declaration) == symbol do binding = declaration
+		if probe := program.syntax_probe; probe != nil && (symbol >= probe.symbol_limit || binding >= probe.symbol_limit) do return
+		if node_tok_text(program, file, token) != program.symbols[binding].name do return
 	}
 	if entries[token] == 0 do entries[token] = binding
 	else if entries[token] != binding do entries[token] = SYNTAX_AMBIGUOUS_NODE

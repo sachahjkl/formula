@@ -389,6 +389,8 @@ The second list sets program parameters. Explicit settings must agree across imp
 - Primitive types: `bool`, `u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`, `int`, `uint`, `uintptr`, `f32`, `f64`, `string`, `cstring`, `rawptr`, `typeid`, `any`.
 - SIMD vectors: `#simd[N]T` (16-byte SSE2 vectors such as `#simd[4]u32`, `#simd[4]f32`, `#simd[2]f64`).
 - Arrays and slices: fixed `[N]T`, inferred length `int.[10, 20, 30]`, enumerated `[Enum]T`, slice `[]T`, slicing `a[lo:hi]`.
+- Use `len(view) == 0` to check for an empty slice. An empty slice can keep a non-null address, even after `#run`.
+- An `any` keeps the concrete type in `id` and an address in `data`. A copy shares that address. Check the type before dereferencing it.
 - Pointers: single pointer `^T`, multi-pointer `[^]T` (supports `p[i]`), `^volatile T`, `[^]volatile T` (stripping `volatile` requires an explicit cast).
 - Systems constructs: `Atomic(T)` prelude record, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`, returning `(T, bool)`) operators, `bit_set` `.first`/`.last`, `#secure x = {}`, endian `read`/`write` (`u16le`..`i64be`), `for #simd` loops, and inline `#asm(...)` procedures.
 - Structs, `using`, unions, enums, bit sets, distinct types:
@@ -415,6 +417,7 @@ Choose the result type first:
 - With a fixed destination, supply exactly its length. With a slice destination, check the backing storage lifetime.
 - For sparse constants, `int.[1, 3 = 7, 9]` gives five elements. Gaps start at zero. The next implicit index is four.
 - For a computed array, use a fixed array or a constant range. The `yield` expression can read runtime data.
+  In a constant array, an element's `#run` executes once per element that reaches it. A named constant has one value for all elements.
 - For a fixed array, `first, ..tail := values` copies the tail. For an alias, use `values[1:]`.
 
 ```formula
@@ -518,6 +521,9 @@ main :: proc() {
 ```
 
 Use `#if` to discard incompatible arms before checking them. Use `compiles(expr)` to probe an expression without executing it.
+The probe checks omitted arguments. It can reuse a saved `#run` result. If a record layout needs a new `#run`, the probe returns false.
+For `compiles(TABLE[0])`, the probe can use the array type without evaluating any elements.
+If the choice of a `#if` arm or the length needs a new `#run`, the probe returns false.
 If the generator must choose a whole block, return `Code` from `#code`. Names in the block resolve at the insertion site.
 For a closed union, use an exhaustive switch expression. Include `nil` if the union permits it.
 
@@ -708,6 +714,7 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
 - Enum switches check all cases by default. Use `#partial` for a subset and `fallthrough` to enter the next case.
 - `defer stmt` runs on scope exit in reverse order.
 - `v := fallible() or_return` (plus `or_else`, `or_break`, `or_continue`).
+  If a parameter default uses `or_return`, omitting the argument requires a compatible failure result in the calling procedure.
 - `#no_bounds_check` disables bounds checks for one statement or block.
 
 ### Implicit Context and `#run`
@@ -718,9 +725,14 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
 - `#run expr` evaluates Formula code at compile time.
 - `build --impure` runs a build script's top-level `#run` statements as native code. Use it with executable mode and a root module without `main`.
 - `build --emit obj` and `build --emit ir` write their requested outputs when a top-level `#run` succeeds, even without `main`.
+- In an object without `main`, `entry` is an ordinary procedure. The object and a Modus module need static data for every initializer.
+  If the compiler reports `E7096`, move runtime computation to a procedure the host calls.
+- WebAssembly keeps `main`, exports and `@(init)` procedures. Each instance runs initialization once. The host decides when to call `main`.
 - A standalone `#run { ... }` executes during checking. The block cannot read a runtime local from its caller.
 - Each `#run` initializes an ordinary global or `@(static)` local on its first read, write or address operation.
-- At startup, ordinary globals start at zero. Initializers run in declaration order within each module, before context defaults and `@(init)` procedures.
+- At startup, ordinary globals start at zero. Dependencies initialize before importers. Context defaults and `@(init)` procedures follow the initializers.
+- Reachable globals and `@(static)` locals initialize in declaration order within each module. Nested statics initialize first.
+  Declare one static at a time. Its initializer cannot use the enclosing procedure's parameters or automatic variables.
 - Mark a mutable module variable with `#no_reset` to keep its last successful compile-time value at startup.
 - `#compile_time` identifies compile-time execution. `#procedure` gives the current name. `#filepath` gives the remapped source directory.
 - `#procedure_of_call f(expr)` selects the concrete procedure without running it or its arguments. Supply only runtime arguments to that procedure.
@@ -791,6 +803,10 @@ Pass `field.location` to `compiler.error` to report an invalid annotation at its
 For a string tag, call `reflect.struct_tag_lookup(field.struct_tag, key)` from `std:reflect`.
 
 ### Compile-Time `Scope`, `#scope_caller`, and `#expand` Macros
+
+Each expansion gets its own omitted defaults. A `#run` in a default runs once for that expansion.
+Neither `type_of` nor `compiles` starts the run. A default uses the bindings of its signature.
+In a default, `or_return` propagates failure to the calling procedure. In the body, it ends the expanded call.
 
 Procedures marked `#expand` (postfix `proc(...) #expand` or prefix `#expand proc(...)`) expand inline at the call site with full hygiene by default. Macro locals never shadow or mutate caller variables. To access caller bindings, take a compile-time `Scope` parameter defaulted to `#scope_caller`:
 
@@ -899,7 +915,12 @@ Formula builds executables, objects, and OS modules through Formula programs run
 
 1. Create a workspace with `w := compiler.workspace_create()`. Pass `{system = .Freestanding, mode = .Modify, collections = {{name = "x", folder = "y"}}}` to set its options.
 2. Use `result := compiler.workspace_compile(w, "program.fm")` to compile the source. Use `workspace_check` if you only need typechecking. Read `result.ok` and `result.diagnostics` to check the outcome.
-3. To add or edit code during compilation, start with `compiler.workspace_begin(w, "program.fm")`. If it returns `true`, call `compiler.message_next(w)` until `message.kind == .Complete`. Read `message.declaration` on `.Parsed` and `.Typechecked`, and read `message.phase` on `.Phase`. Use `compiler.code_add(w, source)` to add code. On `.Complete`, read `message.result`.
+3. To receive messages, call `compiler.workspace_begin(w, "program.fm")`. If it returns `true`, call `compiler.message_next(w)` until `message.kind == .Complete`. Read `message.declaration` on `.Parsed` and `.Typechecked`. Read `message.phase` on `.Phase`. On `.Complete`, check `message.result.ok` and read `message.result.diagnostics`.
+
+   Use `compiler.code_add(w, source)` to add source to the root module. Check its return value.
+   Before `workspace_begin`, the source joins the initial input. During checking, additions wait until `.Typechecked_All`.
+   From `.Generated_All` onward, `code_add` returns `false`.
+
 4. After a successful compile, emit the target binary with no external assembler or linker:
    - **Linux static ELF64**: `elf.write(w, "main", "out")` (`std:binary/elf`).
    - **Linux dynamic ELF64**: `elf.write_dynamic(w, "main", "out", libs, interpreter, rpath)` (`std:binary/elf`, `procedures = nil` auto-discovers referenced foreign symbols).
@@ -909,7 +930,12 @@ Formula builds executables, objects, and OS modules through Formula programs run
    - **UEFI PE32+ application (`.efi`)**: `pe.write(w, "efi_main", bindings, "out.efi")` (`std:binary/pe`). Create the workspace with `{system = .Freestanding}`.
    - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`std:binary/module_image`) and optional host Linux wrapper `wrapper.write(w, file, "out")` (`std:binary/elf/wrapper`).
 
-A result exposes `declarations`, `inputs`, `modifications`, `procedures`, `foreign_imports`, and `output`. Diagnostics include related notes. Use `compiler.has_attribute(declaration, name)` to test an attribute and `compiler.fields(declaration.type)` to inspect fields of a checked type. In `.Modify` mode, pass the current declaration to `compiler.declaration_remove` or `compiler.declaration_replace` on `.Parsed`. Use `compiler.body_replace` on `.Parsed` or `.Typechecked`. If an edit fails, read `compiler.modification_refusal(w)`.
+A result exposes `declarations`, `inputs`, `modifications`, `procedures`, `foreign_imports`, and `output`. Diagnostics include related notes. Use `compiler.has_attribute(declaration, name)` to test an attribute. Use `compiler.fields(declaration.type)` to inspect fields of a checked type.
+
+In `.Modify` mode, edit the current declaration before the next `message_next` call.
+On `.Parsed`, use `compiler.declaration_remove` or `compiler.declaration_replace`.
+On `.Parsed` or `.Typechecked`, use `compiler.body_replace` to change a procedure body.
+If an edit fails, read `compiler.modification_refusal(w)`.
 
 ## Rules and Common Pitfalls
 

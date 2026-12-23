@@ -9,7 +9,6 @@
 
 MAX_ARGUMENT_REGISTERS :: abi.MAX_ARGUMENT_REGISTERS
 MAX_RETURN\ _REGISTERS :: abi.MAX_RETURN_REGISTERS
-MAX_ABI_DESCRIPTORS :: 256
 ABI_DEFAULT_STACK_ALIGN :: 16
 ABI_WIN64_SHADOW_SPACE :: 32
 ABI_MAX_SHADOW\ _SPACE :: 4096
@@ -311,69 +310,50 @@ abi_descriptor_for_target :: proc(convention: Calling_Convention, target_os: str
 	return abi_descriptor_formula_sysv()
 }
 
-// Gives each convention of the language its descriptor, in one order, before the check: `load_program` calls it on the
-// main thread once the target is known. A worker of a parallel wave checks with a copy of the `Program`, table of
-// descriptors included: when it interned a convention, the id pointed into its copy, and in the table of the main
-// program the same id named another convention. On Windows, where "sysv" and "win64" differ, the code of a procedure of
-// "sysv" depended on the count of threads (tests/call_clobbers_follow_the_callee.fm, 2026-12-10). Once each convention
-// has its descriptor before the copies, `abi_id_for_convention` reads its saved ID without taking the lock.
-abi_ensure_initialized :: proc(p: ^Program) {
-	if p.abi_descriptor_count > 0 do return
+// Reserve all built-in descriptors before publishing any ID. Workers take their IDs from this prefix.
+abi_ensure_initialized :: proc(p: ^Program) -> bool {
+	if p.abi_descriptor_count > 0 do return true
 	conventions := Calling_Convention.[.Formula, .Contextless, .C, .SysV, .Win64]
+	if !reserve_entries(p, &p.abi_descriptors, 0, len(conventions)) {
+		storage_error(p, NO_FILE, 0, "the compiler cannot store the built-in calling conventions", "E8002")
+		return false
+	}
 
 	for convention in conventions {
-		p.abi_convention_ids[int(convention)] = abi_append_unique(p, abi_descriptor_for_target(convention, p.target_os, p.target_arch))
+		descriptor := abi_descriptor_for_target(convention, p.target_os, p.target_arch)
+		p.abi_convention_ids[int(convention)] = abi_intern(p, NO_FILE, 0, descriptor)
 	}
+
+	return true
 }
 
-// The id of `desc` in the table, which it joins if no equal descriptor is there.
+// Only the coordinator appends canonical descriptors. A worker that cannot find one retries in source order.
 @(private = "file")
-abi_append_unique :: proc(p: ^Program, desc: Abi_Descriptor) -> Abi_Id {
-	canon := abi_descriptor_canonicalize(desc)
+abi_intern :: proc(p: ^Program, file: File_Id, token: u32, descriptor: Abi_Descriptor) -> Abi_Id {
+	first := p.abi_descriptor_count
 
-	for i in u32(0)..<p.abi_descriptor_count {
-		if abi_descriptor_equal(p.abi_descriptors[i], canon) do return Abi_Id(i)
+	for index in u32(0)..<first {
+		if abi_descriptor_equal(p.abi_descriptors[index], descriptor) do return Abi_Id(index)
 	}
 
-	if int(p.abi_descriptor_count) >= MAX_ABI_DESCRIPTORS do return ABI_INVALID
-	id := p.abi_descriptor_count
-	p.abi_descriptors[id]   = canon
-	p.abi_descriptor_count += 1
-	return Abi_Id(id)
-}
-
-// A descriptor of `#abi(...)` that a worker of a parallel wave interns joins the table of the main program, under the
-// lock of the types, and the copy of the worker takes the entries that it lacks.
-abi_intern :: proc(p: ^Program, desc: Abi_Descriptor) -> Abi_Id {
-	abi_ensure_initialized(p)
-	if !p.parallel_mode do return abi_append_unique(p, desc)
-	parent := parallel_type_lock(p)
-	id     := abi_append_unique(parent, desc)
-
-	for index in p.abi_descriptor_count..<parent.abi_descriptor_count do p.abi_descriptors[index] = parent.abi_descriptors[index]
-
-	p.abi_descriptor_count = parent.abi_descriptor_count
-	parallel_type_unlock(p, parent)
-	return id
+	if !reserve_entries(p, &p.abi_descriptors, first, 1, int(ABI_UNSPECIFIED)) {
+		storage_error(p, file, token, "the compiler cannot store the calling convention", "E8002")
+		return ABI_INVALID
+	}
+	p.abi_descriptors[first] = descriptor
+	p.abi_descriptor_count  += 1
+	return Abi_Id(first)
 }
 
 abi_id_for_convention :: proc(p: ^Program, convention: Calling_Convention) -> Abi_Id {
-	abi_ensure_initialized(p)
+	if !abi_ensure_initialized(p) do return ABI_INVALID
 	return p.abi_convention_ids[int(convention)]
-}
-
-abi_get_descriptor :: proc(p: ^Program, abi_id: Abi_Id) -> Abi_Descriptor {
-	abi_ensure_initialized(p)
-	if u32(abi_id) < p.abi_descriptor_count do return p.abi_descriptors[abi_id]
-	return p.abi_descriptors[0]
 }
 
 // Reads the field in place: the checker asks it for each body and for each callee of a body with no context
 // (`callee_needs_context`), and a copy of the whole descriptor cost more than the rest of the test.
 abi_has_context :: proc(p: ^Program, abi_id: Abi_Id) -> bool {
-	abi_ensure_initialized(p)
-	index := abi_id if u32(abi_id) < p.abi_descriptor_count else 0
-	return p.abi_descriptors[index].context_mode == .Implicit_Register
+	return u32(abi_id) < p.abi_descriptor_count && p.abi_descriptors[abi_id].context_mode == .Implicit_Register
 }
 
 // Evaluates a compile-time `#abi(expr)` expression into a validated canonical `Abi_Descriptor`.
@@ -611,15 +591,17 @@ eval_abi_descriptor_expr :: proc(p: ^Program, file_index: File_Id, expr_node: u3
 // Resolves a procedure's calling convention flags and optional `#abi(expr)` into a canonical `Abi_Id`.
 resolve_proc_abi :: proc(p: ^Program, file_index: File_Id, flags: u64, abi_expr: u32, tok: u32) -> (abi_id: Abi_Id, ok: bool) {
 	if abi_expr == parser.NO_NODE {
-		return abi_id_for_convention(p, calling_convention_from_flags(flags)), true
+		id := abi_id_for_convention(p, calling_convention_from_flags(flags))
+		return id, id != ABI_INVALID
 	}
 	if (flags & (parser.NODE_FLAG_WIN64 | parser.NODE_FLAG_SYSV | parser.NODE_FLAG_C_CONV | parser.NODE_FLAG_CONTEXTLESS)) != 0 {
 		program_error(p, file_index, tok, "cannot combine #abi(...) with a string calling convention", "E6179")
 		return ABI_INVALID, false
 	}
 	desc, dok := eval_abi_descriptor_expr(p, file_index, abi_expr)
-	if !dok do return ABI_INVALID, false
-	return abi_intern(p, desc), true
+	if !dok || p.parallel_abort || p.table_full || !abi_ensure_initialized(p) do return ABI_INVALID, false
+	id := abi_intern(p, file_index, tok, desc)
+	return id, id != ABI_INVALID
 }
 
 // True when `register` is a general register that a descriptor of `architecture` may name for an argument or a result:
@@ -646,10 +628,10 @@ abi_descriptor_is_naked :: proc(descriptor: ^Abi_Descriptor) -> bool {
 // compiler for arm64 still declares the procedures of Windows that it writes executables for. It reads the descriptor
 // in place, as `abi_has_context` does: the checker asks it for each procedure.
 abi_definition_check :: proc(p: ^Program, file_index: File_Id, node: ^parser.Ast_Node, abi_id: Abi_Id) -> bool {
+	if u32(abi_id) >= p.abi_descriptor_count do return false
 	architecture, known := abi_program_architecture(p)
 	if !known do return true
-	abi_ensure_initialized(p)
-	descriptor := &p.abi_descriptors[abi_id if u32(abi_id) < p.abi_descriptor_count else 0]
+	descriptor := &p.abi_descriptors[abi_id]
 	if descriptor.architecture == architecture || abi_descriptor_is_naked(descriptor) do return true
 	name := "#abi(...)" if parser.attribute_abi_expr(p.files[file_index].ast.nodes, node.attribute_metadata) != parser.NO_NODE else calling_convention_name(calling_convention_from_flags(node.flags))
 	program_error_message(p, file_index, node.token, message_three("the convention ", subject_name(name), " is for ", subject_name(abi_architecture_name(descriptor.architecture)), ", and this program is for ", subject_name(abi_architecture_name(architecture)), ""), "E6180")
