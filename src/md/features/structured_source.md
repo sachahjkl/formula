@@ -343,6 +343,10 @@ The worker previews navigation with a local cursor and accepts edits only after 
 Keep the displayed projection and the previous projection in separate worker-owned arenas.
 An edit builds in the inactive arena. Failure can evict a cached view but cannot overwrite the displayed rows.
 Local undo and redo reuse matching projections. Resolve selection by ID again. A fold or focus change invalidates the other view.
+For projections of the same checked graph, carry closed delimiter folds by declaration slot and block-local endpoints.
+The worker retains only the closed folds whose code is absent from the new view. Nested folds retain independent state.
+Install that state with the projection. A refused request retains the displayed state. A revision change discards hidden folds.
+Keep the checked rename path for matching ranges in declarations visible across the edit.
 Commit can reuse the displayed rows because they own their spelling. Clear graph pointers before releasing the checked states.
 The number of display buffers is independent of the number of undo positions.
 Apply checks the candidate without encoding a snapshot. Failure keeps the previous projection and working state.

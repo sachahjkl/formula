@@ -77,6 +77,12 @@ Keep the request's cancellation flag set until the UI consumes completion. A new
 The worker releases retired report, comparison and embedded storage even if there is no main report.
 Keep compact history snapshots across rebuilds and view switches. Join the worker before destroying the session.
 
+The Source selection supplies the initial Build destination. Open its Code page when the worker resolves it.
+A later Build page or procedure choice, or opening Build search, takes priority over that destination.
+Use the selection request serial for this priority. Clear a pending request and ignore a submitted result with an older serial.
+If the chosen page needs a procedure, use its normal default when the report becomes available.
+Keep the current Build procedure available on return to Source. If Build has no selected procedure, keep the Source selection.
+
 An embedded build borrows both paths from the text fields. Disable edits from submission
 until the worker finishes, even if the dashboard closes and reopens. Destroy the fields
 only after the worker stops. Copy both paths into the report allocator so later edits
