@@ -246,6 +246,27 @@ Visit the left operand, then the right operand, then the operator. Keep each lea
 Keep shallow walks in a fixed local buffer. Grow the pending stack with expression depth, without imposing a separate replay depth limit.
 If the walk cannot obtain scratch space, check the body normally and do not cache a syntax rejection.
 
+For a leading run of inferred local declarations from parameter fields, retain only the count of statements that the ordinary checker verified.
+Use current syntax and bindings to resolve every selector in order before publishing the run. Resolve each hop as a direct field of a laid-out structure or plain pointer target.
+Leave promoted fields, namespace members, special pointer receivers and initializers that need a type conversion to the ordinary checker.
+Track shadowing by current parameter slot so each declaration can hide a receiver without scanning the preceding declarations.
+Keep small plans in local buffers. Grow them with the number of declarations and selector operands. If scratch space runs out, check the entire block normally.
+Publish the reads and declarations in source order. Check the suffix in the same scope so it sees the new locals and reports its own diagnostics.
+Workers use the same proof within their owned body range. A worker that cannot finish the suffix discards the entire attempt.
+
+Report reused bodies and prefixes separately in `bench-source`. A prefix does not prove any statement in its suffix.
+On the 682-file capture above, the serial index builder at `226ea74f` checked 9,032 bodies through the ordinary path.
+Of these, 2,025 returned multiple values. Among the rest, the first unsupported statement in 1,822 bodies
+was a conditional with a binary expression. In 753 bodies it was a local declaration with a selector.
+Timing the leading selector declarations alone took about 0.9 ms in each of three instrumented runs.
+Charging the entire body to the first unsupported statement overstates the available savings.
+
+With `b4f6b03a` as the baseline, the four alternating series on that capture matched across 48 pairs of builds.
+Every candidate replay handled 90 whole bodies and 658 prefixes. The baseline handled 90 whole bodies and no prefixes.
+On the shared host, median incremental and full checks took 331.5 and 417.9 ms in the candidate series.
+The corresponding baseline times were 269.1 and 316.3 ms. Total user instructions rose by 0.05%.
+These results establish broader coverage only. The 50 ms target remains open.
+
 ## Storage and recovery
 
 Select the history input by type. An in-memory catalog borrows byte ranges without calling file operations.

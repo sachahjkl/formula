@@ -1,0 +1,249 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+@(private = "file")
+// A declaration needs at least four nodes, so a u32 node count leaves room for the tag.
+SELECTOR_PREFIX_RESULT :: u32(1 << 31)
+
+@(private = "file")
+Selector_Binding :: struct {
+	node, symbol: u32,
+	type_id: Type_Id,
+}
+
+@(private = "file")
+Selector_Declaration :: struct {
+	statement, binding: u32,
+	name: string,
+	first, end: u32,
+}
+
+@(private = "file")
+Selector_Resolution :: enum u8 { Unsupported, Ready, No_Storage }
+
+@(private)
+selector_prefix_length :: proc(entry: ^Semantic_Entry) -> int {
+	if entry == nil || entry.result_kind < SELECTOR_PREFIX_RESULT do return 0
+	return int(entry.result_kind - SELECTOR_PREFIX_RESULT)
+}
+
+@(private)
+selector_declaration_shape :: proc(file: ^Source_File, current: u32) -> bool {
+	if current == parser.NO_NODE do return false
+	statement := &file.ast.nodes[current]
+	return statement.kind == .Stmt_Var_Decl && statement.flags == 0 &&
+	statement.a != parser.NO_NODE && statement.b == parser.NO_NODE && statement.c != parser.NO_NODE &&
+	file.ast.nodes[statement.a].next == parser.NO_NODE && file.ast.nodes[statement.c].next == parser.NO_NODE &&
+	file.ast.nodes[statement.c].kind == .Expr_Selector
+}
+
+@(private = "file")
+resolve_selector_declaration :: proc(body: ^Body_Checker, current, base, first, end: u32, hidden: []bool, operands: ^collections.Stack(Selector_Binding), declaration: ^Selector_Declaration) -> Selector_Resolution {
+	p     := body.program
+	file  := p.files[body.file_index]
+	nodes := file.ast.nodes
+	if current < first || current >= end || !selector_declaration_shape(file, current) do return .Unsupported
+	statement := &nodes[current]
+	if statement.a < first || statement.a >= end || file.node_symbols[statement.a] != 0 ||
+	nodes[statement.a].kind != .Field || nodes[statement.a].flags != 0 do return .Unsupported
+	name := node_tok_text(p, body.file_index, nodes[statement.a].token)
+	if name == "_" do return .Unsupported
+	start    := operands.count
+	receiver := statement.c
+
+	// Walk to the root, then resolve from the root to the initializer.
+	for {
+		if receiver < first || receiver >= end || file.node_symbols[receiver] != 0 ||
+		nodes[receiver].flags != 0 do return .Unsupported
+		node := &nodes[receiver]
+		if !collections.stack_push(operands, {node = receiver}) do return .No_Storage
+		if node.kind == .Expr_Ident do break
+		if node.kind != .Expr_Selector do return .Unsupported
+		receiver = node.a
+	}
+
+	if nodes[receiver].b != 0 do return .Unsupported
+	root := node_tok_text(p, body.file_index, nodes[receiver].token)
+	if root == "_" do return .Unsupported
+	if operands.count - start > 2 {
+		// The ordinary checker also tries a qualified enum before checking the inner selector.
+		if p.module_resolution != nil && p.module_resolution.active do return .Unsupported
+		if _, imported := lookup_import(p, body.file_index, root, mark_used = false); imported do return .Unsupported
+	}
+	binding, found := body_lookup_local_binding(body, root)
+	if !found do return .Unsupported
+	entry := &body_bindings(body)[binding]
+	local := entry.local_id
+	if entry.is_scope_param || local < base || local - base >= u32(len(hidden)) || hidden[local - base] ||
+	!p.locals[local].is_param || p.locals[local].static_symbol != 0 do return .Unsupported
+	type := p.locals[local].type_id
+	chain := operands.items[start:operands.count]
+	chain[len(chain) - 1] = {node = receiver, symbol = LOCAL_SYMBOL_BASE + local, type_id = type}
+
+	for index := len(chain) - 2; index >= 0; index -= 1 {
+		if !type_id_valid(p, type) do return .Unsupported
+		record := type
+		if p.types[type].kind == .Pointer {
+			if p.types[type].is_multi || p.types[type].is_volatile do return .Unsupported
+			record = p.types[type].element_type
+		}
+		if !type_id_valid(p, record) do return .Unsupported
+		layout := &p.types[record]
+		if layout.kind != .Struct || !layout.layout_done || layout.is_soa do return .Unsupported
+		selector := &chain[index]
+		member   := node_tok_text(p, body.file_index, nodes[selector.node].token)
+		if (p.record_scope_count != 0 || p.namespace_extensions != nil) && layout.declaration != nil &&
+		namespace_declaration(p, body.file_index, layout.declaration.module_index, record, member) != 0 do return .Unsupported
+		field, direct := lookup_struct_field(p, record, member)
+		if !direct do return .Unsupported
+		if field < layout.first_field || field - layout.first_field >= layout.field_count do return .Unsupported
+		info := &p.fields[field]
+		if info.metadata != nil && (info.metadata.using_root != 0 || len(info.metadata.derefs) != 0) do return .Unsupported
+		type = info.type_id
+		selector.symbol  = field
+		selector.type_id = type
+	}
+
+	if !type_id_valid(p, type) || !p.types[type].layout_done ||
+	inferred_local_type(p, type, convert_relative = false) != type || type_contains_scope(p, type) do return .Unsupported
+	declaration^ = {statement = current, binding = u32(binding), .name, first = start, end = operands.count}
+	return .Ready
+}
+
+@(private = "file")
+publish_selector_declaration :: proc(body: ^Body_Checker, file: ^Source_File, declaration: ^Selector_Declaration, chain: []Selector_Binding) -> bool {
+	p    := body.program
+	node := &file.ast.nodes[declaration.statement]
+	program_set_place(p, body.file_index, node.token)
+	previous := p.active_bc
+	p.active_bc = body
+	defer p.active_bc = previous
+	binding := &body_bindings(body)[declaration.binding]
+	if binding.marks != 0 do body_binding_use(body, binding)
+
+	for index := len(chain) - 1; index >= 0; index -= 1 {
+		operand := chain[index]
+		file.node_symbols[operand.node] = operand.symbol
+		file.node_types[operand.node]   = operand.type_id
+	}
+
+	type  := chain[0].type_id
+	local := body_add_variable(body, declaration.name, type) or_return
+	record_local_initializer(body, local, node.a, node.c)
+	file.node_symbols[node.a]             = LOCAL_SYMBOL_BASE + local
+	file.node_types[node.a]               = type
+	file.node_types[declaration.statement] = type
+	p.semantic_queries.stats.locals += 1
+	return !p.table_full && !p.parallel_abort
+}
+
+@(private = "file")
+verified_selector_declaration :: proc(file: ^Source_File, declaration: ^Selector_Declaration, chain: []Selector_Binding, local: u32) -> bool {
+	statement := declaration.statement
+	target    := file.ast.nodes[statement].a
+	type      := chain[0].type_id
+	if file.node_types[statement] != type || file.node_types[target] != type ||
+	file.node_symbols[target] != LOCAL_SYMBOL_BASE + local do return false
+
+	for operand in chain {
+		if file.node_types[operand.node] != operand.type_id || file.node_symbols[operand.node] != operand.symbol do return false
+	}
+
+	return true
+}
+
+@(private)
+semantic_selector_block :: proc(body: ^Body_Checker, block, base, parameters: u32, key: u64, entry: ^Semantic_Entry) -> bool {
+	p       := body.program
+	queries := p.semantic_queries
+	file    := p.files[body.file_index]
+	if parameters == 0 || body.has_hygienic_scopes || body.comptime_for_count != 0 ||
+	body.run_input.first_local != 0 || body.in_yield_block do return false
+	saved := selector_prefix_length(entry)
+	input := &queries.files[body.file_index]
+	replay := saved != 0 && (input.unchanged || input.integer_edit || semantic_rename_preserves_procedure(body, block))
+	if queries.replay_only && !replay do return false
+	end := input.nodes
+	if p.parallel_mode {
+		end = p.pass4_ast_edits.end
+		if p.local_count > p.parallel_local_limit || u32(saved) > p.parallel_local_limit - p.local_count do return false
+	}
+	current := file.ast.nodes[block].a
+	declaration_buffer: [8]Selector_Declaration = ---
+	operand_buffer: [32]Selector_Binding = ---
+	prefix   := walk_stack_make(declaration_buffer)
+	operands := walk_stack_make(operand_buffer)
+	defer collections.stack_release(&prefix)
+	defer collections.stack_release(&operands)
+	hidden_buffer: [MAX_PROC_PARAMS]bool
+	hidden := hidden_buffer[:]
+	if int(parameters) > len(hidden_buffer) {
+		allocated, failure := memory.make_slice(bool, int(parameters), operands.allocator)
+		if failure != .None do return false
+		hidden = allocated
+	}
+	defer if int(parameters) > len(hidden_buffer) do memory.free_slice(hidden, operands.allocator)
+	hidden = hidden[:parameters]
+
+	for current != parser.NO_NODE && (!replay || int(prefix.count) < saved) {
+		declaration: Selector_Declaration = ---
+		resolution := resolve_selector_declaration(body, current, base, block, end, hidden, &operands, &declaration)
+		if resolution == .No_Storage do return false
+		if resolution == .Unsupported do break
+		if !collections.stack_push(&prefix, declaration) do return false
+		// The initializer reads the previous binding. Only later declarations can see this name.
+		if shadow := body_find_local_binding(body, declaration.name); shadow >= 0 {
+			local := body_bindings(body)[shadow].local_id
+			if local >= base && local - base < parameters do hidden[local - base] = true
+		}
+		current = file.ast.nodes[current].next
+	}
+
+	count := int(prefix.count)
+	if replay && count != saved {
+		queries.stats.invalidated += 1
+		return false
+	}
+	if count == 0 || (current != parser.NO_NODE && (current < block || current >= end)) do return false
+	diagnostics := p.diagnostic_count
+	cycles      := p.cycle_count
+	if !replay {
+		check_stmt(body, block)
+		if p.error_count != 0 || p.diagnostic_count != diagnostics || p.cycle_count != cycles ||
+		body.hit_polymorphic_call || p.table_full do return true
+
+		for &declaration, index in prefix.items[:count] {
+			chain := operands.items[declaration.first:declaration.end]
+			if !verified_selector_declaration(file, &declaration, chain, base + parameters + u32(index)) do return true
+		}
+
+		semantic_save(p, key, {}, SELECTOR_PREFIX_RESULT + u32(count))
+		return true
+	}
+
+	body_push_scope(body)
+	defer body_pop_scope(body)
+	if p.table_full || p.parallel_abort do return true
+
+	for &declaration in prefix.items[:count] {
+		chain := operands.items[declaration.first:declaration.end]
+		// Once publication starts, only the worker's whole-body retry can fall back.
+		if !publish_selector_declaration(body, file, &declaration, chain) do return true
+	}
+
+	if current != parser.NO_NODE {
+		queries.stats.prefixes += 1
+		check_statement_list(body, current)
+	} else {
+		queries.stats.bodies += 1
+	}
+	queries.stats.reused += 1
+	if !queries.replay_only && p.error_count == 0 && p.diagnostic_count == diagnostics &&
+	p.cycle_count == cycles && !body.hit_polymorphic_call && !p.table_full {
+		semantic_save(p, key, {}, SELECTOR_PREFIX_RESULT + u32(count))
+	}
+	return true
+}
