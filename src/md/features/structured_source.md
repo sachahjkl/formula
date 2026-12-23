@@ -510,6 +510,24 @@ Resolve the current receiver first. Accept a position only if the current direct
 Read its type from the current layout. A moved or promoted field goes through ordinary lookup.
 Keep local declarations, control flow and compile-time object projection on their existing paths.
 
+### Specialized field measurements (34cfdd6d)
+
+On processor 6, the 149ea28f driver entered ordinary statement checking 8,486 times per rename outside the generic instance checker.
+Sampling every 500,009 user instructions placed 1,338 of 30,057 incremental body samples in `check_selector_reference`.
+The twelve instrumented renames each reused 11,100 direct field positions.
+Removing the name check changed the diagnostics for a missing field in `semantic_specialization_fields.fm`.
+
+Compare 149ea28f and 34cfdd6d in A–B–B–A order without the profiling instrumentation.
+All 48 incremental checks matched full builds and the reference images.
+The median body pass fell from 106.21 to 105.09 ms. The median incremental check fell from 150.63 to 149.52 ms.
+Eighteen of 24 paired checks improved. The median paired change was −0.75 ms.
+The median incremental build fell from 352.90 to 349.91 ms. The rename worker used 0.046% more user instructions.
+
+All 64 uncached builds of the candidate sources matched the one-thread fixed point and the zero-C bootstrap image.
+The median build time rose from 392.35 to 393.20 ms. Only ten of 32 paired builds improved.
+After 120 warmups, the candidate built 303,194 lines in 387.75 ms at the median of 80 samples (781,932 lines/s).
+No sample exceeded one million lines/s.
+
 ### Selector and call cost (8ed84f17)
 
 Profile the twelve incremental procedure checks on the frozen driver from 87a51238.
