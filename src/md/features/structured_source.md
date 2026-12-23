@@ -434,6 +434,21 @@ An enum initializer can read earlier members. Keep declaration order during cons
 Keep the first position for repeated names. Verify the full spelling after every hash match.
 The index belongs to the current program. Never persist positions in a syntax answer.
 
+### Single-thread instruction counts (104a5af2)
+
+The 0fd7a986 profile sampled user instructions every 500,009 events on processor 6.
+The twelve incremental body passes contained 30,713 samples. The largest counts were 2,805 in `check_expr_body`,
+1,651 in `body_find_local_binding` and 1,252 in `check_selector_reference`. The linear enum scan accounted for 468 samples.
+
+Run 0fd7a986 and 104a5af2 on the same 104a5af2 driver sources in A–B–B–A order.
+Pin release checks and uncached release builds to processor 6. Compare each output to the single-thread fixed point.
+Mean user instructions fell from 3,230.06 to 3,211.23 million for checking and from 15,863.06 to 15,832.27 million for building.
+All four images matched. These counts do not measure elapsed time on a reserved host.
+
+The twelve renamed graphs matched the full builds and the reference images.
+The collision test checks both ends of eight-byte and sixteen-byte names after shadowing.
+Removing the final eight-byte comparison confused distinct locals in the compiler itself.
+
 ### Direct selector answers
 
 Resolve the receiver and namespace in the current body before consuming the parent's direct field answer.
