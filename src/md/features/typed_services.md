@@ -461,6 +461,19 @@ Separate deterministic compilation from measurement and logging. Compare produce
 Check the standard library for accidental host calls in pure data operations and add regressions for each corrected path.
 Require identical self-hosted generations and check that service-free procedures retain their ABI and instruction counts.
 
+### Injected checker clock qualification
+
+On 2026-12-23, a sink subscribed only to checker passes while measuring the real driver.
+At `5e5de6d8` it received no passes and the injected clock recorded no reads.
+At `e2234cd9`, debug and release callers each recorded 15 passes with 16 readings at both one and sixteen threads.
+The first boundary was zero. Each step lasted seven scripted nanoseconds.
+Native traces retained the same 15 ordered steps inside the check phase.
+The release driver matched byte for byte at one and sixteen threads after the cold bootstrap.
+
+The Windows source provider fixture used host separators in a table that requires normalized paths.
+At `acb22fc8` the fixture normalizes its paths before binding them. The checker still rejects noncanonical paths.
+Thirteen Linux suites and nine Windows suites under Wine passed in debug and release.
+
 ## Delivery order and acceptance
 
 1. Bind real and simulated clocks and files using current constructs. Prove that two instances never share state.
