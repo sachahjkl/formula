@@ -453,6 +453,7 @@ Semantic_Replay :: struct {
 	constants: int,
 	branches, writes, loops: int,
 	calls, locals, prefixes, pipeline_edges:   int,
+	early_repeated_calls: int,
 	bodies, parameters, contexts, comparisons: int,
 	field_hits, field_misses: int,
 	image:       []u8,
@@ -701,7 +702,94 @@ main :: proc() -> int {
 	}
 }
 
-check_small_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, arena: ^memory.Arena, track: bool, previous: ^checker.Syntax_Index = nil, define := "") -> (replay: Semantic_Replay, ok: bool) {
+@(test)
+replay_repeated_generic_arguments :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the retained graph arena") do return
+	defer os.arena_release(arena)
+	allocator := memory.arena_allocator(&arena)
+	folder, folder_error := os.make_directory_temp("", "formula-repeated-generic-*")
+	if !testing.expect_value(test, folder_error, .None) do return
+	defer _ = os.remove_all(folder)
+
+	main :: `#module application
+answer :: 0
+repeat_step :: proc(items: [] $Element, less: $Comparator) {
+	step(items, 1, less)
+	step(items, 2, less)
+	step(items, 300, less)
+}
+less_int :: proc(left, right: int) -> bool { return left < right }
+less_unsigned :: proc(left, right: u64) -> bool { return left < right }
+main :: proc() -> int {
+	signed := [2]int {1, 2}
+	unsigned := [2]u64 {2, 1}
+	repeat_step(signed[:], less_int)
+	repeat_step(unsigned[:], less_unsigned)
+	return signed[0] + int(unsigned[0]) + answer
+}
+`
+	dependency :: `#module application
+#add_context bias: int = 2
+increment :: proc() -> int { return 1 }
+#if #config(NARROW, false) {
+	step :: proc(items: [] $Element, amount: u8, less: $Comparator) {
+		if less(items[0], items[1]) { items[0] += Element(amount) }
+	}
+} else {
+	step :: proc(items: [] $Element, amount: i16, less: $Comparator) {
+		if less(items[0], items[1]) { items[0] += Element(amount) + Element(increment()) }
+	}
+}
+`
+	dependency_path := path.join(folder, "step.fm")
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) string(main)), .None) do return
+	if !testing.expect_value(test, os.write_entire_file(dependency_path, transmute([]u8) string(dependency)), .None) do return
+	data, frozen := freeze_semantic_fixture(test, folder, &arena)
+	if !frozen do return
+	parent, opened := read_semantic_graph(test, data, allocator)
+	if !opened do return
+	prior, captured := check_small_semantic_graph(test, &parent, &arena, true)
+	if !captured || !testing.expect(test, prior.checked, prior.diagnostics) do return
+	testing.expect_value(test, prior.early_repeated_calls, 0)
+
+	changed, replaced := strings.replace_all(dependency, "return 1", "return context.bias", allocator)
+	if !testing.expect_value(test, replaced, .None) do return
+	if !testing.expect_value(test, os.write_entire_file(dependency_path, transmute([]u8) changed), .None) do return
+	edited_data, edited := freeze_semantic_fixture(test, folder, &arena)
+	if !edited do return
+	child, child_opened := read_semantic_graph(test, edited_data, allocator)
+	if !child_opened do return
+
+	clean, clean_ok := check_small_semantic_graph(test, &child, &arena, false)
+	replayed, replayed_ok := check_small_semantic_graph(test, &child, &arena, true, &prior.index, replay_only = true)
+	if !clean_ok || !replayed_ok do return
+	expect_semantic_match(test, &clean, &replayed)
+	testing.expect(test, !bytes.equal(prior.image, clean.image), "Check the changed context dependency")
+	testing.expect_value(test, replayed.early_repeated_calls, 4)
+
+	clean_error, clean_error_ok := check_small_semantic_graph(test, &child, &arena, false, define = "NARROW")
+	replayed_error, replayed_error_ok := check_small_semantic_graph(test, &child, &arena, true, &prior.index, define = "NARROW", replay_only = true)
+	if !clean_error_ok || !replayed_error_ok do return
+	testing.expect(test, !clean_error.checked && !replayed_error.checked, "Reject the integer after its parameter type narrows")
+	testing.expect_value(test, replayed_error.diagnostics, clean_error.diagnostics)
+	testing.expect_value(test, replayed_error.early_repeated_calls, 1)
+
+	changed_main, replaced_main := strings.replace_all(main, "step(items, 2, less)", "step(items, 3, less)", allocator)
+	if !testing.expect_value(test, replaced_main, .None) do return
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) changed_main), .None) do return
+	changed_data, changed_frozen := freeze_semantic_fixture(test, folder, &arena)
+	if !changed_frozen do return
+	changed_caller, changed_opened := read_semantic_graph(test, changed_data, allocator)
+	if !changed_opened do return
+	clean_caller, clean_caller_ok := check_small_semantic_graph(test, &changed_caller, &arena, false)
+	replayed_caller, replayed_caller_ok := check_small_semantic_graph(test, &changed_caller, &arena, true, &prior.index, replay_only = true)
+	if !clean_caller_ok || !replayed_caller_ok do return
+	expect_semantic_match(test, &clean_caller, &replayed_caller)
+	testing.expect_value(test, replayed_caller.early_repeated_calls, 0)
+}
+
+check_small_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, arena: ^memory.Arena, track: bool, previous: ^checker.Syntax_Index = nil, define := "", replay_only := false) -> (replay: Semantic_Replay, ok: bool) {
 	scratch, reserved := os.arena_reserve(1 << 30)
 	if !testing.expect(test, reserved, "Reserve a fresh checker arena") do return
 	defer os.arena_release(scratch)
@@ -716,16 +804,22 @@ check_small_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Synt
 	if !testing.expect(test, checker.load_frozen_syntax(&program, graph), "Load the graph") do return
 	if define != "" do checker.program_add_define(&program, define, "true")
 	if !testing.expect(test, checker.track_syntax_uses(&program), "Track checked bindings") do return
-	if track && !testing.expect(test, checker.track_semantic_queries(&program, graph, previous, arena), "Track semantic queries") do return
-	replay.checked = checker.check_program(&program, closed_executable = true)
+	stats: checker.Semantic_Query_Stats
+	if replay_only {
+		replay.checked = checker.check_frozen(&program, graph, previous, &scratch, &stats, closed_executable = true)
+	} else {
+		if track && !testing.expect(test, checker.track_semantic_queries(&program, graph, previous, arena), "Track semantic queries") do return
+		replay.checked = checker.check_program(&program, closed_executable = true)
+		if track do stats = checker.semantic_query_stats(&program)
+	}
 	diagnostics, failure := bytes.clone(transmute([]u8) checker.program_error_text(&program, false), memory.arena_allocator(arena))
 	if !testing.expect_value(test, failure, .None) do return
 	replay.diagnostics = transmute(string) diagnostics
 	if track {
-		stats := checker.semantic_query_stats(&program)
 		replay.bodies               = stats.bodies
 		replay.prefixes             = stats.prefixes
 		replay.locals               = stats.locals
+		replay.early_repeated_calls = stats.early_repeated_calls
 		replay.invalidated          = stats.invalidated
 		replay.invalidated_by_token = stats.invalidated_by_token
 	}

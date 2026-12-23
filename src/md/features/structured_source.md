@@ -254,7 +254,16 @@ Keep small plans in local buffers. Grow them with the number of declarations and
 Publish the reads and declarations in source order. Check the suffix in the same scope so it sees the new locals and reports its own diagnostics.
 Workers use the same proof within their owned body range. A worker that cannot finish the suffix discards the entire attempt.
 
+For repeated generic calls inside a specialization, record which cloned call sites passed the ordinary repeated-call check.
+Borrow these sites only from a prepared copy of an unchanged template. A site lends no callee, type, or local number.
+Resolve the first matching call normally in the current body. Before reusing its concrete target, verify the current positional arguments.
+Resolve each identifier as a direct reference to a current parameter of the same type. Check that each integer literal needs no range check.
+If any proof fails, run ordinary inference and binding. Otherwise run the concrete argument check and the ordinary call checks.
+This keeps usage marks, context, effects, and diagnostics current. Count successful early bindings separately from repeated calls found after inference checks.
+
 Report reused bodies and prefixes separately in `bench-source`. A prefix does not prove any statement in its suffix.
+For generic procedures, separate the saved signature and body counts from the calls that share a concrete target.
+A repeated call can still require argument checks. Count verified argument plans separately.
 On the 682-file capture above, the serial index builder at `226ea74f` checked 9,032 bodies through the ordinary path.
 Of these, 2,025 returned multiple values. Among the rest, the first unsupported statement in 1,822 bodies
 was a conditional with a binary expression. In 753 bodies it was a local declaration with a selector.
@@ -266,6 +275,28 @@ Every candidate replay handled 90 whole bodies and 658 prefixes. The baseline ha
 On the shared host, median incremental and full checks took 331.5 and 417.9 ms in the candidate series.
 The corresponding baseline times were 269.1 and 316.3 ms. Total user instructions rose by 0.05%.
 These results establish broader coverage only. The 50 ms target remains open.
+
+### Repeated generic calls on the driver
+
+The 683-file debug capture of `bc3bff71` has SHA-256 `657d02922fe9d68e92fd4ef1de2a857f36ceabcc5c7f61013718bf3fdd6f09de`.
+Of 3,633 repeated calls, 3,102 called `compare_swap` inside `sorting_network_sort`.
+The candidate bound 3,107 calls before inference and 526 afterwards. Both versions reused 161 complete specialization bodies.
+The index arena grew from 31,672,528 to 31,776,528 bytes for the release rename.
+
+On workhorse, two series per version in ABBA order pinned the serial checker to core 4.
+Each process built the parent index and checked the same graph twelve times.
+User instructions fell from 32.945 to 32.841 billion per process (0.32%).
+The separate 16-thread rename workload included both full and incremental builds without a machine-code cache.
+All 48 pairs matched on diagnostics, inputs, imports, procedures, incoming and outgoing calls, and executable bytes.
+Each rename produced identical executable bytes across all four series.
+User instructions increased by 0.03% for this workload.
+On the shared host, median incremental and full checks took 258.4 and 309.5 ms before the change, then 317.9 and 325.6 ms.
+These measurements establish no elapsed-time gain.
+
+With the release capture and machine-code cache, each of six pairs reused 417 procedures and matched a clean build.
+Changing the comparator name in a separate dynamic reader fixture also preserved its executable and result of 42.
+The argument checks must still reject an out-of-range literal after a dependency narrows a parameter.
+Changing the caller template invalidates its call sites.
 
 ## Storage and recovery
 
