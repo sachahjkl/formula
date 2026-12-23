@@ -451,11 +451,19 @@ Keep the benchmark opt-in under `formulatool bench-source`. Build a separate rel
 Report each trial in nanoseconds. Compare the saved graph with a build of its exported text outside the timed interval.
 For distinct renames, alternate full and incremental builds of the same edited graph.
 Only the incremental build borrows the parent semantic index. Both builds start without a machine-code cache.
-Compare diagnostics, recorded inputs, imports, outgoing call links and executable bytes after timing.
+Compare diagnostics, recorded inputs, module and foreign imports, procedures, both call indexes and executable bytes after timing.
+Report declaration resolution and procedure bodies separately for each pair. Read the existing trace after both builds finish.
 Report reused semantic answers separately from phase durations. A fast edit alone cannot establish build reuse.
 For a direct integer field return or comparison, reuse only the checked operation and its primitive types.
 Resolve the parameter and direct field again in the current record. A layout change can move the field without changing its type.
 If the field disappears or its type no longer matches, run the ordinary checker.
+
+For ordinary selectors, retain the position of a direct field, never its program-local symbol or type.
+After resolving the receiver, check the position against the current complete structure and compare the member name.
+Direct names are unique. A match proves only the lookup. All later checks still use the current field.
+On a miss, run the usual lookup. Only the serial index builder writes positions. Compilation workers read the parent.
+Store one-based positions in 16 bits. Zero means no hint. A larger position always uses the ordinary lookup.
+Count verified positions separately from whole answers, since an expression can contain several selectors.
 
 On the 682-file driver at `194e4274`, the release runner checked 12 distinct renames on a shared Linux AMD64 host.
 Each incremental build reused 73 semantic answers. All 12 comparisons matched, including executable bytes.
@@ -470,6 +478,28 @@ On this shared Linux AMD64 host, median checks took 271.6 ms with the parent and
 Median builds took 626.7 ms and 686.5 ms respectively. Compare paired runs only. Host load differed from the earlier measurement.
 The separate 41-sample input test took 0.741 ms from key to pixels at the median and 1.114 ms at p95.
 The full driver check still exceeds the 50 ms target.
+
+On workhorse, freeze the 682-file driver from `b75e973a` once. The portable database has SHA-256
+`3139ad396484c78d2412aa872862153d6d4a3b3317afc23239ccdec2cc7a1c05`.
+The isolated rename runner used this same database for both versions, with 16 threads and no machine-code cache.
+The first profile on a shared host recorded 2,856 user-cycle samples during incremental procedure checks.
+Expression, statement and selector checks accounted for 265, 127 and 115 samples respectively. Direct record probes accounted for 74.
+
+On the reserved host, run the 12 renames in four series: baseline, compact positions, compact positions, baseline.
+Alternate full and incremental builds within each series. Each incremental build reused 90 complete answers.
+Each candidate build also verified 112,803 field positions. All 48 full and incremental pairs matched.
+The executable digest for each rename also matched across the four series.
+
+| Median of 24 trials (ms) | Incremental check | Full check | Incremental build | Full build |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 175.196 | 212.109 | 379.626 | 415.917 |
+| Compact positions | 175.183 | 213.273 | 379.053 | 414.637 |
+
+The candidate beat the baseline in 12 of 24 incremental checks. The measured difference establishes no speedup.
+Total user instructions per series increased by 0.07%, including index construction and all comparisons.
+The two candidate series spent 121.6 and 121.7 ms in procedure checks and about 26.5 ms in declaration resolution.
+Meeting 50 ms requires skipping larger units of verified work.
+The separate release self-build gate missed the target: 299,715 lines, 421.0 ms median after 120 warmups, 0 of 80 above one million lines per second.
 
 Run `./build/formulatool bench-source` without a window. The runner inherits the caller's CPU affinity.
 For the measurements below, use `taskset -c 6 ./build/formulatool bench-source` on the same host. Run two warmups and nine measured trials.
