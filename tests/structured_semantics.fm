@@ -453,6 +453,7 @@ Semantic_Replay :: struct {
 	constants: int,
 	branches, writes, loops: int,
 	calls, locals, prefixes, pipeline_edges:   int,
+	statement_declarations, worker_bodies: int,
 	early_repeated_calls: int,
 	specialization_conditions: int,
 	bodies, parameters, contexts, comparisons: int,
@@ -620,6 +621,130 @@ main :: proc() -> int {
 	testing.expect_value(test, shadow_child.prefixes, 0)
 	testing.expect_value(test, shadow_next.prefixes, 1)
 	testing.expect_value(test, shadow_next.locals, 2)
+}
+
+@(test)
+replay_selector_statements :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the retained graph arena") do return
+	defer os.arena_release(arena)
+	allocator := memory.arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-selector-statements-*")
+	if !testing.expect_value(test, failure, .None) do return
+	defer _ = os.remove_all(folder)
+
+	samples :: 32
+	source := strings.builder_make(0, allocator)
+	_, _ = strings.builder_write_string(&source, "#module application\nanswer :: int(42)\n")
+	for index in 0..<samples {
+		_, _ = format.writeln_builder(&source, `sample_{} :: proc(record: ^Record, items: []Leaf) -> int {{
+	total := 0
+	first := record.leaf.value
+	if first == 0 {{
+		record := record.leaf
+		#if #defined(REBOUND) {{
+			record := Other {{value = 7}}
+			newly_live := record.value
+			total = int(newly_live)
+		}}
+		second := record.value
+		total = int(second)
+	}}
+	for &item in items {{
+		from_reference := item.value
+		total += from_reference
+	}}
+	last := record.leaf.value
+	unused := record.leaf.value
+	return first + total + last
+}}`, index)
+	}
+	_, _ = strings.builder_write_string(&source, `main :: proc() -> int {
+	record: Record
+	items: [1]Leaf
+	return answer + sample_0(&record, items[:])
+}
+`)
+	layout :: `#module application
+#if #defined(MOVED) {
+	Leaf :: struct { padding, value: int }
+} else #if #defined(PROMOTED) {
+	Value :: struct { value: int }
+	Leaf :: struct { using embedded: Value }
+} else #if #defined(MISSING) {
+	Leaf :: struct { other: int }
+} else {
+	Leaf :: struct { value: int }
+}
+Other :: struct { padding: i64, value: i32 }
+Record :: struct { leaf: Leaf }
+`
+	main_path := path.join(folder, "main.fm")
+	main      := strings.to_string(&source)
+	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) main), .None) do return
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "layout.fm"), transmute([]u8) layout), .None) do return
+	data, frozen := freeze_semantic_fixture(test, folder, &arena)
+	if !frozen do return
+	graph, opened := read_semantic_graph(test, data, allocator)
+	if !opened do return
+	initial, captured := check_small_semantic_graph(test, &graph, &arena, true)
+	if !captured || !testing.expect(test, initial.checked, initial.diagnostics) do return
+	// Each procedure has five direct declarations. The reference-loop receiver stays on the ordinary path.
+	for define in string.["", "MOVED", "REBOUND", "PROMOTED", "MISSING"] {
+		clean, checked := check_small_semantic_graph(test, &graph, &arena, false, define = define, warnings = true)
+		replay, replayed := check_small_semantic_graph(test, &graph, &arena, true, &initial.index, define = define, warnings = true)
+		if !checked || !replayed do return
+		if define == "MISSING" {
+			testing.expect(test, !clean.checked && !replay.checked && strings.contains(clean.diagnostics, "has no field `value`"), clean.diagnostics)
+			testing.expect_value(test, replay.diagnostics, clean.diagnostics)
+			testing.expect_value(test, replay.statement_declarations, 0)
+			continue
+		}
+		expect_semantic_match(test, &clean, &replay)
+		testing.expect(test, checker.syntax_scopes_preserved(&graph, &clean.index, &replay.index, &arena), "Match shadowed receivers and current fields")
+		testing.expect_value(test, replay.statement_declarations, samples if define == "PROMOTED" else 5 * samples)
+		if define == "" {
+			testing.expect(test, strings.contains(clean.diagnostics, "unused"), clean.diagnostics)
+			next, recaptured := check_small_semantic_graph(test, &graph, &arena, true, &replay.index, replay_only = true, replay_threads = 16, warnings = true)
+			if !recaptured do return
+			testing.expect(test, next.checked, next.diagnostics)
+			testing.expect_value(test, next.diagnostics, clean.diagnostics)
+			testing.expect(test, bytes.equal(next.image, clean.image), "Emit the same executable from worker bodies")
+			testing.expect(test, next.worker_bodies >= samples, "Check the declarations in a worker wave")
+			testing.expect_value(test, next.statement_declarations, 5 * samples)
+		}
+		if define == "MOVED" || define == "REBOUND" {
+			testing.expect(test, !bytes.equal(initial.image, clean.image), "Use the changed layout or current shadowing binding")
+		}
+	}
+
+	target := u64(0)
+	for declaration in initial.index.bindings.declarations do if declaration.name == "sample_0" do target = declaration.id
+	if !testing.expect(test, target != 0, "Find the declaration to rename") do return
+	items, edited := source_edit.apply(initial.index.items, {source_edit.replacement(target, "new_sample")}, allocator)
+	if !testing.expect(test, edited) do return
+	renamed_graph := graph
+	renamed, applied := checker.apply_syntax_items(&renamed_graph, &initial.index, items, &arena)
+	if !testing.expect(test, renamed && applied) do return
+	rename_clean, rename_checked := check_small_semantic_graph(test, &renamed_graph, &arena, false)
+	rename_replay, rename_replayed := check_small_semantic_graph(test, &renamed_graph, &arena, true, &initial.index, replay_only = true)
+	if !rename_checked || !rename_replayed do return
+	expect_semantic_match(test, &rename_clean, &rename_replay)
+	// All sample bodies stay unchanged. Only a declaration name and its caller change.
+	testing.expect_value(test, rename_replay.statement_declarations, 5 * samples)
+
+	changed, replaced := strings.replace_all(main, "first", "start", allocator)
+	if !testing.expect_value(test, replaced, .None) do return
+	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) changed), .None) do return
+	child_data, child_frozen := freeze_semantic_fixture(test, folder, &arena)
+	if !child_frozen do return
+	child, child_opened := read_semantic_graph(test, child_data, allocator)
+	if !child_opened do return
+	clean, checked := check_small_semantic_graph(test, &child, &arena, false)
+	replay, replayed := check_small_semantic_graph(test, &child, &arena, true, &initial.index, replay_only = true)
+	if !checked || !replayed do return
+	expect_semantic_match(test, &clean, &replay)
+	testing.expect_value(test, replay.statement_declarations, 0)
 }
 
 @(test)
@@ -1025,7 +1150,7 @@ increment :: proc() -> int { return 1 }
 	testing.expect_value(test, replayed_caller.early_repeated_calls, 0)
 }
 
-check_small_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, arena: ^memory.Arena, track: bool, previous: ^checker.Syntax_Index = nil, define := "", replay_only := false) -> (replay: Semantic_Replay, ok: bool) {
+check_small_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, arena: ^memory.Arena, track: bool, previous: ^checker.Syntax_Index = nil, define := "", replay_only := false, replay_threads := u32(1), warnings := false) -> (replay: Semantic_Replay, ok: bool) {
 	scratch, reserved := os.arena_reserve(1 << 30)
 	if !testing.expect(test, reserved, "Reserve a fresh checker arena") do return
 	defer os.arena_release(scratch)
@@ -1035,11 +1160,11 @@ check_small_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Synt
 	machine := amd64.machine_make(.X86_64)
 	program.machine           = &machine
 	program.target_os         = "Linux"
-	program.analysis_disabled = true
-	program.thread_count      = 1
+	program.analysis_disabled = !warnings
+	program.thread_count      = replay_threads
 	if !testing.expect(test, checker.load_frozen_syntax(&program, graph), "Load the graph") do return
 	if define != "" do checker.program_add_define(&program, define, "true")
-	if !testing.expect(test, checker.track_syntax_uses(&program), "Track checked bindings") do return
+	if replay_threads == 1 && !testing.expect(test, checker.track_syntax_uses(&program), "Track checked bindings") do return
 	stats: checker.Semantic_Query_Stats
 	if replay_only {
 		replay.checked = checker.check_frozen(&program, graph, previous, &scratch, &stats, closed_executable = true)
@@ -1055,14 +1180,18 @@ check_small_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Synt
 		replay.bodies               = stats.bodies
 		replay.prefixes             = stats.prefixes
 		replay.locals               = stats.locals
+		replay.statement_declarations = stats.statement_declarations
+		replay.worker_bodies        = stats.wave_attempts[0] + stats.wave_attempts[1] - stats.wave_deferred[0] - stats.wave_deferred[1]
 		replay.early_repeated_calls = stats.early_repeated_calls
 		replay.specialization_conditions = stats.specialization_conditions
 		replay.invalidated          = stats.invalidated
 		replay.invalidated_by_token = stats.invalidated_by_token
 	}
 	if !replay.checked do return replay, true
-	replay.index, ok = checker.syntax_index(graph, &program, arena, previous)
-	if !testing.expect(test, ok, "Index the checked bindings") do return {}, false
+	if replay_threads == 1 {
+		replay.index, ok = checker.syntax_index(graph, &program, arena, previous)
+		if !testing.expect(test, ok, "Index the checked bindings") do return {}, false
+	}
 	replay.image, ok = semantic_executable(test, &program, &scratch, arena)
 	return
 }

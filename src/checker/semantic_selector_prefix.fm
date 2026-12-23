@@ -41,7 +41,7 @@ selector_declaration_shape :: proc(file: ^Source_File, current: u32) -> bool {
 }
 
 @(private = "file")
-resolve_selector_declaration :: proc(body: ^Body_Checker, current, base, first, end: u32, hidden: []bool, operands: ^collections.Stack(Parameter_Read), declaration: ^Selector_Declaration) -> Selector_Resolution {
+resolve_selector_declaration :: proc(body: ^Body_Checker, current, base, first, end: u32, hidden: []bool, operands: ^collections.Stack(Parameter_Read), declaration: ^Selector_Declaration, statement_replay := false) -> Selector_Resolution {
 	p     := body.program
 	file  := p.files[body.file_index]
 	nodes := file.ast.nodes
@@ -52,7 +52,7 @@ resolve_selector_declaration :: proc(body: ^Body_Checker, current, base, first, 
 	name := node_tok_text(p, body.file_index, nodes[statement.a].token)
 	if name == "_" do return .Unsupported
 	start := operands.count
-	resolution := resolve_parameter_read(body, statement.c, base, u32(len(hidden)), first, end, hidden, operands)
+	resolution := resolve_parameter_read(body, statement.c, base, u32(len(hidden)), first, end, hidden, operands, statement_replay)
 	if resolution != .Ready do return resolution
 	type := operands.items[start].type_id
 	if !p.types[type].layout_done || inferred_local_type(p, type, convert_relative = false) != type ||
@@ -62,7 +62,7 @@ resolve_selector_declaration :: proc(body: ^Body_Checker, current, base, first, 
 }
 
 @(private)
-resolve_parameter_read :: proc(body: ^Body_Checker, expression, base, parameters, first, end: u32, hidden: []bool, operands: ^collections.Stack(Parameter_Read)) -> Selector_Resolution {
+resolve_parameter_read :: proc(body: ^Body_Checker, expression, base, parameters, first, end: u32, hidden: []bool, operands: ^collections.Stack(Parameter_Read), statement_replay := false) -> Selector_Resolution {
 	p     := body.program
 	file  := p.files[body.file_index]
 	nodes := file.ast.nodes
@@ -92,12 +92,13 @@ resolve_parameter_read :: proc(body: ^Body_Checker, expression, base, parameters
 	if !found do return .Unsupported
 	entry := &body_bindings(body)[binding]
 	local := entry.local_id
-	if entry.is_scope_param || local < base || local - base >= parameters ||
-	(len(hidden) != 0 && hidden[local - base]) do return .Unsupported
-	parameter := &p.locals[local]
-	if !parameter.is_param || parameter.static_symbol != 0 || parameter.zip_count != 0 ||
-	parameter.is_ref || parameter.is_soa_ref || parameter.holds_local_closure do return .Unsupported
-	type := parameter.type_id
+	if entry.is_scope_param || local < base || local >= p.local_count do return .Unsupported
+	variable := &p.locals[local]
+	if !statement_replay && (!variable.is_param || local - base >= parameters ||
+	(len(hidden) != 0 && hidden[local - base])) do return .Unsupported
+	if variable.static_symbol != 0 || variable.zip_count != 0 ||
+	variable.is_ref || variable.is_soa_ref || variable.holds_local_closure do return .Unsupported
+	type := variable.type_id
 	chain := operands.items[start:operands.count]
 	chain[len(chain) - 1] = {node = receiver, symbol = LOCAL_SYMBOL_BASE + local, binding = u32(binding), type_id = type}
 
@@ -115,7 +116,7 @@ resolve_parameter_read :: proc(body: ^Body_Checker, expression, base, parameters
 		member   := node_tok_text(p, body.file_index, nodes[selector.node].token)
 		if (p.record_scope_count != 0 || p.namespace_extensions != nil) && layout.declaration != nil &&
 		namespace_declaration(p, body.file_index, layout.declaration.module_index, record, member) != 0 do return .Unsupported
-		field, direct := lookup_struct_field(p, record, member)
+		field, direct := semantic_selector_field(p, body.file_index, selector.node, record, member) if statement_replay else lookup_struct_field(p, record, member)
 		if !direct do return .Unsupported
 		if field < layout.first_field || field - layout.first_field >= layout.field_count do return .Unsupported
 		info := &p.fields[field]
@@ -155,8 +156,52 @@ publish_selector_declaration :: proc(body: ^Body_Checker, file: ^Source_File, de
 	file.node_symbols[node.a]             = LOCAL_SYMBOL_BASE + local
 	file.node_types[node.a]               = type
 	file.node_types[declaration.statement] = type
-	p.semantic_queries.stats.locals += 1
 	return !p.table_full && !p.parallel_abort
+}
+
+@(private)
+prepare_statement_declarations :: proc(body: ^Body_Checker, block: u32) {
+	p    := body.program
+	file := body.file_index
+	if int(file) >= len(p.previous_queries.files) || !semantic_query_allowed(p, file, block) do return
+	positions := p.previous_queries.files[file].field_positions
+	if len(positions) == 0 do return
+	end := parsed_body_range_end(p.files[file], file, block)
+	if end == parser.NO_NODE || end <= block || int(end) > len(positions) ||
+	(p.parallel_mode && end > p.pass4_ast_edits.end) do return
+	input := &p.semantic_queries.files[file]
+	if !input.unchanged && !semantic_rename_preserves_procedure(body, block) do return
+	body.statement_first  = block
+	body.statement_fields = positions[block:end]
+}
+
+@(private)
+semantic_statement_declaration :: proc(body: ^Body_Checker, statement: u32) -> bool {
+	p      := body.program
+	file   := p.files[body.file_index]
+	node   := &file.ast.nodes[statement]
+	first  := body.statement_first
+	count  := u32(len(body.statement_fields))
+	offset := node.c - first
+	if offset >= count || body.statement_fields[offset] == 0 || statement - first >= count do return false
+	procedure := &p.symbols[body.proc_symbol]
+	if procedure.file_index != body.file_index || body.has_hygienic_scopes || body.comptime_for_count != 0 ||
+	body.run_input.first_local != 0 || body.expand_depth != 0 || body.in_yield_block || body.in_modify_block ||
+	body.assignment_target || body.unevaluated_operand ||
+	!semantic_source_query_allowed(p, body.file_index, statement) do return false
+
+	buffer: [8]Parameter_Read = ---
+	operands := walk_stack_make(buffer)
+	defer collections.stack_release(&operands)
+	declaration: Selector_Declaration = ---
+	if resolve_selector_declaration(body, statement, procedure.kind_data.procedure.first_local,
+	first, first + count, nil, &operands, &declaration, statement_replay = true) != .Ready do return false
+
+	// Once publication starts, the ordinary error path or a worker retry owns any failure.
+	if publish_selector_declaration(body, file, &declaration, operands.items[:operands.count]) {
+		p.semantic_queries.stats.statement_declarations += 1
+	}
+	return true
 }
 
 @(private = "file")
@@ -255,6 +300,7 @@ semantic_selector_block :: proc(body: ^Body_Checker, block, base, parameters: u3
 		chain := operands.items[declaration.first:declaration.end]
 		// Once publication starts, only the worker's whole-body retry can fall back.
 		if !publish_selector_declaration(body, file, &declaration, chain) do return true
+		queries.stats.locals += 1
 	}
 
 	if current != parser.NO_NODE {

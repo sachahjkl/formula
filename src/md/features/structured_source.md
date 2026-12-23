@@ -345,6 +345,24 @@ Each renamed executable also matched across the four runs.
 Six release pairs reused 418 machine procedures each. The mixed fixture reused 13, with seven specialization prefixes and 28 length comparisons.
 Both release images matched their respective baselines. All CLI builds of the fixture returned 42 with identical service reports and bytes.
 
+### Selector declarations in a body
+
+The ordinary statement walk can reuse a single inferred declaration after other statements or inside a block.
+In an unchanged procedure, a field position in the parent index selects the site.
+The position does not establish a binding or a type.
+Resolve the receiver in the live scope and resolve every direct field against the current layout.
+The receiver can be a parameter or an ordinary local that is already in scope.
+Reject reference bindings, volatile or relative indirection, promoted fields and selectors that can name a namespace member.
+If any check fails, check the declaration in the ordinary way and report its diagnostics there.
+
+Publish the read before binding the new local, so the initializer sees the previous name.
+Use the ordinary binding and initializer records for shadowing, usage, pending writes and closure state.
+The statement walk still controls entry to blocks and branches.
+A body worker uses the same proof within its owned range and discards its counts on retry.
+Count these declarations separately from those handled by a prefix.
+Report the count for the edit and the build separately. The edit produces the next index.
+The build only consumes the parent index. Compare the recorded compile-time modifications as well as both call graphs.
+
 ### Whole bodies that return parameter reads
 
 For a body with one explicit return, verify each result in source order.
