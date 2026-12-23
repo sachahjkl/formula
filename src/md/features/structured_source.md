@@ -373,6 +373,38 @@ The same exact primitive inputs and results determine each inferred local in dec
 Keep local slots relative to the current procedure. Never store a previous program's symbol in the plan.
 Publish every use, context edge and effect at its own call site. A failed dependency leaves the whole body available for ordinary checking.
 
+### Call group measurements (f4aa032f)
+
+The regression checks ten calls to three procedures, local shadowing, branches, a shifted local base and a change of target.
+Removing the input type check lost E8001 when the parameter changed from int to u64.
+Omitting per-site effect checks lost ten context edges. A larger case checked 128 calls, 64 targets and 129 locals.
+An isolated variant checked 2,048 calls to 1,024 targets. Images and edge counts matched at one and sixteen threads.
+
+On reserved workhorse, pin a release test to processor 6. Time only the single-threaded `checker.check_frozen` call.
+Use 1,024 calls to eight targets with one local per result. Disable only grouped resolution in the control.
+Run 32 checks per series in A–B–B–A order. All 128 images and context edge counts matched the parent.
+Median time fell from 300,953 to 212,789 ns. This case measures repeated targets.
+
+Compare the release workers from 978449c6 and f4aa032f on the same twelve driver renames.
+Run A–B–B–A at sixteen threads with the machine procedure cache disabled.
+All 48 incremental checks matched full diagnostics, inputs, imports, modifications, procedures, both call graph directions and executable bytes.
+Each candidate rename grouped four calls to four distinct targets and two inferred locals.
+Worker instructions increased by 0.00064%. The driver shows no consistent speedup.
+Medians in milliseconds cover 24 samples per version.
+
+| Operation | 978449c6 | f4aa032f | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Incremental procedure bodies | 106.30 | 106.71 | 10/24 |
+| Incremental check | 150.39 | 150.48 | 12/24 |
+| Full check | 181.01 | 181.14 | 13/24 |
+| Incremental build | 350.00 | 350.77 | 10/24 |
+| Full build | 385.12 | 381.83 | 12/24 |
+
+All 64 alternating builds matched the one-thread reference. Median times were 397.75 and 400.50 ms respectively.
+The candidate won 16 of 32 pairs. Separately, `formulatool measure --self-build` verified the fixed point and uncached images.
+After 120 warmups, 80 samples gave a median of 392.050 ms for 303,120 lines (773,167 lines/s).
+None met the 303.120 ms budget. The throughput check exited with status 1.
+
 ### Direct selector answers
 
 Resolve the receiver and namespace in the current body before consuming the parent's direct field answer.
