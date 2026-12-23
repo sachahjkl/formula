@@ -292,6 +292,49 @@ Publish the current field and type. Never carry the parent's field number, offse
 An inline compile-time object still needs value projection. A column, missing field or promoted field needs its own lookup.
 Keep ordinary expression completion for conversions and diagnostics. Index construction still records positions in the new arena.
 
+### Selector and call cost (8ed84f17)
+
+Profile the twelve incremental procedure checks on the frozen driver from 87a51238.
+Use the release worker from 167664a5, 16 threads and no machine procedure cache.
+Use `perf record --clockid mono -e instructions:u -c 500009` with the start of each report and its procedure check interval.
+The order alternates between incremental first and full first. Use the incremental interval only.
+
+Of 34,076 samples, 2,828 landed in expression dispatch, 1,576 in selector resolution and 613 in field lookup.
+Local lookup accounted for 1,574 samples and token text for 751.
+An initial block cache accepted six matching field positions in expansion files. Their names and current layouts matched by coincidence.
+Exclude those files. Keep the receiver checks in place. The regression changes layout, field type and promotion and removes a field.
+
+During a call, the generic record test now passes the decoded identifier directly to lexical resolution.
+A local procedure alias also masks an outer conversion. Before the fix, the outer type changed a local call to a conversion.
+The regression checks the alias inside its block and the conversion after it.
+A separate experiment reduced the local hash to just length and first byte. Reject it because numbered names of equal length all share a bucket.
+
+On reserved workhorse, run 167664a5 and 8ed84f17 in A–B–B–A order. Both use the same frozen driver and the same twelve renames.
+All 48 incremental builds matched full diagnostics, inputs, imports, modifications, procedures, both call graph directions and executable bytes.
+All four runs matched the reference database and output digests.
+Each candidate rename completed 88,963 selectors directly out of 114,038 verified field positions. No position failed validation.
+The worker used 0.597% fewer instructions. Medians in milliseconds cover 24 samples per version:
+
+| Operation | 167664a5 | 8ed84f17 | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Incremental edit without projection | 333.42 | 330.98 | 15/24 |
+| Incremental procedure bodies | 108.31 | 106.39 | 19/24 |
+| Incremental check | 152.93 | 151.40 | 16/24 |
+| Full check | 184.16 | 182.24 | 13/24 |
+| Incremental build | 360.26 | 357.96 | 14/24 |
+| Full build | 390.10 | 387.17 | 11/24 |
+
+The paired median saving was 2.13 ms for incremental bodies and 1.62 ms for the incremental check.
+Full builds had a paired median increase of 1.67 ms. The series establishes no consistent full build gain.
+The body check alone still exceeds the 50 ms target.
+
+On the same candidate sources, alternate both release compilers for 16 A–B–B–A rounds at 16 threads with caches disabled.
+All 64 executables matched the one-thread reference. The candidate won 21 of 32 pairs.
+Median build times were 402.65 and 397.60 ms respectively.
+Separately, `formulatool measure --self-build` verified the candidate fixed point and each uncached output after 120 warmups.
+For 302,804 lines, the median of 80 samples was 387.100 ms (782,237 lines/s). The final 24 had a median of 387.000 ms.
+No sample met the 302.804 ms budget. The throughput check exited with status 1.
+
 ### Reuse must account for observations
 
 Separate a source digest, a checked dependency summary and a build cache key.
