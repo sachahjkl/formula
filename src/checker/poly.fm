@@ -1158,30 +1158,6 @@ types_modify_convertible :: proc(p: ^Program, dst: Type_Id, src: Type_Id) -> boo
 	return du.kind == .Float && su.kind == .Float && du.size >= su.size
 }
 
-// The arguments from `first` of the variadic parameter of an instance, whose type is the slice `slice`: each one a value
-// of its element, or one spread of the slice, as a call of a procedure that is not polymorphic checks them
-// (`bind_call_args_checked`). Before 2026-12-11 an instance checked no type there: `logged(2, 0, "x", int)` of a
-// `..string` passed, and the lowering stopped with an internal error (`formulatool fuzz`, seed 482000791).
-check_instance_variadic_arguments :: proc(bc: ^Body_Checker, first: u32, slice: Type_Id) -> bool {
-	p       := bc.program
-	f       := p.files[bc.file_index]
-	element := p.types[slice].element_type
-
-	for argument := first; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
-		node := f.ast.nodes[argument]
-		if node.kind == .Field_Init do break
-		if (node.flags & parser.NODE_FLAG_VARIADIC) != 0 {
-			spread := check_expr(bc, argument, slice)
-			if !bind_argument_type(bc, argument, slice, spread) do return false
-		} else {
-			argument_type := check_expr(bc, argument, element)
-			if !bind_argument_type(bc, argument, element, argument_type) do return false
-		}
-	}
-
-	return true
-}
-
 // Runs the `#modify` block of the polymorphic procedure `template_sym` on a copy of it, before the search for the
 // instance. The block runs only at compile time: the procedures of its literals leave the program after the run, so a
 // second call (or a second check of one call) makes its own, with the same names, and no procedure of a block reaches
@@ -1364,6 +1340,19 @@ resolve_poly_parameter :: proc(p: ^Program, file: File_Id, node: u32, scope: ^Ne
 	return resolve_type_node(p, file, node)
 }
 
+@(private = "file")
+defer_polymorphic_argument :: proc(body: ^Body_Checker, node: u32, parameter_file: File_Id, pattern: u32, variadic_element := false) -> bool {
+	program  := body.program
+	argument := program.files[body.file_index].ast.nodes[node]
+	if argument.kind == .Expr_Proc_Lit && argument.flags & parser.NODE_FLAG_LAMBDA != 0 do return true
+	if argument.a == parser.NO_NODE && (argument.kind == .Expr_Selector || argument.kind == .Expr_Compound) do return true
+	if (argument.kind == .Expr_Ident || argument.kind == .Expr_Selector) && (variadic_element || program.files[parameter_file].ast.nodes[pattern].kind == .Type_Proc) {
+		target, found := bake_resolve_proc_expr(program, body, body.file_index, node, false)
+		return found && program.symbols[target].is_polymorphic
+	}
+	return false
+}
+
 // Resolve the callback inputs in the template scope. Check the callback itself in the caller's scope.
 @(private = "file")
 infer_callback_result :: proc(bc: ^Body_Checker, argument: u32, file: File_Id, pattern: u32, bindings: []Poly_Binding, count: ^u32, scope: ^Nested_Scope) -> bool {
@@ -1444,6 +1433,139 @@ infer_poly_bracket_literal :: proc(bc: ^Body_Checker, node: u32, template_file: 
 		report_poly_unify_failure(p, bc.file_index, node, template_file, constraint, argument_type, bindings, previous_count)
 		return false
 	}
+	return true
+}
+
+@(private = "file")
+Variadic_Inference :: struct {
+	pattern:   u32,
+	arguments: []Variadic_Inference_Argument,
+}
+
+@(private = "file")
+Variadic_Inference_Argument :: struct {
+	node: u32,
+	type: Type_Id,
+}
+
+// Keep fixed argument types in parameter order for the repeated-call and #modify paths.
+@(private = "file")
+check_fixed_inference_arguments :: proc(bc: ^Body_Checker, file: File_Id, parameters, arguments: []u32, present, mask, scopes: []bool,
+	names: []string, types: []Type_Id, deferred: []bool, variadic: u32, receiver := TYPE_INVALID) -> bool {
+	p := bc.program
+
+	for parameter, index in parameters {
+		i := u32(index)
+		if !present[i] || parameter_marked(mask, i) || parameter_marked(scopes, i) || types[i] != TYPE_INVALID || i == variadic do continue
+		pattern := p.files[file].ast.nodes[parameter].a
+		infer   := call_parameter_pattern(p, file, pattern, names)
+		if p.table_full || p.parallel_abort do return false
+		if !infer do continue
+		if receiver == TYPE_INVALID && defer_polymorphic_argument(bc, arguments[i], file, pattern) {
+			deferred[i] = true
+			continue
+		}
+		types[i] = receiver if receiver != TYPE_INVALID else check_expr(bc, arguments[i], TYPE_INVALID)
+		if types[i] == TYPE_INVALID do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+check_variadic_inference_arguments :: proc(bc: ^Body_Checker, file: File_Id, parameter, first: u32, form: Variadic_Argument_Form) -> (Variadic_Inference, bool) {
+	p := bc.program
+	slice\ _pattern := p.files[file].ast.nodes[parameter].a
+	element_pattern := p.files[file].ast.nodes[slice_pattern].a
+	// A reference such as ..T gets its context from the instance, even when its values can be typed independently.
+	infer := call_parameter_pattern(p, file, element_pattern, nil)
+	if p.table_full || p.parallel_abort do return {}, false
+	if !infer do return {}, true
+	pattern := slice_pattern if form == .Slice else element_pattern
+	source  := p.files[bc.file_index]
+	count   := 1
+	if form == .Elements {
+		for node := source.ast.nodes[first].next; node != parser.NO_NODE && source.ast.nodes[node].kind != .Field_Init; node = source.ast.nodes[node].next {
+			count += 1
+		}
+	}
+	arguments := parameter_list(p, Variadic_Inference_Argument, count) or_return
+	node      := first
+
+	for index in 0..<len(arguments) {
+		arguments[index].node = node
+		if !defer_polymorphic_argument(bc, node, file, pattern, variadic_element = form == .Elements) && source.ast.nodes[node].kind != .Expr_Undef {
+			arguments[index].type = check_expr(bc, node, TYPE_INVALID)
+			if arguments[index].type == TYPE_INVALID do return {}, false
+		}
+		node = source.ast.nodes[node].next
+	}
+
+	return {.pattern, .arguments}, true
+}
+
+@(private = "file")
+unify_inferred_argument :: proc(bc: ^Body_Checker, argument: u32, actual: Type_Id, file: File_Id, pattern: u32,
+	bindings: []Poly_Binding, count: ^u32, allow_untyped: bool, borrowed: ^bool, scope: ^Nested_Scope) -> bool {
+	p        := bc.program
+	previous := count^
+	borrow   := borrowed if array_argument_is_place(p, bc.file_index, argument, actual) else nil
+	if unify_call_argument(p, file, pattern, actual, bindings, count, allow_untyped, borrow, scope) do return true
+	report_poly_unify_failure(p, bc.file_index, argument, file, pattern, actual, bindings, previous)
+	return false
+}
+
+@(private = "file")
+unify_inference_arguments :: proc(bc: ^Body_Checker, file: File_Id, parameters, arguments: []u32, types: []Type_Id, mask: []bool,
+	variadic: Variadic_Inference, bindings: []Poly_Binding, count: ^u32, borrowed: ^bool, scope: ^Nested_Scope) -> bool {
+	nodes := bc.program.files[file].ast.nodes
+
+	for allow_untyped in ([2]bool { false, true }) {
+		for actual, index in types {
+			if actual == TYPE_INVALID || parameter_marked(mask, u32(index)) do continue
+			if !unify_inferred_argument(bc, arguments[index], actual, file, nodes[parameters[index]].a,
+				bindings, count, allow_untyped, borrowed, scope) do return false
+		}
+
+		for argument in variadic.arguments {
+			if argument.type == TYPE_INVALID do continue
+			if !unify_inferred_argument(bc, argument.node, argument.type, file, variadic.pattern,
+				bindings, count, allow_untyped, borrowed, scope) do return false
+		}
+	}
+
+	return true
+}
+
+@(private = "file")
+infer_deferred_arguments :: proc(bc: ^Body_Checker, file: File_Id, parameters, arguments: []u32, deferred: []bool,
+	variadic: Variadic_Inference, bindings: []Poly_Binding, count: ^u32, scope: ^Nested_Scope) -> bool {
+	p      := bc.program
+	caller := p.files[bc.file_index]
+	nodes  := p.files[file].ast.nodes
+
+	for pending, index in deferred {
+		if !pending || !is_bracket_literal(caller, arguments[index]) do continue
+		if !infer_poly_bracket_literal(bc, arguments[index], file, nodes[parameters[index]].a, bindings, count, scope) do return false
+	}
+
+	for argument in variadic.arguments {
+		if argument.type != TYPE_INVALID || !is_bracket_literal(caller, argument.node) do continue
+		if !infer_poly_bracket_literal(bc, argument.node, file, variadic.pattern, bindings, count, scope) do return false
+	}
+
+	if int(count^) == len(bindings) do return true
+
+	for pending, index in deferred {
+		if !pending do continue
+		if !infer_callback_result(bc, arguments[index], file, nodes[parameters[index]].a, bindings, count, scope) do return false
+	}
+
+	for argument in variadic.arguments {
+		if argument.type != TYPE_INVALID do continue
+		if !infer_callback_result(bc, argument.node, file, variadic.pattern, bindings, count, scope) do return false
+	}
+
 	return true
 }
 
@@ -1588,7 +1710,7 @@ check_instance_body :: proc(p: ^Program, symbol, first_binding: u32, scope: ^Nes
 }
 
 @(private)
-bind_instance_arguments :: proc(bc: ^Body_Checker, instance, token: u32, comptime_mask: []bool, var_idx: u32, cargs: []u32, has_arg: []bool, before_modify: []Type_Id = nil, defer_borrow: ^bool = nil) -> (u32, bool) {
+bind_instance_arguments :: proc(bc: ^Body_Checker, instance, token: u32, comptime_mask: []bool, var_idx: u32, cargs: []u32, has_arg: []bool, variadic_form: Variadic_Argument_Form = .None, before_modify: []Type_Id = nil, defer_borrow: ^bool = nil) -> (u32, bool) {
 	p := bc.program
 	// Use the checked signature for contextual conversions.
 	inst_pt := p.types[p.symbols[instance].type_id]
@@ -1598,7 +1720,13 @@ bind_instance_arguments :: proc(bc: ^Body_Checker, instance, token: u32, comptim
 		if parameter_marked(comptime_mask, i) do continue
 		if has_arg[i] {
 			if i == var_idx {
-				if !check_instance_variadic_arguments(bc, cargs[i], p.fields[inst_pt.first_field + rt_idx].type_id) do return 0, false
+				slice_type := p.fields[inst_pt.first_field + rt_idx].type_id
+				nodes      := p.files[bc.file_index].ast.nodes
+
+				for argument := cargs[i]; argument != parser.NO_NODE && nodes[argument].kind != .Field_Init; argument = nodes[argument].next {
+					if !bind_variadic_argument(bc, argument, slice_type, variadic_form) do return 0, false
+					if variadic_form == .Slice do break
+				}
 			} else {
 				expected_pt := p.fields[inst_pt.first_field + rt_idx].type_id
 				actual_t    := check_expr(bc, cargs[i], expected_pt)
@@ -1786,13 +1914,15 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 	has_arg: []bool
 	named   := false
 	pos_idx := u32(0)
+	variadic_form: Variadic_Argument_Form
 	saved: ^Generic_Arguments
 	if declaration != nil do saved = generic_arguments(bc, template_sym, call_node)
 	if saved != nil {
-		cargs   = saved.nodes
-		has_arg = saved.present
-		named   = saved.named
-		pos_idx = saved.positional
+		cargs         = saved.nodes
+		has_arg       = saved.present
+		named         = saved.named
+		pos_idx       = saved.positional
+		variadic_form = saved.variadic_form
 	} else {
 		arguments := parameter_list(p, u32, int(tparam_count)) or_return
 		present   := parameter_list(p, bool, int(tparam_count)) or_return
@@ -1826,10 +1956,14 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 				}
 				cargs[tidx]   = an.a
 				has_arg[tidx] = true
+				if tidx == var_idx do variadic_form = variadic_argument_form(an)
 			} else if named {
 				program_error(p, bc.file_index, an.token, "positional argument cannot follow named argument", "E4005")
 				return 0, false
 			} else if has_variadic && pos_idx >= var_idx {
+				form := variadic_argument_form(an)
+				if !check_variadic_argument_form(p, bc.file_index, an.token, variadic_form, form) do return 0, false
+				variadic_form = form
 				if !has_arg[var_idx] {
 					cargs[var_idx]   = cur
 					has_arg[var_idx] = true
@@ -1873,7 +2007,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 	}
 	ordered_count := u32(len(ordered_names))
 	if p.semantic_queries != nil && !p.semantic_queries.replay_only do record_generic_arguments(bc, template_sym, call_node, tparams[:tparam_count],
-		var_idx, comptime_mask, ordered_names[:ordered_count], pos_idx, named, cargs[:tparam_count], has_arg[:tparam_count])
+		var_idx, comptime_mask, ordered_names[:ordered_count], pos_idx, named, variadic_form, cargs[:tparam_count], has_arg[:tparam_count])
 
 	// Match the type inputs before resolving the remaining value parameters.
 	bindings      := parameter_list(p, Poly_Binding, int(ordered_count)) or_return
@@ -1884,28 +2018,11 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 	if !bind_specialization_arguments(bc, tsym.file_index, tparams, cargs, has_arg, &comptime_mask,
 		bindings, &binding_count, scope, arg_types, infer = true, shared = declaration != nil) do return 0, false
 
-	for i in 0..<tparam_count {
-		if !has_arg[i] || parameter_marked(comptime_mask, i) || arg_types[i] != TYPE_INVALID || (has_variadic && i == var_idx) do continue
-		pattern := tf.ast.nodes[tparams[i]].a
-		infer   := call_parameter_pattern(p, tsym.file_index, pattern, ordered_names)
-		if p.table_full || p.parallel_abort do return 0, false
-		if !infer do continue
-		argument := cf.ast.nodes[cargs[i]]
-		if is_bracket_literal(cf, cargs[i]) ||
-		(argument.kind == .Expr_Proc_Lit && argument.flags & parser.NODE_FLAG_LAMBDA != 0) ||
-		(argument.kind == .Expr_Selector && argument.a == parser.NO_NODE) ||
-		(argument.kind == .Expr_Compound && argument.a == parser.NO_NODE) {
-			deferred_arg[i] = true
-			continue
-		}
-		if (argument.kind == .Expr_Ident || argument.kind == .Expr_Selector) && tf.ast.nodes[pattern].kind == .Type_Proc {
-			if target, found := bake_resolve_proc_expr(p, bc, bc.file_index, cargs[i], false); found && p.symbols[target].is_polymorphic {
-				deferred_arg[i] = true
-				continue
-			}
-		}
-		arg_types[i] = check_expr(bc, cargs[i], TYPE_INVALID)
-		if arg_types[i] == TYPE_INVALID do return 0, false
+	if !check_fixed_inference_arguments(bc, tsym.file_index, tparams, cargs, has_arg, comptime_mask, nil,
+		ordered_names, arg_types, deferred_arg, var_idx) do return 0, false
+	variadic: Variadic_Inference
+	if has_variadic && has_arg[var_idx] && !parameter_marked(comptime_mask, var_idx) {
+		variadic = check_variadic_inference_arguments(bc, tsym.file_index, tparams[var_idx], cargs[var_idx], variadic_form) or_return
 	}
 
 	repeatable := !p.parallel_mode && scope == nil && !has_variadic && !named && pos_idx == tparam_count &&
@@ -1922,26 +2039,9 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 	if repeatable && ordered_count == tparam_count && bind_inference_plan(p, template_sym, ordered_names[:ordered_count], arg_types[:tparam_count], bindings) {
 		binding_count = ordered_count
 		p.semantic_queries.stats.inference_plans += 1
-	} else {
-		for i in 0..<tparam_count {
-			if arg_types[i] == TYPE_INVALID || parameter_marked(comptime_mask, i) || (has_variadic && i == var_idx) do continue
-			saved_bc := binding_count
-			borrow   := &borrows_array if array_argument_is_place(p, bc.file_index, cargs[i], arg_types[i]) else nil
-			if !unify_call_argument(p, tsym.file_index, tf.ast.nodes[tparams[i]].a, arg_types[i], bindings, &binding_count, false, borrow, scope) {
-				report_poly_unify_failure(p, bc.file_index, cargs[i], tsym.file_index, tf.ast.nodes[tparams[i]].a, arg_types[i], bindings, saved_bc)
-				return 0, false
-			}
-		}
-
-		for i in 0..<tparam_count {
-			if arg_types[i] == TYPE_INVALID || parameter_marked(comptime_mask, i) || (has_variadic && i == var_idx) do continue
-			saved_bc := binding_count
-			borrow   := &borrows_array if array_argument_is_place(p, bc.file_index, cargs[i], arg_types[i]) else nil
-			if !unify_call_argument(p, tsym.file_index, tf.ast.nodes[tparams[i]].a, arg_types[i], bindings, &binding_count, true, borrow, scope) {
-				report_poly_unify_failure(p, bc.file_index, cargs[i], tsym.file_index, tf.ast.nodes[tparams[i]].a, arg_types[i], bindings, saved_bc)
-				return 0, false
-			}
-		}
+	} else if !unify_inference_arguments(bc, tsym.file_index, tparams, cargs, arg_types, comptime_mask,
+		variadic, bindings, &binding_count, &borrows_array, scope) {
+		return 0, false
 	}
 
 	if borrows_array && defer_borrow != nil {
@@ -1949,17 +2049,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 		return 0, false
 	}
 
-	for i in 0..<tparam_count {
-		if !deferred_arg[i] || !is_bracket_literal(cf, cargs[i]) do continue
-		if !infer_poly_bracket_literal(bc, cargs[i], tsym.file_index, tf.ast.nodes[tparams[i]].a, bindings, &binding_count, scope) do return 0, false
-	}
-
-	if binding_count < ordered_count {
-		for i in 0..<tparam_count {
-			if !deferred_arg[i] do continue
-			if !infer_callback_result(bc, cargs[i], tsym.file_index, tf.ast.nodes[tparams[i]].a, bindings, &binding_count, scope) do return 0, false
-		}
-	}
+	if !infer_deferred_arguments(bc, tsym.file_index, tparams, cargs, deferred_arg, variadic, bindings, &binding_count, scope) do return 0, false
 
 	if !bind_specialization_arguments(bc, tsym.file_index, tparams, cargs, has_arg, &comptime_mask,
 		bindings, &binding_count, scope, arg_types, infer = false, shared = declaration != nil) do return 0, false
@@ -1967,7 +2057,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 		"cannot infer polymorphic type parameter", first_result) or_return
 	new_sid       := specialize_procedure(p, template_sym, bc.file_index, cn.token, ordered_names, key_types, ordered_is_val, ordered_vals, comptime_mask) or_return
 	before_modify := arg_types if has_modify else nil
-	result, bound := bind_instance_arguments(bc, new_sid, cn.token, comptime_mask, var_idx, cargs[:tparam_count], has_arg[:tparam_count], before_modify, defer_borrow)
+	result, bound := bind_instance_arguments(bc, new_sid, cn.token, comptime_mask, var_idx, cargs[:tparam_count], has_arg[:tparam_count], variadic_form, before_modify, defer_borrow)
 	if bound && repeatable && !has_modify && !borrows_array && p.error_count == 0 do remember_inference(bc, template_sym, result, tparams[:tparam_count], arg_types[:tparam_count])
 	return result, bound
 }
@@ -2383,10 +2473,10 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 	var_args, var_args_ready := parameter_list(p, u32, parameter_list_length(cf, cn.b) if has_variadic else 0)
 	if !var_args_ready do return TYPE_INVALID
 	var_arg_count := u32(0)
-	var_is_spread := false
-	seen_named    := false
-	pos_idx       := u32(0)
-	cur = parser.NO_NODE if positional else cn.b
+	variadic_form: Variadic_Argument_Form
+	seen_named := false
+	pos_idx    := u32(0)
+	cur         = parser.NO_NODE if positional else cn.b
 
 	for cur != parser.NO_NODE {
 		an := cf.ast.nodes[cur]
@@ -2406,7 +2496,7 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 					if has_variadic && pi == var_idx {
 						var_args[0]   = an.a
 						var_arg_count = 1
-						var_is_spread = true
+						variadic_form = variadic_argument_form(an)
 					}
 					matched = true
 					break
@@ -2423,17 +2513,9 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 				return TYPE_INVALID
 			}
 			if has_variadic && pos_idx >= var_idx {
-				is_sp := (an.flags & parser.NODE_FLAG_VARIADIC) != 0
-				if is_sp {
-					if var_arg_count > 0 {
-						program_error(p, caller_file, an.token, "cannot mix positional arguments and `..` spread in #expand call", "E6136")
-						return TYPE_INVALID
-					}
-					var_is_spread = true
-				} else if var_is_spread {
-					program_error(p, caller_file, an.token, "cannot pass extra arguments after `..` spread in #expand call", "E6137")
-					return TYPE_INVALID
-				}
+				form := variadic_argument_form(an)
+				if !check_variadic_argument_form(p, caller_file, an.token, variadic_form, form) do return TYPE_INVALID
+				variadic_form = form
 				if var_arg_count == 0 do cargs[var_idx] = cur
 				var_args[var_arg_count] = cur
 				var_arg_count   += 1
@@ -2459,6 +2541,7 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 		}
 	}
 
+	var_is_spread   := variadic_form == .Slice
 	caller_bindings := save_compile_bindings(p)
 	defer restore_compile_bindings(p, &caller_bindings)
 
@@ -2525,68 +2608,26 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 		arg_types, arg_types_ready := parameter_list(p, Type_Id, len(cargs))
 		if !arg_types_ready do return TYPE_INVALID
 		if modify_block != parser.NO_NODE do before_modify = arg_types
-		deferred_bracket, deferred_bracket_ready := parameter_list(p, bool, len(cargs))
-		if !deferred_bracket_ready do return TYPE_INVALID
+		deferred_arg, deferred_arg_ready := parameter_list(p, bool, len(cargs))
+		if !deferred_arg_ready do return TYPE_INVALID
 
 		scope := tsym.kind_data.procedure.nested_scope
 		if !bind_specialization_arguments(bc, tsym.file_index, tparams, cargs, has_arg, &comptime_mask,
 			bindings, &binding_count, scope, arg_types, infer = true) do return TYPE_INVALID
 
-		for i in 0..<tparam_count {
-			if !has_arg[i] || param_is_scope[i] || parameter_marked(comptime_mask, i) || arg_types[i] != TYPE_INVALID do continue
-			pattern := tf.ast.nodes[tparams[i]].a
-			if has_variadic && i == var_idx && !var_is_spread && pattern != parser.NO_NODE && tf.ast.nodes[pattern].kind == .Type_Slice {
-				pattern = tf.ast.nodes[pattern].a
-			}
-			infer := call_parameter_pattern(p, tsym.file_index, pattern, ordered_names)
-			if p.table_full || p.parallel_abort do return TYPE_INVALID
-			if !infer do continue
-			if is_bracket_literal(cf, cargs[i]) && tf.ast.nodes[pattern].kind == .Type_Slice {
-				deferred_bracket[i] = true
-				continue
-			}
-			arg_types[i] = iterator.receiver_type if iterator != nil else check_expr(bc, cargs[i], TYPE_INVALID)
-			if arg_types[i] == TYPE_INVALID do return TYPE_INVALID
+		receiver := iterator.receiver_type if iterator != nil else TYPE_INVALID
+		if !check_fixed_inference_arguments(bc, tsym.file_index, tparams, cargs, has_arg, comptime_mask, param_is_scope,
+			ordered_names, arg_types, deferred_arg, var_idx, receiver) do return TYPE_INVALID
+		variadic: Variadic_Inference
+		if has_variadic && has_arg[var_idx] && !parameter_marked(comptime_mask, var_idx) {
+			inferred, valid := check_variadic_inference_arguments(bc, tsym.file_index, tparams[var_idx], cargs[var_idx], variadic_form)
+			if !valid do return TYPE_INVALID
+			variadic = inferred
 		}
-
-		for i in 0..<tparam_count {
-			if arg_types[i] == TYPE_INVALID || parameter_marked(comptime_mask, i) do continue
-			pat_type := tf.ast.nodes[tparams[i]].a
-			if has_variadic && i == var_idx && !var_is_spread && pat_type != parser.NO_NODE && tf.ast.nodes[pat_type].kind == .Type_Slice {
-				pat_type = tf.ast.nodes[pat_type].a
-			}
-			saved_bc := binding_count
-			borrowed := false
-			borrow   := &borrowed if array_argument_is_place(p, caller_file, cargs[i], arg_types[i]) else nil
-			if !unify_call_argument(p, tsym.file_index, pat_type, arg_types[i], bindings, &binding_count, false, borrow) {
-				report_poly_unify_failure(p, caller_file, cargs[i], tsym.file_index, pat_type, arg_types[i], bindings, saved_bc)
-				return TYPE_INVALID
-			}
-		}
-
-		for i in 0..<tparam_count {
-			if arg_types[i] == TYPE_INVALID || parameter_marked(comptime_mask, i) do continue
-			pat_type := tf.ast.nodes[tparams[i]].a
-			if has_variadic && i == var_idx && !var_is_spread && pat_type != parser.NO_NODE && tf.ast.nodes[pat_type].kind == .Type_Slice {
-				pat_type = tf.ast.nodes[pat_type].a
-			}
-			saved_bc := binding_count
-			borrowed := false
-			borrow   := &borrowed if array_argument_is_place(p, caller_file, cargs[i], arg_types[i]) else nil
-			if !unify_call_argument(p, tsym.file_index, pat_type, arg_types[i], bindings, &binding_count, true, borrow) {
-				report_poly_unify_failure(p, caller_file, cargs[i], tsym.file_index, pat_type, arg_types[i], bindings, saved_bc)
-				return TYPE_INVALID
-			}
-		}
-
-		for i in 0..<tparam_count {
-			if !deferred_bracket[i] do continue
-			pattern := tf.ast.nodes[tparams[i]].a
-			if has_variadic && i == var_idx && !var_is_spread && pattern != parser.NO_NODE && tf.ast.nodes[pattern].kind == .Type_Slice {
-				pattern = tf.ast.nodes[pattern].a
-			}
-			if !infer_poly_bracket_literal(bc, cargs[i], tsym.file_index, pattern, bindings, &binding_count) do return TYPE_INVALID
-		}
+		borrowed := false
+		if !unify_inference_arguments(bc, tsym.file_index, tparams, cargs, arg_types, comptime_mask,
+			variadic, bindings, &binding_count, &borrowed, scope) do return TYPE_INVALID
+		if !infer_deferred_arguments(bc, tsym.file_index, tparams, cargs, deferred_arg, variadic, bindings, &binding_count, scope) do return TYPE_INVALID
 
 		if !bind_specialization_arguments(bc, tsym.file_index, tparams, cargs, has_arg, &comptime_mask,
 			bindings, &binding_count, scope, arg_types, infer = false) do return TYPE_INVALID
@@ -2718,10 +2759,12 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 			scope_param_count += 1
 		} else if .Variadic in pf.flags {
 			vslice := pf.type_id
-			if signature_only {
-				if var_arg_count != 0 && !check_instance_variadic_arguments(bc, var_args[0], vslice) do return TYPE_INVALID
-				continue
+
+			for argument in var_args[:var_arg_count] {
+				if !bind_variadic_argument(bc, argument, vslice, variadic_form) do return TYPE_INVALID
 			}
+
+			if signature_only do continue
 			velem := p.types[vslice].element_type
 			vlid, allocated := body_alloc_local_only(bc, pf.name, vslice, false, 0)
 			if !allocated do return TYPE_INVALID
@@ -2735,9 +2778,6 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 				}
 				val_param_count += 1
 			} else if var_is_spread {
-				arg_t := check_expr(bc, var_args[0], vslice)
-				if bc.hit_polymorphic_call || arg_t == TYPE_INVALID do return TYPE_INVALID
-				if !bind_argument_type(bc, var_args[0], vslice, arg_t) do return TYPE_INVALID
 				val_param_names[val_param_count] = pf.name
 				val_param_binds[val_param_count] = Expand_Arg_Bind {
 					local_id   = vlid,
@@ -2747,13 +2787,6 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32, ite
 				}
 				val_param_count += 1
 			} else {
-
-				for vi in u32(0)..<var_arg_count {
-					arg_t := check_expr(bc, var_args[vi], velem)
-					if bc.hit_polymorphic_call || arg_t == TYPE_INVALID do return TYPE_INVALID
-					if !bind_argument_type(bc, var_args[vi], velem, arg_t) do return TYPE_INVALID
-				}
-
 				arr_t := type_array(p, velem, var_arg_count)
 				arr_lid, array_ready := body_alloc_local_only(bc, "_", arr_t, false, 0)
 				if !array_ready do return TYPE_INVALID
