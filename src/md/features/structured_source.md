@@ -546,6 +546,22 @@ Of the remaining constants, the largest median was 5.78 ms for `WIDTH_TABLE`.
 Its initializer reads Unicode data and merges ranges in the interpreter.
 Any reuse must account for the loaded file as well as the code that constructs the table.
 
+### Generated Unicode ranges at 076ba1db
+
+On 2026-12-23, compare the driver sources at `9398a12c` and `076ba1db` with the same compiler.
+In A–B–B–A order, a single-threaded `check src/driver` retired 3,517.39 and 3,435.03 million user instructions respectively.
+The reduction was 2.34%. The source change removes the interpreter work for `WIDTH_TABLE`.
+
+On a shared host, run the same release worker on twelve renames per revision.
+Median declaration resolution fell from 26.38 to 21.07 ms. Incremental checks took 168.64 and 165.26 ms.
+These separate runs do not establish an idle-host latency gain.
+Each incremental build matched its own clean build. The two revisions contain different static data.
+
+The terminal test program wrote one byte for each of the 1,114,112 code points.
+All sixteen text and FMDB runs matched the independent Unicode 17.0.0 reference at one and sixteen threads in both modes.
+The release image shrank from 50,400 to 49,776 bytes.
+Six targeted suites passed in the temporary archive with RC1 `56fdcf90`, including the WebAssembly location and compact editor tests.
+
 ### Declaration and warning costs at bb7d996a
 
 On 2026-12-23, compare `414b09bb` and `bb7d996a` on reserved workhorse.
