@@ -166,11 +166,34 @@ Both static bodies read the value once and return without a call.
 Both indirect bodies check the context, load the pair and call the callback through a register.
 The measurements compare these four paths only. They do not measure scheduling or elapsed time.
 
+### Named carrier qualification
+
+Mode `e` binds a named local pair. On Linux AMD64, one and sixteen compiler threads produced the same release fixture
+(SHA-256 `f05bca0cce7ff3954cfbadaa0d405017a8c5515506647bd04f46a4cd76fd08cf`).
+On core 4, run `a b c d e e d c b a` twice with the same counter as above.
+All twenty runs printed 7,000,000. The temporary and named carriers shared one 84-byte specialization.
+The temporary used 33,314,751–33,314,756 user instructions and the named carrier used 33,314,760–33,314,766.
+These process totals include different mode selection branches.
+
+The reader fixture reuses one pair after a nested binding selects a second reader or a failure.
+With the text removed, portable FMDB builds matched text executables in each mode at one and sixteen threads.
+All eight runs returned 42 and all service reports matched.
+Activating a callback write or a carrier copy by changing one integer must fail with E6456.
+The diagnostic must match the text location and message. A rejected edit must preserve every byte of the database.
+
 ## Lifetime and tasks
 
 Borrow scoped state through synchronous calls. Reject a pointer, closure or task that can outlive the binding.
 An erased carrier has a separate proof for its scope and for its selected callbacks.
-Keep the address and thunk paired in a temporary at the binding site. The thunk restores only the concrete pointer type of that pair.
+Keep the address and thunk paired in a temporary at the binding site or in one initializer of a direct local variable.
+For a named carrier, require the initializer to precede every binding in the same or a nested lexical statement list.
+Require the owner's direct local declaration to precede the initializer and enclose it in the same procedure.
+Check the selected compile-time branch in source order. A declaration under a deferred statement cannot initialize a carrier for the enclosing list.
+Use direct declarations in blocks and switch cases. Do not infer this order across control headers or detached generated code.
+Use checked local identities for both declarations. A shadowing name does not change an existing pair.
+Only the address of the named carrier can appear in a provider binding, including either arm of a ternary.
+No other use of the carrier is allowed. This includes writes, field access, aliases and captures.
+The thunk restores only the concrete pointer type of the pair. Check its target with the same borrow proof used for a temporary.
 Match the dispatcher, callback and concrete target on every parameter after the receiver. Require ordinary parameters with exact types.
 Prove forwarding from checked parameter identities in source order. Reject named arguments, argument transformations and implicit arguments in the forwarding calls.
 Match every result by position and exact type. Require the dispatcher and thunk to return the checked call directly as their only statement.
