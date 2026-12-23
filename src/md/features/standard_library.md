@@ -81,6 +81,15 @@ The built-in `base:` packages (`base:builtin`, `base:compiler`, `base:intrinsics
 
 An array can append a slice of its own live elements. Growth must copy both the original elements and the appended slice before the allocator can reuse the old storage. Variadic append follows the same rule.
 
+Array growth shares capacity checks and allocation across element types.
+The typed wrapper copies elements and publishes the new storage.
+Use bounded, typed slices for the copies so `#run` retains bounds and pointer provenance.
+A failed allocation leaves the old storage and capacity intact.
+On the 682-file driver, 119 array growth instances repeated this work.
+With a release compiler pinned to core 4 and the build cache disabled, two runs per version in ABBA order
+reduced self-build instructions from 16.381 to 16.216 billion. The release executable shrank from 13,619,896 to 13,502,360 bytes.
+Each version reproduced its own image with one and sixteen threads. These counts do not measure throughput on an idle host.
+
 The builder can append a view of its own bytes. Keep its offset across growth because a resize can release the original pages before it returns.
 
 For a positive limit and a nonempty separator, `split_n` stops searching after the last requested separator. The remainder is a borrowed slice. Its length is known without scanning it. Keep the exact allocation even when the limit is much larger than the number of parts.
