@@ -277,7 +277,7 @@ Preserve the local read from constant evaluation. Use ordinary evaluation if the
 For repeated generic calls inside a specialization, record which cloned call sites passed the ordinary repeated-call check.
 Borrow these sites only from a prepared copy of an unchanged template. A site lends no callee, type, or local number.
 Resolve the first matching call normally in the current body. Before reusing its concrete target, verify the current positional arguments.
-Resolve each identifier as a direct reference to a current parameter of the same type. Check that each integer literal needs no range check.
+Resolve each identifier as a direct reference to a current local of the same type. Check that each integer literal needs no range check.
 If any proof fails, run ordinary inference and binding. Otherwise run the concrete argument check and the ordinary call checks.
 This keeps usage marks, context, effects, and diagnostics current. Count successful early bindings separately from repeated calls found after inference checks.
 
@@ -318,6 +318,15 @@ Changing the comparator name in a separate dynamic reader fixture also preserved
 The argument checks must still reject an out-of-range literal after a dependency narrows a parameter.
 Changing the caller template invalidates its call sites.
 
+After the parameter-copy prefix of `pdq_sort_range`, the repeated-call proof also covers index arithmetic.
+Require a concrete `int` parameter and prove the same current inference type without checking the expression twice.
+Accept bounded trees of addition, subtraction and multiplication with a typed left operand.
+For division, parse a positive literal that needs no range check. Read the current parameter list without a fixed-width mask.
+Resolve all local reads in the current scope. Leave conversions, constant expressions and other operators to ordinary inference.
+Run the full concrete argument checks in source order. The saved call site carries no argument types, bindings, or division results.
+Check both consumers on one frozen graph. Switch the command-line notes and sort element type together.
+Compare current diagnostics and executable bytes with clean builds at one and sixteen threads.
+
 ### Sorting and map growth on the driver
 
 The debug capture of `d112bbad` has SHA-256 `12417f624a5c62d6adac0905d56c0f6779756c307d03c908577b77ab711858d5`.
@@ -344,6 +353,14 @@ All 48 rename pairs matched on diagnostics, inputs, imports, procedures, both ca
 Each renamed executable also matched across the four runs.
 Six release pairs reused 418 machine procedures each. The mixed fixture reused 13, with seven specialization prefixes and 28 length comparisons.
 Both release images matched their respective baselines. All CLI builds of the fixture returned 42 with identical service reports and bytes.
+
+### Conditions in unrolled command-line description
+
+The ordinary expression check resolves each descriptor and validates each operand in the current iteration.
+The branch check can read its checked Boolean note result, type identifier, or type kind without running the general constant evaluator again.
+Type comparisons use the current operands. Type kind comparisons resolve the shorthand member in the current kind enumeration.
+Logical conditions read checked values in short-circuit order. Unproved conditions keep the ordinary constant evaluator.
+No checked value, branch decision, or identifier is carried across checks.
 
 ### Selector declarations in a body
 
