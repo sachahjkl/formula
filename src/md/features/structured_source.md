@@ -329,6 +329,37 @@ Require the same primitive leaf type. A changed record offset is safe because th
 An invalid last group must leave all earlier sites untouched. Keep the ordinary checker for the entire body on failure.
 Short-circuit operands contain only parameter reads and literals. They cannot write state or call a procedure.
 
+### Grouped predicate measurements (978449c6)
+
+The regression covers 513 comparisons of one parameter and two records with the same field name.
+An isolated case checked 512 distinct fields. Both cases matched full images at one and sixteen threads.
+Grouping by field alone changed the image and the scope references. Omitting the last type check lost E4102.
+
+For a focused test, extend the repeated chain to 2,049 comparisons. Pin a release test to processor 6.
+Capture the same plan in both versions. Disable only replay in the control. Time only `checker.check_frozen` at one thread.
+Run 32 checks per series in A–B–B–A order. All 128 images matched the parent.
+Median time fell from 280,492 to 173,245 ns. This synthetic case measures a single repeated dependency.
+
+On reserved workhorse, compare the release workers from e1c9e574 and 978449c6 on the same twelve driver renames.
+Run A–B–B–A at sixteen threads with the machine procedure cache disabled.
+All 48 incremental checks matched full diagnostics, inputs, imports, modifications, procedures, both call graph directions and executable bytes.
+Each candidate rename resolved 34 groups for 78 reads in 14 bodies. Replayed bodies increased from 788 to 802.
+Medians in milliseconds cover 24 samples per version.
+
+| Operation | e1c9e574 | 978449c6 | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Incremental procedure bodies | 106.19 | 106.59 | 8/24 |
+| Incremental check | 150.55 | 151.17 | 10/24 |
+| Full check | 181.60 | 181.83 | 10/24 |
+| Incremental build | 355.95 | 352.90 | 15/24 |
+| Full build | 389.01 | 387.40 | 13/24 |
+
+Worker instructions increased by 0.0023%. The driver shows no consistent speedup. Keep grouping for long repeated predicates.
+All 64 alternating builds matched the one-thread reference. Median times were 394.95 and 395.30 ms respectively.
+The candidate won 15 of 32 pairs. Separately, `formulatool measure --self-build` verified the fixed point and uncached images.
+After 120 warmups, 80 samples gave a median of 392.800 ms for 303,000 lines (771,385 lines/s).
+None met the 303.000 ms budget. The throughput check exited with status 1.
+
 ### Direct selector answers
 
 Resolve the receiver and namespace in the current body before consuming the parent's direct field answer.
