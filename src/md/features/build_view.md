@@ -105,14 +105,34 @@ Use the same gray surfaces, action states, code colors and delimiter depths in b
 Keep the five page groups separate from the Source and Build switch.
 
 Search ranks exact names before prefixes, substrings and qualifier hits.
-Only then show fuzzy subsequences. Keep ranking and filtering off the UI
-thread. Use the same matcher for highlights and ranking, with byte ranges
-on UTF-8 boundaries. Keep match positions only for visible results. Filter
+Only then show fuzzy subsequences. Rank once per query and filter on the worker.
+Match the full candidate for highlights with the same matcher and mode as ranking.
+Expand each accepted byte range to whole graphemes. Prepare boundaries and
+highlights for the visible rows and cells on the worker. A long grapheme can
+cross any byte offset, so a cell limit cannot impose a byte limit.
+Request the first zone with the ranking. Reuse a prepared zone while it covers
+the viewport. A scroll or resize outside that zone requests cells without ranking again.
+Keep one zone visible while the worker fills its replacement in separate storage.
+Publish the zone only if its query and report are still current.
+Keep rows available for scrolling and keyboard selection while their cells
+are pending. Activate a row only if its cells are ready. A click must start
+on a ready row and release over the same row under the table's usual rules.
+Publishing cells after a press does not validate that press.
+Show the status on the first unprepared row. Keep ready rows available.
+If zone preparation fails, keep the published cells. If no ready row is
+selected in the viewport, Enter retries the failed zone.
+The window paints prepared cells. It does not match or segment candidate text.
+Zones borrow report text and keep positions only for their cells.
+Visit the matcher's final ranges on the worker, from the last to the first.
+Mark intersecting cells in that order. Several ranges can touch one grapheme
+without requiring additional storage. Publish marks only for match classes
+that the filter accepts. Filter
 by destination or restrict matching to contiguous text without rebuilding
 the corpus. A new query invalidates the previous selection and results.
 Give the worker a text field snapshot, including pasted text. Submission
 must neither copy the query nor allocate storage. Prepare and release the
-folded query on the worker. Keep both strings alive while results are visible.
+folded query on the worker. Keep the field snapshot alive through the last
+zone request that uses it. Retire results before taking another snapshot.
 Allow edits during ranking. Discard stale results after edits or closure.
 Report allocation failures separately from an empty result set.
 In a short pane, omit the column headings to keep one result visible

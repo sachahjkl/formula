@@ -187,6 +187,11 @@ Every Layer 1 module depends only on `base:builtin`, `base:intrinsics`, and lowe
   Keep baseline arithmetic for coordinate conversion, curve subdivision and coverage accumulation.
   Rounding the final alpha cannot recover an earlier coordinate.
 - **`std:text/fuzzy`**: share Trame's subsequence scoring without its UI or cache.
+  Finalize each range once during matching. A bounded slice gets the earliest
+  ranges in ascending byte order. An optional visitor gets every range in
+  descending byte order, even when the slice is absent or fills up.
+  The visitor borrows caller state for the call. It does not change inputs,
+  the match result, or the choice of occurrences.
    Share the input when it contains only ASCII without uppercase letters.
    For other inputs, allocate one buffer of the original byte length before folding.
    This avoids a second Unicode pass to predict whether any rune changes.

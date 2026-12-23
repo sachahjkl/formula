@@ -420,7 +420,12 @@ Each undo or redo that changes the prefix invalidates earlier worker replies.
 ### Small windows
 
 Source, Data, Build and Map share a window. Use the destination Code layout to count complete rows when navigating to Code.
-An explicit navigation reveals its target. If the declaration stays the same, keep the current occurrence.
+An explicit navigation to a declaration reveals its identifier. Keep the heading selected for commands and edits.
+Show the heading with the identifier if both fit. If the target is a detail or an occurrence, reveal that row instead.
+If the declaration stays the same, keep the current occurrence.
+If only the identifier is visible, move from that row on the next arrow key.
+When Code loses rows, keep the selected heading's identifier visible if it was visible before the resize.
+Use folded positions even if the heading was already off screen. Keep the scroll position if the identifier was hidden.
 If another pane covers all Code rows, close that pane when returning to the target.
 Free scrolling can leave the selection outside the viewport. An idle frame must not bring it back into view.
 Reserve space for one complete row and its controls. In a narrow window, shorten labels and then use the existing icons.
