@@ -416,6 +416,19 @@ Record a bit for the condition only after the ordinary checker agrees on every s
 Reuse the terminal read rules and resolve all comparisons against current bindings before publishing any of them.
 Keep short-circuit operands pure. Leave scope, flow, initializers, branch joins and diagnostics to the statement checker.
 
+### Condition replay measurements (0fd7a986)
+
+Compare f4aa032f and 0fd7a986 in A–B–B–A order on the reserved host.
+All 48 incremental checks matched full builds and the reference images.
+Both candidate runs replayed 3,815 conditions on the first rename and 3,803 on each remaining rename.
+The median body pass rose from 106.98 to 110.37 ms. The median incremental check rose from 151.25 to 154.62 ms.
+Only three of 24 paired checks improved. The median incremental build rose from 354.62 to 360.73 ms.
+User instructions for the rename worker increased by 0.291%. The replay count alone does not justify this work.
+
+All 64 uncached builds of the same candidate sources matched the one-thread fixed point.
+Median build times were 395.95 and 395.55 ms. After 120 warmups, the candidate built 303,160 lines in 388.20 ms
+at the median of 80 samples (780,938 lines/s). No sample exceeded one million lines/s.
+
 ### Publish the expression type in the current file
 
 The expression dispatcher already holds the file that owns the node. Pass that file to the final type write.
