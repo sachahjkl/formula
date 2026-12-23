@@ -395,6 +395,25 @@ Publish the current result tuple and end the same flow path as the ordinary retu
 If any part fails verification, check the site normally.
 Count terminal sites and the local and field reads within them only after publication.
 
+### Terminal block comparison at d41246a6
+
+On 2026-12-23, a reserved ABBA run compared release workers from `fc2d463f` and `d41246a6` on all 16 logical processors.
+Both used the same frozen `fc2d463f` driver. The machine procedure cache was off.
+Each worker ran the twelve renames twice. Each median covers 24 samples.
+
+| Worker | Edit without projection (ms) | Incremental check (ms) | Full check (ms) | Incremental build (ms) | Full build (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 362.35 | 172.78 | 211.15 | 378.16 | 417.94 |
+| Terminal blocks | 366.76 | 174.33 | 212.59 | 378.92 | 420.20 |
+
+All 48 incremental builds matched their full builds on diagnostics, inputs, imports, modifications, procedures, both call graphs and executable bytes.
+Both scope comparisons passed. Both workers reused 110,952 references per rename.
+The new worker reused 8,845 terminal blocks with 1,698 reads per edit and 8,836 blocks with 1,689 reads per build.
+The block count includes returns without a local or field read. It does not measure work saved.
+
+Instructions increased by 0.329% over the entire scenario. The incremental body pass took 120.52 ms against 118.99 ms.
+This proof extends coverage but gives no speed gain. Index creation still checks each candidate and replay resolves each read again.
+
 ### Statement reuse at c86dd719
 
 On 2026-12-23, two reserved ABBA runs compared release workers from `245454bb` and `c86dd719` on the same frozen `245454bb` driver.
