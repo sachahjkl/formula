@@ -344,6 +344,36 @@ Reject custom operators and promoted fields. Do not copy a previous field offset
 Record operand boundaries before the boolean result. Only publish after every result in the block has passed.
 This keeps a failed later comparison from marking locals used or leaving partial types in an earlier result.
 
+### Comparison replay measurements (e1c9e574)
+
+Use the same driver, sampling period and incremental intervals as the selector profile.
+On 8ed84f17, expression dispatch took 2,862 of 32,857 instruction samples. Local lookup took 1,531 and identifier checks took 1,290.
+On e1c9e574, those counts were 2,803, 1,545 and 1,303 out of 32,877. The profiles show no material reduction in local lookup.
+The first rename in each candidate series replayed 118 comparisons. The other eleven each replayed 116.
+All twelve included seven complete procedure bodies. These bodies count separately from the earlier trace counters.
+
+Run the release workers on reserved workhorse in A–B–B–A order with 16 threads and no machine procedure cache.
+All 48 incremental builds matched full diagnostics, inputs, imports, modifications, procedures, both call graph directions and executable bytes.
+Both workers matched the reference database and output digests on all four series.
+Medians in milliseconds cover 24 samples per version.
+
+| Operation | 8ed84f17 | e1c9e574 | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Incremental procedure bodies | 106.36 | 105.76 | 22/24 |
+| Incremental check | 150.81 | 149.79 | 20/24 |
+| Full check | 181.88 | 180.80 | 17/24 |
+| Incremental build | 352.94 | 350.38 | 19/24 |
+| Full build | 389.56 | 382.35 | 17/24 |
+
+The paired median incremental check fell by 0.91 ms. The full check also improved and total worker instructions increased by 0.015%.
+The timing difference alone does not establish a speedup from replay. The 50 ms target remains open.
+
+Alternate release compilers on the candidate sources at 16 threads with caches disabled.
+All 64 outputs matched the one-thread reference. The candidate won 20 of 32 pairs with medians of 394.70 and 394.30 ms respectively.
+Separately, `formulatool measure --self-build` verified the fixed point and each uncached output with 120 warmups and 80 samples.
+The median was 393.650 ms for 302,845 lines (769,326 lines/s). The final 24 had a median of 391.500 ms.
+No sample met the 302.845 ms budget. The throughput check exited with status 1.
+
 ### Reuse must account for observations
 
 Separate a source digest, a checked dependency summary and a build cache key.
