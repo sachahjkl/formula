@@ -1,0 +1,121 @@
+#module checker
+
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+
+@(private)
+specialization_condition :: proc(bc: ^Body_Checker, node: u32) -> (value: i64, ok: bool) {
+	p    := bc.program
+	plan := bc.specialization_plan
+	if specialization_replay_allowed(bc) && !p.parallel_abort && !p.in_codegen &&
+		p.symbols[bc.proc_symbol].file_index == bc.file_index && node < plan.cloned_node_count {
+		if p.semantic_queries.replay_only {
+			sites := plan.array_length_conditions
+			if int(node) < len(sites) && sites[node] {
+				if current, binding, proved := array_length_condition(bc, node); proved {
+					// Constant evaluation looks up the receiver for its type and marks it read.
+					if binding.marks != 0 do body_binding_use(bc, binding)
+					p.semantic_queries.stats.specialization_conditions += 1
+					return current, true
+				}
+			}
+		} else {
+			diagnostics := p.diagnostic_count
+			value, ok = const_condition_eval(p, bc.file_index, .Static_If, node)
+			if ok && p.error_count == 0 && p.diagnostic_count == diagnostics {
+				if current, _, proved := array_length_condition(bc, node); proved && current == value {
+					record_array_length_condition(p, plan, node)
+				}
+			}
+			return
+		}
+	}
+	return const_condition_eval(p, bc.file_index, .Static_If, node)
+}
+
+@(private = "file")
+record_array_length_condition :: proc(p: ^Program, plan: ^Specialization, node: u32) {
+	if len(plan.array_length_conditions) == 0 {
+		sites, allocated := memory.arena_allocate_slice(p.semantic_queries.arena, bool, int(plan.cloned_node_count))
+		if !allocated do return
+		plan.array_length_conditions = sites
+	}
+	plan.array_length_conditions[node] = true
+}
+
+// Prove the direct field lookup is the first successful interpretation of the operand.
+@(private = "file")
+array_length_condition :: proc(bc: ^Body_Checker, node: u32) -> (value: i64, binding: ^Scope_Binding, proved: bool) {
+	p := bc.program
+	file := bc.file_index
+	source := p.files[file]
+	nodes  := source.ast.nodes
+	if bc.has_hygienic_scopes || bc.assignment_target || bc.using_count != 0 || p.computed_binding != nil ||
+		(p.signature_parameters != nil && p.signature_parameters.file == file) do return
+	condition := &nodes[node]
+	if condition.kind != .Expr_Binary || condition.flags != 0 || condition.a == parser.NO_NODE || condition.b == parser.NO_NODE do return
+	operator := source.ast.tokens[condition.token].kind
+	if !binary_is_comparison(operator) do return
+	call_node, literal_node := condition.a, condition.b
+	reversed := nodes[call_node].kind == .Expr_Int
+	if reversed do call_node, literal_node = literal_node, call_node
+	call, literal := &nodes[call_node], &nodes[literal_node]
+	if call.kind != .Expr_Call || call.flags != 0 || call.a == parser.NO_NODE || call.b == parser.NO_NODE ||
+		literal.kind != .Expr_Int || literal.flags != 0 do return
+	callee, argument := &nodes[call.a], &nodes[call.b]
+	if callee.kind != .Expr_Ident || callee.flags != 0 || callee.a != 0 || callee.b != 0 ||
+		argument.kind != .Expr_Selector || argument.flags != 0 || argument.a == parser.NO_NODE || argument.next != parser.NO_NODE do return
+	receiver := &nodes[argument.a]
+	if receiver.kind != .Expr_Ident || receiver.flags != 0 || receiver.a != 0 || receiver.b != 0 do return
+	if source.node_symbols[node] != 0 || source.node_symbols[call_node] != 0 || source.node_symbols[literal_node] != 0 ||
+		source.node_symbols[call.a] != 0 || source.node_symbols[call.b] != 0 || source.node_symbols[argument.a] != 0 do return
+
+	callee_name := node_tok_text(p, file, callee.token)
+	if callee_name != "len" || body_find_local_binding(bc, callee_name) >= 0 ||
+		lexical_declaration(p, file, callee.token, callee_name) != 0 do return
+	if _, imported := lookup_import(p, file, callee_name, mark_used = false); imported do return
+	if _, shadowed := body_lookup_local_const(bc, callee_name); shadowed do return
+	if _, shadowed := lookup_poly_binding(p, callee_name); shadowed do return
+	name := node_tok_text(p, file, receiver.token)
+	if name == "_" || lexical_declaration(p, file, receiver.token, name) != 0 do return
+	if _, imported := lookup_import(p, file, name, mark_used = false); imported do return
+	for constant in p.local_consts[:p.local_const_count] {
+		if constant.name == name do return
+	}
+	position := body_find_local_binding(bc, name)
+	if position < 0 do return
+	binding = &body_bindings(bc)[position]
+	if binding.is_scope_param do return
+	local := &p.locals[binding.local_id]
+	record := local.type_id
+	if record == TYPE_INVALID || !p.types[record].layout_done do return
+	if p.types[record].kind == .Pointer && !p.types[record].is_multi do record = p.types[record].element_type
+	layout := &p.types[record]
+	if layout.kind != .Struct || !layout.layout_done || layout.layout_check != .Idle do return
+	member := node_tok_text(p, file, argument.token)
+	field := lookup_struct_field(p, record, member) or_return
+	if p.has_generic_records {
+		if _, selected := record_argument(p, record, member); selected do return
+		for embedded in p.fields[layout.first_field:layout.first_field + layout.field_count] {
+			if .Using in embedded.flags do return
+		}
+	}
+	array := &p.types[type_unwrap_distinct(p, p.fields[field].type_id)]
+	if array.kind != .Array || !array.layout_done || array.layout_check != .Idle do return
+
+	limit, high, overflow, parsed := lexer.parse_u128_literal(node_tok_text(p, file, literal.token))
+	if !parsed || overflow || high != 0 || limit > 0x7fff_ffff_ffff_ffff do return
+	left, right := u64(array.array_length), limit
+	if reversed do left, right = right, left
+	matches: bool
+	#partial switch operator {
+	case .Equal_Equal:   matches = left == right
+	case .Bang_Equal:    matches = left != right
+	case .Less:          matches = left < right
+	case .Less_Equal:    matches = left <= right
+	case .Greater:       matches = left > right
+	case .Greater_Equal: matches = left >= right
+	}
+	return 1 if matches else 0, binding, true
+}

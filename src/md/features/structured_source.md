@@ -246,6 +246,13 @@ Visit the left operand, then the right operand, then the operator. Keep each lea
 Keep shallow walks in a fixed local buffer. Grow the pending stack with expression depth, without imposing a separate replay depth limit.
 If the walk cannot obtain scratch space, check the body normally and do not cache a syntax rejection.
 
+When a non-primitive specialization has no whole-body plan, retain the verified count of its leading inferred declarations that copy runtime parameters.
+A prepared copy of the unchanged template lends only this count. Resolve the names and types again in the current specialization.
+Prove the entire prefix before writing any binding. Check each initializer before recording which parameter its declaration hides.
+If an initializer needs a type conversion or no longer reads a parameter, check the whole block normally.
+Record each read and local initializer in source order. Check the suffix in the same scope with the ordinary checker.
+Count these specialization prefixes separately from whole bodies.
+
 For a leading run of inferred local declarations from parameter fields, retain only the count of statements that the ordinary checker verified.
 Use current syntax and bindings to resolve every selector in order before publishing the run. Resolve each hop as a direct field of a laid-out structure or plain pointer target.
 Leave promoted fields, namespace members, special pointer receivers and initializers that need a type conversion to the ordinary checker.
@@ -253,6 +260,11 @@ Track shadowing by current parameter slot so each declaration can hide a receive
 Keep small plans in local buffers. Grow them with the number of declarations and selector operands. If scratch space runs out, check the entire block normally.
 Publish the reads and declarations in source order. Check the suffix in the same scope so it sees the new locals and reports its own diagnostics.
 Workers use the same proof within their owned body range. A worker that cannot finish the suffix discards the entire attempt.
+
+For specialization conditions, keep only the sites where ordinary constant evaluation confirmed a fixed-array length comparison.
+Prove the current builtin and local receiver bindings before reading a direct field of the current record layout.
+Compare its current length with the current integer literal. The parent supplies no field, type, length, or branch answer.
+Preserve the local read from constant evaluation. Use ordinary evaluation if the shape, visibility or layout cannot be proved.
 
 For repeated generic calls inside a specialization, record which cloned call sites passed the ordinary repeated-call check.
 Borrow these sites only from a prepared copy of an unchanged template. A site lends no callee, type, or local number.
@@ -297,6 +309,33 @@ With the release capture and machine-code cache, each of six pairs reused 417 pr
 Changing the comparator name in a separate dynamic reader fixture also preserved its executable and result of 42.
 The argument checks must still reject an out-of-range literal after a dependency narrows a parameter.
 Changing the caller template invalidates its call sites.
+
+### Sorting and map growth on the driver
+
+The debug capture of `d112bbad` has SHA-256 `12417f624a5c62d6adac0905d56c0f6779756c307d03c908577b77ab711858d5`.
+On core 4, twelve serial checks measured the time in each specialized body, excluding nested body checks.
+The median sum per check was 6.29 ms for 43 instances of `pdq_sort_range` and 3.48 ms for 59 instances of `map_rehash`.
+Only part of each body has a reusable plan. These totals do not predict the savings.
+
+For a separate release comparison, the dynamic reader fixture passed its result through 193 shuffled headers.
+The fixture sorted the headers and removed every third key before reserving space for 600 entries.
+The maps used `u32` and `u64` keys to exercise both control array lengths.
+Compare text and frozen CLI builds with the same name at one and sixteen threads.
+Compare workspace builds with and without reuse after renaming the comparator.
+Keep those comparisons separate: `image_roots` includes the whole root module for workspace images.
+
+Each incremental driver check reused 53 specialization prefixes, including all 43 instances of `pdq_sort_range`.
+It reevaluated 467 length comparisons, including four in each of the 59 instances of `map_rehash`.
+The release index arena grew from 31,787,328 to 31,884,904 bytes.
+In ABBA order on core 4, building the index and checking the graph twelve times took 32.849 then 32.788 billion user instructions (−0.18%).
+The 16-thread rename workload used 0.008% fewer instructions across full and incremental builds.
+On the shared host, median incremental and full checks took 331.9 and 394.1 ms before the change, then 317.8 and 372.7 ms.
+Neither comparison establishes an elapsed-time gain.
+
+All 48 rename pairs matched on diagnostics, inputs, imports, procedures, both call graph directions and executable bytes.
+Each renamed executable also matched across the four runs.
+Six release pairs reused 418 machine procedures each. The mixed fixture reused 13, with seven specialization prefixes and 28 length comparisons.
+Both release images matched their respective baselines. All CLI builds of the fixture returned 42 with identical service reports and bytes.
 
 ## Storage and recovery
 

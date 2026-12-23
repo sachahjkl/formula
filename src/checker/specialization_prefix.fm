@@ -1,0 +1,163 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+@(private = "file")
+parameter_copy_shape :: proc(file: ^Source_File, current: u32) -> bool {
+	if current == parser.NO_NODE || current >= file.ast.node_count do return false
+	nodes := file.ast.nodes
+	node  := &nodes[current]
+	if node.kind != .Stmt_Var_Decl || node.flags != 0 || node.a >= file.ast.node_count ||
+	node.b != parser.NO_NODE || node.c >= file.ast.node_count do return false
+	name  := &nodes[node.a]
+	value := &nodes[node.c]
+	return name.kind == .Field && name.flags == 0 && name.next == parser.NO_NODE &&
+	value.kind == .Expr_Ident && value.flags == 0 && value.b == 0 && value.next == parser.NO_NODE
+}
+
+@(private = "file")
+parameter_copy_type :: proc(p: ^Program, type: Type_Id) -> bool {
+	return type_id_valid(p, type) && p.types[type].layout_done &&
+	inferred_local_type(p, type, convert_relative = false) == type && !type_contains_scope(p, type)
+}
+
+@(private)
+specialization_parameter_copies :: proc(body: ^Body_Checker, block, base, parameters: u32, saved: ^Specialization) -> bool {
+	if !body.program.semantic_queries.replay_only do return capture_parameter_copies(body, block, base, parameters, saved)
+	count := saved.parameter_copy_count
+	if count == 0 do return false
+	first := body.program.files[body.file_index].ast.nodes[block].a
+	return replay_parameter_copies(body, first, base, parameters, count)
+}
+
+@(private = "file")
+capture_parameter_copies :: proc(body: ^Body_Checker, block, base, parameters: u32, saved: ^Specialization) -> bool {
+	p     := body.program
+	file  := p.files[body.file_index]
+	nodes := file.ast.nodes
+	first := nodes[block].a
+	if parameters == 0 || !parameter_copy_shape(file, first) || nodes[first].next == parser.NO_NODE do return false
+	diagnostics := p.diagnostic_count
+	cycles      := p.cycle_count
+	check_stmt(body, block)
+	if p.error_count != 0 || p.diagnostic_count != diagnostics || p.cycle_count != cycles ||
+	body.hit_polymorphic_call || p.table_full || p.parallel_abort do return true
+
+	start   := LOCAL_SYMBOL_BASE + base
+	count   := u32(0)
+	current := first
+
+	for parameter_copy_shape(file, current) {
+		node   := &nodes[current]
+		symbol := file.node_symbols[node.c]
+		type   := file.node_types[node.c]
+		if symbol < start || symbol - start >= parameters || !parameter_copy_type(p, type) ||
+		p.locals[symbol - LOCAL_SYMBOL_BASE].type_id != type || file.node_types[current] != type ||
+		file.node_types[node.a] != type || file.node_symbols[node.a] != start + parameters + count do break
+		count  += 1
+		current = node.next
+	}
+
+	if current != parser.NO_NODE do saved.parameter_copy_count = count
+	return true
+}
+
+@(private = "file")
+Parameter_Copy :: struct {
+	statement, binding: u32,
+	name: string,
+	type_id: Type_Id,
+}
+
+@(private = "file")
+resolve_parameter_copies :: proc(body: ^Body_Checker, first, base, parameters, count: u32, plan: ^collections.Stack(Parameter_Copy)) -> (u32, bool) {
+	p    := body.program
+	file := p.files[body.file_index]
+	hidden_buffer: [MAX_PROC_PARAMS]bool
+	hidden := hidden_buffer[:]
+	if int(parameters) > len(hidden_buffer) {
+		allocated, failure := memory.make_slice(bool, int(parameters), plan.allocator)
+		if failure != .None do return 0, false
+		hidden = allocated
+	}
+	defer if int(parameters) > len(hidden_buffer) do memory.free_slice(hidden, plan.allocator)
+	hidden = hidden[:parameters]
+	current := first
+
+	for _ in 0..<count {
+		if !parameter_copy_shape(file, current) do return 0, false
+		node := &file.ast.nodes[current]
+		if file.node_symbols[node.a] != 0 || file.node_symbols[node.c] != 0 do return 0, false
+		source := node_tok_text(p, body.file_index, file.ast.nodes[node.c].token)
+		binding, found := body_lookup_local_binding(body, source)
+		if !found do return 0, false
+		entry := &body_bindings(body)[binding]
+		local := entry.local_id
+		if entry.is_scope_param || local < base || local - base >= parameters || hidden[local - base] do return 0, false
+		info := &p.locals[local]
+		if !info.is_param || info.static_symbol != 0 || info.zip_count != 0 || !parameter_copy_type(p, info.type_id) do return 0, false
+		name := node_tok_text(p, body.file_index, file.ast.nodes[node.a].token)
+		if !collections.stack_push(plan, {statement = current, binding = u32(binding), .name, type_id = info.type_id}) do return 0, false
+
+		// Only the next initializer can see the new binding.
+		if shadow := body_find_local_binding(body, name); shadow >= 0 {
+			covered := body_bindings(body)[shadow].local_id
+			if covered >= base && covered - base < parameters do hidden[covered - base] = true
+		}
+		current = node.next
+	}
+
+	return current, current < file.ast.node_count
+}
+
+@(private = "file")
+replay_parameter_copies :: proc(body: ^Body_Checker, first, base, parameters, count: u32) -> bool {
+	p    := body.program
+	file := p.files[body.file_index]
+	if body.has_hygienic_scopes || body.comptime_for_count != 0 ||
+	body.run_input.first_local != 0 || body.in_yield_block do return false
+	if p.parallel_mode && (p.local_count > p.parallel_local_limit || count > p.parallel_local_limit - p.local_count) do return false
+	buffer: [8]Parameter_Copy = ---
+	plan := walk_stack_make(buffer)
+	defer collections.stack_release(&plan)
+	suffix, valid := resolve_parameter_copies(body, first, base, parameters, count, &plan)
+	if !valid {
+		p.semantic_queries.stats.invalidated += 1
+		return false
+	}
+
+	active := p.active_bc
+	p.active_bc = body
+	defer p.active_bc = active
+	body_push_scope(body)
+	defer body_pop_scope(body)
+
+	for declaration in plan.items[:plan.count] {
+		if p.table_full || p.parallel_abort do return true
+		node := &file.ast.nodes[declaration.statement]
+		program_set_place(p, body.file_index, node.token)
+		body.untyped_chain_remaining = 0
+		binding := &body_bindings(body)[declaration.binding]
+		if binding.marks != 0 do body_binding_use(body, binding)
+		bind_local_reference(body, file, node.c, binding.local_id)
+		file.node_types[node.c]   = declaration.type_id
+		body.untyped_answer_node = node.c
+		body.untyped_answer_file = body.file_index
+		body.untyped_answer      = .No
+
+		// Only a whole-body retry can fall back after publication starts.
+		local, allocated := body_add_variable(body, declaration.name, declaration.type_id)
+		if !allocated do return true
+		record_local_initializer(body, local, node.a, node.c)
+		file.node_symbols[node.a]              = LOCAL_SYMBOL_BASE + local
+		file.node_types[node.a]                = declaration.type_id
+		file.node_types[declaration.statement] = declaration.type_id
+		p.semantic_queries.stats.locals += 1
+	}
+
+	p.semantic_queries.stats.specialization_prefixes += 1
+	check_statement_list(body, suffix)
+	return true
+}
