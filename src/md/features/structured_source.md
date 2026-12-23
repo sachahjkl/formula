@@ -329,6 +329,12 @@ Compare current diagnostics and executable bytes with clean builds at one and si
 
 ### Sorting and map growth on the driver
 
+The default sort has the same parameters and comparator constraints as `pdq_sort`.
+An alias lets both spellings share one specialization. A wrapper makes the checker resolve the same constraints twice.
+On the driver at `b7db0482`, the alias removed 32 procedures and 7,744 bytes from the release image.
+At one thread, the driver build retired 15,841.79 million instructions instead of 15,851.93 million.
+Keep the wrapper. The bootstrap seed cannot evaluate the polymorphic alias, so a cold build fails before it can build the driver.
+
 The debug capture of `d112bbad` has SHA-256 `12417f624a5c62d6adac0905d56c0f6779756c307d03c908577b77ab711858d5`.
 On core 4, twelve serial checks measured the time in each specialized body, excluding nested body checks.
 The median sum per check was 6.29 ms for 43 instances of `pdq_sort_range` and 3.48 ms for 59 instances of `map_rehash`.
