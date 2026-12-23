@@ -166,7 +166,7 @@ Only the loader knows which files are source inputs. A leading angle bracket can
 Do not publish linked images. An unreadable entry fails verification. Only an absent entry can initialize the cache.
 Keep qualification runs independent. Check the stored image digest before restoring it to the normal job path.
 With `--cache verify`, emit and compare before running. The executable record holds compiler output only.
-Only the separate [closed suite experiment](program_properties.md#5-test-reuse-explain-eligibility-without-suppressing-a-run) can record a complete success.
+Only the separate [closed suite experiment](program_properties.md#5-test-reuse-separate-the-report-from-the-closed-runner) can record a complete success.
 The child still sees the current environment, filter and files. A failed test can reuse the same code and fail again.
 
 ## Explaining test reuse
@@ -211,7 +211,7 @@ The test state and the reporting code remain outside that proof.
 The dependency graph still follows the actual expectation body. No root classification grants permission to skip an image.
 Write the evidence outside the program arena before the worker resets it. Copy the report into the mode result before the next job.
 A missing summary leaves the invocation count unknown. A job without an image has no result to reuse.
-See [the storage gate](program_properties.md#5-test-reuse-explain-eligibility-without-suppressing-a-run).
+See [the storage gate](program_properties.md#5-test-reuse-separate-the-report-from-the-closed-runner).
 
 ## Why the harness has a separate check
 

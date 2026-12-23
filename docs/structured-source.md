@@ -935,6 +935,8 @@ Keep its BLAKE3 pin. Closing the window discards the rest of the session history
 
 In an in-place session, press **Ctrl+D** for **Data**. The table shows the published catalog.
 Filter by role or file. Press **Ctrl+F** to enter a BLAKE3 prefix.
+The filter accepts up to 64 hexadecimal digits. Press **Ctrl+Z** to undo one edit or **Ctrl+Y** to redo it.
+If you type the digits separately, you can undo each digit. Pasting a prefix counts as one edit.
 To compare stored and logical sizes, widen the window to at least 600 logical pixels.
 Select **Copy digest** to copy the full digest or **Open code** to reveal a linked declaration.
 In narrow windows, these commands read **Copy** and **Code**.
@@ -975,19 +977,21 @@ Keep the database and its pin. Report the table name and the diagnostic with the
 
 ## Compact snapshot limits
 
-- A compact project or module holds up to 255 units and 65,535 declarations. Names and paths hold up to 255 bytes.
+- A compact snapshot holds up to 65,535 declarations. A project or module can contain up to 255 files.
+- Compact names and paths hold up to 255 bytes each. Compiler graphs accept longer names.
 - FMS stores each body expression count, gap count, and gap byte length as a 32-bit unsigned integer.
-- Each file must fit the compiler’s 32-bit unsigned source positions, token count, and syntax node count. The token and gap counts include EOF. There is no shared text budget.
+- Each file has its own 32-bit unsigned source positions, token count and syntax node count.
+  The token and gap counts include EOF. The node count includes the reserved node at index zero.
+- Compact expressions use the same nesting rules as text. Nested calls consume levels of the compiler's 256-level limit.
+  A chain such as `a + b + c + d` does not add a level for each `+`.
 - Without `--project` or `--module`, directory conversion handles independent files.
 - For independent files and `--module`, procedures take at most one `int` and return one `int` expression.
 - All modes accept nonnegative decimal integers through `9223372036854775807`, calls and arithmetic with `+`, `-`, `*`.
 - `--project` also accepts structs with `int` fields, local struct types, pointer parameters, field selection, address expressions and named struct literals in field order.
   Procedures can bind locals with `:=`, use `!=` and `if ... do return`, and must end with a return.
-- A module directory contains one source file and has no imports. Only root-level files can import other modules. All modes reject external imports.
+- With `--project`, each subdirectory module contains one source file and has no imports.
+  Only root-level files can import other modules. All modes reject external imports.
 - `--project` and `--module` reject any input they cannot reproduce byte for byte. Independent files normalize spacing and parentheses and reject comments.
-- A compact document stores the declaration count in two bytes and accepts up to 65,535 declarations. Expression height is at most 64.
-  The compact format stores each name and path length in one byte. It rejects strings longer than 255 bytes.
-  Compiler graphs use separate length fields and accept longer names.
 - Build with the default cache setting or `--cache never`. Explicit cache reuse, cache verification and input capture require a text export.
 
 See [the design and remaining work](../src/md/features/structured_source.md).

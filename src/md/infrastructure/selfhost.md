@@ -55,13 +55,12 @@ Decided on 2026-12-10: the suite took 7 min 14 s with 11 min of CPU on 16 thread
 - **Each step writes in a folder of its own**, `build/test/<step>/` (or a folder that names its step, such as `build/worker_retry` or `build/examples/http_server`), never in a folder that another step writes, as the steps run at the same time. On 2026-12-10 `efi`, `windows_pe`, `examples` and `modus_boot` wrote `build/examples/debug`, `debug2` and `release`; `efi` and `windows_pe` created the folder at the same moment on the Windows job of CI, `os.make_directory_all` looked whether it existed before it created it and returned `.Invalid_Dir` for the folder that the other step had just made, and `windows_pe` stopped. A step reads the folder of another step only when it needs that step (`elf_symbols` and `module_run` read `build/test/examples`). An example runs in its folder of outputs, so a file that it writes stays there (`examples/linux_system`, `examples/windows_system`).
 - **Each failure names what failed.** A step that fails writes one line `formula: ...` that names the file, the folder or the command: `windows_pe` of that run printed nothing. The helpers of `tools/formulatool/src/commands/common.fm` write their own cause (`read_file_bytes`, `write_file_bytes`, `make_directory_all`, `run_capture`, `join_path`, the appends to a builder) unless a probe asks `quiet = true`; `fail`, `fail_status` and `out_of_memory` write the line of any other failure and return.
 - **The steps share a processor-slot budget.** Each `Suite_Step` declares the processor `slots` it reserves (1 by default; 2 for multi-thread single-process steps and `determinism_*` shards; `max(cpus - 2, 1)` for full-machine batches such as `tests`, `list_walks`, `arm64_reach`, `ir_dump`, and `modus_modules` so two full-machine batches never run at once while a light step fills tail gaps; `max(cpus / 2, 1)` for shorter batches `library_targets` and `warnings`). `suite_run` starts ready steps in list order while `used_slots + step_slots <= max_slots` (or when `running == 0`), keeping all cores busy without spawning hundreds of competing worker threads. Batch steps (`ir_dump`, `modus_modules`, `warnings`, `library_targets`) pass `--threads 1` per child (`arm64_reach` passes `--threads 2` for `tests/*.fm` and keeps `--threads 1` and `--threads 16` on `src/driver`) and merge debug and `--release` into one batch with no barrier between modes.
-## Current parity status
 
-Across all 291 files in `tests/*.fm` and 9 files in `tests/language/*.fm`, `stage3_release` passes:
+## Evidence for a revision
 
-- **`check`**: **291/291** (100%).
-- **Native `test` (debug)**: **291/291** + **9/9** (100%).
-- **Native `--release test`**: **291/291** + **9/9** (100%).
-- **Native `--release --cpu=x86-64-v3 test`**: **291/291** + **9/9** (100%).
+The suite discovers the test files in the checkout. A fixed count can hide missing tests after a file moves.
+Keep the revision, the two fixed-point digests and the logs under `build/test_steps/` together.
+Check the debug and release results for `tests/` and `tests/language/` separately from the determinism shards.
+Record skipped steps with their prerequisites. A successful fixed point alone says nothing about a skipped target.
 
 `packages.default` in `flake.nix`, `formulatool package`, and GitHub Releases bootstrap from `bootstrap/` with zero C compilers, verify the pure-Formula debug (`build/formula-debug`) and `--release` (`build/formula`) fixed points, and ship the pure-Formula self-hosted binary as `formula` / `formula.exe`.
