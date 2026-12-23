@@ -25,6 +25,12 @@ The caller owns the stream. A read error must not produce a digest of a prefix.
 On Linux, the page allocator maps and unmaps memory through direct kernel calls.
 It can run under a nonblocking scope without dispatching through mutable module slots.
 
+Keep the arena path of `make_slice` and `make_slice_non_zeroed` specialized.
+On 2026-12-23, a shared procedure took the mode, size, alignment and overflow limit at runtime.
+For one million arena allocations of one to sixteen integers, the zeroed case rose from
+203.6 to 279.6 million instructions. The uninitialized case rose from 166 to 179 million.
+Keep the allocator mode, source location and pointer provenance intact during `#run` and native execution.
+
 In `std:net/address`, use `or_return` when a parser forwards the same error and
 all other results still hold their zero values. This makes the failure edge explicit
 for `formula explain`. Keep the branch when a caller maps an error, returns partial
