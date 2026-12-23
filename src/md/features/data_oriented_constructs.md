@@ -18,7 +18,10 @@ Node_Sym :: bit_field u32 {
 ```
 
 - **Semantics:** Backed by a single integer type (`u8`, `u16`, `u32`, `u64`, `u128`, or explicit-endian `u16le`..`u64be`). Fields pack LSB-first in declaration order; total width must not exceed the backing integer's bit width.
+- **Constant reads:** A packed value can live in two words, including inside a constant record. Project the member from both words before converting it to its declared type. Extend the sign from the last packed bit. A file variable initialized from a member takes its declared type, as for a record member.
 - **Assignment:** A right-hand value must be assignable to the declared field type, including a result of a call. In a multiple assignment, the compiler stages the right-hand values before it writes any target. Each field write reads the current backing word so it preserves other fields, including fields written by earlier targets.
+- **Logical assignment:** Evaluate the target once. Read its boolean before deciding whether to evaluate the right operand. If the boolean decides the result, skip the write too. Otherwise, read the backing integer again after the operand runs so the write preserves changes to neighbouring fields.
+- **Other compound assignments:** Evaluate the target address once, then the right operand, then read the backing integer. The operand can change both the member and its neighbours. Compute in the declared member type, even for a four-bit slice of an `i128`. Truncate only when inserting the result into the same backing bits.
 - **Lowering:** Field reads and writes lower directly to shifts and masks in SSA IR, with zero runtime overhead and full SROA support.
 - **Why:** Replaces raw bit-mask magic constants in `src/checker/` (`node_symbols`), `src/ir/` (`Ir_Function.flags`), `src/codegen/encoder.fm` (ModR/M, REX, VEX), binary format headers (`pe.fm`, `elf_obj.fm`, `modus.fm`), and Modus hardware registers.
 

@@ -14,6 +14,16 @@ The source editor hosts the same Build dashboard. Its worker serves requests and
 before mutating the graph. Keep the shared state private so callers cannot bypass publication order.
 Consumers that need data without a window use `std:devenv/build/report`.
 
+Use the command arena policy for inspection and typing replay. A top-level program can load more
+resources than a nested compiler workspace accepts. This applies to text and frozen graphs alike.
+The report owns its program arena and a separate arena for settings, decoded input and indices.
+Replay borrows the report inputs and releases its own arenas after destroying the temporary programs.
+
+Keep timing allocations independent of compiler storage. The symbol count includes non-procedure symbols,
+so even a short trace can need a large span table. Release that table after emission and replay.
+Release raw intervals and sorting buffers after cost preparation. Keep published costs until report destruction.
+If an allocation fails, mark timing incomplete and keep the build result and any available measurements.
+
 The view switch belongs to the window. Opening Build from a database compiles the checked graph.
 Keep one window title and one application icon for both entry points. Switching views must keep the window and its theme.
 Opening Source from a build command shows the selected procedure in the report. The report grants no write access.

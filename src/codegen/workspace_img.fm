@@ -4,6 +4,7 @@
 
 #import "std:binary/image"
 #import "std:binary/elf"
+#import "std:binary/pe"
 #import "std:memory"
 #import "std:os"
 #import "std:sort"
@@ -38,16 +39,17 @@ ws_push_rebase :: proc(arena: ^memory.Arena, rebases: ^[]u32, count: ^int, offse
 
 // Serializes all reachable non-zero static global initializers into a freshly allocated `.data` buffer
 // and records pointer relocations in `relocs`. Must run BEFORE finalizing `.rodata` size because
-// strings, `#load` payloads, and slice backing arrays append into `cg.rodata`.
+// strings and slice backing arrays append into `cg.rodata`.
 serialize_static_data_globals :: proc(
 	cg: ^backend.Codegen,
 	reachable: []bool,
 	skip_tls: bool,
-) -> (data_buf: []u8, relocs: backend.Data_Reloc_List, has_non_zero: bool, ok: bool) {
+	initialized_size: u32,
+) -> (data_buf: []u8, relocs: backend.Data_Reloc_List, ok: bool) {
 	relocs = backend.Data_Reloc_List {arena = cg.arena}
-	if cg.data_size == 0 do return nil, relocs, false, true
-	raw, alloc_ok := memory.arena_allocate_bytes(cg.arena, int(cg.data_size), 16)
-	if !backend.codegen_allocated(cg.program, alloc_ok, int(cg.data_size), " bytes to the data of the program") do return nil, relocs, false, false
+	if initialized_size == 0 do return nil, relocs, true
+	raw, alloc_ok := memory.arena_allocate_bytes(cg.arena, int(initialized_size), 16)
+	if !backend.codegen_allocated(cg.program, alloc_ok, int(initialized_size), " bytes to the global initializers") do return nil, relocs, false
 	data_buf = raw
 
 	p := cg.program
@@ -57,10 +59,10 @@ serialize_static_data_globals :: proc(
 		s := p.symbols[sid]
 		if s.kind != .Global || s.is_polymorphic || s.is_static_local do continue
 		if skip_tls && s.is_thread_local do continue
-		if s.module_index == p.prelude_module && s.name == "type_descriptors" {
+		if ws_global_is_type_descriptors(p, sid) {
 			if !write_type_descriptors(cg, data_buf, &relocs, sid) {
 				checker.program_error(p, checker.NO_FILE, 0, "cannot emit the runtime type descriptors", "E7048")
-				return nil, relocs, false, false
+				return nil, relocs, false
 			}
 			continue
 		}
@@ -76,18 +78,13 @@ serialize_static_data_globals :: proc(
 		backend.write_const_expr_into(cg, data_buf, &relocs, s.file_index, s.type_id, gd.b, s.global_offset)
 	}
 
-	if !backend.codegen_allocated(cg.program, !relocs.lost, 2 * len(relocs.items) * size_of(backend.Data_Reloc), " bytes to the relocations of the data") do return nil, relocs, false, false
-	if relocs.count > 0 {
-		has_non_zero = true
-	} else {
-		for b in data_buf {
-			if b != 0 {
-				has_non_zero = true
-				break
-			}
-		}
-	}
-	return data_buf, relocs, has_non_zero, true
+	if !backend.codegen_allocated(cg.program, !relocs.lost, 2 * len(relocs.items) * size_of(backend.Data_Reloc), " bytes to the relocations of the data") do return nil, relocs, false
+	return data_buf, relocs, true
+}
+
+ws_global_is_type_descriptors :: proc(program: ^checker.Program, sid: u32) -> bool {
+	symbol := &program.symbols[sid]
+	return symbol.module_index == program.prelude_module && symbol.name == "type_descriptors"
 }
 
 ws_global_is_zero_init :: proc(program: ^checker.Program, sid: u32) -> bool {
@@ -127,6 +124,27 @@ ws_eval_const_f64 :: proc(program: ^checker.Program, file_index: checker.File_Id
 // The parts of an image start on a page: each format maps them so, and a writer places each part at its own place.
 IMAGE_PAGE_SIZE :: 0x1000
 
+image_size_fits :: proc(program: ^checker.Program, part: string, size: int) -> bool {
+	if size <= int(0xFFFF_FFFF) do return true
+	checker.codegen_error_message(program, checker.message_two("the size of ", checker.subject_name(part), " is ", checker.subject_value(i64(size)), " bytes and does not fit in the native image's 32-bit layout"), "E7094")
+	return false
+}
+
+image_allocate_slot :: proc(program: ^checker.Program, part: string, extent: ^u32, size, alignment: int, offset: ^u32) -> bool {
+	start := memory.align_forward(int(extent^), alignment)
+	end   := start + size
+	if !image_size_fits(program, part, end) do return false
+	offset^ = u32(start)
+	extent^ = u32(end)
+	return true
+}
+
+image_displacement_fits :: proc(program: ^checker.Program, reference: string, displacement: i64) -> bool {
+	if displacement == i64(i32(displacement)) do return true
+	checker.codegen_error_message(program, checker.message_two("the displacement of ", checker.subject_name(reference), " is ", checker.subject_value(displacement), " bytes and does not fit in a signed 32-bit field"), "E7095")
+	return false
+}
+
 // The record of an image that the writers of `std:binary` read (`image.Image`), with the facts that
 // `image.from_workspace` gives a build program, so `formula build` and a build program call the writers alike.
 image_record :: proc(arena: ^memory.Arena, program: ^checker.Program, output: checker.Workspace_Compile_Output) -> (record: image.Image, ok: bool) {
@@ -148,7 +166,11 @@ image_record :: proc(arena: ^memory.Arena, program: ^checker.Program, output: ch
 
 		for export in output.export_syms do given = given || export == sid
 
-		name := checker.procedure_output_name(arena, program, sid, given)
+		name, named := checker.procedure_output_name(arena, program, sid, given)
+		if !named {
+			checker.codegen_error_message(program, checker.message_one("the compiler cannot store the image name of procedure ", checker.subject_name(s.name), ""), "E5004")
+			return {}, false
+		}
 		procedures[index] = image.Procedure {
 			.name,
 			place     = int(s.code_offset),
@@ -383,33 +405,33 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	}
 
 	// Two-pass writable global layout: initialized globals first, zero-initialized globals at `.data` tail (`.bss`).
+	data_alignment := 16 // The startup slots need at least this alignment.
+
 	for sid := u32(1); sid < program.symbol_count; sid += 1 {
 		if !reachable_slice[sid] do continue
 		s := &program.symbols[sid]
 		if s.kind == .Global && !s.is_polymorphic && !(thread_local_block && s.is_thread_local) && !ws_global_is_zero_init(program, sid) {
-			t  := program.types[s.type_id]
-			al := t.align
-			if al < 1 do al = 1
-			cg.data_size    = u32(memory.align_forward(int(cg.data_size), int(al)))
-			s.global_offset = cg.data_size
-			cg.data_size   += t.size
+			t         := program.types[s.type_id]
+			alignment := max(int(t.align), 1)
+			data_alignment = max(data_alignment, alignment)
+			if !image_allocate_slot(program, "initialized data", &cg.data_size, int(t.size), alignment, &s.global_offset) do return fail
 		} else if s.kind == .Const && s.const_is_array {
 			backend.reserve_constant_array_rodata(&cg, sid)
 		}
 	}
 
 	if !backend.codegen_buffers_kept(&cg) do return fail
+	initialized_size := cg.data_size
 
 	for sid := u32(1); sid < program.symbol_count; sid += 1 {
 		if !reachable_slice[sid] do continue
 		s := &program.symbols[sid]
 		if s.kind == .Global && !s.is_polymorphic && !(thread_local_block && s.is_thread_local) && ws_global_is_zero_init(program, sid) {
-			t  := program.types[s.type_id]
-			al := t.align
-			if al < 1 do al = 1
-			cg.data_size    = u32(memory.align_forward(int(cg.data_size), int(al)))
-			s.global_offset = cg.data_size
-			cg.data_size   += t.size
+			t         := program.types[s.type_id]
+			alignment := max(int(t.align), 1)
+			data_alignment = max(data_alignment, alignment)
+			if !image_allocate_slot(program, "zero-initialized data", &cg.data_size, int(t.size), alignment, &s.global_offset) do return fail
+			if ws_global_is_type_descriptors(program, sid) do initialized_size = cg.data_size
 		}
 	}
 
@@ -438,9 +460,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 			al := t.align
 			if al < 1 do al = 1
 			if al > thread_local_align do thread_local_align = al
-			cg.tbss_size    = u32(memory.align_forward(int(cg.tbss_size), int(al)))
-			s.global_offset = cg.tbss_size
-			cg.tbss_size   += t.size
+			if !image_allocate_slot(program, "thread-local data", &cg.tbss_size, int(t.size), int(al), &s.global_offset) do return fail
 			thread_local_index[sid]      = u32(tls_count)
 			thread_local_syms[tls_count] = sid
 			tls_count += 1
@@ -453,11 +473,18 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	// an executable writes; the block of a thread lies below its thread pointer, aligned to 64 bytes
 	// (src/md/features/thread_local.md).
 	thread_local_size_sym := u32(0)
+	thread_local_extent   := i64(cg.tbss_size)
+	if thread_local_block && purpose == .Executable && len(thread_local_syms) > 0 {
+		thread_local_extent = i64(memory.align_forward(int(cg.tbss_size), int(thread_local_align)))
+	}
 	if thread_local_block && !object && len(thread_local_syms) > 0 {
 		if thread_local_align > 64 {
 			checker.codegen_error_message(program, checker.message_one("a thread-local variable of an executable is aligned to at most 64 bytes, and one here takes ", checker.subject_value(i64(thread_local_align)), ""), "E7050")
 			return fail
 		}
+		thread_local_extent = i64(memory.align_forward(int(cg.tbss_size), 64))
+		if !image_size_fits(program, "aligned thread-local data", int(thread_local_extent)) do return fail
+		if ws_target == .Linux && !image_displacement_fits(program, "thread-local startup", thread_local_extent) do return fail
 		if threads_module, has_threads := image_library_module(program, "threads"); has_threads {
 			size_sym := checker.lookup_module_symbol(program, threads_module, "thread_local_block_size")
 			if size_sym != 0 && reachable_slice[size_sym] do thread_local_size_sym = size_sym
@@ -469,17 +496,13 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		for sid := u32(1); sid < program.symbol_count; sid += 1 {
 			s := &program.symbols[sid]
 			if !checker.symbol_is_weak_import(program, sid) do continue
-			cg.data_size    = u32(memory.align_forward(int(cg.data_size), 8))
-			s.global_offset = cg.data_size
-			cg.data_size   += 8
+			if !image_allocate_slot(program, "weak import slots", &cg.data_size, 8, 8, &s.global_offset) do return fail
 		}
 	}
 	if program.has_context_use && program.context_type != checker.TYPE_INVALID {
-		ctx_sz      := program.types[program.context_type].size
-		cg.data_size = u32(memory.align_forward(int(cg.data_size), 8))
-		cg.ctx_def_data_off = cg.data_size
-		cg.data_size       += u32(memory.align_forward(int(ctx_sz), 8))
-		cg.has_ctx_runtime  = true
+		context_size := memory.align_forward(int(program.types[program.context_type].size), 8)
+		if !image_allocate_slot(program, "default context slot", &cg.data_size, context_size, 8, &cg.ctx_def_data_off) do return fail
+		cg.has_ctx_runtime = true
 	}
 
 	for sid := u32(1); sid < program.symbol_count; sid += 1 {
@@ -544,9 +567,37 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	}
 	if !backend.codegen_buffers_kept(&cg) do return fail
 	// Serialize all static `.data` global initializers BEFORE finalizing section offsets so any
-	// `.rodata` blobs emitted (strings, `#load` payloads, slice backing arrays) are included in `cg.rodata`.
-	static_data, data_relocs, _, sd_ok := serialize_static_data_globals(&cg, reachable_slice, thread_local_block)
-	if !sd_ok || !backend.codegen_buffers_kept(&cg) do return fail
+	// `.rodata` blobs emitted by their initializers are included in `cg.rodata`.
+	static_data, data_relocs, sd_ok := serialize_static_data_globals(&cg, reachable_slice, thread_local_block, initialized_size)
+	if !sd_ok do return fail
+	if program.loaded_file_count > 0 {
+		for &entry in cg.patches[:cg.patch_count] {
+			if entry.target_kind != .Loaded_File do continue
+			entry.target = backend.loaded_file_data_offset(&cg, entry.target) + entry.file_offset
+		}
+
+		for &entry in data_relocs.items[:data_relocs.count] {
+			if entry.target_kind != .Loaded_File do continue
+			entry.target = backend.loaded_file_data_offset(&cg, entry.target) + entry.file_offset
+		}
+	}
+	if !backend.codegen_buffers_kept(&cg) do return fail
+	data_prefix := memory.align_forward(int(cg.loaded_file_size), data_alignment)
+	data_extent := data_prefix + int(cg.data_size)
+	if !image_size_fits(program, "writable data with loaded files", data_extent) do return fail
+	global_data_offset := u32(data_prefix)
+	cg.data_size        = u32(data_extent)
+	if global_data_offset != 0 {
+		for sid in u32(1)..<program.symbol_count {
+			symbol := &program.symbols[sid]
+			if (reachable_slice[sid] && symbol.kind == .Global && !symbol.is_polymorphic && !(thread_local_block && symbol.is_thread_local)) ||
+			(program.weak_slots && checker.symbol_is_weak_import(program, sid)) {
+				symbol.global_offset += global_data_offset
+			}
+		}
+
+		cg.ctx_def_data_off += global_data_offset
+	}
 
 	// The rows of lines and the line of the declaration of each procedure, with debug data.
 	line_rows: []u32
@@ -575,34 +626,22 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	}
 
 	// Compute flat `[text | rodata | data]` section offsets (page-aligned for ELF/PE segments).
-	rodata_start := u32(memory.align_forward(int(cg.code.length), IMAGE_PAGE_SIZE))
-	if rodata_start == 0 do rodata_start = IMAGE_PAGE_SIZE
+	code_extent := max(memory.align_forward(int(cg.code.length), IMAGE_PAGE_SIZE), IMAGE_PAGE_SIZE)
 	// Empty only in a module of modus, which then has no page of constant data.
-	rodata_aligned := u32(memory.align_forward(int(cg.rodata.length), IMAGE_PAGE_SIZE))
-	data_start     := rodata_start + rodata_aligned
-	data_bytes     := u32(memory.align_forward(int(cg.data_size), IMAGE_PAGE_SIZE))
-	if data_bytes == 0 do data_bytes = IMAGE_PAGE_SIZE
-	total_image := data_start + data_bytes
+	read_only_extent := code_extent + memory.align_forward(int(cg.rodata.length), IMAGE_PAGE_SIZE)
+	image\   _extent := read_only_extent + max(memory.align_forward(int(cg.data_size), IMAGE_PAGE_SIZE), IMAGE_PAGE_SIZE)
+	if !image_size_fits(program, "the page-aligned image", image_extent) do return fail
+	rodata_start := u32(code_extent)
+	data\ _start := u32(read_only_extent)
+	total_image  := u32(image_extent)
 
-	reuse_code := total_image <= cg.code.capacity && uintptr(cg.code.data) % 16 == 0
-	image: []u8
-	if reuse_code {
-		image = cg.code.data[:total_image]
-	} else {
-		// Keep room for the ELF prefix even when the data outgrows the original code buffer.
-		prefix := elf.IMAGE_OFFSET if own_elf else 0
-		size   := prefix + int(total_image)
-		allocated, ok_img := memory.arena_allocate_bytes_uninitialized(arena, size, 16)
-		if !backend.codegen_allocated(program, ok_img, size, " bytes to the image") do return fail
-		if own_elf do file_storage = allocated
-		image = allocated[prefix:]
-	}
-	init_rb_cap     := int(cg.patch_count + data_relocs.count + 64)
-	rb_bytes, ok_rb := memory.arena_allocate_bytes_uninitialized(arena, init_rb_cap * size_of(u32), align_of(u32))
-	cr_bytes, ok_cr := memory.arena_allocate_bytes(arena, int(cg.patch_count + 16) * 3 * size_of(u32), align_of(u32))
-	if !backend.codegen_allocated(program, ok_rb && ok_cr, init_rb_cap * size_of(u32) + int(cg.patch_count + 16) * 3 * size_of(u32), " bytes to the relocations of the image") do return fail
+	init_rb_cap        := int(cg.patch_count) + int(data_relocs.count) + 64
+	reference_capacity := (int(cg.patch_count) + 16) * 3
+	rb_bytes, ok_rb    := memory.arena_allocate_bytes_uninitialized(arena, init_rb_cap * size_of(u32), align_of(u32))
+	cr_bytes, ok_cr    := memory.arena_allocate_bytes(arena, reference_capacity * size_of(u32), align_of(u32))
+	if !backend.codegen_allocated(program, ok_rb && ok_cr, (init_rb_cap + reference_capacity) * size_of(u32), " bytes to the relocations of the image") do return fail
 	rebases      := ([^]u32)(raw_data(rb_bytes))[:init_rb_cap]
-	code_refs    := ([^]u32)(raw_data(cr_bytes))[:(cg.patch_count + 16) * 3]
+	code_refs    := ([^]u32)(raw_data(cr_bytes))[:reference_capacity]
 	rebase_count := 0
 	cref\ _count := 0
 
@@ -610,14 +649,26 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	// holds no thread-local data.
 	for i in u32(0)..<cg.patch_count {
 		pt := cg.patches[i]
+		if pt.target_kind == .Data {
+			pt.target += global_data_offset
+		} else if pt.target_kind == .Loaded_File {
+			pt.target_kind = .Data
+		}
 		// Most patches are calls: a field of the code at a distance from a procedure.
 		if pt.form == .Relative_32 && pt.target_kind == .Procedure && !pt.in_rodata {
-			encoder.patch_rel32(&cg.code, pt.code_offset, backend.checked_proc_code_offset(program, pt.target))
+			target := backend.checked_proc_code_offset(program, pt.target)
+			if !image_displacement_fits(program, "a procedure reference", i64(target) - (i64(pt.code_offset) + 4)) do return fail
+			encoder.patch_rel32(&cg.code, pt.code_offset, target)
 			continue
 		}
 		// A thread-local field of an object: kind 4 names the variable by its index in the block, kind 5 is the index
 		// of the block of a Windows module.
 		if pt.target_kind == .Thread_Local || pt.target_kind == .None {
+			if purpose == .Executable && pt.target_kind == .Thread_Local {
+				offset := i64(program.symbols[pt.target].global_offset)
+				if ws_target == .Linux do offset -= thread_local_extent
+				if !image_displacement_fits(program, "a thread-local reference", offset) do return fail
+			}
 			code_refs[cref_count * 3 + 0] = pt.code_offset
 			code_refs[cref_count * 3 + 1] = 4 if pt.target_kind == .Thread_Local else 5
 			code_refs[cref_count * 3 + 2] = thread_local_index[pt.target] if pt.target_kind == .Thread_Local else 0
@@ -630,13 +681,19 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		if pt.target_kind == .Procedure {
 			target_place = i64(backend.checked_proc_code_offset(program, pt.target))
 		} else if pt.target_kind == .Rodata {
-			target_place = i64(rodata_start + pt.target)
+			target_place = i64(rodata_start) + i64(pt.target)
 		} else if pt.target_kind == .Data {
-			target_place = i64(data_start + pt.target)
+			target_place = i64(data_start) + i64(pt.target)
 		}
 		if pt.form == .Relative_32 {
-			encoder.patch_u32(buffer, pt.code_offset, u32(i32(target_place - (place + 4))))
-			if pt.target_kind == .Rodata || pt.target_kind == .Data {
+			section_reference := pt.target_kind == .Rodata || pt.target_kind == .Data
+			// A relocatable object leaves the distance between sections to its linker.
+			displacement := target_place - (place + 4)
+			if purpose != .Object || !section_reference || displacement == i64(i32(displacement)) {
+				if !image_displacement_fits(program, "a relative reference", displacement) do return fail
+				encoder.patch_u32(buffer, pt.code_offset, u32(i32(displacement)))
+			}
+			if section_reference {
 				code_refs[cref_count * 3 + 0] = u32(place)
 				code_refs[cref_count * 3 + 1] = 1 if pt.target_kind == .Rodata else 2
 				code_refs[cref_count * 3 + 2] = pt.target
@@ -649,8 +706,12 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		} else if pt.form == .Entry_Relative_32 {
 			// The entry of a jump table: a writer that places `.rodata` apart from `.text` writes it again from the
 			// code reference of kind 3, whose target is the text offset that the entry designates.
-			target_off := backend.rodata_jump_entry_target(&cg, pt.code_offset, pt.target)
-			encoder.patch_u32(buffer, pt.code_offset, u32(i32(target_off - place)))
+			target_off   := backend.rodata_jump_entry_target(&cg, pt.code_offset, pt.target)
+			displacement := target_off - place
+			if purpose != .Object || displacement == i64(i32(displacement)) {
+				if !image_displacement_fits(program, "a jump table entry", displacement) do return fail
+				encoder.patch_u32(buffer, pt.code_offset, u32(i32(displacement)))
+			}
 			code_refs[cref_count * 3 + 0] = u32(place)
 			code_refs[cref_count * 3 + 1] = 3
 			code_refs[cref_count * 3 + 2] = u32(target_off)
@@ -667,24 +728,60 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		} else if rel.target_kind == .Procedure {
 			val = u64(program.symbols[rel.target].code_offset)
 		} else if rel.target_kind == .Data {
+			val = u64(data_start + global_data_offset + rel.target)
+		} else if rel.target_kind == .Loaded_File {
 			val = u64(data_start + rel.target)
 		}
 		checker.constant_object_put_u64(static_data, rel.offset, val)
-		ws_push_rebase(arena, &rebases, &rebase_count, data_start + rel.offset)
+		ws_push_rebase(arena, &rebases, &rebase_count, data_start + global_data_offset + rel.offset)
 	}
 
-	// Code and data cover their own ranges. Only the gaps and the last page need clearing.
+	if purpose == .Executable && ws_target == .Windows && startup != 0 && reachable_slice[startup] && program.entry_symbol != 0 {
+		initialize_arguments := int(program.symbols[initialize_arguments_sym].code_offset) if initialize_arguments_sym != 0 else -1
+		references := pe.windows_entry_references(image_extent, int(program.symbols[startup].code_offset), code_extent + int(ctx_ro_off), initialize_arguments, int(program.symbols[program.entry_symbol].code_offset))
+
+		for reference in references {
+			if !image_displacement_fits(program, "the Windows entry stub", i64(reference.displacement)) do return fail
+		}
+	}
+
+	reuse_code := total_image <= cg.code.capacity && uintptr(cg.code.data) % 16 == 0
+	image: []u8
+	if reuse_code {
+		image = cg.code.data[:total_image]
+	} else {
+		// Keep room for the ELF prefix even when the data outgrows the original code buffer.
+		prefix := elf.IMAGE_OFFSET if own_elf else 0
+		size   := prefix + int(total_image)
+		allocated, ok_img := memory.arena_allocate_bytes(arena, size, 16)
+		if !backend.codegen_allocated(program, ok_img, size, " bytes to the image") do return fail
+		if own_elf do file_storage = allocated
+		image = allocated[prefix:]
+	}
+
+	// A new allocation is already zeroed. Clear reused code bytes before placing the sections.
 	if !reuse_code && cg.code.length > 0 {
 		_ = memory.bytes_copy(image[:cg.code.length], cg.code.data[:cg.code.length])
 	}
-	memory.bytes_zero(image[cg.code.length:rodata_start])
-	memory.bytes_zero(image[rodata_start + cg.rodata.length:data_start])
-	memory.bytes_zero(image[int(data_start) + len(static_data):])
+	globals_start := data_start + global_data_offset
+	if reuse_code {
+		memory.bytes_zero(image[cg.code.length:rodata_start])
+		memory.bytes_zero(image[rodata_start + cg.rodata.length:data_start])
+		memory.bytes_zero(image[data_start:globals_start])
+		memory.bytes_zero(image[int(globals_start) + len(static_data):])
+	}
 	if cg.rodata.length > 0 {
 		_ = memory.bytes_copy(image[rodata_start:rodata_start + cg.rodata.length], cg.rodata.data[:cg.rodata.length])
 	}
 	if len(static_data) > 0 {
-		_ = memory.bytes_copy(image[data_start:data_start + u32(len(static_data))], static_data)
+		_ = memory.bytes_copy(image[globals_start:globals_start + u32(len(static_data))], static_data)
+	}
+
+	for offset, index in cg.loaded_file_offsets {
+		if offset == 0 do continue
+		bytes := program.loaded_files[index].bytes
+		place := int(data_start) + int(offset - 1)
+		_      = memory.bytes_copy(image[place:place + len(bytes)], bytes)
 	}
 
 	// Sort rebases ascending (required by `std:binary/pe` base relocation blocks).

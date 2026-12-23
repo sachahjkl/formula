@@ -1,0 +1,135 @@
+#module structured_load_paths
+
+#import "formula:checker"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+Load_Path_Fixture :: struct {
+	folder, destination, member: string,
+	requests: [2]string,
+	values:   string,
+}
+
+@(test)
+portable_load_paths :: proc(test: ^testing.T) {
+	fixtures := [9]Load_Path_Fixture {
+		{"/private/parent/app", "/formula", "app/data.bin", {"data.bin", "app/../data.bin"}, "aab"},
+		{"/private/parent/app", "/formula/app", "app/data.bin", {"data.bin", "unused/../../app/data.bin"}, "aab"},
+		{"/private/parent/app", "/formula/parent/app", "app/data.bin", {"../app/data.bin", "../../parent/app/data.bin"}, "aab"},
+		{"/private/parent/app", "/private/parent/app", "app/data.bin", {"data.bin", "../../../../private/parent/app/data.bin"}, "aab"},
+		{"/", "/", "app/data.bin", {"data.bin", "../../data.bin"}, "aab"},
+		{"C:/private/app", "/private/app", "app/data.bin", {"data.bin", "../../../private/app/data.bin"}, "aab"},
+		{"/formula/app", "/formula/app", "app/data.bin", {"data.bin", "/formula/app/data.bin"}, "aab"},
+		{"/formula/app", "/formula/app", "app/data.bin", {"/formula/app/data.bin", "data.bin"}, "aab"},
+		{"/formula/app", "/formula/app", "app/data.bin", {"../../formula/app/data.bin", "/formula/app/data.bin"}, "aab"},
+	}
+
+	for fixture in fixtures do check_load_path_fixture(test, fixture)
+}
+
+@(test)
+portable_volume_load_overlap :: proc(test: ^testing.T) {
+	fixtures := [4]Load_Path_Fixture {
+		{"/", "/", "formula/data.bin", {"data.bin", "/formula/data.bin"}, "ab"},
+		{"/", "/", "formula/data.bin", {"/formula/data.bin", "data.bin"}, "ba"},
+		{"/", "/formula", "formula/other.bin", {"data.bin", "/formula/other.bin"}, "ab"},
+		{"C:/", "/formula", "formula/data.bin", {"data.bin", "C:/formula/data.bin"}, "ab"},
+	}
+
+	for fixture in fixtures do check_load_path_fixture(test, fixture)
+}
+
+check_load_path_fixture :: proc(test: ^testing.T, fixture: Load_Path_Fixture) {
+	arena, reserved := os.arena_reserve(256 << 20)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	allocator := memory.arena_allocator(&arena)
+	diagnostic, diagnostic_failure := strings.concatenate({
+			fixture.folder, ": ", fixture.requests[0], ", ", fixture.requests[1],
+		}, allocator)
+	if !testing.expect_value(test, diagnostic_failure, .None) do return
+	requests     := string.[fixture.requests[0], fixture.requests[1], fixture.member]
+	aliased      := len(fixture.values) == 3
+	third, extra := "", ""
+	if aliased {
+		third = "other :: #load(\"app/data.bin\")\n"
+		extra = " + int(other[0])"
+	}
+	source, failure := strings.concatenate({
+			"#module app\nfirst :: #load(\"", requests[0], "\")\nsecond :: #load(\"", requests[1], "\")\n", third,
+			"main :: proc() -> int { return int(first[0]) + int(second[0])", extra, " }\n",
+		}, allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	inputs := checker.Source_Override.[
+		{path = path.join(fixture.folder, "data.bin", allocator = allocator), source = "a"},
+		{path = path.join(fixture.folder, fixture.member, allocator = allocator), source = "b"},
+		{path = path.join(fixture.folder, "main.fm", allocator = allocator), .source},
+	]
+	if strings.compare(inputs[0].path, inputs[1].path) > 0 do inputs[0], inputs[1] = inputs[1], inputs[0]
+	table := checker.Source_Table {files = inputs[:]}
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created, diagnostic) do return
+	defer checker.program_destroy(&program)
+	program.analysis_disabled = true
+	if !testing.expect(test, checker.source_table_bind(&program, &table), diagnostic) do return
+	if !testing.expect(test, checker.load_program(&program, inputs[2].path), checker.program_error_text(&program, false)) do return
+	snapshot, captured := checker.capture_syntax_snapshot(&program, allocator)
+	if !testing.expect(test, captured, diagnostic) do return
+	if !expect_load_path_values(test, &program, allocator, requests[:len(fixture.values)], fixture.values) do return
+
+	if aliased && fixture.destination == "/formula" {
+		program.sealed_inputs = true
+		_, sealed := checker.program_read_load_file(allocator, &program, 0, "../app/data.bin")
+		program.sealed_inputs = false
+		program.in_codegen    = true
+		_, generated         := checker.program_read_load_file(allocator, &program, 0, "../../parent/app/data.bin")
+		program.in_codegen    = false
+		if !testing.expect(test, sealed && generated, diagnostic) do return
+	}
+
+	if !testing.expect(test, checker.check_program(&program), checker.program_error_text(&program, false)) do return
+
+	for database in [false, true] {
+		data, frozen := checker.freeze_syntax(&snapshot, &program, fixture.folder, portable = true, single_file = database)
+		if !testing.expect(test, frozen, diagnostic) do return
+		pin         := blake3.digest_hex(blake3.hash_bytes(data))
+		graph, read := checker.read_frozen_syntax(data, string(pin[:]), allocator)
+		if !testing.expect(test, read, diagnostic) do return
+		files, exported := checker.frozen_files(&graph, &arena)
+		if !testing.expect(test, exported && len(files) == 3, diagnostic) do return
+		first, second := files[1].path, files[2].path
+		if fixture.values[0] == 'b' do first, second = second, first
+		if !testing.expect(test, files[0].path == "main.fm" && first == "data.bin" && second == fixture.member, diagnostic) do return
+
+		replay_arena, reserved_replay := os.arena_reserve(256 << 20)
+		if !testing.expect(test, reserved_replay, diagnostic) do return
+		defer os.arena_release(replay_arena)
+		replay, reopened := checker.program_create(&replay_arena)
+		if !testing.expect(test, reopened, diagnostic) do return
+		defer checker.program_destroy(&replay)
+		replay.analysis_disabled = true
+		if !testing.expect(test, checker.load_frozen_syntax(&replay, &graph), diagnostic) do return
+		if !testing.expect_value(test, replay.load_directory, fixture.destination) do return
+		if !testing.expect(test, checker.check_program(&replay), checker.program_error_text(&replay, false)) do return
+		if !expect_load_path_values(test, &replay, memory.arena_allocator(&replay_arena), requests[:len(fixture.values)], fixture.values) do return
+		testing.expect_value(test, replay.loaded_files[0].relative_suffix_length, 0)
+	}
+}
+
+expect_load_path_values :: proc(test: ^testing.T, program: ^checker.Program, allocator: Allocator, requests: []string, values: string) -> bool {
+	addresses: [2]rawptr
+
+	for request, index in requests {
+		data, read := checker.program_read_load_file(allocator, program, 0, request)
+		if !testing.expect(test, read && len(data) == 1 && data[0] == values[index], request) do return false
+		slot := int(values[index] - 'a')
+		if addresses[slot] == nil do addresses[slot] = raw_data(data)
+		if !testing.expect(test, addresses[slot] == raw_data(data), request) do return false
+	}
+
+	return testing.expect(test, program.loaded_file_count == 2 && addresses[0] != addresses[1], requests[1])
+}

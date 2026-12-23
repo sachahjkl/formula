@@ -41,6 +41,46 @@ put_u32 :: proc(bytes: []u8, at: int, value: int) {
 	endian.unchecked_put_u32_le(bytes[at:], u32(value))
 }
 
+// The signed displacement that prevented an ELF executable from being written.
+Displacement_Error :: struct {
+	reference: string,
+	value:     int,
+}
+
+@(private)
+checked_displacement :: proc(value: int, reference: string, failure: ^Displacement_Error) -> (encoded: i32, ok: bool) {
+	encoded = i32(value)
+	if value != int(encoded) {
+		if failure != nil do failure^ = { reference, value }
+		return 0, false
+	}
+	return encoded, true
+}
+
+@(private)
+put_displacement :: proc(bytes: []u8, at: int, value: int, reference: string, failure: ^Displacement_Error) -> bool {
+	encoded, fits := checked_displacement(value, reference, failure)
+	if !fits do return false
+	put_u32(bytes, at, int(encoded))
+	return true
+}
+
+@(private = "file")
+write_thread_offsets :: proc(file: []u8, image_offset: int, program: binary_image.Image, block: int, failure: ^Displacement_Error) -> bool {
+	references := program.code_references
+
+	for reference := 0; reference + 2 < len(references); reference += 3 {
+		if references[reference + 1] != 4 do continue
+		index := int(references[reference + 2])
+		field := image_offset + int(references[reference])
+		if index >= len(program.thread_locals) || field + 4 > len(file) do return false
+		offset := program.thread_locals[index].place - block
+		if !put_displacement(file, field, offset, "an ELF thread-local variable", failure) do return false
+	}
+
+	return true
+}
+
 // Writes a 64-bit little-endian integer into `bytes` at byte offset `at`.
 put_u64 :: proc(bytes: []u8, at: int, value: int) {
 	endian.unchecked_put_u64_le(bytes[at:], u64(value))
@@ -233,7 +273,7 @@ write :: proc(workspace: compiler.Workspace, entry: string, name: string) -> boo
 
 // Static executables and explicit workspace entries both start on the kernel stack.
 @(private)
-linux_start :: proc(file: []u8, start: int, image_address: int, program: binary_image.Image, main: int) -> int {
+linux_start :: proc(file: []u8, start: int, image_address: int, program: binary_image.Image, main: int, failure: ^Displacement_Error) -> (size: int, ok: bool) {
 	stub_plain := u8.[
 		0x31, 0xED, // 00 xor ebp, ebp
 		0x48, 0x8B, 0x3C, 0x24, // 02 mov rdi, [rsp]     (argc)
@@ -275,14 +315,19 @@ linux_start :: proc(file: []u8, start: int, image_address: int, program: binary_
 	at := start
 	if program.environment >= 0 {
 		copy(file[at:at + len(environment_start)], environment_start[:])
-		at += len(environment_start)
-		put_u32(file, at - 4, (image_address + program.environment) - (BASE + at))
+		at       += len(environment_start)
+		distance := (image_address + program.environment) - (BASE + at)
+		if !put_displacement(file, at - 4, distance, "the ELF startup environment", failure) do return 0, false
 	}
 	copy(file[at:at + len(body)], body)
 	put_u64(file, at + 17, image_address + program.context_place)
-	if arguments do put_u32(file, at + 0x1C, (image_address + program.initialize_arguments) - (BASE + at + 0x20))
-	put_u32(file, at + entry_field, (image_address + main) - (BASE + at + entry_field + 4))
-	return at + len(body) - start
+	if arguments {
+		distance := (image_address + program.initialize_arguments) - (BASE + at + 0x20)
+		if !put_displacement(file, at + 0x1C, distance, "the ELF startup arguments call", failure) do return 0, false
+	}
+	field := at + entry_field
+	if !put_displacement(file, field, (image_address + main) - (BASE + field + 4), "the ELF startup entry call", failure) do return 0, false
+	return at + len(body) - start, true
 }
 
 // The static Linux x86-64 ELF executable of `program`, whose stub calls the procedure at `entry` and exits with its
@@ -292,7 +337,9 @@ linux_start :: proc(file: []u8, start: int, image_address: int, program: binary_
 // If the caller gives `owned_file_storage`, the writer can consume `program.bytes` in place. The image must start
 // at `IMAGE_OFFSET` in that storage, and the storage must fit the whole file. In that case the result aliases the
 // given storage. Otherwise the writer leaves the given storage intact and returns a separate file.
-executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allocator, location := #caller_location, owned_file_storage: []u8 = nil) -> []u8 {
+// If a signed displacement does not fit, returns nil and records the value in `displacement_error` when supplied.
+executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allocator, location := #caller_location, owned_file_storage: []u8 = nil, displacement_error: ^Displacement_Error = nil) -> []u8 {
+	if displacement_error != nil do displacement_error^ = {}
 	main := entry
 	if main < 0 do return nil
 	image   := program.bytes
@@ -321,17 +368,31 @@ executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allo
 	tls_size_store := u8.[
 		0x48, 0xC7, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, // 00 mov qword ptr [rip + the size global], the size of the block
 	]
-	block  := (program.thread_local_size + 63) &~ 63
+	block := (program.thread_local_size + 63) &~ 63
+	stub: [IMAGE_OFFSET]u8 = ---
 	prefix := 0
 	if block > 0 {
+		copy(stub[STUB:STUB + len(tls_start)], tls_start[:])
+		if !put_displacement(stub[:], STUB + 0x26, block, "the ELF initial thread pointer", displacement_error) do return nil
+		put_u32(stub[:], STUB + 0x08, (block + 64 + 0xFFF) &~ 0xFFF)
 		prefix = len(tls_start)
-		if program.thread_local_size_place >= 0 do prefix += len(tls_size_store)
+		if program.thread_local_size_place >= 0 {
+			at := STUB + prefix
+			copy(stub[at:at + len(tls_size_store)], tls_size_store[:])
+			distance := (IMAGE + program.thread_local_size_place) - (BASE + at + len(tls_size_store))
+			if !put_displacement(stub[:], at + 3, distance, "the ELF startup thread-local size store", displacement_error) do return nil
+			put_u32(stub[:], at + 7, block)
+			prefix += len(tls_size_store)
+		}
 	}
+	entry_size, entry_ok := linux_start(stub[:], STUB + prefix, IMAGE, program, main, displacement_error)
+	if !entry_ok do return nil
+	stub_size := prefix + entry_size
 
 	maximum_symbols        := 1 + len(program.procedures)
 	symbols, symbols_error := memory.make_slice(Symbol, maximum_symbols, allocator, location)
 	if symbols_error != .None do return nil
-	symbols[0]       = Symbol {name = "_start", address = BASE + STUB, section = SECTION_STUB}
+	symbols[0]       = Symbol {name = "_start", address = BASE + STUB, size = stub_size, section = SECTION_STUB}
 	symbol_count    := procedure_symbols(program.procedures, IMAGE, symbols, 1)
 	debug, debug_ok := executable_dwarf(program, IMAGE, allocator, location)
 	if !debug_ok do return nil
@@ -381,31 +442,8 @@ executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allo
 	segment(file, 1, 4, IMAGE_OFFSET + rodata, IMAGE + rodata, data - rodata)
 	program_header(file, 2, PT_LOAD, 6, IMAGE_OFFSET + data, IMAGE + data, data_file_size, data_memory_size, 0x1000)
 
-	// The stub: the thread-local block of the main thread, then argc/argv in rdi/rsi, aligned stack, context in r15,
-	// `os.args` when `main` reads it, call entry, then exit_group.
-	if block > 0 {
-		for index in 0..<len(tls_start) do file[STUB + index] = tls_start[index]
-
-		put_u32(file, STUB + 0x08, (block + 64 + 0xFFF) &~ 0xFFF)
-		put_u32(file, STUB + 0x26, block)
-		if program.thread_local_size_place >= 0 {
-			at := STUB + len(tls_start)
-
-			for index in 0..<len(tls_size_store) do file[at + index] = tls_size_store[index]
-
-			put_u32(file, at + 3, (IMAGE + program.thread_local_size_place) - (BASE + at + len(tls_size_store)))
-			put_u32(file, at + 7, block)
-		}
-	}
-	stub_size      := prefix + linux_start(file, STUB + prefix, IMAGE, program, main)
-	symbols[0].size = stub_size
-
-	// Each thread offset of the code: the place of its variable in the block less the size of the block.
-	for reference := 0; reference + 2 < len(program.code_references); reference += 3 {
-		if program.code_references[reference + 1] != 4 do continue
-		variable := program.thread_locals[program.code_references[reference + 2]]
-		put_u32(file, IMAGE_OFFSET + int(program.code_references[reference]), variable.place - block)
-	}
+	copy(file[STUB:STUB + stub_size], stub[STUB:STUB + stub_size])
+	if !write_thread_offsets(file, IMAGE_OFFSET, program, block, displacement_error) do return nil
 
 	write_executable_symbols(file, prefix_size, BASE + STUB, STUB, stub_size, IMAGE, IMAGE_OFFSET, rodata, symbols[:symbol_count], layout, debug)
 	return file
@@ -423,9 +461,14 @@ Import_Library :: struct {
 Resolved_Import :: struct {
 	procedure_name: string,
 	name_offset:    int,
-	got_address:    int,
 	version_name:   string,
 	version_index:  int,
+}
+
+@(private = "file")
+Import_Jump :: struct {
+	file_offset:  int,
+	displacement: i32,
 }
 
 // Internal resolved shared-library entry during dynamic ELF emission.
@@ -561,8 +604,46 @@ file_dynamic :: proc(
 	return dynamic_executable_file(program, compiler.procedure_place(workspace, entry), libraries, interpreter, rpath, binary_image.compiler_bytes_allocator())
 }
 
+@(private = "file")
+dynamic_start :: proc(file: []u8, image_offset: int, program: binary_image.Image, main: int, startup_slot: int, failure: ^Displacement_Error) -> (size: int, ok: bool) {
+	if program.entry < 0 do return linux_start(file, STUB, BASE + image_offset, program, main, failure)
+	// System V gives the loader finalizer in rdx. libc takes it in r9 and calls the same main as an object.
+	stub := u8.[
+		0x31, 0xED, // xor ebp, ebp
+		0x49, 0x89, 0xD1, // mov r9, rdx
+		0x5E, // pop rsi (argc)
+		0x48, 0x89, 0xE2, // mov rdx, rsp (argv)
+		0x48, 0x83, 0xE4, 0xF0, // and rsp, -16
+		0x50, 0x54, // padding, stack_end
+		0x45, 0x31, 0xC0, 0x31, 0xC9, // no fini or init
+		0xBF, 0, 0, 0, 0, // mov edi, main
+		0xFF, 0x15, 0, 0, 0, 0, // call [rip + __libc_start_main]
+		0xF4, // hlt
+	]
+	at := STUB + len(stub)
+	copy(file[STUB:at], stub[:])
+	put_u32(file, STUB + 21, BASE + at)
+	distance := startup_slot - (STUB + 31)
+	if !put_displacement(file, STUB + 27, distance, "the ELF libc startup import", failure) do return 0, false
+	code := Object_Bytes {bytes = file[at:]}
+	fixups: [2]Object_Fixup
+	count, start_ok := object_start(program, at - image_offset, &code, fixups[:], failure)
+	if !start_ok do return 0, false
+
+	for fixup, index in fixups[:count] {
+		target    := program.data_start if fixup.target == .Data else program.rodata_start
+		reference := "the ELF C entry environment" if count == 2 && index == 0 else "the ELF C entry context"
+		distance  := target + fixup.addend - fixup.place
+		if !put_displacement(file, image_offset + fixup.place, distance, reference, failure) do return 0, false
+	}
+
+	return len(stub) + code.length, true
+}
+
 // Writes a dynamic ELF image. A C entry in the image requires libc startup.
-dynamic_executable_file :: proc(program: binary_image.Image, main: int, libraries: []Import_Library, interpreter: string, rpath: string, allocator: Allocator, location := #caller_location) -> []u8 {
+// If a signed displacement does not fit, returns nil and records the value in `displacement_error` when supplied.
+dynamic_executable_file :: proc(program: binary_image.Image, main: int, libraries: []Import_Library, interpreter: string, rpath: string, allocator: Allocator, location := #caller_location, displacement_error: ^Displacement_Error = nil) -> []u8 {
+	if displacement_error != nil do displacement_error^ = {}
 	result: []u8
 	hosted  := program.entry >= 0
 	image   := program.bytes
@@ -642,20 +723,6 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	}
 
 	if hosted && start_index < 0 do return nil
-	// System V gives the loader finalizer in rdx. libc takes it in r9 and calls the same main as an object.
-	libc_start := u8.[
-		0x31, 0xED, // xor ebp, ebp
-		0x49, 0x89, 0xD1, // mov r9, rdx
-		0x5E, // pop rsi (argc)
-		0x48, 0x89, 0xE2, // mov rdx, rsp (argv)
-		0x48, 0x83, 0xE4, 0xF0, // and rsp, -16
-		0x50, 0x54, // padding, stack_end
-		0x45, 0x31, 0xC0, 0x31, 0xC9, // no fini or init
-		0xBF, 0, 0, 0, 0, // mov edi, main
-		0xFF, 0x15, 0, 0, 0, 0, // call [rip + __libc_start_main]
-		0xF4, // hlt
-	]
-	stub := libc_start[:]
 
 	// Keep the Formula image last so the loader can extend its data segment with zero-filled pages.
 	dynamic_ro_offset := 0x1000
@@ -711,8 +778,35 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	dynamic_rw_size := (got_offset + got_size) - dynamic_rw_offset
 
 	// Layout Formula image after `dynamic_rw`, omitting trailing `.bss` zeroes.
-	image_offset       := align_up(dynamic_rw_offset + dynamic_rw_size, 0x1000)
-	image_address      := BASE + image_offset
+	image_offset      := align_up(dynamic_rw_offset + dynamic_rw_size, 0x1000)
+	image_address     := BASE + image_offset
+	jumps, jump_error := memory.make_slice(Import_Jump, foreign_total, allocator, location)
+	if jump_error != .None do return nil
+	jump_count := 0
+
+	for foreign in program.foreign {
+		matched := -1
+
+		for imported, index in resolved_imports[:import_count] {
+			if imported.procedure_name == foreign.name {
+				matched = index
+				break
+			}
+		}
+
+		if matched < 0 {
+			if hosted do return nil
+			continue
+		}
+		if foreign.place < 0 || foreign.place + 6 > rodata do return nil
+		jump_at       := image_offset + foreign.place
+		distance      := got_offset + matched * 8 - (jump_at + 6)
+		encoded, fits := checked_displacement(distance, foreign.name, displacement_error)
+		if !fits do return nil
+		jumps[jump_count] = {jump_at, encoded}
+		jump_count       += 1
+	}
+
 	data_memory\ _size := len(image) - data
 	data_file\   _size := binary_image.data_initialized_size(image, data, rebases)
 	image_file\  _size := data + data_file_size
@@ -721,7 +815,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	maximum_symbols        := 1 + len(program.procedures)
 	symbols, symbols_error := memory.make_slice(Symbol, maximum_symbols, allocator, location)
 	if symbols_error != .None do return nil
-	symbols[0]    = Symbol {name = "_start", address = BASE + STUB, size = len(stub), section = 2}
+	symbols[0]    = Symbol {name = "_start", address = BASE + STUB, section = 2}
 	symbol_count := procedure_symbols(program.procedures, image_address, symbols, 1)
 
 	for index in 1..<symbol_count do symbols[index].section = 3
@@ -754,6 +848,11 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	total_size := section_headers_offset + section_count * 64
 
 	if ok {
+		stub: [IMAGE_OFFSET]u8 = ---
+		stub_size, start_ok   := dynamic_start(stub[:], image_offset, program, main, got_offset + start_index * 8, displacement_error)
+		if !start_ok do return nil
+		symbols[0].size = stub_size
+
 		file, file_error := memory.make_slice(u8, total_size, allocator, location)
 		if file_error != .None do return nil
 		result = file
@@ -769,24 +868,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 		// Write `.interp` string inside page 0.
 		_ = put_cstring(result, INTERP_OFFSET, interpreter)
 
-		if hosted {
-			copy(result[STUB:STUB + len(stub)], stub)
-			at := STUB + len(stub)
-			put_u32(result, STUB + 21, BASE + at)
-			put_u32(result, STUB + 27, got_offset + start_index * 8 - (STUB + 31))
-			code := Object_Bytes {bytes = result[at:0x1000]}
-			fixups: [2]Object_Fixup
-			count := object_start(program, at - image_offset, &code, fixups[:])
-
-			for fixup in fixups[:count] {
-				target := data if fixup.target == .Data else rodata
-				put_u32(result, image_offset + fixup.place, target + fixup.addend - fixup.place)
-			}
-
-			symbols[0].size += code.length
-		} else {
-			symbols[0].size = linux_start(result, STUB, image_address, program, main)
-		}
+		copy(result[STUB:STUB + stub_size], stub[STUB:STUB + stub_size])
 
 		// Write `.hash`: nbucket = 1, nchain = 1 + import_count (all symbols are SHN_UNDEF).
 		put_u32(result, hash_offset + 0, 1)
@@ -821,7 +903,6 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 			put_u64(result, symbol_entry + 16, 0)
 
 			got_address := BASE + got_offset + import_index * 8
-			resolved_imports[import_index].got_address = got_address
 
 			rela_entry := rela_offset + import_index * 24
 			put_u64(result, rela_entry + 0, got_address)
@@ -829,30 +910,11 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 			put_u64(result, rela_entry + 16, 0)
 		}
 
-		for foreign_index in 0..<foreign_total {
-			foreign_name := program.foreign[foreign_index].name
-			matched      := -1
-
-			for import_index in 0..<import_count {
-				if resolved_imports[import_index].procedure_name == foreign_name {
-					matched = import_index
-					break
-				}
-			}
-
-			if matched < 0 {
-				if hosted do return nil
-				continue
-			}
-			declaration := program.foreign[foreign_index].place
-			if declaration < 0 || declaration + 6 > rodata {
-				ok = false
-				break
-			}
-			jump_at := image_offset + declaration
+		for jump in jumps[:jump_count] {
+			jump_at := jump.file_offset
 			result[jump_at + 0] = 0xFF
 			result[jump_at + 1] = 0x25
-			put_u32(result, jump_at + 2, resolved_imports[matched].got_address - (image_address + declaration + 6))
+			put_u32(result, jump_at + 2, int(jump.displacement))
 		}
 
 		// Write `.dynamic`.
@@ -936,11 +998,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 			program_header(result, phdr_index, int(PT_TLS), 4, image_offset, image_address, 0, block, program.thread_local_align)
 			phdr_index += 1
 
-			for reference := 0; reference + 2 < len(program.code_references); reference += 3 {
-				if program.code_references[reference + 1] != 4 do continue
-				variable := program.thread_locals[program.code_references[reference + 2]]
-				put_u32(result, image_offset + int(program.code_references[reference]), variable.place - block)
-			}
+			if !write_thread_offsets(result, image_offset, program, block, displacement_error) do return nil
 		}
 		program_header(result, phdr_index, int(PT_GNU_STACK), 6, 0, 0, 0, 0, 16)
 		phdr_index += 1

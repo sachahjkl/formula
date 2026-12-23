@@ -9,15 +9,14 @@
 #import "std:hash/blake3"
 #import "std:memory"
 #import "std:os"
+#import "std:sort"
 #import "std:strings"
 #import "std:lang/lexer"
 #import "std:lang/parser"
 
-// Address space only: a workspace arena gets its pages as the sub-compile uses them (os.arena_reserve).
+// Shared budget for bounded checker test arenas. Production workspaces inherit their parent's capacity.
 WS_ARENA_SIZE :: 2 * GIB
-WS_MAX_ROUNDS :: u32(16)
 WS_PRELUDE_UNIT_OFFSET :: i64(12)
-WS_WAVE_SLACK :: 8
 WS_MAX_BUILTIN_ARGS :: 4
 
 // Releases the workspaces of compile-time `#run` execution: the program of each, which lives in its arena, then the
@@ -28,8 +27,8 @@ program_destroy_workspaces :: proc(p: ^Program) {
 	for i := u32(0); i < p.workspace_count; i += 1 {
 		if p.workspaces[i].sub != nil do program_destroy(p.workspaces[i].sub)
 		p.workspaces[i].sub = nil
-		os.arena_release(p.workspaces[i].arena)
-		p.workspaces[i].arena = memory.Arena {}
+		os.arena_release(p.workspaces[i].arena^)
+		p.workspaces[i].arena = nil
 	}
 
 	p.workspace_count = 0
@@ -364,7 +363,7 @@ builtin_load_folder :: proc(allocator: Allocator, p: ^Program, source: ^Source_F
 		if collection.name != "std" || collection.origin != .Builtin do continue
 		folder := path_normalize_in(allocator, collection.path)
 		if folder == "" {
-			storage_error(p, p.place_file, p.place_token, "the compiler cannot store the standard library path", "E5004")
+			if !p.sealed_inputs do storage_error(p, p.place_file, p.place_token, "the compiler cannot store the standard library path", "E5004")
 			return ""
 		}
 		if path_matches_input_folder(source.path, folder) && path_matches_input_folder(full, folder) do return folder
@@ -381,185 +380,208 @@ program_read_load_file :: proc(allocator: Allocator, p: ^Program, file_index: Fi
 		return nil, false
 	}
 	if rel == "" || strings.index_byte(rel, 0) >= 0 do return nil, false
-	f      := p.files[file_index]
-	joined := path_join_in(allocator, path_folder(f.path), rel)
-	full   := path_normalize_in(allocator, joined)
+	read_only := p.sealed_inputs || native_constant_fold(p)
+	f         := p.files[file_index]
+	joined    := path_join_in(allocator, path_folder(f.path), rel)
+	full      := path_normalize_in(allocator, joined)
 	if joined == "" || full == "" {
-		storage_error(p, p.place_file, p.place_token, "the compiler cannot store the #load path", "E5004")
+		if !read_only do storage_error(p, p.place_file, p.place_token, "the compiler cannot store the #load path", "E5004")
 		return nil, false
 	}
+	absolute        := path_is_absolute(rel)
+	record_absolute := absolute && !read_only && p.frozen_resources == nil
+	frozen: Frozen_Resource_Name
 	builtin_folder := ""
-	if p.frozen_resources == nil && !program_path_matches_declared_inputs(p, full) {
+	found_frozen: bool
+	if p.frozen_resources != nil {
+		frozen, found_frozen = frozen_resource(p.frozen_resources, full, absolute)
+	} else if !program_path_matches_declared_inputs(p, full) {
 		builtin_folder = builtin_load_folder(allocator, p, f, rel, full)
 		if builtin_folder == "" do return nil, false
 	}
 
-	for i in u32(0)..<p.loaded_file_count {
-		if p.loaded_files[i].path == full do return p.loaded_files[i].bytes, true
+	identity := full
+	if !found_frozen && (p.frozen_resources != nil || p.source_table == nil) &&
+	u32(f.origin_file) < p.file_count && p.files[f.origin_file].source_input {
+		identity = disk_path_identity(allocator, full, p.load_directory)
+		if identity == "" {
+			if !read_only do storage_error(p, p.place_file, p.place_token, "the compiler cannot store the #load comparison path", "E5004")
+			return nil, false
+		}
+	}
+	if p.frozen_resources != nil {
+		// Relative source paths in a snapshot use its recorded folder as a lexical base.
+		if !found_frozen && identity != full do frozen, found_frozen = frozen_resource(p.frozen_resources, identity)
+		if !found_frozen {
+			if !read_only do p.load_input_failed.store(1, .Relaxed)
+			return nil, false
+		}
+		full     = frozen.path
+		identity = full
 	}
 
-	if p.sealed_inputs do return nil, false
+	relative_suffix_length := 0
+	if !absolute && !read_only && p.frozen_resources == nil && strings.index(rel, "..") >= 0 {
+		request := path_normalize_in(allocator, rel)
+		if request == "" {
+			storage_error(p, p.place_file, p.place_token, "the compiler cannot store the relative #load path", "E5004")
+			return nil, false
+		}
+		suffix := request
+
+		for strings.has_prefix(suffix, "../") do suffix = suffix[3:]
+
+		if len(suffix) < len(request) do relative_suffix_length = len(suffix)
+	}
+
+	for &file in p.loaded_files[:p.loaded_file_count] {
+		previous := file.comparison_path if file.comparison_path != "" else file.path
+		if previous != identity do continue
+		if record_absolute && !file.requested_absolute do file.requested_absolute = true
+		if relative_suffix_length > file.relative_suffix_length do file.relative_suffix_length = relative_suffix_length
+		return file.bytes, true
+	}
+
+	if read_only do return nil, false
 	// A probe can hide a failure, but a later build can read the file.
 	defer if !ok do p.load_input_failed.store(1, .Relaxed)
 	data: []u8
 	resolved_path := ""
-	read_ok: bool
+	borrowed: []u8
+	scratch: memory.Growing_Arena
+	defer memory.growing_arena_destroy(&scratch)
 	if p.frozen_resources != nil {
-		frozen_bytes, found := frozen_resource_bytes(p.frozen_resources, full)
-		if !found do return nil, false
-		// Each path needs its own writable address, even when resources share backing bytes.
-		data, read_ok = memory.arena_clone_bytes(p.arena, frozen_bytes)
+		borrowed = frozen.data
 	} else if captured_source, found := syntax_source_at_path(p, full); found {
 		// The standard library exception requires a canonical path check against the live filesystem.
 		if builtin_folder != "" do return nil, false
-		data, read_ok = memory.arena_clone_bytes(p.arena, transmute([]u8) captured_source)
+		borrowed = transmute([]u8) captured_source
 	} else if p.source_table != nil {
-		borrowed     := source_read(p, p.arena, full) or_return
-		data, read_ok = memory.arena_clone_bytes(p.arena, borrowed)
-	} else if builtin_folder != "" {
-		// Check the resolved paths so a link in the library cannot grant access outside it.
-		folder, folder_error := os.canonical_path(builtin_folder, allocator)
-		if folder_error != .None do return nil, false
-		source, source_error := os.canonical_path(f.path, allocator)
-		if source_error != .None || !path_matches_input_folder(source, folder) do return nil, false
-		resource, resource_error := os.canonical_path(full, allocator)
-		if resource_error != .None || !path_matches_input_folder(resource, folder) do return nil, false
+		borrowed = source_read(p, p.arena, full) or_return
+	} else if builtin_folder != "" || p.capture_inputs {
+		resource := full
+		if builtin_folder != "" {
+			// Check the resolved paths so a link in the library cannot grant access outside it.
+			folder, folder_error := os.canonical_path(builtin_folder, allocator)
+			if folder_error != .None do return nil, false
+			source, source_error := os.canonical_path(f.path, allocator)
+			if source_error != .None || !path_matches_input_folder(source, folder) do return nil, false
+			resolved, resource_error := os.canonical_path(full, allocator)
+			if resource_error != .None || !path_matches_input_folder(resolved, folder) do return nil, false
+			resource = resolved
+		}
+		scratch = memory.growing_arena_make(os.heap_allocator())
 		read_error: os.Error
-		data, resolved_path, read_error = os.read_regular_file(resource, memory.arena_allocator(p.arena))
-		read_ok = read_error == .None && resolved_path == resource
-	} else if p.capture_inputs {
-		read_error: os.Error
-		data, resolved_path, read_error = os.read_regular_file(full, memory.arena_allocator(p.arena))
-		read_ok = read_error == .None
+		borrowed, resolved_path, read_error = os.read_regular_file(resource, memory.growing_arena_allocator(&scratch))
+		if read_error == .Out_Of_Memory {
+			storage_error(p, p.place_file, p.place_token, "the compiler cannot read #load into temporary storage", "E5004")
+		}
+		if read_error != .None || (builtin_folder != "" && resolved_path != resource) do return nil, false
 	} else {
-		data, read_ok = sys_read_file(p.arena, full)
+		allocation_failed, read_ok: bool
+		data, read_ok = sys_read_file(p.arena, full, guarded_failure = &allocation_failed)
+		if allocation_failed do storage_error(p, p.place_file, p.place_token, "the compiler cannot store the #load bytes", "E5004")
+		if !read_ok do return nil, false
 	}
-	if !read_ok do return nil, false
-	if len(data) == 0 {
-		// Empty reads can all return nil, which is not an identity for a file.
-		storage, allocated := memory.arena_allocate_bytes_uninitialized(p.arena, 1, 1)
-		if !allocated do return nil, false
-		data = storage[:0]
+	if raw_data(data) == nil {
+		// Each path owns a range even when two inputs borrow the same bytes.
+		allocated: bool
+		data, allocated = allocate_loaded_file_bytes(p.arena, len(borrowed))
+		if !allocated {
+			storage_error(p, p.place_file, p.place_token, "the compiler cannot store the #load bytes", "E5004")
+			return nil, false
+		}
+		_ = memory.bytes_copy(data, borrowed)
 	}
 	path, copied := memory.arena_clone_string(p.arena, full)
-	digest       := blake3_hex_in(p.arena, data)
-	if !copied || digest == "" || (int(p.loaded_file_count) == len(p.loaded_files) && !program_grow_loaded_files(p)) {
+	comparison_path, compared := "", true
+	if identity != full do comparison_path, compared = memory.arena_clone_string(p.arena, identity)
+	path_retained := true
+	if resolved_path != "" do resolved_path, path_retained = memory.arena_clone_string(p.arena, resolved_path)
+	digest := blake3_hex_in(p.arena, data)
+	if !copied || !compared || !path_retained || digest == "" || (int(p.loaded_file_count) == len(p.loaded_files) && !program_grow_loaded_files(p)) {
 		storage_error(p, p.place_file, p.place_token, "the compiler cannot store the #load entry", "E5004")
 		return nil, false
 	}
 	p.loaded_files[p.loaded_file_count] = Loaded_File {
 		.path,
+		.comparison_path,
 		.resolved_path,
 		blake3_hex = digest,
 		bytes      = data,
+		requested_absolute = record_absolute,
+		.relative_suffix_length,
 	}
-	slot := loaded_file_address_slot(p.loaded_files, p.loaded_file_addresses, rawptr(raw_data(data)))
-	p.loaded_file_count += 1
-	p.loaded_file_addresses[slot] = p.loaded_file_count
+	entry := Loaded_File_Range {start = uintptr(raw_data(data)), file_id = p.loaded_file_count + 1}
+	index := sort.upper_bound(p.loaded_file_ranges[:p.loaded_file_count], entry, loaded_file_range_less)
+
+	for position := int(p.loaded_file_count); position > index; position -= 1 {
+		p.loaded_file_ranges[position] = p.loaded_file_ranges[position - 1]
+	}
+
+	p.loaded_file_ranges[index] = entry
+	p.loaded_file_count        += 1
 	return data, true
 }
 
-// Keep the index at most half full so every probe can stop at an empty slot.
 program_grow_loaded_files :: proc(p: ^Program) -> bool {
 	capacity   := 32 if len(p.loaded_files) == 0 else len(p.loaded_files) * 2
 	file_bytes := capacity * size_of(Loaded_File)
-	raw        := memory.arena_allocate_bytes(p.arena, file_bytes + capacity * 2 * size_of(u32), align_of(Loaded_File)) or_return
+	raw        := memory.arena_allocate_bytes(p.arena, file_bytes + capacity * size_of(Loaded_File_Range), align_of(Loaded_File)) or_return
 	files      := ([^]Loaded_File)(raw_data(raw))[:capacity]
-	slots      := ([^]u32)(raw_data(raw[file_bytes:]))[:capacity * 2]
+	ranges     := ([^]Loaded_File_Range)(raw_data(raw[file_bytes:]))[:capacity]
 
-	for index in u32(0)..<p.loaded_file_count {
-		files[index] = p.loaded_files[index]
-		slot        := loaded_file_address_slot(files, slots, rawptr(raw_data(files[index].bytes)))
-		slots[slot]  = index + 1
-	}
+	copy(files, p.loaded_files[:p.loaded_file_count])
+	copy(ranges, p.loaded_file_ranges[:p.loaded_file_count])
 
-	p.loaded_files = files
-	p.loaded_file_addresses = slots
+	p.loaded_files       = files
+	p.loaded_file_ranges = ranges
 	return true
 }
 
-loaded_file_address_slot :: proc(files: []Loaded_File, slots: []u32, address: rawptr) -> u32 #no_bounds_check {
-	mask := u32(len(slots) - 1)
-	slot := hash_finalize_u32(u64(uintptr(address))) & mask
-
-	for {
-		identifier := slots[slot]
-		if identifier == 0 || rawptr(raw_data(files[identifier - 1].bytes)) == address do return slot
-		slot = (slot + 1) & mask
-	}
+loaded_file_range_less :: proc "contextless" (left, right: Loaded_File_Range) -> bool {
+	return left.start < right.start
 }
 
-// Only the entire file can share an image entry: a substring needs its own trailing NUL.
-program_loaded_file_id :: proc(p: ^Program, text: string) -> u32 {
-	if p.loaded_file_count == 0 || raw_data(text) == nil do return 0
-	slot       := loaded_file_address_slot(p.loaded_files, p.loaded_file_addresses, rawptr(raw_data(text)))
-	identifier := p.loaded_file_addresses[slot]
-	if identifier == 0 || len(text) != len(p.loaded_files[identifier - 1].bytes) do return 0
-	return identifier
+// Returns the checked file and byte offset only when the entire view is inside one resource.
+program_loaded_file_view :: proc(p: ^Program, text: string) -> (file_id: u32, offset: u32) {
+	if p.loaded_file_count == 0 || raw_data(text) == nil do return 0, 0
+	address := uintptr(raw_data(text))
+	index   := sort.upper_bound(p.loaded_file_ranges[:p.loaded_file_count], Loaded_File_Range {start = address}, loaded_file_range_less)
+	if index == 0 do return 0, 0
+	entry     := p.loaded_file_ranges[index - 1]
+	distance  := address - entry.start
+	file_size := uintptr(len(p.loaded_files[entry.file_id - 1].bytes))
+	if distance > file_size || uintptr(len(text)) > file_size - distance do return 0, 0
+	return entry.file_id, u32(distance)
 }
 
-workspace_collect_recorded_inputs :: proc(ws: ^Workspace_State) {
-	if ws == nil || ws.sub == nil do return
-	sub        := ws.sub
-	max_n      := int(sub.file_count) + int(sub.loaded_file_count) + int(ws.declared_input_count) + 8
-	p_raw, pok := memory.arena_allocate_bytes(&ws.arena, max_n * size_of(string), align_of(string))
-	h_raw, hok := memory.arena_allocate_bytes(&ws.arena, max_n * size_of(string), align_of(string))
-	if !pok || !hok do return
-	paths  := ([^]string)(raw_data(p_raw))[:max_n]
-	hashes := ([^]string)(raw_data(h_raw))[:max_n]
-	count  := 0
+// A static cstring can borrow a file's terminator only at the end of the file.
+program_loaded_file_cstring_view :: proc(p: ^Program, text: string) -> (file_id: u32, offset: u32) {
+	file_id, offset = program_loaded_file_view(p, text)
+	if file_id == 0 || int(offset) + len(text) != len(p.loaded_files[file_id - 1].bytes) do return 0, 0
+	return file_id, offset
+}
 
-	append_unique :: proc(paths: []string, hashes: []string, count: ^int, path: string, hex: string) {
-		if len(path) == 0 || count^ >= len(paths) do return
+// A string view can be materialized before a typed slice view of the same file.
+program_loaded_file_alignment :: proc(p: ^Program) -> u32 {
+	alignment := u32(1)
 
-		for i in 0..<count^ {
-			if paths[i] == path do return
+	for info in p.types[:p.type_count] {
+		if info.kind == .Slice {
+			element_alignment := p.types[info.element_type].align
+			if element_alignment > alignment && (element_alignment & (element_alignment - 1)) == 0 do alignment = element_alignment
 		}
-
-		paths[count^]  = path
-		hashes[count^] = hex
-		count^        += 1
 	}
 
-	for fi := u32(0); fi < sub.file_count; fi += 1 {
-		f := sub.files[fi]
-		if f.origin_file != File_Id(fi) do continue
-		if len(f.path) == 0 || f.path[0] == '<' || strings.has_prefix(f.path, "base:") do continue
-		norm := path_normalize(&ws.arena, f.path)
-		append_unique(paths, hashes, &count, norm, blake3_hex_in(&ws.arena, transmute([]u8) f.ast.source))
-	}
-
-	for li := u32(0); li < sub.loaded_file_count; li += 1 {
-		lf := sub.loaded_files[li]
-		append_unique(paths, hashes, &count, lf.path, lf.blake3_hex)
-	}
-
-	// Insertion sort by path for deterministic iteration order.
-	for i := 1; i < count; i += 1 {
-		kp := paths[i]
-		kh := hashes[i]
-		j  := i
-
-		for j > 0 && memory.bytes_compare(transmute([]u8) paths[j - 1], transmute([]u8) kp) > 0 {
-			paths[j]  = paths[j - 1]
-			hashes[j] = hashes[j - 1]
-			j        -= 1
-		}
-
-		paths[j]  = kp
-		hashes[j] = kh
-	}
-
-	ws.recorded_paths  = paths[:count]
-	ws.recorded_hashes = hashes[:count]
-	ws.recorded_count  = u32(count)
+	return alignment
 }
 
 workspace_reset_sub :: proc(ws: ^Workspace_State, parent: ^Program, resolved_root: string, extra_src: string, profile: ^Native_Profile = nil, open_workspace := false) -> bool {
 	ws.generation += 1
 	// The program of the last compile of this workspace lives in its arena; its tables do not.
 	if ws.sub != nil do program_destroy(ws.sub)
-	memory.arena_clear(&ws.arena)
+	memory.arena_clear(ws.arena)
 	ws.sub    = nil
 	ws.output = Workspace_Compile_Output {}
 	ws.procedure_names = nil
@@ -567,21 +589,19 @@ workspace_reset_sub :: proc(ws: ^Workspace_State, parent: ^Program, resolved_roo
 	ws.failed      = false
 	ws.phase_state = .Idle
 	ws.diagnostics_forwarded = !comptime_can_publish(parent)
-	ws.decl_syms       = nil
-	ws.decl_count      = 0
-	ws.wave_syms       = nil
-	ws.wave_count      = 0
-	ws.wave_cursor     = 0
-	ws.recorded_paths  = nil
-	ws.recorded_hashes = nil
-	ws.recorded_count  = 0
-	ws.mod_records     = collections.array_make(Workspace_Modification, 0, memory.arena_allocator(&ws.arena))
-	ws.last_refusal    = ""
+	ws.decl_syms    = nil
+	ws.wave_syms    = nil
+	ws.wave_cursor  = 0
+	ws.last_decl    = -1
+	ws.mod_records  = collections.array_make(Workspace_Modification, 0, memory.arena_allocator(ws.arena))
+	ws.last_refusal = ""
 
-	raw  := memory.arena_allocate_bytes(&ws.arena, size_of(Program), align_of(Program)) or_return
+	raw  := memory.arena_allocate_bytes(ws.arena, size_of(Program), align_of(Program)) or_return
 	sub  := (^Program)(raw_data(raw))
-	prog := program_create(&ws.arena) or_return
+	prog := program_create(ws.arena) or_return
 	sub^  = prog
+	// Input storage can fail before the workspace takes ownership of the child.
+	defer if ws.sub == nil do program_destroy(sub)
 	sub.source_table  = parent.source_table
 	sub.scratch_limit = parent.scratch_limit
 	sub.output_write  = parent.output_write
@@ -671,7 +691,8 @@ workspace_symbol_is_user_decl :: proc(sub: ^Program, sid: u32) -> bool {
 // has no room for the names.
 workspace_output_reported :: proc(ws: ^Workspace_State) -> bool {
 	ws.output.proc_syms = workspace_symbols_reported(ws.sub, ws.output.proc_syms)
-	names   := memory.arena_allocate_slice(&ws.arena, string, len(ws.output.proc_syms)) or_return
+	names, allocated   := memory.arena_allocate_slice(ws.arena, string, len(ws.output.proc_syms))
+	if !allocated do return workspace_storage_failure(ws, "cannot allocate workspace procedure names")
 	library := image_is_library(ws.sub, ws.output.proc_syms)
 
 	for symbol, index in ws.output.proc_syms {
@@ -679,7 +700,9 @@ workspace_output_reported :: proc(ws: ^Workspace_State) -> bool {
 
 		for export in ws.output.export_syms do given = given || export == symbol
 
-		names[index] = procedure_output_name(&ws.arena, ws.sub, symbol, given)
+		name, named := procedure_output_name(ws.arena, ws.sub, symbol, given)
+		if !named do return workspace_storage_failure(ws, "cannot store a workspace procedure name")
+		names[index] = name
 	}
 
 	ws.procedure_names = names
@@ -701,12 +724,22 @@ workspace_symbols_reported :: proc(sub: ^Program, symbols: []u32) -> []u32 {
 	return symbols[:count]
 }
 
-workspace_collect_user_decls :: proc(ws: ^Workspace_State) {
+workspace_storage_failure :: proc(ws: ^Workspace_State, message: string) -> bool {
+	ws.failed      = true
+	ws.phase_state = .Finished
+	ws.wave_syms   = nil
+	ws.wave_cursor = 0
+	ws.last_decl   = -1
+	ws.decl_syms   = nil
+	storage_error(ws.sub, NO_FILE, 0, message, "E5004")
+	return false
+}
+
+workspace_collect_user_decls :: proc(ws: ^Workspace_State) -> bool {
 	sub := ws.sub
-	if sub == nil do return
 	// Use a stable scatter because registration can interleave files.
-	cursors, counted := memory.arena_allocate_slice(&ws.arena, u32, int(sub.file_count))
-	if !counted do return
+	cursors, counted := memory.arena_allocate_slice(ws.arena, u32, int(sub.file_count))
+	if !counted do return workspace_storage_failure(ws, "cannot count workspace declarations")
 
 	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
 		file := sub.symbols[sid].file_index
@@ -726,8 +759,8 @@ workspace_collect_user_decls :: proc(ws: ^Workspace_State) {
 		count += size
 	}
 
-	decls, allocated := memory.arena_allocate_slice_uninitialized(&ws.arena, u32, int(count))
-	if !allocated do return
+	decls, allocated := memory.arena_allocate_slice_uninitialized(ws.arena, u32, int(count))
+	if !allocated do return workspace_storage_failure(ws, "cannot allocate workspace declarations")
 
 	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
 		file := sub.symbols[sid].file_index
@@ -736,8 +769,8 @@ workspace_collect_user_decls :: proc(ws: ^Workspace_State) {
 		cursors[file]       += 1
 	}
 
-	ws.decl_syms  = decls
-	ws.decl_count = count
+	ws.decl_syms = decls
+	return true
 }
 
 @(private = "file")
@@ -838,13 +871,17 @@ workspace_sym_decl_source :: proc(sub: ^Program, sid: u32) -> string {
 workspace_sym_body_span :: proc(sub: ^Program, sid: u32) -> (start_off: u32, end_off: u32, ok: bool) {
 	s := sub.symbols[sid]
 	if s.kind != .Proc || u32(s.file_index) >= sub.file_count do return 0, 0, false
-	sf := sub.files[s.file_index]
-	dn := sf.ast.nodes[s.decl_node]
+	return workspace_body_span(sub.files[s.file_index], s.decl_node, s.span_end)
+}
+
+@(private = "file")
+workspace_body_span :: proc(sf: ^Source_File, declaration, end: u32) -> (start_off: u32, end_off: u32, ok: bool) {
+	dn := sf.ast.nodes[declaration]
 	if dn.c == parser.NO_NODE do return 0, 0, false
 	bn := sf.ast.nodes[dn.c]
 	if int(bn.token) >= len(sf.ast.tokens) do return 0, 0, false
 	b_start := sf.ast.tokens[bn.token].start
-	b_end   := s.span_end
+	b_end   := end
 	if b_end <= b_start {
 		b_end = dn.span_end
 	}
@@ -874,7 +911,7 @@ workspace_sym_body_source :: proc(sub: ^Program, sid: u32) -> string {
 	return sf.ast.source[b_start:b_end]
 }
 
-workspace_record_modification :: proc(ws: ^Workspace_State, sid: u32, parsed: bool, kind: Workspace_Edit, before_src: string, after_src: string) {
+workspace_record_modification :: proc(ws: ^Workspace_State, sid: u32, parsed: bool, kind: Workspace_Edit, before_src: string, after_src: string) -> bool {
 	sub    := ws.sub
 	symbol := &sub.symbols[sid]
 	record := Workspace_Modification {
@@ -882,10 +919,41 @@ workspace_record_modification :: proc(ws: ^Workspace_State, sid: u32, parsed: bo
 		name   = symbol.name,
 		.parsed,
 		.kind,
-		before_hash = blake3_hex_in(&ws.arena, transmute([]u8) before_src),
-		after_hash  = blake3_hex_in(&ws.arena, transmute([]u8) after_src),
+		before_hash = blake3_hex_in(ws.arena, transmute([]u8) before_src),
+		after_hash  = blake3_hex_in(ws.arena, transmute([]u8) after_src),
 	}
-	if collections.append(&ws.mod_records, record) != .None do storage_error(sub, symbol.file_index, 0, "cannot record the workspace modification", "E5004")
+	if len(record.before_hash) == 0 || len(record.after_hash) == 0 || collections.append(&ws.mod_records, record) != .None {
+		return workspace_storage_failure(ws, "cannot record the workspace modification")
+	}
+	return true
+}
+
+@(private = "file")
+Workspace_Fragment :: enum u8 { Addition, Declaration, Body }
+
+@(private = "file")
+workspace_parse_fragment :: proc(ws: ^Workspace_State, source: string, kind: Workspace_Fragment) -> (parser.Ast, bool) {
+	allocator       := memory.arena_allocator(ws.arena)
+	tokens, scanned := lexer.tokenize(source, allocator)
+	if !scanned {
+		if tokens.error_id == "E3001" do return {}, workspace_storage_failure(ws, "cannot store workspace tokens")
+		if kind == .Addition {
+			program_lexer_error(ws.sub, "<code_add>", source, tokens)
+		} else {
+			ws.last_refusal = "modification refused: failed to tokenize replacement body" if kind == .Body else "modification refused: failed to tokenize replacement declaration"
+		}
+		return {}, false
+	}
+	ast, parsed := parser.parse_decls_fragment(source, tokens, allocator)
+	if parsed do return ast, true
+	if parser.storage_error(ast.error_id) do return {}, workspace_storage_failure(ws, "cannot store workspace syntax")
+	if kind == .Addition {
+		token := tokens.tokens[min(int(ast.error_token), len(tokens.tokens) - 1)]
+		program_source_error(ws.sub, "<code_add>", source, int(token.start), int(token.length), ast.error_text, ast.error_id)
+	} else {
+		ws.last_refusal = "modification refused: failed to parse replacement body" if kind == .Body else "modification refused: failed to parse replacement declaration"
+	}
+	return {}, false
 }
 
 workspace_apply_decl_remove :: proc(ws: ^Workspace_State, decl_idx: i64) -> bool {
@@ -898,14 +966,14 @@ workspace_apply_decl_remove :: proc(ws: ^Workspace_State, decl_idx: i64) -> bool
 		ws.last_refusal = "modification refused: declaration_remove is only allowed in the Parsed window"
 		return false
 	}
-	if decl_idx < 0 || u32(decl_idx) >= ws.decl_count {
+	if decl_idx < 0 || decl_idx >= i64(len(ws.decl_syms)) {
 		ws.last_refusal = "modification refused: invalid declaration index"
 		return false
 	}
 	sid        := ws.decl_syms[decl_idx]
 	before_src := workspace_sym_decl_source(ws.sub, sid)
+	if !workspace_record_modification(ws, sid, true, .Remove, before_src, "") do return false
 	ws.sub.symbols[sid].removed = true
-	workspace_record_modification(ws, sid, true, .Remove, before_src, "")
 	return true
 }
 
@@ -919,7 +987,7 @@ workspace_apply_decl_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_sr
 		ws.last_refusal = "modification refused: declaration_replace is only allowed in the Parsed window"
 		return false
 	}
-	if decl_idx < 0 || u32(decl_idx) >= ws.decl_count {
+	if decl_idx < 0 || decl_idx >= i64(len(ws.decl_syms)) {
 		ws.last_refusal = "modification refused: invalid declaration index"
 		return false
 	}
@@ -929,31 +997,19 @@ workspace_apply_decl_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_sr
 	before_src := workspace_sym_decl_source(sub, sid)
 	orig_fi    := sub.files[s.file_index].origin_file if u32(s.file_index) < sub.file_count else s.file_index
 	// Copy new_src into ws.arena so AST tokens remain valid across arena lifetimes.
-	copy_b    := strings.builder_make(0, memory.arena_allocator(&ws.arena))
-	_, _       = strings.builder_write_string(&copy_b, new_src)
-	owned_src := strings.to_string(&copy_b)
-	toks, lok := lexer.tokenize(owned_src, memory.arena_allocator(&ws.arena))
-	if !lok {
-		ws.last_refusal = "modification refused: failed to tokenize replacement declaration"
-		return false
-	}
-	ast, pok := parser.parse_decls_fragment(owned_src, toks, memory.arena_allocator(&ws.arena))
-	if !pok {
-		ws.last_refusal = "modification refused: failed to parse replacement declaration"
-		return false
-	}
+	owned_src, failure := strings.clone(new_src, memory.arena_allocator(ws.arena))
+	if failure != .None do return workspace_storage_failure(ws, "cannot store the replacement declaration")
+	ast         := workspace_parse_fragment(ws, owned_src, .Declaration) or_return
 	gen_fi, gok := make_generated_file(sub, s.module_index, orig_fi, ast)
-	if !gok {
-		ws.last_refusal = "modification refused: failed to allocate generated file"
-		return false
-	}
+	if !gok do return workspace_storage_failure(ws, "cannot store the generated workspace declaration")
+	if !workspace_record_modification(ws, sid, true, .Replace, before_src, owned_src) do return false
 	// The text stands at the declaration that it replaces, which the names of its literals write
 	// (src/md/infrastructure/compiler_architecture.md, "Determinism", rule 8).
 	sub.files[gen_fi].place_file  = u32(s.file_index) + 1
 	sub.files[gen_fi].place_token = sub.files[s.file_index].ast.nodes[s.decl_node].token
 	s.removed = true
 	register_file_decls(sub, s.module_index, gen_fi)
-	workspace_record_modification(ws, sid, true, .Replace, before_src, owned_src)
+	if sub.table_full do return workspace_storage_failure(ws, "cannot register the replacement declaration")
 	return true
 }
 
@@ -969,7 +1025,7 @@ workspace_apply_body_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_bo
 		ws.last_refusal = "modification refused: outside declaration window"
 		return false
 	}
-	if decl_idx < 0 || u32(decl_idx) >= ws.decl_count {
+	if decl_idx < 0 || decl_idx >= i64(len(ws.decl_syms)) {
 		ws.last_refusal = "modification refused: invalid declaration index"
 		return false
 	}
@@ -1001,27 +1057,12 @@ workspace_apply_body_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_bo
 	before_body := src[b_start:b_end]
 	header      := src[decl_start:b_start]
 	trimmed     := strings.trim_space(new_body_src)
-	wrapped     := strings.builder_make(0, memory.arena_allocator(&ws.arena))
-	_, _         = strings.builder_write_string(&wrapped, header)
-	if len(trimmed) > 0 && trimmed[0] == '{' {
-		_, _ = strings.builder_write_string(&wrapped, trimmed)
-	} else {
-		_, _ = strings.builder_write_string(&wrapped, "{ ")
-		_, _ = strings.builder_write_string(&wrapped, trimmed)
-		_, _ = strings.builder_write_string(&wrapped, " }")
-	}
-	_ = strings.builder_write_byte(&wrapped, '\n')
-	wrapped_str := strings.to_string(&wrapped)
-	toks, lok   := lexer.tokenize(wrapped_str, memory.arena_allocator(&ws.arena))
-	if !lok {
-		ws.last_refusal = "modification refused: failed to tokenize replacement body"
-		return false
-	}
-	ast, pok := parser.parse_decls_fragment(wrapped_str, toks, memory.arena_allocator(&ws.arena))
-	if !pok {
-		ws.last_refusal = "modification refused: failed to parse replacement body"
-		return false
-	}
+	braced      := len(trimmed) > 0 && trimmed[0] == '{'
+	opening     := "" if braced else "{ "
+	closing     := "\n" if braced else " }\n"
+	wrapped, failure := strings.concatenate([]string {header, opening, trimmed, closing}, memory.arena_allocator(ws.arena))
+	if failure != .None do return workspace_storage_failure(ws, "cannot store the replacement procedure body")
+	ast      := workspace_parse_fragment(ws, wrapped, .Body) or_return
 	new_decl := ast.nodes[ast.root].a
 	if new_decl == parser.NO_NODE || ast.nodes[new_decl].kind != .Decl_Proc || ast.nodes[new_decl].c == parser.NO_NODE {
 		ws.last_refusal = "modification refused: replacement did not produce a procedure body"
@@ -1029,22 +1070,24 @@ workspace_apply_body_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_bo
 	}
 	orig_fi     := sf.origin_file
 	gen_fi, gok := make_generated_file(sub, s.module_index, orig_fi, ast)
-	if !gok {
-		ws.last_refusal = "modification refused: failed to allocate generated file"
+	if !gok do return workspace_storage_failure(ws, "cannot store the generated workspace procedure")
+	new_dn := ast.nodes[new_decl]
+	start, end, valid := workspace_body_span(sub.files[gen_fi], new_decl, new_dn.span_end)
+	if !valid {
+		ws.last_refusal = "modification refused: invalid procedure body span"
 		return false
 	}
+	if !workspace_record_modification(ws, sid, in_parsed, .Body, before_body, wrapped[start:end]) do return false
 	// The text stands at the declaration that it replaces, which the names of its literals write, and the procedures
 	// of the literals of the old body have no caller (src/md/infrastructure/compiler_architecture.md, "Determinism",
 	// rule 8).
 	sub.files[gen_fi].place_file  = u32(s.file_index) + 1
 	sub.files[gen_fi].place_token = sub.files[s.file_index].ast.nodes[s.decl_node].token
 	retire_lifted_procedures(sub, s.file_index, s.decl_node)
-	new_dn      := ast.nodes[new_decl]
 	s.file_index = gen_fi
 	s.decl_node  = new_decl
 	s.span_start = new_dn.span_start
 	s.span_end   = new_dn.span_end
-	after_body  := workspace_sym_body_source(sub, sid)
 	if in_typechecked {
 		// Re-typecheck the replaced body against the procedure's locked signature.
 		s.checked = false
@@ -1060,49 +1103,40 @@ workspace_apply_body_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_bo
 		// program is over: they are checked here, else they had no code and a call of one stopped the compiler.
 		for lifted := symbols_before; lifted < sub.symbol_count; lifted += 1 do check_single_proc_body(sub, lifted)
 	}
-	workspace_record_modification(ws, sid, in_parsed, .Body, before_body, after_body)
+	if sub.table_full do return workspace_storage_failure(ws, "cannot check the replacement procedure body")
 	return true
 }
 
-workspace_build_parsed_wave :: proc(ws: ^Workspace_State) {
-	cap     := int(ws.decl_count) + WS_WAVE_SLACK
-	raw, ok := memory.arena_allocate_bytes(&ws.arena, cap * size_of(u32), align_of(u32))
-	if !ok do return
-	wave := ([^]u32)(raw_data(raw))[:cap]
-
-	for di := u32(0); di < ws.decl_count; di += 1 {
-		wave[di] = di
+workspace_build_wave :: proc(ws: ^Workspace_State, parsed := false) -> bool {
+	if !workspace_collect_user_decls(ws) do return false
+	ws.wave_cursor = 0
+	ws.last_decl   = -1
+	if parsed {
+		ws.wave_syms   = nil
+		ws.phase_state = .Parsed_Wave
+		return true
 	}
 
-	ws.wave_syms   = wave[:ws.decl_count]
-	ws.wave_count  = ws.decl_count
-	ws.wave_cursor = 0
-}
+	wave, allocated := memory.arena_allocate_slice_uninitialized(ws.arena, u32, len(ws.decl_syms))
+	if !allocated do return workspace_storage_failure(ws, "cannot allocate the workspace declaration wave")
+	count := 0
 
-workspace_build_wave :: proc(ws: ^Workspace_State) {
-	sub     := ws.sub
-	cap     := int(ws.decl_count) + WS_WAVE_SLACK
-	raw, ok := memory.arena_allocate_bytes(&ws.arena, cap * size_of(u32), align_of(u32))
-	if !ok do return
-	wave   := ([^]u32)(raw_data(raw))[:cap]
-	wcount := u32(0)
-
-	for di := u32(0); di < ws.decl_count; di += 1 {
-		sid := ws.decl_syms[di]
-		s   := &sub.symbols[sid]
-		if s.removed || s.delivered || s.waited do continue
-		s.delivered  = true
-		wave[wcount] = di
-		wcount      += 1
+	for id, index in ws.decl_syms {
+		symbol := &ws.sub.symbols[id]
+		if symbol.removed || symbol.delivered || symbol.waited do continue
+		symbol.delivered = true
+		wave[count]      = u32(index)
+		count += 1
 	}
 
-	ws.wave_syms   = wave[:wcount]
-	ws.wave_count  = wcount
-	ws.wave_cursor = 0
+	ws.wave_syms   = wave[:count]
+	ws.phase_state = .Typechecked_Wave
+	return true
 }
 
 workspace_begin_impl :: proc(ws: ^Workspace_State, parent: ^Program, resolved_root: string) -> bool {
-	if !workspace_reset_sub(ws, parent, resolved_root, "", open_workspace = true) do return false
+	extra := strings.to_string(&ws.all_added_code) if ws.has_added_code else ""
+	if !workspace_reset_sub(ws, parent, resolved_root, extra, open_workspace = true) do return false
 	sub := ws.sub
 	if !prepare_module_parameters(sub) {
 		ws.failed = true
@@ -1118,19 +1152,11 @@ workspace_begin_impl :: proc(ws: ^Workspace_State, parent: ^Program, resolved_ro
 		ws.failed = true
 		return false
 	}
-	ws.pending_code     = strings.builder_make(0, memory.arena_allocator(&ws.arena))
+	ws.pending_code     = strings.builder_make(0, memory.arena_allocator(ws.arena))
 	ws.has_pending_code = false
-	ws.all_added_code   = strings.builder_make(0, memory.arena_allocator(&ws.arena))
 	ws.has_added_code   = false
-	ws.round = 1
 
-	if ws.modify_mode {
-		workspace_collect_user_decls(ws)
-		workspace_collect_recorded_inputs(ws)
-		workspace_build_parsed_wave(ws)
-		ws.phase_state = .Parsed_Wave
-		return true
-	}
+	if ws.modify_mode do return workspace_build_wave(ws, parsed = true)
 
 	// As `check_program` does: the declarations of an active `#if` block of any module exist before the check.
 	prepare_declarations(sub)
@@ -1144,11 +1170,7 @@ workspace_begin_impl :: proc(ws: ^Workspace_State, parent: ^Program, resolved_ro
 	// Also count prelude/builtin units in round 1 (matching C11 compiler unit count > 10).
 	ws.last_checked_units = units + WS_PRELUDE_UNIT_OFFSET
 
-	workspace_collect_user_decls(ws)
-	workspace_collect_recorded_inputs(ws)
-	workspace_build_wave(ws)
-	ws.phase_state = .Typechecked_Wave
-	return true
+	return workspace_build_wave(ws)
 }
 
 workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i64 {
@@ -1162,8 +1184,8 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 			return 0
 		}
 		if ws.phase_state == .Parsed_Wave {
-			if ws.wave_cursor < ws.wave_count {
-				ws.last_decl    = i64(ws.wave_syms[ws.wave_cursor])
+			if ws.wave_cursor < len(ws.decl_syms) {
+				ws.last_decl    = i64(ws.wave_cursor)
 				ws.wave_cursor += 1
 				return 4 // Message.Parsed
 			}
@@ -1177,26 +1199,24 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 			units := workspace_check_decls_and_bodies(sub, 1, false)
 			if sub.table_full do continue
 			ws.last_checked_units = units + WS_PRELUDE_UNIT_OFFSET
-			workspace_collect_user_decls(ws)
-			workspace_collect_recorded_inputs(ws)
-			workspace_build_wave(ws)
-			ws.phase_state = .Typechecked_Wave
+			if !workspace_build_wave(ws) do return 0
 			continue
 		}
 		if ws.phase_state == .Typechecked_Wave {
-			if ws.wave_cursor < ws.wave_count {
+			if ws.wave_cursor < len(ws.wave_syms) {
 				ws.last_decl    = i64(ws.wave_syms[ws.wave_cursor])
 				ws.wave_cursor += 1
 				return 1 // Message.Typechecked
 			}
 
 			// Close the wave so `#run` in `.Modify` mode may now execute procedures from this wave.
-			for wi in u32(0)..<ws.wave_count {
-				sid := ws.decl_syms[ws.wave_syms[wi]]
+			for index in ws.wave_syms {
+				sid := ws.decl_syms[index]
 				sub.symbols[sid].wave_closed = true
 			}
 
-			if sub.modify_mode && ws.round < WS_MAX_ROUNDS {
+			// Only a newly closed wave can unblock a waiting #run.
+			if sub.modify_mode && len(ws.wave_syms) > 0 {
 				has_waited := false
 
 				for sid := u32(1); sid < sub.symbol_count; sid += 1 {
@@ -1207,15 +1227,12 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 				}
 
 				if has_waited {
-					ws.round        += 1
 					sub.waiting_mode = true
 					units := workspace_check_decls_and_bodies(sub, sub.symbol_count, true)
 					if sub.table_full do continue
 					ws.last_checked_units = units
-					workspace_collect_user_decls(ws)
-					workspace_collect_recorded_inputs(ws)
-					workspace_build_wave(ws)
-					if ws.wave_count > 0 do continue
+					if !workspace_build_wave(ws) do return 0
+					if len(ws.wave_syms) > 0 do continue
 				}
 			}
 			ws.last_phase  = 1 // Phase.Typechecked_All
@@ -1224,24 +1241,12 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 		}
 		if ws.phase_state == .After_Typechecked_All {
 			if ws.has_pending_code {
-				if ws.round >= WS_MAX_ROUNDS {
-					ws.failed      = true
-					ws.phase_state = .Finished
-					return 0
-				}
-				ws.round       += 1
 				src_text       := strings.to_string(&ws.pending_code)
-				ws.pending_code = strings.builder_make(0, memory.arena_allocator(&ws.arena))
+				ws.pending_code = strings.builder_make(0, memory.arena_allocator(ws.arena))
 				ws.has_pending_code = false
 
-				toks, lok := lexer.tokenize(src_text, memory.arena_allocator(&ws.arena))
-				if !lok {
-					ws.failed      = true
-					ws.phase_state = .Finished
-					return 0
-				}
-				ast, pok := parser.parse_decls_fragment(src_text, toks, memory.arena_allocator(&ws.arena))
-				if !pok {
+				ast, parsed := workspace_parse_fragment(ws, src_text, .Addition)
+				if !parsed {
 					ws.failed      = true
 					ws.phase_state = .Finished
 					return 0
@@ -1257,10 +1262,7 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 				units := workspace_check_decls_and_bodies(sub, sym_before, true)
 				if sub.table_full do continue
 				ws.last_checked_units = units
-				workspace_collect_user_decls(ws)
-				workspace_collect_recorded_inputs(ws)
-				workspace_build_wave(ws)
-				ws.phase_state = .Typechecked_Wave
+				if !workspace_build_wave(ws) do return 0
 				continue
 			}
 			// No code added: finalize any remaining waiting declarations as real errors.
@@ -1296,7 +1298,7 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 				return 0
 			}
 			if parent.workspace_emit_hook != nil {
-				ws.output = parent.workspace_emit_hook(&ws.arena, sub, parent.release_mode, parent.no_simd)
+				ws.output = parent.workspace_emit_hook(ws.arena, sub, parent.release_mode, parent.no_simd)
 				if !ws.output.ok || !workspace_output_reported(ws) {
 					ws.failed      = true
 					ws.phase_state = .Finished
@@ -1374,29 +1376,15 @@ comptime_make_u8_slice :: proc(ev: ^Comptime_Eval, bytes: []u8, file_index: File
 }
 
 comptime_make_u32_slice :: proc(ev: ^Comptime_Eval, vals: []u32, file_index: File_Id, tok: u32) -> Comptime_Value {
-	p         := ev.program
-	slice_tid := type_slice(p, TYPE_U32)
-	slice_obj, ok_sl := constant_object_new(p, 16, 8)
-	if !ok_sl {
-		comptime_fail(ev, file_index, tok, "the arena of the checker is exhausted", "E5004")
-		return Comptime_Value {}
-	}
-	n := u32(len(vals))
-	if n > 0 {
-		elems_obj, ok_el := constant_object_new(p, n * 4, 4)
-		if !ok_el {
-			comptime_fail(ev, file_index, tok, "the arena of the checker is exhausted", "E5004")
-			return Comptime_Value {}
-		}
+	writer := Workspace_Writer {.ev, file = file_index, token = tok}
+	slice  := workspace_slice_value(writer, TYPE_U32, len(vals))
+	if ev.had_error || len(vals) == 0 do return slice
+	first := workspace_item(writer, slice, 0)
+	bytes := ev.program.constant_objects[first.object_id].bytes
 
-		for i in u32(0)..<n {
-			constant_object_put_u32(p.constant_objects[elems_obj].bytes, i * 4, vals[i])
-		}
+	for value, index in vals do constant_object_put_u32(bytes, u32(index * 4), value)
 
-		constant_object_put_u64(p.constant_objects[slice_obj].bytes, 8, u64(n))
-		_ = constant_object_reloc_add(p, slice_obj, Constant_Reloc {offset = 0, target = elems_obj, addend = 0, kind = .Object})
-	}
-	return Comptime_Value {kind = .Object, type_id = slice_tid, object_id = slice_obj, byte_offset = 0}
+	return slice
 }
 
 // Writes the name of a type. A constructor writes its prefix and goes on with its element in the same loop, so the
@@ -1541,36 +1529,24 @@ find_note_of_type :: proc(p: ^Program, first_note: u32, note_count: u32, note_ti
 }
 
 comptime_make_note_result :: proc(ev: ^Comptime_Eval, note_tid: Type_Id, comptime_id: u32, found: bool, file_index: File_Id, tok: u32) -> Comptime_Value {
-	p         := ev.program
-	tuple_tid := type_pair_tuple(p, note_tid, TYPE_BOOL)
-	ensure_type_layout(p, tuple_tid)
-	tt         := &p.types[tuple_tid]
-	obj_id, ok := constant_object_new(p, tt.size, tt.align)
-	if !ok {
-		comptime_fail(ev, file_index, tok, "the arena of the checker is exhausted", "E5004")
-		return Comptime_Value {}
-	}
-	if found && comptime_id != 0 && comptime_id < p.comptime_value_count {
-		_ = constant_object_write_value(p, obj_id, p.fields[tt.first_field + 0].offset, note_tid, p.comptime_values[comptime_id])
-		_ = constant_object_write_value(p, obj_id, p.fields[tt.first_field + 1].offset, TYPE_BOOL, Comptime_Value {kind = .Int, type_id = TYPE_BOOL, int_val = 1})
-	}
-	return Comptime_Value {kind = .Object, type_id = tuple_tid, object_id = obj_id, byte_offset = 0}
+	p      := ev.program
+	writer := Workspace_Writer {.ev, file = file_index, token = tok}
+	tuple  := type_pair_tuple(p, note_tid, TYPE_BOOL)
+	if !found || comptime_id == 0 || comptime_id >= p.comptime_value_count do return comptime_record_value(writer, tuple, nil)
+	return comptime_record_value(writer, tuple, []Comptime_Value {
+			p.comptime_values[comptime_id],
+			{kind = .Int, type_id = TYPE_BOOL, int_val = 1},
+		})
 }
 
 comptime_make_source_span :: proc(ev: ^Comptime_Eval, path: string, start_byte: u32, end_byte: u32, file_index: File_Id, tok: u32) -> Comptime_Value {
-	p         := ev.program
-	tuple_tid := type_triple_tuple(p, TYPE_STRING, TYPE_INT, TYPE_INT)
-	ensure_type_layout(p, tuple_tid)
-	tt         := &p.types[tuple_tid]
-	obj_id, ok := constant_object_new(p, tt.size, tt.align)
-	if !ok {
-		comptime_fail(ev, file_index, tok, "the arena of the checker is exhausted", "E5004")
-		return Comptime_Value {}
-	}
-	_ = constant_object_write_value(p, obj_id, p.fields[tt.first_field + 0].offset, TYPE_STRING, Comptime_Value {kind = .String, type_id = TYPE_STRING, str_val = path})
-	_ = constant_object_write_value(p, obj_id, p.fields[tt.first_field + 1].offset, TYPE_INT, Comptime_Value {kind = .Int, type_id = TYPE_INT, int_val = i64(start_byte)})
-	_ = constant_object_write_value(p, obj_id, p.fields[tt.first_field + 2].offset, TYPE_INT, Comptime_Value {kind = .Int, type_id = TYPE_INT, int_val = i64(end_byte)})
-	return Comptime_Value {kind = .Object, type_id = tuple_tid, object_id = obj_id, byte_offset = 0}
+	writer := Workspace_Writer {.ev, file = file_index, token = tok}
+	tuple  := type_triple_tuple(ev.program, TYPE_STRING, TYPE_INT, TYPE_INT)
+	return comptime_record_value(writer, tuple, []Comptime_Value {
+			{kind = .String, type_id = TYPE_STRING, str_val = path},
+			{kind = .Int, type_id = TYPE_INT, int_val = i64(start_byte)},
+			{kind = .Int, type_id = TYPE_INT, int_val = i64(end_byte)},
+		})
 }
 
 // The file and the token of `place`, the `Source_Place` that a build program gives `compiler.error`: the first token at
@@ -1647,8 +1623,16 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 
 			p.workspaces = next
 		}
-		size := max(p.arena.reserved, len(p.arena.buffer)) if p.source_table != nil else WS_ARENA_SIZE
-		arena, reserved := os.arena_reserve(size)
+		// Windows exposes only committed bytes in buffer. Fixed arenas have no reservation.
+		size := max(p.arena.reserved, len(p.arena.buffer))
+		// The child and its builders retain this address across workspace table growth.
+		arena, allocated := memory.arena_allocate(p.arena, memory.Arena)
+		if !allocated {
+			comptime_fail(ev, file_index, tok, "failed to allocate the workspace arena descriptor", "E5004")
+			return Comptime_Value {}
+		}
+		reserved: bool
+		arena^, reserved = os.arena_reserve(size)
 		if !reserved {
 			comptime_fail(ev, file_index, tok, "failed to reserve the workspace arena", "E7072")
 			return Comptime_Value {}
@@ -1657,7 +1641,7 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 		if argc > 0 {
 			message := workspace_apply_options(p, &workspace, file_index, args[0])
 			if len(message) > 0 {
-				os.arena_release(workspace.arena)
+				os.arena_release(arena^)
 				comptime_fail(ev, file_index, tok, message, "E7093")
 				return Comptime_Value {}
 			}
@@ -1840,26 +1824,38 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 	if bi == BUILTIN_HOST_WORKSPACE_CHECK || bi == BUILTIN_HOST_WORKSPACE_COMPILE {
 		resolved := workspace_resolve_path(p.arena, p, file_index, args[1].str_val)
 		workspace_build(ws, p, resolved, bi == BUILTIN_HOST_WORKSPACE_COMPILE)
+		result := workspace_result(writer, ws, handle)
 		workspace_record_failed_diagnostics(ev, ws, handle)
-		return workspace_result(writer, ws, handle)
+		return result
 	}
 	if bi == BUILTIN_HOST_CODE_ADD {
-		if ws.phase_state == .After_Typechecked_All {
-			if ws.has_pending_code do _ = strings.builder_write_byte(&ws.pending_code, '\n')
-			_, _ = strings.builder_write_string(&ws.pending_code, args[1].str_val)
-			ws.has_pending_code = true
-		} else {
-			if !ws.has_added_code do ws.all_added_code = strings.builder_make(0, memory.arena_allocator(p.arena))
-			else do _ = strings.builder_write_byte(&ws.all_added_code, '\n')
-			_, _ = strings.builder_write_string(&ws.all_added_code, args[1].str_val)
-			ws.has_added_code = true
+		if ws.phase_state == .After_Generated_All || ws.phase_state == .After_Output || ws.phase_state == .Finished {
+			return Comptime_Value {kind = .Int, type_id = TYPE_BOOL, int_val = 0}
 		}
+		code  := &ws.pending_code
+		added := &ws.has_pending_code
+		if ws.phase_state == .Idle {
+			code  = &ws.all_added_code
+			added = &ws.has_added_code
+			if !added^ do code^ = strings.builder_make(0, memory.arena_allocator(p.arena))
+		}
+		if added^ && strings.builder_write_byte(code, '\n') != .None {
+			comptime_fail(ev, file_index, tok, "the compiler cannot store the workspace code separator", "E5004")
+			return {}
+		}
+		_, write_error := strings.builder_write_string(code, args[1].str_val)
+		if write_error != .None {
+			comptime_fail(ev, file_index, tok, "the compiler cannot store the added workspace code", "E5004")
+			return {}
+		}
+		added^ = true
 		return Comptime_Value {kind = .Int, type_id = TYPE_BOOL, int_val = 1}
 	}
 	if bi == BUILTIN_HOST_MESSAGE_NEXT {
-		kind := workspace_message_next_impl(p, ws)
+		kind    := workspace_message_next_impl(p, ws)
+		message := workspace_message(writer, ws, handle, kind)
 		workspace_record_failed_diagnostics(ev, ws, handle)
-		return workspace_message(writer, ws, handle, kind)
+		return message
 	}
 
 	if bi == BUILTIN_HOST_OUTPUT_IMAGE {

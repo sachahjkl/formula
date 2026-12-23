@@ -55,6 +55,10 @@ report ambiguous edits with locations. A second pass must produce no edits.
 Do not silently edit generated outputs, dependencies or embedded source text.
 Include the generator inputs and documentation examples in the review.
 
+Use the same ordered walk for syntax edits and typed plans. Apply exclusions
+only below explicit roots. Let the filesystem limit depth. A failed walk
+invalidates all staged edits, including edits from earlier roots.
+
 Bootstrap the reader before migrating its own sources. Verify the seed,
 debug and release fixed points, deterministic output at one and sixteen
 threads, Linux, Windows, cross-target layout and the downstream builds.

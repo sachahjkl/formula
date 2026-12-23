@@ -116,6 +116,9 @@ Show only the type or remaining signature beside the label. The first argument a
 An import belongs to the active file, even when a sibling already imports the module.
 Use the checked graph first. Never propose a private declaration from another module.
 For an unimported standard module, resolve the library declarations once per provider. Skip procedure bodies.
+Emit one import per eligible folder in walk order. A child can separate two files in its parent.
+Use the walker's relative path. A quote or line break in a folder can change the generated source.
+Discard the catalogue on unsafe paths, read failures or allocation failures. Keep declaration diagnostics local to the library.
 Type IDs belong to one program. Only built-in IDs transfer directly between the document and the library.
 Resolve a named type by its module path and declaration name before comparing it in the library checker.
 

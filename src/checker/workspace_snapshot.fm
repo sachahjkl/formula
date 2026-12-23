@@ -3,6 +3,8 @@
 compiler :: #import "api"
 #import "std:collections"
 #import "std:memory"
+#import "std:sort"
+#import "std:strings"
 
 workspace_type_data :: proc(state: ^Workspace_State, handle: i64, type_id: Type_Id) -> compiler.Type_Ref {
 	if state == nil || state.sub == nil || !type_id_valid(state.sub, type_id) do return {}
@@ -58,11 +60,8 @@ workspace_declaration_data :: proc(state: ^Workspace_State, handle: i64, index: 
 @(private = "file")
 workspace_snapshot_slice :: proc(state: ^Workspace_State, $Element: typeid, count: int) -> ([]Element, bool) {
 	if count == 0 do return nil, true
-	data, allocated := memory.arena_allocate_slice_uninitialized(&state.arena, Element, count)
-	if !allocated {
-		state.failed = true
-		storage_error(state.sub, NO_FILE, 0, "cannot allocate the workspace result", "E5004")
-	}
+	data, allocated := memory.arena_allocate_slice_uninitialized(state.arena, Element, count)
+	if !allocated do return nil, workspace_storage_failure(state, "cannot allocate the workspace result")
 	return data, allocated
 }
 
@@ -123,14 +122,53 @@ workspace_snapshot_imports :: proc(state: ^Workspace_State) -> ([]compiler.Modul
 	return imports[:count], true
 }
 
+@(private = "file")
+workspace_snapshot_inputs :: proc(state: ^Workspace_State) -> ([]compiler.Input, bool) {
+	program := state.sub
+	rows    := workspace_snapshot_slice(state, compiler.Input, int(program.file_count) + int(program.loaded_file_count)) or_return
+	count   := 0
+
+	for file, index in program.files[:program.file_count] {
+		if file.origin_file != File_Id(index) || file.path == "" || file.path[0] == '<' || strings.has_prefix(file.path, "base:") do continue
+		path := path_normalize(state.arena, file.path)
+		if path == "" do return nil, workspace_storage_failure(state, "cannot normalize the workspace input path")
+		hash := blake3_hex_in(state.arena, transmute([]u8) file.ast.source)
+		if hash == "" do return nil, workspace_storage_failure(state, "cannot store the workspace input hash")
+		rows[count] = {.path, .hash}
+		count      += 1
+	}
+
+	for file in program.loaded_files[:program.loaded_file_count] {
+		if file.path == "" || file.blake3_hex == "" do return nil, workspace_storage_failure(state, "the loaded workspace input lacks its path or hash")
+		rows[count] = {path = file.path, hash = file.blake3_hex}
+		count      += 1
+	}
+
+	// Equal paths retain the first source, then the first load.
+	less :: proc(left, right: compiler.Input) -> bool {
+		return memory.bytes_compare(transmute([]u8) left.path, transmute([]u8) right.path) < 0
+	}
+
+	equal :: proc(left, right: compiler.Input) -> bool { return left.path == right.path }
+	sort.in_place_merge_sort(rows[:count], less)
+	return sort.dedup_sorted(rows[:count], equal), true
+}
+
 // The result borrows the workspace arena until the next reset.
 workspace_snapshot :: proc(state: ^Workspace_State, handle: i64) -> compiler.Build_Result {
 	result: compiler.Build_Result
 	result.output.startup_place     = -1
 	result.output.arguments_place   = -1
 	result.output.environment_place = -1
-	if state != nil && state.sub != nil {
-		result.ok = workspace_snapshot_data(state, handle, &result) && !state.failed
+	if state == nil || state.sub == nil do return result
+	mark := memory.arena_mark(state.arena)
+	if !state.sub.table_full && workspace_snapshot_data(state, handle, &result) {
+		result.ok = !state.failed
+	} else {
+		// Release only this unpublished snapshot. Keep room for the original diagnostics.
+		state.failed = true
+		memory.arena_reset(state.arena, mark)
+		result.diagnostics, _ = workspace_snapshot_diagnostics(state)
 	}
 	return result
 }
@@ -139,22 +177,11 @@ workspace_snapshot :: proc(state: ^Workspace_State, handle: i64) -> compiler.Bui
 workspace_snapshot_data :: proc(state: ^Workspace_State, handle: i64, result: ^compiler.Build_Result) -> bool {
 	program := state.sub
 	output  := &state.output
-	result.output = {
-		available         = state.has_output,
-		code_size         = int(output.code_size),
-		rodata_start      = int(output.rodata_start),
-		rodata_size       = int(output.rodata_size),
-		data_start        = int(output.data_start),
-		context_place     = int(output.context_place),
-		startup_place     = int(output.startup_place) if state.has_output else -1,
-		arguments_place   = int(output.initialize_arguments_place) if state.has_output else -1,
-		environment_place = int(output.environment_place) if state.has_output else -1,
-	}
-
+	if state.decl_syms == nil && !workspace_collect_user_decls(state) do return false
 	procedures     := workspace_snapshot_slice(state, compiler.Procedure, len(state.procedure_names)) or_return
 	imports        := workspace_snapshot_slice(state, compiler.Foreign_Import, len(output.foreign_syms)) or_return
 	declarations   := workspace_snapshot_slice(state, compiler.Declaration, len(state.decl_syms)) or_return
-	inputs         := workspace_snapshot_slice(state, compiler.Input, int(state.recorded_count)) or_return
+	inputs         := workspace_snapshot_inputs(state) or_return
 	records        := collections.array_to_slice(&state.mod_records)
 	modifications  := workspace_snapshot_slice(state, compiler.Modification, len(records)) or_return
 	diagnostics    := workspace_snapshot_diagnostics(state) or_return
@@ -192,8 +219,6 @@ workspace_snapshot_data :: proc(state: ^Workspace_State, handle: i64, result: ^c
 
 	for index in 0..<len(declarations) do declarations[index] = workspace_declaration_data(state, handle, index)
 
-	for index in 0..<len(inputs) do inputs[index] = { path = state.recorded_paths[index], hash = state.recorded_hashes[index] }
-
 	for source, index in records {
 		modifications[index] = {
 			module      = source.module,
@@ -203,6 +228,18 @@ workspace_snapshot_data :: proc(state: ^Workspace_State, handle: i64, result: ^c
 			before_hash = source.before_hash,
 			after_hash  = source.after_hash,
 		}
+	}
+
+	result.output = {
+		available         = state.has_output,
+		code_size         = int(output.code_size),
+		rodata_start      = int(output.rodata_start),
+		rodata_size       = int(output.rodata_size),
+		data_start        = int(output.data_start),
+		context_place     = int(output.context_place),
+		startup_place     = int(output.startup_place) if state.has_output else -1,
+		arguments_place   = int(output.initialize_arguments_place) if state.has_output else -1,
+		environment_place = int(output.environment_place) if state.has_output else -1,
 	}
 
 	result.diagnostics   = diagnostics

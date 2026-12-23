@@ -84,7 +84,8 @@ the checker's arena would outlive the evaluation.
 
 ## Memory
 
-- **Arenas only.** An arena reserves a range of address space (`os.arena_reserve`) and gets its pages as it grows: Linux backs a page when it is first touched, and Windows commits the next 1 MiB when an allocation passes the committed end, from the first allocation. So the compiler reserves for its worst case (4 GiB for the driver, 2 GiB for a workspace) on any machine, and a machine with a small commit limit pays only for what a compile uses. A phase resets an arena; it never frees one object.
+- **Arenas only.** An arena reserves address space with `os.arena_reserve`. Linux backs each page on first touch. Windows commits pages in 1 MiB increments. A phase resets an arena; it never frees one object.
+- **Nested workspaces inherit the parent arena capacity.** A build program must accept the same project as direct compilation and inspection (4 GiB command arenas). A smaller host budget also applies to each child. The input source controls access only: a closed table still forbids disk fallback.
 - **Nothing takes its largest size at the start** (decided by the owner on 2026-12-10). Windows counts each committed page against the commit limit of the machine, even a page that nothing touches; Linux counts only touched pages. A check of `tests/arithmetic.fm` took 1,675 MiB of its arena, as the tables of the checker (425 MiB), the pool of `#run` (a quarter of the arena, 820 MiB) and the arenas of the load workers (16 × 24 MiB) took their largest size: Windows committed 1,363 MiB for one thread, and the parallel tests committed 41.5 GiB in all and passed the limit of the CI machine. Each of them now commits as it fills, and a check of that file commits 40 MiB under Wine, 17 MiB of which is Wine.
 - **The arena of the `Program`** holds the trees, the strings and the merged code until the end of the compile.
 - **Source tables grow in the program arena.** Only the loader appends modules and imports. Keep IDs or values across
@@ -145,12 +146,21 @@ the checker's arena would outlive the evaluation.
 
 ## Interning
 
-Repeated references to one immutable `#load` must share one image offset,
-even after inlining. Use the identity of the compiler-owned bytes to avoid
-scanning the resource at each use. Assign offsets in emission order, including
-the ordered replay of worker output. Neither addresses nor worker order can
-choose the layout. Never reuse temporary storage as an identity. Keep writable
-initializers separate and respect the alignment of each reference.
+Repeated references to the entire `#load` resource share one writable image offset,
+even after inlining. An empty file still needs an address and a trailing NUL.
+Use the checked file identity to avoid scanning the resource at each use.
+Resolve references from code and static data after procedure emission has fixed the size of the writable globals.
+Put loaded bytes before the writable globals so zero-initialized globals can still use the zero-filled tail.
+Neither host addresses nor worker order can choose the layout. Respect the alignment of each typed slice view.
+Keep the file identity in constant aggregate fields that hold a direct view of the resource.
+`::` fixes the address and length of a view. It does not copy the resource bytes.
+An address-ordered index identifies the file and byte offset of a checked range.
+Reserve a byte before and after each resource so empty views cannot meet at allocation boundaries.
+Only the lookup uses host addresses. Resource IDs and the ordered emission still determine image layout.
+An aggregate specialization uses the resource ID and view offset instead of serializing the backing bytes.
+Concatenation owns its bytes. A static `cstring` view can share a resource only if it ends at the resource terminator.
+`#run` results capture their run's bytes through the usual constant object rules.
+Keep ordinary strings in read-only data.
 
 Index ordinary immutable strings by content, including embedded zero bytes.
 A fixed probe limit silently duplicated strings when a large image filled the
@@ -259,6 +269,9 @@ The flag identifies a generic declaration. The checker still decides which argum
   An unresolved unqualified name read by a computed array element causes a wait during a workspace wave.
   If the final evaluation still needs that name, report it at the reference. Keep an existing error from a nested evaluation.
   A computed array has the same size limit as an ordinary array. A second limit on its element count rejects small values.
+  A workspace slice stores its length in 64 bits. Only the backing byte count and offsets must fit in 32 bits.
+  Check the count by division before multiplication. Zero-size elements need no backing bytes.
+  Return a constant result only after all fields and relocations succeed. Stop at the first failure and keep its diagnostic.
   Reserve the storage of all reachable globals and aggregate constants before writing a single address.
   A constant can refer to an object declared later, including a zero-initialized variable at the end of the data section.
   Keep the target symbol and the addend until the writer knows the final section and offset.

@@ -6,6 +6,7 @@
 #import "std:memory"
 #import "../../checker"
 #import "../../ir"
+#import "../../backend"
 
 WASM_PAGE\  _SIZE :: u32(65536)
 WASM_GUARD\ _SIZE :: u32(65536)
@@ -29,6 +30,7 @@ WASM_SEC_TABLE :: u8(4)
 WASM_SEC_MEMORY :: u8(5)
 WASM_SEC_GLOBAL :: u8(6)
 WASM_SEC_EXPORT :: u8(7)
+WASM_SEC_START :: u8(8)
 WASM_SEC_ELEMENT :: u8(9)
 WASM_SEC_CODE :: u8(10)
 WASM_SEC_DATA :: u8(11)
@@ -235,58 +237,75 @@ WASM_OP_F64_REINTERPRET_I64 :: u8(0xBF)
 
 WASM_NO_IDX :: u32(0xFFFF_FFFF)
 WASM_STR_BUCKETS :: 1024
+WASM_BUFFER_LIMIT :: int(0xFFFF_FFFF)
 
 Wasm_Buf :: struct {
-	arena: ^memory.Arena,
-	data:  []u8,
-	len:   u32,
+	arena:   ^memory.Arena,
+	data:    []u8,
+	len:     u32,
+	refused: int,
 }
 
-wasm_buf_init :: proc(arena: ^memory.Arena, cap: u32 = 256) -> Wasm_Buf {
-	c      := cap if cap >= 64 else u32(64)
-	raw, _ := memory.arena_allocate_bytes(arena, int(c), 16)
-	return Wasm_Buf {.arena, data = raw, len = 0}
+wasm_buf_init :: proc(arena: ^memory.Arena, cap: int = 256) -> Wasm_Buf {
+	capacity := max(cap, 64)
+	if capacity > WASM_BUFFER_LIMIT do return { .arena, refused = capacity }
+	raw, allocated := memory.arena_allocate_bytes(arena, capacity, 16)
+	return Wasm_Buf { .arena, data = raw } if allocated else Wasm_Buf { .arena, refused = capacity }
 }
 
-wasm_buf_ensure :: proc(b: ^Wasm_Buf, extra: u32) {
-	need := b.len + extra
-	if int(need) <= len(b.data) do return
-	new_cap := u32(len(b.data)) * 2
-	if new_cap < 256 do new_cap = 256
+wasm_buf_ensure :: proc(b: ^Wasm_Buf, extra: int) -> bool {
+	if b.refused != 0 do return false
+	if extra > WASM_BUFFER_LIMIT - int(b.len) {
+		b.refused = extra
+		return false
+	}
+	need := int(b.len) + extra
+	if need <= len(b.data) do return true
+	new_cap := max(len(b.data) * 2, 256)
 
 	for new_cap < need do new_cap *= 2
 
-	raw, _ := memory.arena_allocate_bytes(b.arena, int(new_cap), 16)
+	new_cap         = min(new_cap, WASM_BUFFER_LIMIT)
+	raw, allocated := memory.arena_allocate_bytes(b.arena, new_cap, 16)
+	if !allocated {
+		b.refused = new_cap
+		return false
+	}
 	if b.len > 0 do _ = memory.bytes_copy(raw[:b.len], b.data[:b.len])
 	b.data = raw
+	return true
+}
+
+wasm_buf_kept :: proc(m: ^Wasm_Module, buffer: ^Wasm_Buf, description: string) -> bool {
+	return wasm_allocation_kept(m, buffer.refused == 0, buffer.refused, description)
 }
 
 wasm_put_u8 :: proc(b: ^Wasm_Buf, v: u8) {
-	wasm_buf_ensure(b, 1)
+	if !wasm_buf_ensure(b, 1) do return
 	b.data[b.len] = v
 	b.len        += 1
 }
 
 wasm_put_bytes :: proc(b: ^Wasm_Buf, src: []u8) {
 	if len(src) == 0 do return
-	wasm_buf_ensure(b, u32(len(src)))
+	if !wasm_buf_ensure(b, len(src)) do return
 	_      = memory.bytes_copy(b.data[b.len:b.len + u32(len(src))], src)
 	b.len += u32(len(src))
 }
 
 wasm_put_u32_leb :: proc(b: ^Wasm_Buf, val_in: u32) {
-	v := val_in
+	bytes: [5]u8
+	v     := val_in
+	count := 0
 
-	for {
-		byte := u8(v & 0x7F)
-		v   >>= 7
-		if v != 0 {
-			wasm_put_u8(b, byte | 0x80)
-		} else {
-			wasm_put_u8(b, byte)
-			break
-		}
+	for v >= 128 {
+		bytes[count] = u8(v) | 0x80
+		count       += 1
+		v >>= 7
 	}
+
+	bytes[count] = u8(v)
+	wasm_put_bytes(b, bytes[:count + 1])
 }
 
 wasm_put_i32_leb :: proc(b: ^Wasm_Buf, val_in: i32) {
@@ -294,24 +313,25 @@ wasm_put_i32_leb :: proc(b: ^Wasm_Buf, val_in: i32) {
 }
 
 wasm_put_i64_leb :: proc(b: ^Wasm_Buf, val_in: i64) {
-	v := val_in
+	bytes: [10]u8
+	v     := val_in
+	count := 0
 
 	for {
 		byte := u8(v & 0x7F)
 		v   >>= 7
 		done := (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0)
-		if !done {
-			wasm_put_u8(b, byte | 0x80)
-		} else {
-			wasm_put_u8(b, byte)
-			break
-		}
+		bytes[count] = byte if done else byte | 0x80
+		count       += 1
+		if done do break
 	}
+
+	wasm_put_bytes(b, bytes[:count])
 }
 
 wasm_put_f32 :: proc(b: ^Wasm_Buf, v: f32) {
 	bits := transmute(u32) v
-	wasm_buf_ensure(b, 4)
+	if !wasm_buf_ensure(b, 4) do return
 	b.data[b.len + 0] = u8(bits)
 	b.data[b.len + 1] = u8(bits >> 8)
 	b.data[b.len + 2] = u8(bits >> 16)
@@ -321,22 +341,44 @@ wasm_put_f32 :: proc(b: ^Wasm_Buf, v: f32) {
 
 wasm_put_f64 :: proc(b: ^Wasm_Buf, v: f64) {
 	bits := transmute(u64) v
-	wasm_buf_ensure(b, 8)
+	if !wasm_buf_ensure(b, 8) do return
 
 	for k in u32(0)..<8 do b.data[b.len + k] = u8(bits >> (k * 8))
 
 	b.len += 8
 }
 
+wasm_leb_length :: proc(value: int) -> int {
+	remaining := value
+	length    := 1
+
+	for remaining >= 128 {
+		remaining >>= 7
+		length     += 1
+	}
+
+	return length
+}
+
 wasm_put_str :: proc(b: ^Wasm_Buf, s: string) {
+	count := min(len(s), WASM_BUFFER_LIMIT + 1)
+	if !wasm_buf_ensure(b, count + wasm_leb_length(count)) do return
 	wasm_put_u32_leb(b, u32(len(s)))
 	if len(s) > 0 do wasm_put_bytes(b, transmute([]u8) s)
 }
 
 wasm_put_section :: proc(out: ^Wasm_Buf, sec_id: u8, payload: []u8) {
+	count := min(len(payload), WASM_BUFFER_LIMIT + 1)
+	if !wasm_buf_ensure(out, 1 + wasm_leb_length(count) + count) do return
 	wasm_put_u8(out, sec_id)
 	wasm_put_u32_leb(out, u32(len(payload)))
 	wasm_put_bytes(out, payload)
+}
+
+wasm_emit_section :: proc(m: ^Wasm_Module, output: ^Wasm_Buf, identifier: u8, section: ^Wasm_Buf) -> bool {
+	if !wasm_buf_kept(m, section, " bytes to a WASM section") do return false
+	wasm_put_section(output, identifier, section.data[:section.len])
+	return wasm_buf_kept(m, output, " bytes to the WASM module")
 }
 
 wasm_op :: proc(b: ^Wasm_Buf, op: u8) { wasm_put_u8(b, op) }
@@ -345,9 +387,9 @@ wasm_i32_const :: proc(b: ^Wasm_Buf, v: i32) { wasm_put_u8(b, WASM_OP_I32_CONST)
 
 wasm_i64_const :: proc(b: ^Wasm_Buf, v: i64) { wasm_put_u8(b, WASM_OP_I64_CONST); wasm_put_i64_leb(b, v) }
 
-wasm_f32_const :: proc(b: ^Wasm_Buf, v: f32) { wasm_put_u8(b, WASM_OP_F32_CONST); wasm_put_f32(b, v) }
+wasm_f32_const :: proc(b: ^Wasm_Buf, v: f32) { if !wasm_buf_ensure(b, 5) do return; wasm_put_u8(b, WASM_OP_F32_CONST); wasm_put_f32(b, v) }
 
-wasm_f64_const :: proc(b: ^Wasm_Buf, v: f64) { wasm_put_u8(b, WASM_OP_F64_CONST); wasm_put_f64(b, v) }
+wasm_f64_const :: proc(b: ^Wasm_Buf, v: f64) { if !wasm_buf_ensure(b, 9) do return; wasm_put_u8(b, WASM_OP_F64_CONST); wasm_put_f64(b, v) }
 
 wasm_local_get :: proc(b: ^Wasm_Buf, idx: u32) { wasm_put_u8(b, WASM_OP_LOCAL_GET); wasm_put_u32_leb(b, idx) }
 
@@ -422,22 +464,28 @@ Wasm_Str_Entry :: struct {
 Wasm_Module :: struct {
 	arena:        ^memory.Arena,
 	program:      ^checker.Program,
+	failed:       bool,
 	types:        []Wasm_Func_Type,
 	type_count:   u32,
 	imports:      []Wasm_Import,
 	import_count: u32,
 	funcs:        []Wasm_Func_Def,
 	func_count:   u32,
+	start_definition:     u32, // One-based index into funcs; zero means no start function.
+	start_slot_addresses: []u32,
 	exports:      []Wasm_Export,
 	export_count: u32,
 	sym_to_func\  _idx: []u32,
 	sym_to_table\ _idx: []u32,
-	table_entries:      []u32,
+	table_symbols:      []u32,
+	referenced_foreign: []bool,
 	table_count:        u32,
 	needs_table:        bool,
 	sym_to_data_addr:   []u32,
 	pending_constants:  collections.Array(u32),
 	constant_object_addrs: []u32,
+	loaded_file_addresses: []u32,
+	loaded_file_alignment: u32,
 	bss_end:      u32,
 	data_base:    u32,
 	data_buf:     Wasm_Buf,
@@ -449,7 +497,45 @@ Wasm_Module :: struct {
 	release_mode:     bool,
 }
 
+wasm_allocation_kept :: proc(m: ^Wasm_Module, allocated: bool, bytes: int, description: string) -> bool {
+	if m.failed do return false
+	m.failed = !backend.codegen_allocated(m.program, allocated, bytes, description)
+	return !m.failed
+}
+
+wasm_allocate_slice :: proc(m: ^Wasm_Module, $Element: typeid, count: int, description: string) -> ([]Element, bool) {
+	if m.failed do return nil, false
+	items, allocated := memory.arena_allocate_slice(m.arena, Element, count)
+	if !wasm_allocation_kept(m, allocated, count * size_of(Element), description) do return nil, false
+	return items, true
+}
+
+wasm_grow_table :: proc(m: ^Wasm_Module, items: [] $Element, minimum: int, description: string) -> ([]Element, bool) {
+	grown := wasm_allocate_slice(m, Element, max(len(items) * 2, minimum), description) or_return
+	_      = copy(grown, items)
+	return grown, true
+}
+
+wasm_layout_error :: proc(m: ^Wasm_Module, subject: string) {
+	if m.failed do return
+	m.failed = true
+	checker.codegen_error_message(m.program, checker.message_one("the layout of ", checker.subject_name(subject), " exceeds the WASM 32-bit address space"), "E7007")
+}
+
+// Keep both the aligned start and exclusive end wide until both fit the target.
+wasm_address_range :: proc(m: ^Wasm_Module, cursor: int, size: int, alignment: u32, subject: string) -> (address: u32, end: u32, ok: bool) {
+	if m.failed do return 0, 0, false
+	start := memory.align_forward(cursor, int(max(alignment, 1)))
+	if size > WASM_BUFFER_LIMIT - start {
+		wasm_layout_error(m, subject)
+		return 0, 0, false
+	}
+	return u32(start), u32(start + size), true
+}
+
 wasm_intern_type :: proc(m: ^Wasm_Module, ft: Wasm_Func_Type) -> u32 {
+	if m.failed do return WASM_NO_IDX
+
 	for i in u32(0)..<m.type_count {
 		existing := &m.types[i]
 		if existing.param_count == ft.param_count && existing.result_count == ft.result_count {
@@ -469,19 +555,16 @@ wasm_intern_type :: proc(m: ^Wasm_Module, ft: Wasm_Func_Type) -> u32 {
 	}
 
 	if int(m.type_count) >= len(m.types) {
-		new_cap := 32 if len(m.types) == 0 else len(m.types) * 2
-		raw, _  := memory.arena_allocate_bytes(m.arena, new_cap * size_of(Wasm_Func_Type), align_of(Wasm_Func_Type))
-		next    := ([^]Wasm_Func_Type)(raw_data(raw))[:new_cap]
-
-		for i in u32(0)..<m.type_count do next[i] = m.types[i]
-
+		next, allocated := wasm_grow_table(m, m.types, 32, " bytes to the WASM type table")
+		if !allocated do return WASM_NO_IDX
 		m.types = next
 	}
 	// Copy param slice into module arena so caller stack slices do not escape.
 	stored := ft
 	if ft.param_count > 0 {
-		pb, _ := memory.arena_allocate_bytes(m.arena, int(ft.param_count), 1)
-		_      = memory.bytes_copy(pb, ft.params[:ft.param_count])
+		pb, allocated := wasm_allocate_slice(m, u8, int(ft.param_count), " bytes to WASM type parameters")
+		if !allocated do return WASM_NO_IDX
+		_ = memory.bytes_copy(pb, ft.params[:ft.param_count])
 		stored.params = pb
 	}
 	idx         := m.type_count
@@ -491,7 +574,9 @@ wasm_intern_type :: proc(m: ^Wasm_Module, ft: Wasm_Func_Type) -> u32 {
 }
 
 wasm_serialize_module :: proc(m: ^Wasm_Module) -> []u8 {
-	out   := wasm_buf_init(m.arena, 65536)
+	if !wasm_buf_kept(m, &m.data_buf, " bytes to the WASM data segment") do return nil
+	out := wasm_buf_init(m.arena, 65536)
+	if !wasm_buf_kept(m, &out, " bytes to the WASM module") do return nil
 	magic := [8]u8 {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00}
 	wasm_put_bytes(&out, magic)
 
@@ -512,7 +597,7 @@ wasm_serialize_module :: proc(m: ^Wasm_Module) -> []u8 {
 			for k in u32(0)..<ft.result_count do wasm_put_u8(&sec, ft.results[k])
 		}
 
-		wasm_put_section(&out, WASM_SEC_TYPE, sec.data[:sec.len])
+		if !wasm_emit_section(m, &out, WASM_SEC_TYPE, &sec) do return nil
 	}
 
 	// Section 2: Import section.
@@ -528,17 +613,17 @@ wasm_serialize_module :: proc(m: ^Wasm_Module) -> []u8 {
 			wasm_put_u32_leb(&sec, imp.type_idx)
 		}
 
-		wasm_put_section(&out, WASM_SEC_IMPORT, sec.data[:sec.len])
+		if !wasm_emit_section(m, &out, WASM_SEC_IMPORT, &sec) do return nil
 	}
 
 	// Section 3: Function section.
 	if m.func_count > 0 {
-		sec := wasm_buf_init(m.arena, m.func_count * 4 + 16)
+		sec := wasm_buf_init(m.arena, int(m.func_count) * 4 + 16)
 		wasm_put_u32_leb(&sec, m.func_count)
 
 		for i in u32(0)..<m.func_count do wasm_put_u32_leb(&sec, m.funcs[i].type_idx)
 
-		wasm_put_section(&out, WASM_SEC_FUNCTION, sec.data[:sec.len])
+		if !wasm_emit_section(m, &out, WASM_SEC_FUNCTION, &sec) do return nil
 	}
 
 	// Section 4: Table section (indirect call function table, slot 0 = null).
@@ -548,20 +633,20 @@ wasm_serialize_module :: proc(m: ^Wasm_Module) -> []u8 {
 		wasm_put_u8(&sec, WASM_VAL_FUNCREF)
 		wasm_put_u8(&sec, 0x00)
 		wasm_put_u32_leb(&sec, m.table_count + 1)
-		wasm_put_section(&out, WASM_SEC_TABLE, sec.data[:sec.len])
+		if !wasm_emit_section(m, &out, WASM_SEC_TABLE, &sec) do return nil
 	}
 
 	// Section 5: Memory section (1 linear memory).
 	{
 		total_end := m.data_base + m.data_buf.len
 		if total_end < WASM_STACK_TOP do total_end = WASM_STACK_TOP
-		init_pages := (total_end + WASM_PAGE_SIZE - 1) / WASM_PAGE_SIZE
+		init_pages := (total_end - 1) / WASM_PAGE_SIZE + 1
 		if init_pages < 32 do init_pages = 32
 		sec := wasm_buf_init(m.arena, 32)
 		wasm_put_u32_leb(&sec, 1)
 		wasm_put_u8(&sec, 0x00)
 		wasm_put_u32_leb(&sec, init_pages)
-		wasm_put_section(&out, WASM_SEC_MEMORY, sec.data[:sec.len])
+		if !wasm_emit_section(m, &out, WASM_SEC_MEMORY, &sec) do return nil
 	}
 
 	// Section 6: Global section (global 0: mutable i32 __stack_pointer).
@@ -572,7 +657,7 @@ wasm_serialize_module :: proc(m: ^Wasm_Module) -> []u8 {
 		wasm_put_u8(&sec, 0x01)
 		wasm_i32_const(&sec, i32(WASM_STACK_TOP))
 		wasm_end(&sec)
-		wasm_put_section(&out, WASM_SEC_GLOBAL, sec.data[:sec.len])
+		if !wasm_emit_section(m, &out, WASM_SEC_GLOBAL, &sec) do return nil
 	}
 
 	// Section 7: Export section.
@@ -587,30 +672,50 @@ wasm_serialize_module :: proc(m: ^Wasm_Module) -> []u8 {
 			wasm_put_u32_leb(&sec, exp.idx)
 		}
 
-		wasm_put_section(&out, WASM_SEC_EXPORT, sec.data[:sec.len])
+		if !wasm_emit_section(m, &out, WASM_SEC_EXPORT, &sec) do return nil
+	}
+
+	if m.start_definition != 0 {
+		sec := wasm_buf_init(m.arena, 5)
+		wasm_put_u32_leb(&sec, m.import_count + m.start_definition - 1)
+		if !wasm_emit_section(m, &out, WASM_SEC_START, &sec) do return nil
 	}
 
 	// Section 9: Element section (populates funcref table slots 1..table_count).
 	if m.table_count > 0 {
-		sec := wasm_buf_init(m.arena, m.table_count * 4 + 32)
+		sec := wasm_buf_init(m.arena, int(m.table_count) * 4 + 32)
 		wasm_put_u32_leb(&sec, 1)
 		wasm_put_u32_leb(&sec, 0)
 		wasm_i32_const(&sec, 1)
 		wasm_end(&sec)
 		wasm_put_u32_leb(&sec, m.table_count)
 
-		for i in u32(0)..<m.table_count do wasm_put_u32_leb(&sec, m.table_entries[i])
+		for i in u32(0)..<m.table_count {
+			function_index := m.sym_to_func_idx[m.table_symbols[i]]
+			if function_index == WASM_NO_IDX {
+				symbol := &m.program.symbols[m.table_symbols[i]]
+				checker.codegen_error_message(m.program, checker.message_one("the WASM table has no function index for ", checker.subject_name(symbol.name), ""), "E7007")
+				return nil
+			}
+			wasm_put_u32_leb(&sec, function_index)
+		}
 
-		wasm_put_section(&out, WASM_SEC_ELEMENT, sec.data[:sec.len])
+		if !wasm_emit_section(m, &out, WASM_SEC_ELEMENT, &sec) do return nil
 	}
 
 	// Section 10: Code section.
 	if m.func_count > 0 {
-		total_code := u32(16)
+		total_code := 16
 
-		for i in u32(0)..<m.func_count do total_code += m.funcs[i].body.len + 8
+		for i in u32(0)..<m.func_count {
+			body := &m.funcs[i].body
+			if !wasm_buf_kept(m, body, " bytes to a WASM function body") do return nil
+			total_code += int(body.len) + 8
+			if total_code > WASM_BUFFER_LIMIT do break
+		}
 
 		sec := wasm_buf_init(m.arena, total_code)
+		if !wasm_buf_kept(m, &sec, " bytes to the WASM code section") do return nil
 		wasm_put_u32_leb(&sec, m.func_count)
 
 		for i in u32(0)..<m.func_count {
@@ -619,19 +724,19 @@ wasm_serialize_module :: proc(m: ^Wasm_Module) -> []u8 {
 			wasm_put_bytes(&sec, body.data[:body.len])
 		}
 
-		wasm_put_section(&out, WASM_SEC_CODE, sec.data[:sec.len])
+		if !wasm_emit_section(m, &out, WASM_SEC_CODE, &sec) do return nil
 	}
 
 	// Section 11: Data section (single active segment at data_base).
 	if m.data_buf.len > 0 {
-		sec := wasm_buf_init(m.arena, m.data_buf.len + 32)
+		sec := wasm_buf_init(m.arena, int(m.data_buf.len) + 32)
 		wasm_put_u32_leb(&sec, 1)
 		wasm_put_u32_leb(&sec, 0)
 		wasm_i32_const(&sec, i32(m.data_base))
 		wasm_end(&sec)
 		wasm_put_u32_leb(&sec, m.data_buf.len)
 		wasm_put_bytes(&sec, m.data_buf.data[:m.data_buf.len])
-		wasm_put_section(&out, WASM_SEC_DATA, sec.data[:sec.len])
+		if !wasm_emit_section(m, &out, WASM_SEC_DATA, &sec) do return nil
 	}
 
 	return out.data[:out.len]

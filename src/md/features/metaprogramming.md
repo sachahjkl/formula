@@ -56,6 +56,11 @@ CRC_TABLE :: #run crc_table_make() // 1 KiB of constant data
 
 - **Any procedure** can run: with loops, pointers, records, arenas and the base library. The restrictions are on its inputs ("Determinism", below), not on its code.
 - **The value** is any type with no pointer, or a slice or a pointer to memory that the run allocated: the compiler copies that memory into the read-only data of the program.
+- **Typed names.** For `A: T: R`, resolve the named constant before linking its storage. Require the exact type `T`.
+  A literal can own static storage without a folded value. A `#run` result can contain relocations.
+  Keep the original owner in both cases. An integer copy loses the target of a relocation.
+  Leave conversions to the ordinary initializer checks and keep the declaration busy during lookup.
+- **Bit fields.** A named `#run` result already holds the bits in storage order. Keep both words of a 128-bit result in read-only data. A field selection and a local copy must read the same bits, even across bit 64. Smaller results fit in a register.
 - **The order.** A `#run` needs the typecheck of the procedures that it calls, and their IR. The compiler typechecks and lowers them first, on demand ([../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md), "Typecheck").
 - **Constant dependencies.** A constant is busy while the compiler checks and runs its initializer. A read of that constant, including a field or an element, is a declaration cycle. A recursive procedure can run if it does not read a constant that is still busy.
 
@@ -155,6 +160,9 @@ result. An edit still requires the declaration of the current wave. A reference 
 reusing a workspace must not silently redirect an old reference. A type in the child is not a typeid of the parent.
 Copy only the public data into the build program. Keep type fields and output bytes available on demand. A result must
 not borrow strings from a cleared child arena. Use the existing constant object and interpreter machinery for records.
+When a constant object stores a string or cstring, copy its backing bytes and a trailing NUL into the receiving program.
+The interpreter can keep those bytes as a lookup key after the child exits. For a file already owned by the receiving
+program, reuse its terminated storage and keep the view offset in the relocation.
 
 ```formula
 #module build
@@ -202,8 +210,13 @@ The compiler works in parallel, so the order in which declarations finish their 
 
 1. **A wave** is the set of units that finished a step since the last delivery. At the barrier, the compiler sorts the wave by a stable key: the index of the source module in the order of the inputs, the path of the file in the source module, and the offset of the declaration in the file. Generated text has the key of the message that added it, then the order of the additions.
 2. **The build program reads the whole wave**, in that order, while the compiler waits. Code that it adds goes to the next wave.
-3. **`Typechecked_All`** comes when no unit is left. If the build program adds code during it, the compiler typechecks that code and sends `Typechecked_All` again. A workspace that adds code at each of 16 rounds of `Typechecked_All` stops with an error: the bound is an option.
+3. **`Typechecked_All`** returns control to the build program when no more declarations are ready. All additions pending at this boundary start one more round. The calls run within the interpreter's step budget. A fixed round count rejects finite generators and makes their outcome depend on internal retries in modification mode. Before `workspace_begin`, additions join the initial source. During checking, queue them until the next `Typechecked_All` boundary. From `Generated_All` onward, `code_add` returns false.
 4. **The layout of `Context` is closed** at the first `Typechecked_All` ([context.md](context.md), "Refused forms").
+
+An accepted addition belongs to the build. If the scanner or parser rejects it, finish with the original diagnostic.
+The offset in `<code_add>` refers to the pending text, including the newline between additions in the same round.
+A rejected replacement stays local to the edit. A storage error ends the build in both cases.
+Report the source of the diagnostic even when the error prevented the creation of a file or a syntax tree.
 
 The cost of a barrier is the wait of the threads for the slowest unit of the wave. The compiler makes a wave at the end of each phase, and inside a phase only when the build program intercepts the messages of that step.
 
@@ -257,6 +270,10 @@ A modification is deterministic only if no other unit used the old form before i
 - **A later window is refused.** At a later wave, a `#run` can have executed the old body or not, depending on the schedule. A modification there makes the output depend on the schedule.
 
 ### How a reader sees a modification
+
+An accepted edit needs the complete replacement text and both BLAKE3 hashes, including the hash of empty text after removal.
+A window or syntax refusal leaves the workspace usable. A storage failure ends it with E5004.
+Publishing a partial record or a shortened procedure name makes the build result disagree with the source or the image.
 
 - **The build record** holds one entry for each modification: the declaration (source module, file, offset, name), the window, the kind (replace, remove, body, attributes), the BLAKE3 hash of the canonical encoding of its `Code` tree before and after, and the place of the call in the build program. A recipe of modus keeps the build record with the outputs.
 - **The code that runs has a place.** A body built from a `Code` value points to the source of the build program; a body built from a string points to its generated file ("The place of generated code"). So a debugger shows the code that runs, not the replaced body.
@@ -327,7 +344,7 @@ Field validators pass `type_info(T).fields[index].location` to `compiler.error`.
 - **`base:compiler` runs at compile time.** A workspace compiles a root inside the build program. `output_write` writes only in the `--out` folder (`build/out` by default) and refuses names with `..`. A command without an output folder runs the build program and reports the same errors. In that case `output_write` returns `true` without writing.
 - **Direct checks and compilation.** `workspace_check(w, root)` checks the root and its imports without emitting code. Both direct calls return a `Build_Result`. `code_add(w, source)` adds text to the root module. Each direct compile starts again from the sources and the added text in order.
 - **Declaration order.** A workspace reports files in load order and symbols in registration order within each file. Registration can interleave files. Count eligible symbols by file, prefix the counts, then scatter symbols in registration order. Scanning every symbol for each file made report collection quadratic.
-- **Incremental messages.** After `workspace_begin(w, root)` succeeds, call `message_next(w)` until `message.kind == .Complete`. Read `message.declaration` on `.Parsed` and `.Typechecked`, and `message.phase` on `.Phase`. At `Phase.Typechecked_All`, `message.checked` counts the units checked in the last round. Read `message.result` only on `.Complete`, and use `message.result.ok` to test success. If `code_add` adds text at `Typechecked_All`, the next round delivers only declarations that no previous round delivered. The 16th round stops the build. Code generation runs once after the last round. A workspace uses the same declaration passes as a build, so it expands top-level `#if` and `#insert`.
+- **Incremental messages.** After `workspace_begin(w, root)` succeeds, call `message_next(w)` until `message.kind == .Complete`. Read `message.declaration` on `.Parsed` and `.Typechecked`, and `message.phase` on `.Phase`. At `Phase.Typechecked_All`, `message.checked` counts the units checked in the last round. Read `message.result` only on `.Complete`, and use `message.result.ok` to test success. If `code_add` adds text at `Typechecked_All`, the next round delivers only declarations that no previous round delivered. A failed append stops the run before the compiler can check incomplete text. Code generation runs once after the last round. A workspace uses the same declaration passes as a build, so it expands top-level `#if` and `#insert`.
 - **A missing name waits.** In a workspace that gives messages, a name that no scope has makes its unit wait on it instead of a diagnostic: a declaration of a file, a body, or a directive statement ([../infrastructure/units.md](../infrastructure/units.md)). A unit that reads a waiting declaration, or runs a procedure whose body waits, waits on it. A declaration whose text holds a wait (from its first token to the next declaration of its file) gets its Typechecked message in the round where its units check with no wait. If the build program adds code at Typechecked_All, the next round parses it into the same source, declares its names, and checks its units and the units whose waits it satisfies: no other unit checks again. If it adds nothing, the waiting units check again with no waits, so their missing names give the diagnostics of a plain compile, with their suggestions, and the workspace fails. `examples/commands` is one loop over one workspace: `main` names `COMMANDS` and `run_command`, which the build program writes from the `@(command)` procedures that the messages give.
 - **The wait is a unit that checks again from its start, not a suspended unit.** A unit that waits keeps nothing: its diagnostics go nowhere, and when it checks again its node facts are written again, its entities and constants of the first check are abandoned, a record declaration keeps its type, and a procedure literal takes back its procedure. The rounds run on one thread in the order of the units, so the result stays a function of the root and of the added texts. A checker that suspends a unit in place is layer 4 of [../infrastructure/units.md](../infrastructure/units.md).
 - **Parallel waves and declared inputs.** An incremental workspace checks speculative body waves in parallel and checks waiting units in deterministic order. `compiler.input_file` and `compiler.input_folder` restrict pure workspace `#load` reads to declared paths. The built-in standard library can read its own bundled resources by relative path, including the export lists that the default Windows allocators need. Both the source and the resource must stay inside the built-in library. A project that replaces `std:` must declare its inputs. `result.inputs` lists the normalized paths and 64-character BLAKE3 hashes for source and `#load` files in path order. Cache manifests track `#load` files and invalidate the cache on edits. `--schedule-seed=<N>` changes the worker queue order to verify that outputs remain byte-identical.

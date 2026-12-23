@@ -9,6 +9,8 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
 
 ## Decisions
 
+- **A bit field takes its value in the declared member type.** Literals and assignments evaluate each value once. A 128-bit integer or enum produces two words even for a four-bit member. Only insertion uses the offset and width to select bits and preserve adjacent members.
+
 - **Unary plus preserves its operand.** Evaluate a memory-backed operand before writing the destination. A literal can read the previous value of that destination. Skip a chain of plus signs together so it consumes no extra stack per sign.
 
 - **An intrinsic with several results writes them to memory.** `Intrinsic` gives one value in rax. `cpuid` (four `u32`), the 128-by-64 `div` (quotient and remainder), `rdrand` and `rdseed` (value and carry) and `xgetbv` (two `u32`) take the address of the tuple as their last argument (`Cpuid`, `Divide_Wide`, `Random`, `Random_Seed`, `Read_Extended_Control`); the selector stores each register at the offset of the tuple, and the lowering checks those offsets (`tuple_has_offsets`). The tuple slot escapes into the intrinsic, so the passes keep it in memory and reload it after the intrinsic. *Refused:* an operation that names "register r of intrinsic v" — the allocator would need a value with no instruction of its own; and one intrinsic for each result — `cpuid` and `div` would run four or two times.
@@ -23,7 +25,7 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
   Nested options retain each level of presence. An empty inner option is a valid payload of the outer option. Test the outer tag for equality with `nil`, extraction and fallback. Clearing the payload through its address leaves that tag set.
 - **Address extraction selects the storage once.** A successful `&slot.?` aliases the payload. On failure it returns a null address and a false flag. If the fallback fills the slot, keep the fallback result for this evaluation. A later extraction sees the new payload.
 - **A failed two-result extraction overwrites both destinations.** Return the zero value and `false` for an inactive variant or an empty option. Never expose bytes from another variant or retain a previous result. A successful value extraction copies the payload, while address extraction aliases its storage.
-- **A nonempty slice literal borrows a checked fixed array.** The checker keeps its type on a hidden local or on the literal in a global initializer. Startup slots have static storage. The largest occupied index determines the length. Check the count before narrowing it and let array layout check the byte size.
+- **A nonempty slice literal borrows a checked fixed array.** The checker keeps its type on a hidden local or on the literal in a global initializer. Startup slots have static storage on native targets and WASM. The largest occupied index determines the length. Check the count before narrowing it and let array layout check the byte size.
   Build the full slice before filling the array. This preserves evaluation order. The usual array initializer clears gaps and scatters each `#soa` row into its columns. A `#soa` slice stores one pointer per column before the length. An empty literal clears the entire header.
   A constant slice refers to one stored array. Each column pointer is a relocation with its own offset into that array.
   The length occupies the final word, including for a record with no fields. An empty slice has no relocations.
@@ -37,7 +39,20 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
   A field promoted by `using` keeps the first direct field on its path. That field selects the column.
   Subtract its offset from the first address calculation. Offsets after a pointer load are relative to its target.
   Compare the elements of corresponding columns. Never compare the padding between columns or assume the stride of an ordinary array.
-- **`cstring(text)` reads the pointer of the string.** A constant string points to its bytes in read-only data, as [one_ir.md](one_ir.md), "types and places", gives it. A `[]u8` from a constant string or the bytes of a `#load` is the same pair. The checker rejects numeric conversions of structs before lowering, including elements gathered from `#soa` columns.
+- **`cstring(text)` reads the pointer of the string.** Ordinary constant strings point to read-only data. A direct `#load` view points to the writable bytes of its resource. A slice keeps the same address and counts whole elements. The checker rejects numeric conversions of structs before lowering, including elements gathered from `#soa` columns.
+- **A substring of a loaded resource is a view, including in a constant declaration.**
+  Use the checked range index to lower its resource address and byte offset, with its own length.
+  Fold the bounds when known. Read the bytes when the code runs, including for constant indices and string matches.
+- **Read-only literals and constant `cstring` arguments share addresses in a run.**
+  Intern them by their full contents, including any bytes after an embedded NUL.
+  The table belongs to one run and uses its bounded data arena. A nested run has its own table.
+  Keep writable resource views keyed by file identity and byte offset.
+  A `cstring` copy of a nonterminal resource view uses read-only text storage.
+  A committed `cstring` keeps the full text backing, including bytes after its first NUL.
+  A projection from a committed object keeps the descriptor relocation when the target owns private bytes.
+  A modified resource has its own target. Rebuilding the descriptor from its contents loses aliases and non-null empty views.
+  Constant evaluation can inspect the bytes without changing the target or its offset.
+  `#no_reset` still commits objects between runs. It does not keep the intern table.
 - **The instructions of a kernel are one `Intrinsic` each** (`lower_kernel_intrinsic`): `Port_In` and `Port_Out` (the width in `constants`), `Read_Model_Specific` (two `u32` at the address of the tuple, as `xgetbv`), `Write_Model_Specific`, `Set_Extended_Control`, `Read_Control`, `Write_Control`, `Read_Debug` and `Write_Debug` (the number of the register in `constants`, a constant that the checker verifies), `Interrupts_Off`, `Interrupts_On`, `User_Access_On`, `User_Access_Off`, `Invalidate_Page`, `Flush_Cache_Line`, `Load_Interrupt_Table`, `Load_Task_Register` and `Load_Through_Gs`. Each takes its operands in rax, rcx, rdx or r11, which the allocator gives up at an intrinsic, and the checker gives each argument the type of its parameter. *Refused:* one `Intrinsic` for each control or debug register — eleven operations that differ by one byte of the encoding.
 - **A call of a `base:compiler` procedure in compiled code traps** (`lower_host_builtin`): those procedures exist only in the interpreter of `#run` ([../features/metaprogramming.md](../features/metaprogramming.md)). A Formula procedure first calls the handler of the context with "a procedure of base:compiler runs only in #run", as `panic` does. *Refused:* an error of the check — one procedure can run in `#run` and also be compiled, and only the reach of the code generation knows that a compiled call runs.
 - **A shift by a 128-bit count** takes the low word as the count when the high word is zero, else the largest `u64` (`lower_shift_count`), so a count at or past the width gives zero, or the sign for a signed right shift, as each narrower count does. The AST backend shifted by the low word alone: `x << (1 << 64 | 3)` shifted by 3.

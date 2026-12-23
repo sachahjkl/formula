@@ -417,6 +417,15 @@ compile_to_wasm ─▶ wasm_compile_function             (step 6)
 - **`Program.evaluate` is a procedure value that the driver sets.** `ir` imports `checker`, so the checker cannot call `ir` directly.
 - **`const_eval` stays in the checker.** A constant such as `4 * 1024` must not pay a lowering.
 
+## WebAssembly import discovery
+
+The backend finds foreign procedures in direct calls and procedure addresses in SSA IR. A procedure address also counts when static data stores it.
+The backend materializes global initializers and constants reached through IR addresses and relocations before it assigns function indices.
+The same data writer discovers procedure references and writes their table slots. It reserves storage before following relocations so an object cycle terminates.
+
+The procedure table holds symbol identifiers until the import set is complete.
+Imports keep canonical symbol order and precede the defined functions. Table slot zero stays null, even when the first import has function index zero.
+
 ## WebAssembly label stack
 
 The reducible CFG emitter keeps one stack entry per open WebAssembly control frame that can enclose an SSA edge.
@@ -542,9 +551,21 @@ On 2026-12-11, `check src/driver` (the frozen corpus of `cg.sh`) costs 2,305 mil
 
 ### Results as constant data
 
+- **A scalar string result keeps its view.** Reuse a loaded file only if all its bytes and its trailing NUL still match.
+  Otherwise copy the changed text into program storage before the run ends. Keep the offset and visible length, including zero.
+  The first NUL limits a conversion from `cstring`. Bytes after it still belong to the same storage.
 - **A result stores bytes and relocations.** A relocation names a program symbol or a constant object and a byte offset. The writer emits the target once. Reachability keeps the targets that the result names.
+- **Constant objects store integers in the byte order of the field or element type.** The checker encodes an integer when writing an object and decodes it before normalizing a scalar projection. IR registers carry the storage bits of a big-endian integer. A scalar `#run` result decodes those bits before it becomes a checker value. A `bit_field` checker value already holds storage bits, including when a literal, a projection or a `#run` produces it. The interpreter and writers copy these bits and aggregate bytes as they are.
+- **A bit-field member occupies a range in the numeric backing word.** Insert the member's numeric value into that range, then encode the backing word. On a read, encode the extracted value if the member itself has an explicit byte order.
 - **A program symbol keeps its address.** A reference to a constant or global keeps the symbol and the offset within it. A run can write to its copy of an ordinary global. Those writes do not replace the native initializer.
-- **WASM reserves referenced constant symbols before writing their bytes.** A queue processes those symbols in discovery order, including ones discovered from another constant. A retained global with a published value uses initialized data even if it has no source initializer.
+- **WASM runs the shared startup plan.** WASM lowers the same startup plan into a symbol-free IR function. The module start section calls it once per instance, after active data and the procedure table are ready. It does not call `main`. Ordinary globals and startup slots use zero-initialized memory. Each startup slot has a separate address, including slots larger than the shadow stack. A published `#no_reset` value uses data and skips its initializer. The checker prepares addressable constants before selection; selection does not fold global initializers.
+- **WASM reserves referenced constant symbols before writing their bytes.** A queue processes those symbols in discovery order, including ones discovered from another constant. The checker folds ordinary aggregate initializers into the same constant values as `#run`. WASM reports a missing representation when a constant needs storage; it cannot substitute zero bytes for the initializer.
+- **WASM reserves writable data by loaded file ID.** IR literals and static views add the view offset to the file address. Constant object relocations add their addend to the same file address.
+  Distinct files have distinct addresses, even if they contain equal bytes or are empty. The allocation includes a trailing NUL and uses the alignment required by typed slices.
+  A static `cstring` can borrow a file's NUL only if its view ends at that NUL. Otherwise it uses the usual terminated string storage. Ordinary string interning still uses content.
+- **A WASM byte buffer keeps its first refusal.** A refused write keeps its length and previous bytes. The code and section writers check the buffer before copying it into the output. The module writer reports the refusal and returns no bytes. Buffer counts use wide arithmetic before conversion to the WASM length.
+- **WASM stops at the first assembly failure.** Typed tables publish their counts and storage only after allocation. A function stops selecting instructions when its code buffer or the module fails. BSS, active data and shadow stack frames use wide arithmetic for alignment and size before the writer converts an address to 32 bits.
+- **One aligned frame must fit the reserved shadow stack.** The writer rejects a frame larger than the fixed reserve. A framed call traps if its incoming stack pointer is below the guard boundary plus its frame size. This check precedes the subtraction and the update of the stack pointer. Calls without a frame leave the stack pointer unchanged.
 - **Each run maps a constant object once.** Copies of distinct headers can refer to the same backing object. Materialization reserves the address before it patches relocations so cycles can refer back to that address. A nested run has its own mapping.
 - **The commit walks typed addresses with a worklist.** It reuses existing constant objects and copies each private allocation at most once. A view keeps its offset and length. Views of input text need only the bytes they expose. The commit rejects an address outside live storage.
 - **The walk reads unchanged bytes.** Different types can reach the same address slot. Validate each typed view and follow its pointee before clearing any slot. Finish in object and byte order, publishing one relocation per slot. Clear at the width of the slot. Materialization patches only the target pointer width.

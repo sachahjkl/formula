@@ -1,8 +1,51 @@
 #module workspace_declaration_order
 
 #import "formula:checker"
+#import "formula:trace"
 #import "std:memory"
+#import "std:os"
 #import "std:testing"
+
+@(test)
+workspace_arena_lifetime :: proc(test: ^testing.T) {
+	storage: [1]u8
+	small := memory.arena_make(storage[:])
+	slot: [1]checker.Workspace_State
+	parent     := checker.Program {arena = &small, workspaces = slot[:]}
+	evaluation := checker.Comptime_Eval {program = &parent}
+	_ = checker.eval_host_builtin_values(&evaluation, checker.NO_FILE, checker.BUILTIN_HOST_WORKSPACE_CREATE, nil, 0)
+	if !testing.expect(test, evaluation.error_id == "E5004" && parent.workspace_count == 0, "Refuse a missing descriptor before publication") do return
+
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the parent arena") do return
+	defer os.arena_release(arena)
+	created: bool
+	parent, created = checker.program_create(&arena)
+	if !testing.expect(test, created, "Create the parent program") do return
+	defer checker.program_destroy(&parent)
+	evaluation = checker.Comptime_Eval {program = &parent}
+	invalid   := checker.Comptime_Value.[{}]
+	_ = checker.eval_host_builtin_values(&evaluation, checker.NO_FILE, checker.BUILTIN_HOST_WORKSPACE_CREATE, invalid[:], 0)
+	if !testing.expect(test, evaluation.error_id == "E7093" && parent.workspace_count == 0, "Reject invalid options without publishing a workspace") do return
+
+	evaluation = checker.Comptime_Eval {program = &parent}
+	first: ^memory.Arena
+
+	for index in 0..<33 {
+		handle := checker.eval_host_builtin_values(&evaluation, checker.NO_FILE, checker.BUILTIN_HOST_WORKSPACE_CREATE, nil, 0)
+		if !testing.expect(test, !evaluation.had_error && handle.int_val == i64(index + 1), "Create the next workspace") do return
+		if index == 0 {
+			first   = parent.workspaces[0].arena
+			loaded := checker.workspace_reset_sub(&parent.workspaces[0], &parent, "tests/data/absent_workspace_root.fm", "")
+			if !testing.expect(test, !loaded && parent.workspaces[0].failed && parent.workspaces[0].sub != nil, "Keep a failed child until teardown") do return
+		}
+		current := &parent.workspaces[0]
+		if !testing.expect(test, current.arena == first && current.sub.arena == first, "Keep the original descriptor through each growth") do return
+	}
+
+	checker.program_destroy_workspaces(&parent)
+	testing.expect(test, parent.workspace_count == 0 && parent.workspaces[0].sub == nil && parent.workspaces[0].arena == nil, "Detach the failed child before parent teardown")
+}
 
 @(test)
 interleaved_declarations :: proc(test: ^testing.T) {
@@ -23,15 +66,132 @@ interleaved_declarations :: proc(test: ^testing.T) {
 		{kind = .Proc, name = "outside", file_index = checker.File_Id(3)},
 	}
 	program := checker.Program {.files, .modules, .symbols, file_count = u32(len(files)), module_count = u32(len(modules)), symbol_count = u32(len(symbols))}
-	state   := checker.Workspace_State {sub = &program, arena = memory.arena_make(storage[:])}
-	checker.workspace_collect_user_decls(&state)
-	if !testing.expect_value(test, state.decl_count, 4) do return
+	arena   := memory.arena_make(storage[:])
+	state   := checker.Workspace_State {sub = &program, arena = &arena}
+	if !testing.expect_value(test, checker.workspace_collect_user_decls(&state), true) do return
+	if !testing.expect_value(test, len(state.decl_syms), 4) do return
 
 	for id, position in u32.[2, 6, 1, 7] do testing.expect_value(test, state.decl_syms[position], id)
 
 	symbols[1].removed = true
-	checker.workspace_collect_user_decls(&state)
-	if !testing.expect_value(test, state.decl_count, 3) do return
+	if !testing.expect_value(test, checker.workspace_collect_user_decls(&state), true) do return
+	if !testing.expect_value(test, len(state.decl_syms), 3) do return
 
 	for id, position in u32.[2, 6, 7] do testing.expect_value(test, state.decl_syms[position], id)
+}
+
+@(test)
+input_storage :: proc(test: ^testing.T) {
+	storage: [512]u8
+	file: checker.Source_File
+	file.path = "src/./main.fm"
+	files    := []^checker.Source_File {&file}
+	diagnostics: [2]trace.Diagnostic
+
+	for capacity in 0..=len(storage) {
+		program := checker.Program {.files, file_count = 1, diagnostics = diagnostics[:]}
+		arena   := memory.arena_make(storage[:capacity])
+		state   := checker.Workspace_State {sub = &program, arena = &arena}
+		result  := checker.workspace_snapshot(&state, 1)
+		if result.ok {
+			if !testing.expect_value(test, len(result.inputs), 1) do continue
+			testing.expect_value(test, result.inputs[0].path, "src/main.fm")
+			testing.expect_value(test, len(result.inputs[0].hash), 64)
+		} else {
+			testing.expect_value(test, len(result.inputs), 0)
+			testing.expect_value(test, state.failed && program.table_full, true)
+			if testing.expect_value(test, program.diagnostic_count, 1) do testing.expect_value(test, diagnostics[0].rule_id, "E5004")
+		}
+	}
+}
+
+@(test)
+snapshot_inputs :: proc(test: ^testing.T) {
+	storage: [8192]u8
+	first, duplicate, generated, builtin: checker.Source_File
+	first.path     = "src/./main.fm"
+	duplicate.path = "src/main.fm"
+	duplicate.origin_file = checker.File_Id(1)
+	duplicate.ast.source  = "different"
+	generated.path        = "generated.fm"
+	builtin.path        = "base:runtime"
+	builtin.origin_file = checker.File_Id(3)
+	files := []^checker.Source_File {&first, &duplicate, &generated, &builtin}
+	loads: [32]checker.Loaded_File
+	first_hash := "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+	other_hash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	for &load in loads do load = { path = "z", blake3_hex = other_hash }
+
+	loads[30].path = "src/main.fm"
+	loads[31].path = "a"
+	program       := checker.Program {.files, file_count = u32(len(files)), loaded_files = loads[:], loaded_file_count = u32(len(loads))}
+	arena         := memory.arena_make(storage[:])
+	state         := checker.Workspace_State {sub = &program, arena = &arena}
+	first_result  := checker.workspace_snapshot(&state, 1)
+	if !testing.expect_value(test, first_result.ok && len(first_result.inputs) == 3, true) do return
+	first.ast.source = "changed"
+	loads[31].path   = "b"
+	second := checker.workspace_snapshot(&state, 1)
+	if !testing.expect_value(test, second.ok && len(second.inputs) == 3, true) do return
+	testing.expect_value(test, first_result.inputs[0].path, "a")
+	testing.expect_value(test, first_result.inputs[1].path, "src/main.fm")
+	testing.expect_value(test, first_result.inputs[1].hash, first_hash)
+	testing.expect_value(test, first_result.inputs[2].path, "z")
+	testing.expect_value(test, first_result.inputs[2].hash, other_hash)
+	testing.expect_value(test, second.inputs[0].path, "b")
+	testing.expect_value(test, second.inputs[1].hash != first_hash, true)
+}
+
+@(test)
+snapshot_failure :: proc(test: ^testing.T) {
+	storage: [1024]u8
+	diagnostics: [2]trace.Diagnostic
+	diagnostics[0] = {rule_id = "E5416", message = "original diagnostic"}
+	loads: [64]checker.Loaded_File
+	program := checker.Program {diagnostics = diagnostics[:], diagnostic_count = 1, loaded_files = loads[:], loaded_file_count = u32(len(loads))}
+	arena   := memory.arena_make(storage[:])
+	state   := checker.Workspace_State {sub = &program, arena = &arena, failed = true, has_output = true}
+	result  := checker.workspace_snapshot(&state, 1)
+	testing.expect_value(test, result.ok || result.output.available, false)
+	if !testing.expect_value(test, len(result.diagnostics), 2) do return
+	testing.expect_value(test, result.diagnostics[0].rule_id, "E5416")
+	testing.expect_value(test, result.diagnostics[1].rule_id, "E5004")
+	again := checker.workspace_snapshot(&state, 1)
+	testing.expect_value(test, again.ok, false)
+	testing.expect_value(test, program.diagnostic_count, 2)
+}
+
+@(test)
+wave_storage :: proc(test: ^testing.T) {
+	storage: [16]u8
+	file: checker.Source_File
+	files   := []^checker.Source_File {&file}
+	modules := []checker.Module_Info {{path = "app"}}
+	symbols := []checker.Symbol_Info {{}, {kind = .Proc, name = "main"}}
+	diagnostics: [2]trace.Diagnostic
+
+	for capacity in int.[0, 4, 8] {
+		program := checker.Program {.files, .modules, .symbols, file_count = 1, module_count = 1, symbol_count = 2, diagnostics = diagnostics[:]}
+		arena   := memory.arena_make(storage[:capacity])
+		state := checker.Workspace_State {sub = &program, arena = &arena, phase_state = .Typechecked_Wave,
+			decl_syms = []u32 {1}, wave_syms = []u32 {0}, wave_cursor = 1}
+		testing.expect_value(test, checker.workspace_build_wave(&state), false)
+		testing.expect_value(test, state.failed && program.table_full, true)
+		testing.expect_value(test, len(state.decl_syms) + len(state.wave_syms), 0)
+		testing.expect_value(test, state.wave_cursor, 0)
+		testing.expect_value(test, state.phase_state == .Finished, true)
+		testing.expect_value(test, checker.workspace_message_next_impl(&program, &state), 0)
+		testing.expect_value(test, symbols[1].delivered, false)
+		if testing.expect_value(test, program.diagnostic_count, 1) do testing.expect_value(test, diagnostics[0].rule_id, "E5004")
+	}
+
+	// A parsed wave needs only the file cursor and the declaration index.
+	program := checker.Program {.files, .modules, .symbols, file_count = 1, module_count = 1, symbol_count = 2}
+	arena   := memory.arena_make(storage[:8])
+	state   := checker.Workspace_State {sub = &program, arena = &arena}
+	if !testing.expect_value(test, checker.workspace_build_wave(&state, parsed = true), true) do return
+	testing.expect_value(test, checker.workspace_message_next_impl(&program, &state), 4)
+	testing.expect_value(test, state.last_decl, 0)
+	testing.expect_value(test, checker.workspace_message_next_impl(&program, &state), 2)
 }

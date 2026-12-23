@@ -413,6 +413,10 @@ A floating-point variable or parameter gives `1 / 2` a floating-point context.
 An explicit conversion first evaluates its operand. Thus `f32(1 / 2)` converts the integer zero.
 For a fraction, write `f32(1.0 / 2)`.
 
+Use a type such as `u16be` or `i32be` to store the most significant byte first.
+The same byte order applies to fields and array elements in constants.
+Convert the element to its native-order type, such as `u16` or `i32`, to use its numeric value.
+
 ```formula
 #module numeric_bounds
 
@@ -1089,6 +1093,13 @@ main :: proc() {
 
 Use `...` for extra C arguments. An explicit convention on a procedure overrides the block convention.
 If several blocks share a library, declare `libc :: #foreign "libc.so.6"` once. Then write `#foreign libc "c" { ... }`.
+
+`string(value)` converts a `cstring` into a view of the same bytes. It reads the length up to the first zero byte.
+For example, `len(string(cstring("a\x00b")))` is 1. A nil `cstring` gives an empty string.
+Both `string(value)` and `cast(string) value` apply this rule, including with distinct types.
+
+An executable conversion reads the length when it runs. A constant declaration computes the length once.
+A `cstring` of a constant `#load` suffix borrows the file's terminator. An earlier subrange uses an independent terminated copy.
 
 Build programs emit executables and relocatable objects directly with `elf.write`, `elf.write_dynamic`, `elf.write_object`, `pe.write`, `pe.write_windows`, and `pe.write_object` (Windows COFF `.obj`).
 

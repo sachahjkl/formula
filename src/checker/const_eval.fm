@@ -564,10 +564,13 @@ infer_const_leaf_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Ty
 	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
 		base_node := f.ast.nodes[n.a]
 		member    := node_tok_text(p, file_index, n.token)
+		base_type := infer_const_explicit_type(p, file_index, n.a)
+		if base_type != TYPE_INVALID && p.types[type_unwrap_distinct(p, base_type)].kind == .Bit_Field {
+			if field, found := lookup_bit_field_member(p, base_type, member); found do return p.fields[field].type_id
+		}
 		if member == "first" || member == "last" {
-			bt := infer_const_explicit_type(p, file_index, n.a)
-			if bt != TYPE_INVALID && p.types[bt].kind == .Bit_Set {
-				et := p.types[bt].element_type
+			if base_type != TYPE_INVALID && p.types[base_type].kind == .Bit_Set {
+				et := p.types[base_type].element_type
 				if et != TYPE_INVALID && p.types[et].kind == .Enum do return et
 			}
 		}
@@ -642,39 +645,113 @@ constant_string_scratch :: proc() -> memory.Growing_Arena {
 	return memory.growing_arena_make(os.heap_allocator())
 }
 
+@(private = "file")
+String_Evaluation :: struct {
+	diagnose_slice_bounds: bool,
+	static_text: bool,
+	view:        ^Constant_Text,
+}
+
+// A plain constant owns its visible bytes. A view can start inside a larger backing string.
+Constant_Text :: struct {
+	visible:     string,
+	backing:     string,
+	offset:      int,
+	has_backing: bool,
+}
+
+// Keep the visible bytes available to existing constant consumers. Only a text view uses the integer payload.
+constant_text_value :: proc(text: Constant_Text, type: Type_Id) -> Comptime_Value {
+	value := Comptime_Value {kind = .String, type_id = type, str_val = text.visible}
+	if text.has_backing {
+		value.int_hi  = u64(len(text.backing)) + 1
+		value.int_val = i64(text.offset)
+	}
+	return value
+}
+
+constant_value_text :: proc(value: Comptime_Value) -> Constant_Text {
+	text := Constant_Text {visible = value.str_val, backing = value.str_val}
+	if value.kind == .String && value.int_hi != 0 {
+		base        := ([^]u8)(uintptr(raw_data(value.str_val)) - uintptr(value.int_val))
+		text.backing = transmute(string) base[:int(value.int_hi - 1)]
+		text.offset  = int(value.int_val)
+		text.has_backing = true
+	}
+	return text
+}
+
+constant_symbol_text :: proc(p: ^Program, symbol: ^Symbol_Info) -> Constant_Text {
+	if id := symbol.kind_data.constant.comptime_id; id != 0 {
+		value := p.comptime_values[id]
+		if value.kind == .String do return constant_value_text(value)
+	}
+	text := symbol.kind_data.constant.extra.text
+	return {visible = text, backing = text}
+}
+
+eval_const_text_in :: proc(arena: ^memory.Arena, p: ^Program, file_index: File_Id, node: u32, diagnose_slice_bounds := false, static_text := false) -> (result: Constant_Text, ok: bool) {
+	if arena == nil do return {}, false
+	text, known := eval_string_bytes(memory.arena_allocator(arena), p, file_index, node, {.diagnose_slice_bounds, .static_text, view = &result})
+	if !known do return {}, false
+	result.visible = text
+	if !result.has_backing do result.backing = text
+	return result, true
+}
+
 // A module constant reports invalid slice bounds here because it has no runtime bounds check.
-eval_const_string_in :: proc(arena: ^memory.Arena, p: ^Program, file_index: File_Id, node: u32, diagnose_slice_bounds := false) -> (value: string, ok: bool) {
+eval_const_string_in :: proc(arena: ^memory.Arena, p: ^Program, file_index: File_Id, node: u32, diagnose_slice_bounds := false, static_text := false) -> (value: string, ok: bool) {
 	if arena == nil do return "", false
-	return eval_string_bytes(memory.arena_allocator(arena), p, file_index, node, diagnose_slice_bounds)
+	return eval_string_bytes(memory.arena_allocator(arena), p, file_index, node, {.diagnose_slice_bounds, .static_text})
 }
 
 @(cold)
 constant_string_storage_error :: proc(p: ^Program, file_index: File_Id, node: u32) -> (string, bool) {
-	storage_error(p, file_index, error_place_node(node), "the checker cannot store the constant string", "E5004")
+	if !p.in_codegen do storage_error(p, file_index, error_place_node(node), "the checker cannot store the constant string", "E5004")
 	return "", false
 }
 
+// Only content queries can discard a private relocation. Lowering must load the descriptor.
+@(private = "file")
+projected_text :: proc(p: ^Program, value: Comptime_Value, evaluation: String_Evaluation) -> bool {
+	if value.kind != .Object || raw_data(value.str_val) == nil do return false
+	if !evaluation.static_text && (p.in_codegen || evaluation.view != nil) do return false
+	kind := p.types[type_unwrap_distinct(p, value.type_id)].kind
+	return kind == .String || kind == .Cstring
+}
+
 // A binding or a saved value takes precedence over the syntax, even inside a chain of additions.
-stored_string :: proc(p: ^Program, file_index: File_Id, node: u32) -> (text: string, found: bool, valid: bool) {
+stored_string :: proc(p: ^Program, file_index: File_Id, node: u32, evaluation: String_Evaluation) -> (text: string, found: bool, valid: bool) {
+	view := evaluation.view
 	if p.computed_binding != nil {
-		if bound, known := computed_binding_value(p, file_index, node); known do return bound.str_val, true, bound.kind == .String
+		if bound, known := computed_binding_value(p, file_index, node); known {
+			if view != nil && bound.kind == .String do view^ = constant_value_text(bound)
+			return bound.str_val, true, bound.kind == .String || projected_text(p, bound, evaluation)
+		}
 	}
 	file := p.files[file_index]
 	if int(node) < len(file.node_symbols) {
 		symbol := file.node_symbols[node]
 		if node_sym_is_comptime(symbol) {
 			value := p.comptime_values[symbol - COMPTIME_SYMBOL_BASE]
-			if value.kind == .String do return value.str_val, true, true
+			if projected_text(p, value, evaluation) do return value.str_val, true, true
+			if value.kind == .String {
+				if view != nil do view^ = constant_value_text(value)
+				return value.str_val, true, true
+			}
 		}
 	}
 	if node != parser.NO_NODE && (file.ast.nodes[node].kind == .Expr_Selector || file.ast.nodes[node].kind == .Expr_Index) {
-		if value, known := stored_projection(p, file_index, node); known do return value.str_val, true, value.kind == .String
+		if value, known := stored_projection(p, file_index, node); known {
+			if view != nil && value.kind == .String do view^ = constant_value_text(value)
+			return value.str_val, true, value.kind == .String || projected_text(p, value, evaluation)
+		}
 	}
 	return "", false, false
 }
 
 // Defer each right operand until its left operand succeeds. Only the final join uses the destination.
-eval_string_join :: proc(destination: Allocator, p: ^Program, file_index: File_Id, node: u32, diagnose_slice_bounds: bool) -> (string, bool) {
+eval_string_join :: proc(destination: Allocator, p: ^Program, file_index: File_Id, node: u32, evaluation: String_Evaluation) -> (string, bool) {
 	scratch := constant_string_scratch()
 	defer memory.growing_arena_destroy(&scratch)
 	allocator := memory.growing_arena_allocator(&scratch)
@@ -688,14 +765,14 @@ eval_string_join :: proc(destination: Allocator, p: ^Program, file_index: File_I
 	for {
 		if current == parser.NO_NODE do return "", false
 		operand := file.ast.nodes[current]
-		text, found, valid := stored_string(p, file_index, current)
+		text, found, valid := stored_string(p, file_index, current, evaluation)
 		if !found {
 			if operand.kind == .Expr_Binary && file.ast.tokens[operand.token].kind == .Plus {
 				if !collections.stack_push(&pending, operand.b) do return constant_string_storage_error(p, file_index, node)
 				current = operand.a
 				continue
 			}
-			text, valid = eval_string_operand(allocator, p, file_index, current, diagnose_slice_bounds)
+			text, valid = eval_string_operand(allocator, p, file_index, current, evaluation)
 		}
 		if !valid do return "", false
 		if !collections.stack_push(&parts, text) do return constant_string_storage_error(p, file_index, node)
@@ -709,24 +786,25 @@ eval_string_join :: proc(destination: Allocator, p: ^Program, file_index: File_I
 	return joined, true
 }
 
-eval_string_bytes :: proc(destination: Allocator, p: ^Program, file_index: File_Id, node: u32, diagnose_slice_bounds := false) -> (value: string, ok: bool) {
+eval_string_bytes :: proc(destination: Allocator, p: ^Program, file_index: File_Id, node: u32, evaluation := String_Evaluation {}) -> (value: string, ok: bool) {
 	if node == parser.NO_NODE do return "", false
-	text, found, valid := stored_string(p, file_index, node)
+	text, found, valid := stored_string(p, file_index, node, evaluation)
 	if found do return text, valid
 	file       := p.files[file_index]
 	expression := file.ast.nodes[node]
 	if expression.kind == .Expr_Binary && file.ast.tokens[expression.token].kind == .Plus {
-		return eval_string_join(destination, p, file_index, node, diagnose_slice_bounds)
+		// Concatenation is a constant expression. Its operands supply bytes, not runtime views.
+		return eval_string_join(destination, p, file_index, node, {diagnose_slice_bounds = evaluation.diagnose_slice_bounds, static_text = true})
 	}
-	return eval_string_operand(destination, p, file_index, node, diagnose_slice_bounds)
+	return eval_string_operand(destination, p, file_index, node, evaluation)
 }
 
-eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: File_Id, node: u32, diagnose_slice_bounds: bool) -> (value: string, ok: bool) {
+eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: File_Id, node: u32, evaluation: String_Evaluation) -> (value: string, ok: bool) {
 	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Block {
 		if f.ast.nodes[n.a].a != parser.NO_NODE do return "", false
-		return eval_string_bytes(destination, p, file_index, n.b, diagnose_slice_bounds)
+		return eval_string_bytes(destination, p, file_index, n.b, evaluation)
 	}
 	if n.kind == .Expr_String {
 		return lexer.unescape_string(node_tok_text(p, file_index, n.token), destination)
@@ -743,58 +821,46 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 			if config_kind(p, file_index, node) != .String do return "", false
 			_, _, text, found := config_define(p, file_index, node, .String)
 			if found do return text, true
-			return eval_string_bytes(destination, p, file_index, n.b, diagnose_slice_bounds)
+			return eval_string_bytes(destination, p, file_index, n.b, evaluation)
 		}
 		if dname == "#load" {
 			if p.no_project_execution do return "", false
 			scratch := constant_string_scratch()
 			defer memory.growing_arena_destroy(&scratch)
 			allocator := memory.growing_arena_allocator(&scratch)
-			rel, rok  := eval_string_bytes(allocator, p, file_index, n.a, diagnose_slice_bounds)
+			rel, rok  := eval_string_bytes(allocator, p, file_index, n.a, {diagnose_slice_bounds = evaluation.diagnose_slice_bounds, static_text = true})
 			if !rok do return "", false
 			bytes, read_ok := program_read_load_file(allocator, p, file_index, rel)
 			if !read_ok do return "", false
 			if sample := p.active_profile_run; sample != nil {
-				identifier := program_loaded_file_id(p, transmute(string) bytes)
+				identifier, _ := program_loaded_file_view(p, transmute(string) bytes)
 				if identifier != 0 do profile_run_dependency(sample, { kind = .Input, name = p.loaded_files[identifier - 1].path })
 			}
 			return transmute(string) bytes, true
 		}
 	}
-	if n.kind == .Expr_Cast {
-		return eval_string_bytes(destination, p, file_index, n.b, diagnose_slice_bounds)
+	if n.kind == .Expr_Call || n.kind == .Expr_Cast {
+		target := string_conversion_target(p, file_index, node)
+		kind   := p.types[type_unwrap_distinct(p, target)].kind
+		if n.kind == .Expr_Cast || kind == .String || kind == .Cstring {
+			return eval_string_conversion(destination, p, file_index, n.b, target, evaluation)
+		}
 	}
 	if n.kind == .Expr_Transmute && !p.in_codegen {
 		scratch := constant_string_scratch()
 		defer memory.growing_arena_destroy(&scratch)
-		_, _ = eval_string_bytes(memory.growing_arena_allocator(&scratch), p, file_index, n.b, diagnose_slice_bounds)
+		_, _ = eval_string_bytes(memory.growing_arena_allocator(&scratch), p, file_index, n.b, evaluation)
 		return "", false
-	}
-	if n.kind == .Expr_Call && n.a != parser.NO_NODE && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE {
-		cn := f.ast.nodes[n.a]
-		if cn.kind == .Expr_Ident {
-			cname := node_tok_text(p, file_index, cn.token)
-			if cname == "cstring" || cname == "string" {
-				return eval_string_bytes(destination, p, file_index, n.b, diagnose_slice_bounds)
-			}
-			tsym := lookup_module_symbol_in_file(p, f.module_index, file_index, cname)
-			if tsym != 0 && p.symbols[tsym].kind == .Type && !p.symbols[tsym].is_polymorphic {
-				tid := type_unwrap_distinct(p, resolve_type_symbol(p, tsym))
-				if p.types[tid].kind == .String || p.types[tid].kind == .Cstring {
-					return eval_string_bytes(destination, p, file_index, n.b, diagnose_slice_bounds)
-				}
-			}
-		}
 	}
 	if n.kind == .Expr_Ternary {
 		branch := constant_conditional_branch(p, file_index, node)
 		if branch == parser.NO_NODE do return "", false
-		return eval_string_bytes(destination, p, file_index, branch, diagnose_slice_bounds)
+		return eval_string_bytes(destination, p, file_index, branch, evaluation)
 	}
 	// A slice of a constant string at constant bounds is a constant, as an element of a constant at a constant index is
 	// (src/md/features/language.md): `"abcdefghic"[:8] + " c"` joins two constants.
 	if n.kind == .Expr_Slice && n.a != parser.NO_NODE {
-		text, text_ok := eval_string_bytes(destination, p, file_index, n.a, diagnose_slice_bounds)
+		text, text_ok := eval_string_bytes(destination, p, file_index, n.a, evaluation)
 		if !text_ok do return "", false
 		length := i64(len(text))
 		low    := i64(0)
@@ -810,7 +876,7 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 			high = upper_bound
 		}
 		if low < 0 || low > length || high < 0 || high > length {
-			if diagnose_slice_bounds {
+			if evaluation.diagnose_slice_bounds {
 				lower_invalid := low < 0 || low > length
 				bound_node    := n.b if lower_invalid else n.c
 				bound         := low if lower_invalid else high
@@ -820,11 +886,12 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 			return "", false
 		}
 		if low > high {
-			if diagnose_slice_bounds {
+			if evaluation.diagnose_slice_bounds {
 				program_error_message(p, file_index, error_place_node(n.b), message_two("the lower slice bound ", subject_value(low), " exceeds the upper bound ", subject_value(high), ""), "E7082")
 			}
 			return "", false
 		}
+		if evaluation.view != nil && evaluation.view.has_backing do evaluation.view.offset += int(low)
 		return text[low:high], true
 	}
 	if n.kind == .Expr_Run {
@@ -834,7 +901,10 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 			return "", false
 		}
 		cid, _, rok := eval_comptime_run(p, file_index, n.a, TYPE_STRING)
-		if rok && p.comptime_values[cid].kind == .String do return p.comptime_values[cid].str_val, true
+		if rok && p.comptime_values[cid].kind == .String {
+			if evaluation.view != nil do evaluation.view^ = constant_value_text(p.comptime_values[cid])
+			return p.comptime_values[cid].str_val, true
+		}
 		return "", false
 	}
 	if n.kind == .Expr_Ident {
@@ -848,6 +918,7 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 		if nsym >= COMPTIME_SYMBOL_BASE && nsym < TYPE_SYMBOL_BASE {
 			cid := nsym - COMPTIME_SYMBOL_BASE
 			if cid < p.comptime_value_count && p.comptime_values[cid].kind == .String {
+				if evaluation.view != nil do evaluation.view^ = constant_value_text(p.comptime_values[cid])
 				return p.comptime_values[cid].str_val, true
 			}
 		}
@@ -858,6 +929,7 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 				lcid := p.local_consts[lci].comptime_id
 				if lcid != 0 && lcid < p.comptime_value_count && p.comptime_values[lcid].kind == .String {
 					syntax_record_local_binding(p, file_index, node, p.local_consts[lci].name)
+					if evaluation.view != nil do evaluation.view^ = constant_value_text(p.comptime_values[lcid])
 					return p.comptime_values[lcid].str_val, true
 				}
 			}
@@ -866,7 +938,11 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 		sym := lexical_symbol(p, file_index, n.token, iname)
 		if sym == 0 || p.symbols[sym].kind != .Const do return "", false
 		_ = eval_const_symbol(p, sym)
+		if id := p.symbols[sym].kind_data.constant.comptime_id; id != 0 && projected_text(p, p.comptime_values[id], evaluation) {
+			return p.comptime_values[id].str_val, true
+		}
 		if p.symbols[sym].const_evaluated && p.symbols[sym].const_is_string {
+			if evaluation.view != nil do evaluation.view^ = constant_symbol_text(p, &p.symbols[sym])
 			return p.symbols[sym].kind_data.constant.extra.text, true
 		}
 		return "", false
@@ -876,6 +952,7 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 		if sym != 0 && p.symbols[sym].kind == .Const {
 			if !native_constant_fold(p) do _ = eval_const_symbol(p, sym)
 			if p.symbols[sym].const_evaluated && p.symbols[sym].const_is_string {
+				if evaluation.view != nil do evaluation.view^ = constant_symbol_text(p, &p.symbols[sym])
 				return p.symbols[sym].kind_data.constant.extra.text, true
 			}
 		}
@@ -883,62 +960,66 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 	return "", false
 }
 
-// Returns true if a constant expression statically denotes a `cstring` value (possibly wrapped in `distinct`).
-eval_const_expr_cstring_type :: proc(p: ^Program, file_index: File_Id, node: u32, depth: int = 0) -> Type_Id {
-	if depth > 16 || node == parser.NO_NODE do return TYPE_INVALID
-	f := p.files[file_index]
-	if int(node) < len(f.node_types) && f.node_types[node] != TYPE_INVALID {
-		tid := f.node_types[node]
-		if p.types[type_unwrap_distinct(p, tid)].kind == .Cstring do return tid
-		if native_constant_fold(p) do return TYPE_INVALID
+// Code generation uses only the types and bindings recorded by the checker.
+@(private)
+string_conversion_target :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
+	if node == parser.NO_NODE do return TYPE_INVALID
+	file       := p.files[file_index]
+	expression := file.ast.nodes[node]
+	checked    := file.node_types[node]
+	if expression.kind == .Expr_Cast {
+		if checked != TYPE_INVALID || p.in_codegen do return checked
+		return resolve_type_node(p, file_index, expression.a)
 	}
-	n := f.ast.nodes[node]
-	if n.kind == .Expr_Cast && n.a != parser.NO_NODE {
-		tid := resolve_type_node(p, file_index, n.a)
-		if tid != TYPE_INVALID && p.types[type_unwrap_distinct(p, tid)].kind == .Cstring do return tid
+	if expression.kind != .Expr_Call || expression.a == parser.NO_NODE || expression.b == parser.NO_NODE || file.ast.nodes[expression.b].next != parser.NO_NODE do return TYPE_INVALID
+	binding := file.node_symbols[node]
+	if node_sym_is_type(binding) do return node_sym_type_id(binding)
+	if p.in_codegen || checked != TYPE_INVALID do return TYPE_INVALID
+	target := infer_const_leaf_type(p, file_index, node)
+	kind   := p.types[type_unwrap_distinct(p, target)].kind
+	return target if kind == .String || kind == .Cstring else TYPE_INVALID
+}
+
+// The declared type matters because a cstring and a string can store the same constant bytes.
+eval_const_expr_cstring_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
+	if node == parser.NO_NODE do return TYPE_INVALID
+	file := p.files[file_index]
+	type := file.node_types[node]
+	if type == TYPE_INVALID && !p.in_codegen do type = infer_const_explicit_type(p, file_index, node)
+	return type if p.types[type_unwrap_distinct(p, type)].kind == .Cstring else TYPE_INVALID
+}
+
+@(private = "file")
+eval_string_conversion :: proc(destination: Allocator, p: ^Program, file_index: File_Id, operand: u32, target: Type_Id, evaluation: String_Evaluation) -> (string, bool) {
+	kind := p.types[type_unwrap_distinct(p, target)].kind
+	if kind == .Cstring {
+		source     := evaluation
+		source.view = nil
+		return eval_string_bytes(destination, p, file_index, operand, source)
 	}
-	if n.kind == .Expr_Call && n.a != parser.NO_NODE && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE {
-		cn := f.ast.nodes[n.a]
-		if cn.kind == .Expr_Ident {
-			cname := node_tok_text(p, file_index, cn.token)
-			if cname == "cstring" do return TYPE_CSTRING
-			tsym := lookup_module_symbol_in_file(p, f.module_index, file_index, cname)
-			if tsym != 0 && p.symbols[tsym].kind == .Type && !p.symbols[tsym].is_polymorphic {
-				tid := resolve_type_symbol(p, tsym)
-				if tid != TYPE_INVALID && p.types[type_unwrap_distinct(p, tid)].kind == .Cstring do return tid
-			}
+	if kind != .String || eval_const_expr_cstring_type(p, file_index, operand) == TYPE_INVALID {
+		return eval_string_bytes(destination, p, file_index, operand, evaluation)
+	}
+	// The lowered conversion must keep the actual pointer and observe writes before it scans.
+	if p.in_codegen && !evaluation.static_text do return "", false
+	source      := evaluation
+	source.view  = nil
+	text, known := eval_string_bytes(destination, p, file_index, operand, source)
+	if !known {
+		bits, constant := eval_const_int(p, file_index, operand)
+		return "", constant && bits == 0
+	}
+	if file, _ := program_loaded_file_view(p, text); file != 0 {
+		if borrowed, _ := program_loaded_file_cstring_view(p, text); borrowed == 0 {
+			copy, fault := strings.clone(text, destination)
+			if fault != .None do return constant_string_storage_error(p, file_index, operand)
+			text = copy
 		}
 	}
-	if n.kind == .Expr_Ident {
-		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, n.token))
-		if sym != 0 && p.symbols[sym].kind == .Const {
-			if p.symbols[sym].type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, p.symbols[sym].type_id)].kind == .Cstring {
-				return p.symbols[sym].type_id
-			}
-			if p.symbols[sym].decl_node != parser.NO_NODE {
-				sfi := p.symbols[sym].file_index
-				vn  := p.files[sfi].ast.nodes[p.symbols[sym].decl_node].b
-				return eval_const_expr_cstring_type(p, sfi, vn, depth + 1)
-			}
-		}
-	}
-	if n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident {
-		tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[n.a].token))
-		if is_imp {
-			sym := lookup_module_symbol(p, tmod, node_tok_text(p, file_index, n.token))
-			if sym != 0 && p.symbols[sym].kind == .Const {
-				if p.symbols[sym].type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, p.symbols[sym].type_id)].kind == .Cstring {
-					return p.symbols[sym].type_id
-				}
-				if p.symbols[sym].decl_node != parser.NO_NODE {
-					sfi := p.symbols[sym].file_index
-					vn  := p.files[sfi].ast.nodes[p.symbols[sym].decl_node].b
-					return eval_const_expr_cstring_type(p, sfi, vn, depth + 1)
-				}
-			}
-		}
-	}
-	return TYPE_INVALID
+	prefix := text
+	if zero := strings.index_byte(text, 0); zero >= 0 do prefix = text[:zero]
+	if evaluation.view != nil do evaluation.view^ = { visible = prefix, backing = text, has_backing = true }
+	return prefix, true
 }
 
 // Evaluates a compile-time constant string expression (for `#assert(NAME == "large")`).
@@ -1482,7 +1563,7 @@ type_is_untyped :: proc(p: ^Program, type_id: Type_Id) -> bool {
 }
 
 // Early IR interpretation still runs on the checker thread with its scope in place.
-@(private = "file")
+@(private)
 native_constant_fold :: proc(p: ^Program) -> bool {
 	return p.in_codegen && !p.lowering_for_run
 }
@@ -1806,6 +1887,7 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 // integer argument, so a constant of the file `SEVEN :: int(7.0)` had no value, and the lowering stopped with an
 // internal error at its use (`tests/constant_conversions.fm`).
 eval_const_int_converted :: proc(p: ^Program, file_index: File_Id, argument: u32, target: Type_Id) -> (value: i64, ok: bool) {
+	if p.types[target].kind == .String do return 0, false
 	if v, int_ok := eval_const_int(p, file_index, argument); int_ok do return truncate_const(p, target, v), true
 	if !type_is_integer(p, target) do return 0, false
 	// A checked argument of a type that is no float is no float: the guesses of the lowering, `int(count)`, try no float.
@@ -2047,7 +2129,10 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 				return eval_bound_constant(p, file_index, node, symbol)
 			}
 		}
-		if stored, found := stored_projection(p, file_index, node); found do return stored.int_val, stored.kind == .Int
+		if stored, found := stored_projection(p, file_index, node); found {
+			if exact != nil do exact^ = constant_value_integer(p, stored)
+			return stored.int_val, stored.kind == .Int
+		}
 		base_node := f.ast.nodes[n.a]
 		member    := node_tok_text(p, file_index, n.token)
 		if native {
@@ -2092,20 +2177,18 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 			if bt != TYPE_INVALID {
 				ubt := type_unwrap_distinct(p, bt)
 				if p.types[ubt].kind == .Bit_Field {
-					if fid, found := lookup_bit_field_member(p, ubt, member); found {
-						if bv, bok := eval_const_int(p, file_index, n.a); bok {
-							lo := u64(bv)
-							if p.types[ubt].is_big_endian && p.types[ubt].size > 1 {
-								lo = bit_field_swap_u64(lo, p.types[ubt].size)
-							}
-							fld := p.fields[fid]
-							raw := bit_field_extract_u64(lo, 0, u16(fld.bit_offset), u16(fld.bit_width), type_is_signed(p, fld.type_id))
-							if p.types[type_unwrap_distinct(p, fld.type_id)].kind == .Bool {
-								raw = 1 if raw != 0 else 0
-							}
-							return raw, true
-						}
+					source, literal, _, zero, found := resolve_const_aggregate_literal(p, file_index, n.a)
+					integer := if found {
+						eval_const_projection_integer(p, file_index, node, source, literal, bt, zero)
+					} else {
+						eval_const_typed(p, file_index, n.a)
 					}
+					if !integer.ok || p.types[ubt].size == 16 && !integer.wide do return 0, false
+					base        := Comptime_Value {kind = .Int, type_id = bt, int_val = integer.value, int_hi = integer.high}
+					part, found := constant_projection_step(p, file_index, node, base)
+					if !found do return 0, false
+					if exact != nil do exact^ = constant_value_integer(p, part)
+					return part.int_val, true
 				}
 			}
 		}
@@ -2503,7 +2586,9 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 				return eval_const_bitset_compound(p, file_index, node, ut)
 			}
 			if p.types[ut].kind == .Bit_Field {
-				return eval_const_bit_field_compound(p, file_index, node, ut)
+				if p.types[ut].size > 8 do return 0, false
+				low, _, known := eval_const_bit_field_words(p, file_index, node, ut)
+				return truncate_const(p, p.types[ut].element_type, i64(low)), known
 			}
 			if n.b == parser.NO_NODE {
 				k := p.types[ut].kind
@@ -3351,8 +3436,12 @@ eval_const_projection_integer :: proc(p: ^Program, file: File_Id, node: u32, ele
 	root := u32(0)
 	if !p.parallel_mode && (!p.in_codegen || p.lowering_for_run) do root = const_projection_root(p, file, node)
 	if root != 0 && !const_projection_enter(p, root) do return {}
+	defer if root != 0 do p.symbols[root].const_busy = false
+	if info.kind == .Bit_Field && p.files[element_file].ast.nodes[element_node].kind == .Expr_Compound {
+		low, high, known := eval_const_bit_field_words(p, element_file, element_node, type_unwrap_distinct(p, element))
+		return Constant_Int {value = i64(low), .high, .wide, ok = known, type_id = element}
+	}
 	folded := eval_const_typed(p, element_file, element_node, expected = element)
-	if root != 0 do p.symbols[root].const_busy = false
 	if !folded.ok do return Constant_Int { type_id = element }
 	return Constant_Int {
 		value = comptime_normalize_int(p, element, folded.value),
@@ -3448,11 +3537,12 @@ const_initializer_is_written :: proc(p: ^Program, file_index: File_Id, tid: Type
 	t := p.types[utid]
 	#partial switch t.kind {
 	case .String:
-		_, ok := eval_const_string(p, file_index, node)
-		return ok
+		text, ok := eval_const_text_in(p.arena, p, file_index, node)
+		return ok && !text.has_backing
 	case .Cstring:
 		if n.kind == .Expr_Nil do return true
-		_, ok := eval_const_string(p, file_index, node)
+		// The static writer needs a reproducible address, even when the visible bytes are known.
+		_, ok := eval_const_text_in(p.arena, p, file_index, node)
 		return ok
 	case .Proc:
 		if n.kind == .Expr_Nil || n.kind == .Expr_Proc_Lit do return true
@@ -4522,12 +4612,12 @@ eval_const_wide_set_binary :: proc(p: ^Program, tk: lexer.Token_Kind, left: Cons
 	return {}, false
 }
 
-eval_const_bit_field_compound :: proc(p: ^Program, file_index: File_Id, node: u32, tid: Type_Id) -> (value: i64, ok: bool) {
+eval_const_bit_field_words :: proc(p: ^Program, file_index: File_Id, node: u32, tid: Type_Id) -> (low: u64, high: u64, ok: bool) {
 	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	ensure_type_layout(p, tid)
 	bt := p.types[tid]
-	if bt.kind != .Bit_Field || bt.size > 8 do return 0, false
+	if bt.kind != .Bit_Field do return 0, 0, false
 	lo  := u64(0)
 	hi  := u64(0)
 	pos := u32(0)
@@ -4535,42 +4625,53 @@ eval_const_bit_field_compound :: proc(p: ^Program, file_index: File_Id, node: u3
 
 	for cur != parser.NO_NODE {
 		en, valid := const_record_entry(p, file_index, tid, pos, f.ast.nodes[cur])
-		if !valid do return 0, false
+		if !valid do return 0, 0, false
 		fid      := u32(0)
 		val_node := cur
 		if en.kind == .Field_Init {
 			fname     := node_tok_text(p, file_index, en.token)
 			found     := false
 			fid, found = lookup_bit_field_member(p, tid, fname)
-			if !found do return 0, false
+			if !found do return 0, 0, false
 			val_node = en.a
 		} else {
-			if pos >= bt.field_count do return 0, false
+			if pos >= bt.field_count do return 0, 0, false
 			fid  = bt.first_field + pos
 			pos += 1
 		}
-		fld := p.fields[fid]
-		ftu := type_unwrap_distinct(p, fld.type_id)
-		vn  := f.ast.nodes[val_node]
-		ev  := i64(0)
-		eok := false
-		if vn.kind == .Expr_Selector && vn.a == parser.NO_NODE && p.types[ftu].kind == .Enum {
-			ev, eok = lookup_enum_member(p, ftu, node_tok_text(p, file_index, vn.token))
+		fld   := p.fields[fid]
+		ftu   := type_unwrap_distinct(p, fld.type_id)
+		vn    := f.ast.nodes[val_node]
+		ev    := i64(0)
+		eok   := false
+		upper := u64(0)
+		implicit_member := vn.kind == .Expr_Selector && vn.a == parser.NO_NODE && p.types[ftu].kind == .Enum
+		if implicit_member || fld.bit_width > 64 {
+			whole := if implicit_member {
+				constant_enum_member(p, fld.type_id, node_tok_text(p, file_index, vn.token))
+			} else {
+				eval_const_typed(p, file_index, val_node, expected = fld.type_id)
+			}
+			ev, eok = whole.value, whole.ok
+			upper   = constant_wide_high(p, whole)
 		} else {
 			ev, eok = eval_const_int(p, file_index, val_node)
 		}
-		if !eok do return 0, false
+		if !eok do return 0, 0, false
 		if p.types[ftu].kind == .Bool {
 			ev = 1 if ev != 0 else 0
 		}
-		lo, hi = bit_field_insert_u128(lo, hi, u16(fld.bit_offset), u16(fld.bit_width), u64(ev))
-		cur    = en.next
+		width  := u16(fld.bit_width)
+		offset := u16(fld.bit_offset)
+		lo, hi  = bit_field_insert_u128(lo, hi, offset, min(width, 64), u64(ev))
+		if width > 64 do lo, hi = bit_field_insert_u128(lo, hi, offset + 64, width - 64, upper)
+		cur = en.next
 	}
 
 	if bt.is_big_endian && bt.size > 1 {
-		lo = bit_field_swap_u64(lo, bt.size)
+		lo = swap_scalar_bytes(lo, bt.size)
 	}
-	return truncate_const(p, bt.element_type, i64(lo)), true
+	return lo, hi, true
 }
 
 // A quotation needs both the source for insertion and the file/node pair used by IR.
@@ -4642,8 +4743,8 @@ constant_value_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, 
 			if float_value, is_float := eval_const_float(p, file_index, node); is_float {
 				return Comptime_Value {kind = .Float, type_id = TYPE_UNTYPED_FLOAT, float_val = float_value}, true
 			}
-			if text, is_text := eval_const_string(p, file_index, node); is_text {
-				return Comptime_Value {kind = .String, type_id = TYPE_UNTYPED_STRING, str_val = text}, true
+			if text, is_text := eval_const_text_in(p.arena, p, file_index, node); is_text {
+				return constant_text_value(text, TYPE_UNTYPED_STRING), true
 			}
 			return constant_aggregate_fold(ev, file_index, node, expected, depth)
 		}
@@ -4686,17 +4787,28 @@ constant_value_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, 
 		set_value, is_set := eval_const_int(p, file_index, node)
 		if !is_set do return {}, false
 		return Comptime_Value {kind = .Int, type_id = target, int_val = set_value}, true
+	case .Bit_Field:
+		if folded.ok && info.size <= 8 {
+			return Comptime_Value {kind = .Int, type_id = target, int_val = comptime_normalize_int(p, target, folded.value)}, true
+		}
 	case .Slice:
 		if info.element_type == TYPE_U8 && n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#load" {
 			if n.b != parser.NO_NODE && f.node_types[node] != target do return {}, false
-			bytes, loaded := eval_const_string(p, file_index, node)
+			bytes, loaded := eval_const_text_in(p.arena, p, file_index, node)
 			if !loaded do return {}, false
-			return Comptime_Value {kind = .Bytes, type_id = target, str_val = bytes}, true
+			return Comptime_Value {kind = .Bytes, type_id = target, str_val = bytes.visible}, true
 		}
 	case .String, .Untyped_String, .Cstring:
-		text, is_text := eval_const_string(p, file_index, node)
-		if !is_text do return constant_aggregate_fold(ev, file_index, node, expected, depth)
-		return Comptime_Value {kind = .String, type_id = target, str_val = text}, true
+		text, is_text := eval_const_text_in(p.arena, p, file_index, node)
+		if !is_text {
+			// Check the source of a failed conversion for reads forbidden in a constant initializer.
+			if ev.constant_value && !p.in_codegen && info.kind == .String && string_conversion_target(p, file_index, node) != TYPE_INVALID && eval_const_expr_cstring_type(p, file_index, n.b) != TYPE_INVALID {
+				_, _ = constant_value_fold(ev, file_index, n.b, TYPE_INVALID, depth + 1)
+				if ev.had_error do return {}, false
+			}
+			return constant_aggregate_fold(ev, file_index, node, expected, depth)
+		}
+		return constant_text_value(text, target), true
 	}
 	return constant_aggregate_fold(ev, file_index, node, expected, depth)
 }
@@ -4731,15 +4843,13 @@ constant_wrap_union :: proc(ev: ^Comptime_Eval, file_index: File_Id, token: u32,
 }
 
 comptime_make_place :: proc(ev: ^Comptime_Eval, file_index: File_Id, token: u32, path: string, line, column: int, procedure: string) -> Comptime_Value {
-	p   := ev.program
-	out := comptime_zero_value(ev, p.place_type, file_index, token)
-	if ev.had_error do return {}
-	pt := &p.types[type_unwrap_distinct(p, p.place_type)]
-	_   = constant_object_write_value(p, out.object_id, p.fields[pt.first_field + 0].offset, TYPE_STRING, Comptime_Value {kind = .String, type_id = TYPE_STRING, str_val = path})
-	_   = constant_object_write_value(p, out.object_id, p.fields[pt.first_field + 1].offset, TYPE_I32, Comptime_Value {kind = .Int, type_id = TYPE_I32, int_val = i64(line)})
-	_   = constant_object_write_value(p, out.object_id, p.fields[pt.first_field + 2].offset, TYPE_I32, Comptime_Value {kind = .Int, type_id = TYPE_I32, int_val = i64(column)})
-	_   = constant_object_write_value(p, out.object_id, p.fields[pt.first_field + 3].offset, TYPE_STRING, Comptime_Value {kind = .String, type_id = TYPE_STRING, str_val = procedure})
-	return out
+	writer := Workspace_Writer {.ev, file = file_index, .token}
+	return comptime_record_value(writer, ev.program.place_type, []Comptime_Value {
+			{kind = .String, type_id = TYPE_STRING, str_val = path},
+			{kind = .Int, type_id = TYPE_I32, int_val = i64(line)},
+			{kind = .Int, type_id = TYPE_I32, int_val = i64(column)},
+			{kind = .String, type_id = TYPE_STRING, str_val = procedure},
+		})
 }
 
 // Folds constant aggregates (arrays, structs, slices, `#simd`), unions, `nil`, procedure names, and field/index reads
@@ -4873,7 +4983,7 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 					return quoted_value(p, s.file_index, p.files[s.file_index].ast.nodes[s.decl_node].b), true
 				}
 				if s.const_evaluated && s.const_is_string {
-					return constant_wrap_union(ev, file_index, n.token, Comptime_Value {kind = .String, type_id = s.type_id, str_val = s.kind_data.constant.extra.text}, expected)
+					return constant_wrap_union(ev, file_index, n.token, constant_text_value(constant_symbol_text(p, s), s.type_id), expected)
 				}
 				if s.const_evaluated && s.const_is_array && s.type_id == TYPE_INVALID {
 					ev.had_error      = true
@@ -4918,7 +5028,7 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 							return quoted_value(p, s.file_index, p.files[s.file_index].ast.nodes[s.decl_node].b), true
 						}
 						if s.const_evaluated && s.const_is_string {
-							return constant_wrap_union(ev, file_index, n.token, Comptime_Value {kind = .String, type_id = s.type_id, str_val = s.kind_data.constant.extra.text}, expected)
+							return constant_wrap_union(ev, file_index, n.token, constant_text_value(constant_symbol_text(p, s), s.type_id), expected)
 						}
 						if s.const_evaluated && s.const_is_array && s.type_id == TYPE_INVALID {
 							ev.had_error      = true
@@ -5028,6 +5138,11 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 		if t.kind == .Bit_Set {
 			low, high, set_ok := eval_const_bitset_words(p, file_index, node, ut)
 			if !set_ok do return {}, false
+			return constant_wrap_union(ev, file_index, n.token, Comptime_Value {kind = .Int, type_id = target, int_val = i64(low), int_hi = high}, expected)
+		}
+		if t.kind == .Bit_Field {
+			low, high, known := eval_const_bit_field_words(p, file_index, node, ut)
+			if !known do return {}, false
 			return constant_wrap_union(ev, file_index, n.token, Comptime_Value {kind = .Int, type_id = target, int_val = i64(low), int_hi = high}, expected)
 		}
 		if n.b == parser.NO_NODE {
@@ -5266,8 +5381,9 @@ publish_constant_value :: proc(p: ^Program, sym: ^Symbol_Info, cid: u32, type: T
 	// A value of a type with no register form lives in read-only data, whatever form the interpreter gives it: nil of
 	// a union is an `.Int`, a byte slice is `.Bytes`. Until 2026-12-10 such a constant had no place there, and a use
 	// of it recursed in the lowering until the compiler crashed.
-	value_kind := p.types[type_unwrap_distinct(p, sym.type_id)].kind
-	if cv.kind == .Object || cv.kind == .Bytes || value_kind == .Struct || value_kind == .Tuple || value_kind == .Array || value_kind == .Simd || value_kind == .Union || value_kind == .Slice {
+	info       := &p.types[type_unwrap_distinct(p, sym.type_id)]
+	wide_field := info.kind == .Bit_Field && info.size == 16
+	if cv.kind == .Object || cv.kind == .Bytes || wide_field || info.kind == .Struct || info.kind == .Tuple || info.kind == .Array || info.kind == .Simd || info.kind == .Union || info.kind == .Slice {
 		sym.const_is_array = true
 		return 0, false
 	}
@@ -5421,6 +5537,27 @@ const_symbol_evaluate :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool
 		sym.kind_data.constant.value      = i64(off) if off >= 0 else 0
 		sym.type_id = TYPE_CODE
 		return 0, false
+	}
+
+	// A typed name can share storage only after both types are known. Keep relocations on their owner.
+	if n.a != parser.NO_NODE && (n.c | n.d) == 0 && (vn.kind == .Expr_Ident || vn.kind == .Expr_Selector) {
+		named  := alias_declaration(p, fi, val_node)
+		target := resolve_symbol_alias(p, named)
+		owner  := &p.symbols[target]
+		if target != 0 && owner.kind == .Const && !owner.const_busy && !owner.is_polymorphic && !owner.is_foreign {
+			if !owner.const_evaluated do _ = eval_const_symbol(p, target)
+			target = resolve_symbol_alias(p, target)
+			owner  = &p.symbols[target]
+			if owner.const_is_array && owner.type_id != TYPE_INVALID {
+				declared := resolve_type_node(p, fi, n.a)
+				if declared == owner.type_id {
+					syntax_record_use(p, fi, val_node, named)
+					publish_alias(p, resolved_id, target)
+					p.symbols[resolved_id].const_busy = false
+					return 0, false
+				}
+			}
+		}
 	}
 
 	// An aggregate projection can name a whole row, a column, or a nested record.
@@ -5680,12 +5817,12 @@ const_symbol_evaluate :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool
 			sym.type_id         = TYPE_INVALID
 			return 0, false
 		}
-		sval, sok := eval_const_string_in(p.arena, p, fi, val_node, diagnose_slice_bounds = true)
+		sval, sok := eval_const_text_in(p.arena, p, fi, val_node, diagnose_slice_bounds = true)
 		if sok {
 			sym.const_busy      = false
 			sym.const_evaluated = true
 			sym.const_is_string = true
-			sym.kind_data.constant.extra.text = sval
+			sym.kind_data.constant.extra.text = sval.visible
 			if explicit_type != TYPE_INVALID {
 				sym.type_id = explicit_type
 			} else if cstr_tid := eval_const_expr_cstring_type(p, fi, val_node); cstr_tid != TYPE_INVALID {
@@ -5693,6 +5830,7 @@ const_symbol_evaluate :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool
 			} else {
 				sym.type_id = TYPE_UNTYPED_STRING
 			}
+			if sval.has_backing do sym.kind_data.constant.comptime_id = comptime_commit_value(p, constant_text_value(sval, sym.type_id))
 			return 0, false
 		}
 		if p.error_count > errors_before {

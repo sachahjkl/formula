@@ -6,7 +6,7 @@ This file says what the compiler gives, what the build program writes, and how a
 
 ## The rule: the compiler writes no format
 
-The compiler gives facts: the image of the program (its bytes, rebases, references, procedures, globals, exports and line rows, `image.Image` of `std:binary/image`). It writes no file format: each output calls the writer of its format in `std:binary`, the writer that build programs call too. Since step 5 of [backends.md](backends.md) this holds with no exception: `formula build` writes the Linux executable with `elf.executable_file`, the Windows executable with `pe.windows_file`, the objects with `elf.object_file` and `pe.object_file`, and the module of modus with `std:binary/modus`. The WebAssembly module of `--target freestanding-wasm64p32` is the AST backend of WASM, which step 6 of [one_ir.md](one_ir.md) replaces.
+The compiler gives facts: the image of the program (its bytes, rebases, references, procedures, globals, exports and line rows, `image.Image` of `std:binary/image`). It writes no file format: each output calls the writer of its format in `std:binary`, the writer that build programs call too. Since step 5 of [backends.md](backends.md) this holds with no exception: `formula build` writes the Linux executable with `elf.executable_file`, the Windows executable with `pe.windows_file`, the objects with `elf.object_file` and `pe.object_file`, and the module of modus with `std:binary/modus`. The WebAssembly target `freestanding-wasm64p32` selects instructions from the shared SSA IR. Its start section runs global initializers and `@(init)` procedures at instantiation.
 
 | Output | Who writes it | User |
 |---|---|---|
@@ -18,6 +18,16 @@ The compiler gives facts: the image of the program (its bytes, rebases, referenc
 | A dynamic Linux executable (ELF64) | `library/binary/elf` (`elf.file_dynamic`, `elf.write_dynamic`), run by the build program | Linux x86-64 programs dynamically linking C `.so` shared libraries (`PT_INTERP`, `PT_DYNAMIC`, `.dynsym`, `.dynstr`, `.hash`, `.rela.dyn`, `.got`) with no external linker |
 
 An object without `main` uses each concrete procedure and global of the root module as a reachability root. A top-level `#run` does not change those roots or suppress the object writer.
+
+## Native image bounds
+
+Compute each aligned extent before storing it in the image's 32-bit offsets. Check the writable data, thread-local block and page-aligned image separately. The zero tail needs no initializer buffer.
+
+Check each relative displacement against its signed field at its actual origin. A large zero tail does not make an earlier reference invalid. For a relocatable object, the linker decides the distance between sections. The compiler checks references it resolves within a section.
+
+The Windows entry stub follows the zero tail. Use the same entry references to check that distance before allocating the image and to write the stub. The PE writer checks the references to its own sections after it places those sections.
+
+The static and dynamic ELF writers check the signed fields they resolve. These include startup references to program data, offsets from the thread pointer, and jumps through the import table. Measure each distance from the instruction that uses it. Keep ELF segment sizes independent of the range of an instruction.
 
 ## Native Linux programs with system imports
 
@@ -105,6 +115,17 @@ The worker reads regular files into a sorted, closed input table before compilat
 adds the Formula standard library under a reserved virtual folder. Missing files stay
 missing. Skip symlinks, Git metadata and the root build folder. Collection paths must
 refer to supplied files. The closed loader does not discover vendor pins.
+
+Use the standard directory walker. Skip excluded folders before it opens them.
+A failed walk changes the inputs of a closed build, so reject the entire table.
+Keep file bytes and logical paths in growing storage until the compiler finishes.
+Release each listing when its subtree ends. A large asset need not fit in the
+compiler arena. Reserve the usual command arena for library lookup and compilation.
+Never bind a partial table, even when the allocation for an error message fails.
+The host can represent an entry name that the compiler reads as a path or a drive.
+Reject that component before joining it to a virtual path. Migration must also refuse
+such names before composing a path for an edit. Otherwise a file outside the selected
+folder can receive an edit intended for a file inside it.
 
 Capture named writes through the compiler's output callback. Keep each write in order
 and retain only its size, flags and a bounded prefix. Report workspace procedure ranges

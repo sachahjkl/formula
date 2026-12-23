@@ -89,16 +89,39 @@ encode_imports :: proc(records: []source.Import_Record, allocator: Allocator) ->
 	return result, seal_object(result), .None
 }
 
-// Writes captured files in loader order and preserves absolute paths and binary data.
-encode_resources :: proc(records: []source.Captured_File, allocator: Allocator) -> (encoded: []u8, digest: blake3.Digest, error: Error) {
+// Writes captured files in loader order. Adds the sparse read-name column only when it is nonempty.
+// Uses scratch for the name index, or allocator if scratch is empty.
+encode_resources :: proc(records: []source.Captured_File, allocator: Allocator, scratch: Allocator = {}) -> (encoded: []u8, digest: blake3.Digest, error: Error) {
 	if len(records) > TABLE_LIMIT / RESOURCE_FIELDS_SIZE do return nil, {}, .Invalid_Size
-	length := len(records) * RESOURCE_FIELDS_SIZE
+	length     := len(records) * RESOURCE_FIELDS_SIZE
+	name_count := 0
 
 	for file in records {
-		if len(file.path) > TABLE_LIMIT - length do return nil, {}, .Invalid_Size
-		length += len(file.path)
-		if len(file.data) > TABLE_LIMIT - length do return nil, {}, .Invalid_Size
-		length += len(file.data)
+		for size in int.[len(file.path), len(file.data)] {
+			if size > TABLE_LIMIT - length do return nil, {}, .Invalid_Size
+			length += size
+		}
+
+		if file.read_name == "" do continue
+
+		for size in int.[size_of(u32) + STRING_COUNT_SIZE, len(file.read_name)] {
+			if size > TABLE_LIMIT - length do return nil, {}, .Invalid_Size
+			length += size
+		}
+
+		name_count += 1
+	}
+
+	if name_count != 0 {
+		if size_of(u32) > TABLE_LIMIT - length do return nil, {}, .Invalid_Size
+		length += size_of(u32)
+	}
+
+	{
+		temporary      := scratch if scratch.procedure != nil else allocator
+		names, failure := index_resources(records, temporary)
+		if failure != .None do return nil, {}, failure
+		source.destroy_captured_names(&names, temporary)
 	}
 
 	result, failure := allocate_object(u16(Metadata.Resources), size_of(u32) + length, allocator)
@@ -109,6 +132,16 @@ encode_resources :: proc(records: []source.Captured_File, allocator: Allocator) 
 	for file in records {
 		write_string(&writer, file.path)
 		write_string(&writer, transmute(string) file.data)
+	}
+
+	if name_count != 0 {
+		_ = bytes.write_u32_le(&writer, u32(name_count))
+
+		for file, index in records {
+			if file.read_name == "" do continue
+			_ = bytes.write_u32_le(&writer, u32(index))
+			write_string(&writer, file.read_name)
+		}
 	}
 
 	return result, seal_object(result), .None
@@ -205,29 +238,63 @@ read_resources :: proc(reader: ^bytes.Byte_Reader, records: []source.Captured_Fi
 		file.path = read_string(reader) or_return
 		data     := read_string(reader) or_return
 		file.data = transmute([]u8) data
+		file.read_name = ""
+	}
+
+	if bytes.reader_remaining(reader) == 0 do return true
+
+	count, valid := table_count(reader, size_of(u32) + STRING_COUNT_SIZE + 1, len(records))
+	if !valid || count == 0 do return false
+	previous := -1
+
+	for _ in 0..<count {
+		index := int(bytes.read_u32_le(reader) or_return)
+		if index <= previous || index >= len(records) do return false
+		name := read_string(reader) or_return
+		if name == "" do return false
+		records[index].read_name = name
+		previous = index
 	}
 
 	return bytes.reader_remaining(reader) == 0
 }
 
-// Paths and data borrow encoded. Free only the descriptor slice with the same allocator.
-decode_resources :: proc(encoded: []u8, expected: blake3.Digest, allocator: Allocator) -> (records: []source.Captured_File, error: Error) {
+@(private = "file")
+index_resources :: proc(records: []source.Captured_File, allocator: Allocator) -> (names: source.Captured_Names, error: Error) {
+	names, failure := source.index_captured_names(records, allocator)
+	switch failure {
+	case .None: return names, .None
+	case .Invalid_Path: return {}, .Invalid_Path
+	case .Duplicate_Name: return {}, .Duplicate_Identity
+	case .Allocation_Failed: return {}, .Allocation_Failed
+	}
+}
+
+// Paths, read names and data borrow encoded. Destroy the index before freeing the descriptor slice.
+decode_indexed_resources :: proc(encoded: []u8, expected: blake3.Digest, allocator: Allocator) -> (records: []source.Captured_File, names: source.Captured_Names, error: Error) {
 	payload, failure := decode_metadata(.Resources, encoded, expected)
-	if failure != .None do return nil, failure
+	if failure != .None do return nil, {}, failure
 	reader := bytes.reader_make(payload)
 	count, count_ok := table_count(&reader, RESOURCE_FIELDS_SIZE, TABLE_LIMIT / RESOURCE_FIELDS_SIZE)
-	if !count_ok do return nil, .Invalid_Size
+	if !count_ok do return nil, {}, .Invalid_Size
 	if count == 0 {
-		if bytes.reader_remaining(&reader) != 0 do return nil, .Invalid_Size
-		return nil, .None
+		if bytes.reader_remaining(&reader) != 0 do return nil, {}, .Invalid_Size
+		return nil, {}, .None
 	}
-	if allocator.procedure == nil do return nil, .Allocation_Failed
+	if allocator.procedure == nil do return nil, {}, .Allocation_Failed
 	result, allocation_error := memory.make_slice_non_zeroed(source.Captured_File, count, allocator)
-	if allocation_error != .None do return nil, .Allocation_Failed
-	if !read_resources(&reader, result) {
-		memory.free_slice(result, allocator)
-		return nil, .Invalid_Size
-	}
+	if allocation_error != .None do return nil, {}, .Allocation_Failed
+	defer if error != .None do memory.free_slice(result, allocator)
+	if !read_resources(&reader, result) do return nil, {}, .Invalid_Size
 
-	return result, .None
+	index, index_error := index_resources(result, allocator)
+	if index_error != .None do return nil, {}, index_error
+	return result, index, .None
+}
+
+// Paths, read names and data borrow encoded. Free only the descriptor slice with the same allocator.
+decode_resources :: proc(encoded: []u8, expected: blake3.Digest, allocator: Allocator) -> (records: []source.Captured_File, error: Error) {
+	records, names, error := decode_indexed_resources(encoded, expected, allocator)
+	source.destroy_captured_names(&names, allocator)
+	return records, error
 }

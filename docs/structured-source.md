@@ -79,6 +79,10 @@ The command verifies the index, program root, file group, file metadata and synt
 It cannot detect damage to unrelated payloads. After an append, obtain the new index digest.
 
 Full `inspect --syntax-digest HEX` verifies the whole file against the pin and checks the active catalog before reporting `index_digest`.
+It rejects empty resource paths, NUL in paths or read names, and duplicate keys.
+Resource paths and read names must be normalized. An extra read name must also be absolute.
+For example, `C:/data.bin` is absolute. `C:data.bin` is relative to the current directory on drive C.
+Inspection does not check whether every `#load` request resolves. A build checks this when it reads the resource.
 It verifies each file's syntax and optional unit, including their physical file numbers.
 It checks which files belong to each module and verifies the file, target module and string token of each import.
 It checks each unit's declaration count, order and addresses, including compressed records.
@@ -579,14 +583,28 @@ cmp first second
 ./second source export driver.fms --syntax-digest "$pin" -o restored --check
 ```
 
-`--portable` replaces the capture directory in loader paths with `/formula`.
+`--portable` normally replaces the capture directory in loader paths with `/formula`.
 It maps the installed standard library to `library/` and compiler modules to `src/` on export.
 Keep the project and its other inputs under the working directory.
 If a path is outside that directory, `source freeze` reports the first path it rejects.
 A `lexicon.lex` in a parent directory can set the project root even when the entry file is local.
 If the command reports the project root, change to that directory. Run the command again with paths relative to that directory.
 The compiler checks the relocated graph before publishing it.
-This option preserves literal strings, source text and resource bytes. Inspect those contents before distribution.
+This option preserves literal strings, source text and resource bytes.
+
+For a byte-for-byte comparison, use the same relative entry path for the text build and the capture.
+An absolute entry can put its host path in a runtime error message. The portable build uses its virtual folder there.
+
+If a relative `#load` leaves the capture directory and returns, the virtual folder retains the directory names needed to resolve it.
+If the request reaches the volume root, extra parent components still stop there.
+If the capture directory is under `/formula` and an absolute `#load` names a project file, the capture keeps that directory.
+For a capture from `/`, the virtual folder stays at `/` if relocation gives two loaded resources the same read name.
+If relocation changes a path requested by an absolute `#load`, the capture keeps the original read name for replay.
+Export writes the resource at its relocated destination. Absolute literals stay absolute in the exported text.
+To build the exported text, make those resources available at the paths the text requests.
+If the text loads one file by both relative and absolute paths, keep both names pointed at the same normalized path.
+Two different paths give two writable copies, even when the file contents match.
+Inspect the capture for host paths before distribution.
 
 If a project uses `#config`, pass each setting to `source freeze` with `--define NAME=value`.
 The graph stores these settings. Omit them when building the graph. Repeat them when compiling exported text.

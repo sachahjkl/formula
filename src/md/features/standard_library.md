@@ -14,6 +14,40 @@ Binary names come in two forms. A string table requires a terminating NUL inside
 supplied slice. A fixed-width name can occupy the whole field without a terminator.
 Keep the bounded lookup in `std:bytes` and trim padding only for fixed-width fields.
 
+The directory walker lists each directory in name order and yields its children in
+pre-order. Open a child only on the next step so callers can skip it before any read.
+Keep parent listings alive until their last child returns. This keeps borrowed paths
+valid across stack growth without a depth limit. Never descend through a symbolic link.
+Stop on the first failure. Keep the error and path available until destruction so a
+consumer can distinguish exhaustion from a partial tree. Source conversion checks both
+trees before writing. LPF discards a partial index.
+
+On Linux, use the same metadata as `lstat` for each entry. A directory can grant
+permission to read names and deny permission to inspect them. Zero metadata then
+looks like a valid empty file. Fail the listing and release all its entries instead.
+A link keeps its own size and type, even if its target is absent. Only the native
+separator ends a file name; a backslash belongs to a Linux name.
+
+`std:path` treats both separators and drive prefixes as path syntax on every host.
+Use `is_component` before passing an entry from `std:os` to a cross-platform join.
+Keep this distinction at the boundary. A native copy must preserve the same name.
+
+Copy and removal share the walker's stack. Copy creates parents before their
+children. Removal resumes the parent at its saved index and deletes the completed
+child before its next sibling. Empty directories need no child listing on the stack.
+Each directory is listed once, even when every child is a directory.
+
+Copy requires stable, separate trees. Resolve both roots after creating the
+destination so that links and parent components cannot hide a nested output.
+Reject links at ordinary output entries. Canonical names do not identify hard links
+or bind mounts. Callers must exclude these aliases and concurrent replacements.
+
+Source conversion and directory copy use the same test for overlapping roots.
+Conversion checks each parent for links before it compares absolute paths.
+Copy compares canonical paths. In both cases compare whole path components.
+On Windows compare the components with simple case folding. A folded component
+can have a different UTF-8 length from its original spelling.
+
 `std:os/process_batch` keeps each result in the job that supplied the command.
 Workers claim jobs as they finish, and open log files only for active jobs.
 The caller sets the command order and interprets each exit code. Launch and
@@ -301,7 +335,7 @@ Thin, honest platform layers for hosted programs and opt-in `--impure` `#run` to
   - Virtual memory and allocators: `memory_allocate` / `memory_free` / `arena_reserve` / `arena_release` (an `Arena` over reserved address space: pages on first touch on Linux, commits of 1 MiB on Windows from the first allocation) / `vmem_reserve` / `vmem_commit` / `vmem_decommit` / `vmem_release` / `vmem_protect` / `page_allocator` / `heap_allocator` (thread-safe segregated size-class slab allocator covering 16..16384 bytes from 64/256 KiB OS chunks with direct virtual memory fallback for larger allocations) / thread-local `temp_allocator` (`temp_allocator_reset_thread`, `temp_allocator_destroy_thread`)
   - Arguments, streams, and host queries: `command_line_arguments` / `executable_path` / `pid` / `current_thread_id` / `processor_count` / `write_standard_output` / `write_standard_error` / `stream_is_terminal` / `monotonic_nanoseconds` / `exit`
   - `thread_cpu_nanoseconds` reads the calling thread's accumulated user and kernel CPU time. It uses `CLOCK_THREAD_CPUTIME_ID` on Linux and `GetThreadTimes` on Windows. It returns `-1` if the clock is unavailable or the read fails.
-  - Directories and traversal: `Path_Separator` / `make_directory` / `make_directory_all` / `make_directory_temp` / `read_directory` / `working_directory` / `change_directory` / `absolute_path` / `temp_directory` / `user_home_dir` / `copy_directory_all` / `Walker` (`walker_make`, `walker_walk`, `walker_destroy`)
+  - Directories and traversal: `Path_Separator` / `make_directory` / `make_directory_all` / `make_directory_temp` / `read_directory` / `working_directory` / `change_directory` / `absolute_path` / `canonical_path` / `directory_contains` / `temp_directory` / `user_home_dir` / `copy_directory_all` / `Walker` (`walker_make`, `walker_walk`, `walker_skip`, `walker_destroy`)
   - Files and `std:io` streams: `File` value handles (`stdin`, `stdout`, `stderr`, `null_file`, `file_is_valid`, `File_Kind`, `File_Flag`, `File_Flags`, `Permission`, `Permissions`, `Permissions_Default_File`, `Permissions_Default_Directory`, `perm_number`, `open`, `create`, `close`, `read`, `write`, `write_string`, `read_at`, `write_at`, `seek`, `flush`, `sync`, `truncate`, `file_size`, `file_size_path`, `fd`, `fstat`, `pipe`, `file_to_reader`, `file_to_writer`, `file_to_read_writer`), whole-file and path operations (`read_entire_file`, `write_entire_file`, `copy_file`, `remove`, `remove_all`, `rename`, `chmod`, `symlink`, `read_link`, `exists`, `is_dir`, `is_file`, `stat`, `lstat`, `File_Type`, `File_Info`, `file_info_destroy`, `file_info_slice_destroy`)
   - Processes on Linux start with `vfork`, as `posix_spawn` does: the child shares the memory of the parent until its `execve`. `fork` copied the tables of the pages and made each page copy on write, so each thread of a large process paid a fault for each page that it wrote after each start: a run of tests on 16 threads spent 33 minutes in the kernel. The child runs in a procedure below the frame of the start, which never returns, and ends with the system call, not the exit of a C library. A start whose `execve` fails with `ETXTBSY` (a child of another thread still holds the new executable open for writing until its own `execve`) tries again after a pause of 1 ms, then 2 ms, up to 50 times.
   - `arena_discard` gives the pages of an arena from `arena_reserve` above its used part back to the system (`MADV_DONTNEED`, or a decommit on Windows): after a reset, the allocator would zero each later allocation whole, even the part that its user never touches. `checker.program_create` calls it: a second `Program` in one arena zeroed 1.3 GB of tables.

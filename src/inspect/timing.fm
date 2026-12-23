@@ -24,7 +24,7 @@ Timing_Capture :: struct {
 	lanes:        [checker.PROFILE_SLOT_COUNT]build_report.Timing_Lane,
 	origin:       i64,
 	cpu_origin:   i64,
-	arena:        memory.Arena,
+	costs:        memory.Growing_Arena,
 	log:      trace.Trace,
 	recorder: checker.Native_Profile,
 	activity: collections.Array(profile.Cost_Interval),
@@ -90,6 +90,8 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 			timing.check_passes[timing.check_pass_count] = {(^trace.Check_Pass)(record.fields).name, start, end, .Check}
 			timing.check_pass_count += 1
 			if capture.progress != nil do capture.progress.checks.store(u32(timing.check_pass_count), .Release)
+		} else {
+			timing.incomplete = true
 		}
 	case .Procedure:
 		procedure := (^trace.Procedure)(record.fields)
@@ -107,7 +109,8 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 		return
 	}
 
-	if duration > 0 && record.thread <= checker.PROFILE_SLOT_COUNT && !timing.incomplete {
+	if record.thread > checker.PROFILE_SLOT_COUNT do timing.incomplete = true
+	if duration > 0 && !timing.incomplete {
 		interval.start, interval.end, interval.kind = start, end, kind
 		interval.slot = u8(max(0, int(record.thread) - 1))
 		failure      := collections.array_append(&capture.activity, interval)
@@ -115,27 +118,25 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 	}
 }
 
-// Starts trace capture in a dedicated 64 MiB arena and sets the recording origins.
-// Pass a non-null report with zero-initialized timing and keep it at a stable address.
-// If the arena cannot be reserved, timing stays unavailable and `profile_of` returns nil.
-// End capture with `finish_timing`. Release the capture arena with `prepare_costs` or `destroy_timing`.
+// Keep the report at a stable address until destruction. Only published costs survive preparation.
 @(private)
-start_timing :: proc(report: ^State) {
-	timing  := &report.timing
-	capture := &report.capture
-	reserved: bool
-	capture.arena, reserved = os.arena_reserve(64 * 1024 * 1024)
-	if !reserved do return
+start_timing :: proc(report: ^State, allocator: Allocator) {
+	timing       := &report.timing
+	capture      := &report.capture
+	capture.costs = memory.growing_arena_make(allocator)
 	timing.check_passes = capture.check_passes[:]
 	timing.lanes        = capture.lanes[:]
-	capture.activity    = collections.array_make(profile.Cost_Interval, 0, memory.arena_allocator(&capture.arena))
+	capture.activity    = collections.array_make(profile.Cost_Interval, 0, allocator)
 	capture.log         = trace.trace_make()
 	mask := trace.kind_bit(.Phase) | trace.kind_bit(.Check_Pass) | trace.kind_bit(.Procedure) | trace.kind_bit(.Procedure_Part)
-	_     = trace.add_sink(&capture.log, {kinds = mask, receive = receive_timing, data = report})
+	if !trace.add_sink(&capture.log, { kinds = mask, receive = receive_timing, data = report }) {
+		timing.incomplete = true
+		return
+	}
 
 	capture.origin     = i64(trace.now(&capture.log))
 	capture.cpu_origin = os.thread_cpu_nanoseconds()
-	capture.recorder   = {log = &capture.log, arena = &capture.arena, origin = capture.origin}
+	capture.recorder   = {log = &capture.log, .allocator, origin = capture.origin}
 }
 
 // Borrows the native profile from a non-null report without allocating.
@@ -148,7 +149,7 @@ profile_of :: proc(report: ^State) -> ^checker.Native_Profile {
 
 // Ends trace capture and publishes phase totals, memory samples and scales without allocating result storage.
 // Pass a non-null report after all compiler workers stop using its profile and after `finish_runs`.
-// Does nothing if no capture is active. Keeps the capture arena for `prepare_costs`.
+// Keeps raw intervals for `prepare_costs`.
 @(private)
 finish_timing :: proc(report: ^State) {
 	timing  := &report.timing
@@ -168,6 +169,7 @@ finish_timing :: proc(report: ^State) {
 	}
 
 	checker.profile_finish_workers(&capture.recorder, capture.origin + timing.duration)
+	timing.incomplete    = timing.incomplete || capture.recorder.incomplete
 	capture.recorder.log = nil
 
 	for sample in timing.memory_samples {
@@ -179,29 +181,30 @@ finish_timing :: proc(report: ^State) {
 
 // Converts the recorded intervals to procedure totals, rankings, a flame graph and lane profiles.
 // Call once on the build worker, after `finish_timing` and after the snapshot fixes the procedure indices and symbol map.
-// Pass a non-null report with an initialized settings arena. The result uses that arena and borrows snapshot names.
-// Allocation or lane partition failure can leave partial results and set `incomplete`.
-// Releases the capture arena even if no intervals are available.
+// The report owns published costs and borrows snapshot names. Mark partial results incomplete.
+// Release temporary storage even when capture or preparation failed.
 @(private)
 prepare_costs :: proc(report: ^State) {
 	timing  := &report.timing
 	capture := &report.capture
-	defer destroy_timing(report)
+	defer collections.array_destroy(&capture.activity)
 	recorded        := collections.array_to_slice(&capture.activity)
-	storage         := &report.settings_arena
+	storage         := &capture.costs
+	allocator       := capture.recorder.allocator
 	procedure_count := len(report.procedures)
-	nanoseconds, times_ok := memory.arena_allocate_slice(storage, i64, procedure_count)
+	nanoseconds, times_ok := memory.growing_arena_allocate_slice(storage, i64, procedure_count)
 	if times_ok do timing.procedure_nanoseconds = nanoseconds
+	if !times_ok do timing.incomplete = true
 	if len(recorded) == 0 do return
-
-	segments, allocated := memory.arena_allocate_slice(storage, profile.Cost_Interval, 2 * len(recorded) + len(timing.lanes))
+	segments, allocated := memory.growing_arena_allocate_slice(storage, profile.Cost_Interval, 2 * len(recorded) + len(timing.lanes))
 	if !allocated {
 		timing.incomplete = true
 		return
 	}
-	ranks, ranks_ok  := memory.arena_allocate_slice(storage, profile.Cost_Rank, procedure_count)
-	edges, edges_ok  := memory.arena_allocate_slice(&capture.arena, profile.Cost_Edge, 2 * len(recorded))
-	timing.incomplete = timing.incomplete || !times_ok || !ranks_ok || !edges_ok
+	ranks, ranks_ok   := memory.growing_arena_allocate_slice(storage, profile.Cost_Rank, procedure_count)
+	edges, edge_error := memory.make_slice(profile.Cost_Edge, 2 * len(recorded), allocator)
+	defer memory.free_slice(edges, allocator)
+	timing.incomplete = timing.incomplete || !ranks_ok || edge_error != .None
 
 	for &interval in recorded {
 		if interval.procedure < 0 do continue
@@ -214,9 +217,10 @@ prepare_costs :: proc(report: ^State) {
 	}
 
 	timing.hotspots    = profile.cost_rank(ranks)
-	items, items_ok   := memory.arena_allocate_slice(&capture.arena, profile.Flame_Item, len(timing.hotspots))
-	frames, frames_ok := memory.arena_allocate_slice(storage, profile.Flame_Frame, 3 * len(timing.hotspots))
-	if items_ok && frames_ok {
+	items, item_error := memory.make_slice(profile.Flame_Item, len(timing.hotspots), allocator)
+	defer memory.free_slice(items, allocator)
+	frames, frames_ok := memory.growing_arena_allocate_slice(storage, profile.Flame_Frame, 3 * len(timing.hotspots))
+	if item_error == .None && frames_ok {
 		for rank, index in timing.hotspots {
 			procedure   := report.procedures[rank.procedure]
 			items[index] = {procedure.module, procedure.span.file, procedure.name, rank.procedure, rank.nanoseconds}
@@ -247,7 +251,7 @@ prepare_costs :: proc(report: ^State) {
 		} else {
 			timing.incomplete = true
 		}
-		if edges_ok {
+		if edge_error == .None {
 			count, work := profile.cost_generation_edges(lane, edges[edge_count:])
 			edge_count  += count
 			if work > timing.longest_lane_nanoseconds {
@@ -261,13 +265,9 @@ prepare_costs :: proc(report: ^State) {
 	timing.generation_coverage = profile.cost_coverage(edges[:edge_count])
 }
 
-// Releases the capture arena and clears the raw interval buffer.
-// Pass a non-null report. Call only when no compiler code can use the profile or its arena.
-// This also permits cleanup of a failed build that stopped before finalization.
-// Repeated calls release nothing. Published results remain valid until the report is destroyed.
+// Release published costs and any raw intervals left by an interrupted build.
 @(private)
 destroy_timing :: proc(report: ^State) {
-	os.arena_release(report.capture.arena)
-	report.capture.arena    = {}
-	report.capture.activity = {}
+	collections.array_destroy(&report.capture.activity)
+	memory.growing_arena_destroy(&report.capture.costs)
 }

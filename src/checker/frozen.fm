@@ -63,14 +63,29 @@ freeze_syntax :: proc(snapshot: ^Syntax_Snapshot, checked: ^Program, folder: str
 	checked.load_input_failed.load(.Relaxed) != 0 || !path_is_absolute(folder) do return nil, false
 	// Portable names belong to the capture. The checked program keeps its original paths and bytes.
 	resources := memory.arena_allocate_slice_uninitialized(checked.arena, source.Captured_File, int(checked.loaded_file_count)) or_return
-
-	for &resource, index in resources {
-		file    := &checked.loaded_files[index]
-		resource = {path = file.path, data = file.bytes}
+	frozen    := Frozen_Syntax {snapshot = snapshot^, .resources, .folder, .single_file}
+	roots: Frozen_Roots
+	if portable {
+		roots = frozen_roots(&frozen, checked.arena) or_return
+		roots.rejected_path = rejected_path
+		roots.destination   = frozen_project_destination(checked.arena, roots.project, checked.loaded_files[:checked.loaded_file_count])
+		if roots.destination == "" do return
+		if !frozen_relocate_graph(&frozen, checked.arena, roots) do return
+		frozen.folder = roots.destination
+	} else if checked.load_directory != "" {
+		frozen.folder = path_normalize(checked.arena, folder)
+		if frozen.folder == "" do return
 	}
 
-	frozen := Frozen_Syntax {snapshot = snapshot^, .resources, .folder, .single_file}
-	if portable && !frozen_make_portable(&frozen, checked.arena, rejected_path) do return
+	for &resource, index in resources {
+		file        := &checked.loaded_files[index]
+		path        := frozen_load_name(file)
+		destination := path
+		if portable do destination = frozen_portable_path(checked.arena, roots, path, reported_name = file.path) or_return
+		read_name := path if portable && file.requested_absolute && path != destination else ""
+		resource   = {path = destination, data = file.bytes, .read_name}
+	}
+
 	return encode_frozen_syntax(&frozen, checked.arena)
 }
 
@@ -80,30 +95,91 @@ FROZEN_ROOT :: "/formula"
 @(private = "file")
 Frozen_Roots :: struct {
 	project, library, compiler: string,
+	destination:   string,
 	rejected_path: ^string,
 }
 
 @(private = "file")
-frozen_portable_path :: proc(arena: ^memory.Arena, roots: Frozen_Roots, name: string) -> (result: string, ok: bool) {
+frozen_project_destination :: proc(arena: ^memory.Arena, project: string, files: []Loaded_File) -> string {
+	components     := project[2:] if path_has_drive_prefix(project) else project
+	components      = strings.trim_prefix(strings.trim_prefix(components, "/"), "/")
+	retained_bytes := 0
+	reaches_volume := false
+
+	for &file in files {
+		name := frozen_load_name(&file)
+		if !path_matches_input_folder(name, project) do continue
+		if file.requested_absolute && path_matches_input_folder(project, FROZEN_ROOT) do return project
+		if file.relative_suffix_length == 0 do continue
+		member        := strings.trim_prefix(name[len(project):], "/")
+		extra         := file.relative_suffix_length - len(member)
+		retained_bytes = max(retained_bytes, extra)
+		if components == "" && extra == 0 do reaches_volume = true
+	}
+
+	// A deeper synthetic root would absorb parents that the original volume root discarded.
+	if retained_bytes == 0 && !reaches_volume {
+		if project == "/" do return frozen_volume_destination(arena, files)
+		return FROZEN_ROOT
+	}
+	prefix, suffix := "/", components
+	if !reaches_volume && retained_bytes <= len(components) do prefix, suffix = FROZEN_ROOT, project[len(project) - retained_bytes:]
+	destination, failure := strings.concatenate({prefix, suffix}, memory.arena_allocator(arena))
+	return destination if failure == .None else ""
+}
+
+@(private = "file")
+frozen_load_name :: proc(file: ^Loaded_File) -> string {
+	return file.comparison_path if file.comparison_path != "" else file.path
+}
+
+@(private = "file")
+frozen_volume_destination :: proc(arena: ^memory.Arena, files: []Loaded_File) -> string {
+	if len(files) < 2 do return FROZEN_ROOT
+	memory.arena_scope(arena)
+	names := collections.map_make(string, bool, allocator = memory.arena_allocator(arena))
+
+	for &file in files {
+		if !file.requested_absolute do continue
+		name := frozen_load_name(&file)
+		if !strings.has_prefix(name, FROZEN_ROOT + "/") do continue
+		// Moving a volume member under the virtual folder prepends FROZEN_ROOT to its original name.
+		original := name[len(FROZEN_ROOT):]
+		if collections.map_set(&names, original, true) != .None do return ""
+	}
+
+	if collections.map_len(&names) == 0 do return FROZEN_ROOT
+
+	for &file in files {
+		if collections.get_ptr(&names, frozen_load_name(&file)) != nil do return "/"
+	}
+
+	return FROZEN_ROOT
+}
+
+@(private = "file")
+frozen_portable_path :: proc(arena: ^memory.Arena, roots: Frozen_Roots, name: string, reported_name := "") -> (result: string, ok: bool) {
 	if name == "" do return "", true
 	normalized := path_normalize(arena, name)
 	if normalized == "" do return
+	rejected_name := reported_name if reported_name != "" else name
 	if !path_is_absolute(normalized) {
 		ok = normalized != ".." && !strings.has_prefix(normalized, "../")
-		if !ok && roots.rejected_path != nil do roots.rejected_path^ = name
+		if !ok && roots.rejected_path != nil do roots.rejected_path^ = rejected_name
 		return name, ok
 	}
-	folder, destination := roots.project, FROZEN_ROOT
+	folder, destination := roots.project, roots.destination
 	if !path_matches_input_folder(normalized, folder) {
 		if roots.library != "" && path_matches_input_folder(normalized, roots.library) {
-			folder, destination = roots.library, "/formula/library"
+			folder, destination = roots.library, path_join(arena, roots.destination, "library")
 		} else if roots.compiler != "" && path_matches_input_folder(normalized, roots.compiler) {
-			folder, destination = roots.compiler, "/formula/src"
+			folder, destination = roots.compiler, path_join(arena, roots.destination, "src")
 		} else {
-			if roots.rejected_path != nil do roots.rejected_path^ = name
+			if roots.rejected_path != nil do roots.rejected_path^ = rejected_name
 			return
 		}
 	}
+	if destination == "" do return
 	if normalized == folder do return destination, true
 	relative := path_relative(arena, folder, normalized) or_return
 	result    = path_join(arena, destination, relative)
@@ -144,9 +220,7 @@ frozen_roots :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena) -> (root: Fro
 }
 
 @(private = "file")
-frozen_make_portable :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, rejected_path: ^string) -> (ok: bool) {
-	root := frozen_roots(frozen, arena) or_return
-	root.rejected_path = rejected_path
+frozen_relocate_graph :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, root: Frozen_Roots) -> (ok: bool) {
 	if frozen_clone_paths(frozen, memory.arena_allocator(arena)) != .None do return
 	graph := &frozen.snapshot.graph
 	graph.root_output_path = frozen_portable_path(arena, root, graph.root_output_path) or_return
@@ -172,9 +246,6 @@ frozen_make_portable :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, rejec
 		for &entry in dependency.private do entry.folder = frozen_portable_path(arena, root, entry.folder) or_return
 	}
 
-	for &resource in frozen.resources do resource.path = frozen_portable_path(arena, root, resource.path) or_return
-
-	frozen.folder = FROZEN_ROOT
 	return true
 }
 
@@ -265,7 +336,7 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 	if !finish_record(&builder, .Configuration, &writer) ||
 	!frozen_write_modules(&builder, graph, &scratch) ||
 	!frozen_write_imports(&builder, graph, &scratch) ||
-	!frozen_write_resources(&builder, frozen.resources) ||
+	!frozen_write_resources(&builder, frozen.resources, &scratch) ||
 	!bytes.write_u32_le(&writer, u32(len(frozen.splices))) do return
 
 	for change in frozen.splices {
@@ -441,6 +512,7 @@ Frozen_Syntax :: struct {
 	@(private) transfers: collections.Array(source.Relocation_Move),
 	@(private) snapshot: Syntax_Snapshot,
 	@(private = "file") resources: []source.Captured_File,
+	@(private = "file") resource_names: source.Captured_Names,
 	@(private) folder: string,
 }
 
@@ -560,13 +632,17 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 	files, allocation := memory.make_slice_non_zeroed(Source_File, count, allocator)
 	if allocation != .None do return
 	graph.files = files
-	resources, resource_error := codec.decode_resources(entries[3].data, entries[3].key, allocator)
+	resources, resource_names, resource_error := codec.decode_indexed_resources(entries[3].data, entries[3].key, allocator)
 	if resource_error != .None do return
+	defer if !ok {
+		source.destroy_captured_names(&resource_names, allocator)
+		memory.free_slice(resources, allocator)
+	}
 	operation_entry := entries[codec.PROGRAM_OPERATIONS_SLOT]
 	operations, operation_error := codec.decode_operations(operation_entry.data, operation_entry.key, allocator)
 	if operation_error != .None do return
 	defer if !ok do codec.destroy_operations(&operations, allocator)
-	result = {snapshot = {.graph}, .resources, .folder, splices = operations.splices, retired_tokens = operations.retired_tokens, .head}
+	result = {snapshot = {.graph}, .resources, .resource_names, .folder, splices = operations.splices, retired_tokens = operations.retired_tokens, .head}
 	result.relocations = operations.relocations
 	if indexed != nil {
 		result.single_file = true
@@ -633,7 +709,9 @@ install_frozen_syntax :: proc(program: ^Program, frozen: ^Frozen_Syntax, owned: 
 	if program.target_os != graph.target_os || program.target_arch != graph.target_arch ||
 	program.os_minimum != graph.os_minimum || program.release_mode != graph.release_mode ||
 	program.no_simd || program.define_count != 0 || program.impure_mode do return false
-	return install_syntax_snapshot(program, &frozen.snapshot, owned) && frozen_bind_resources(program, frozen.resources)
+	if !install_syntax_snapshot(program, &frozen.snapshot, owned) || !frozen_bind_resources(program, frozen.resource_names) do return false
+	program.load_directory = frozen.folder
+	return true
 }
 
 // Synthetic prelude units are already in the compiler. Export physical inputs only.
@@ -649,7 +727,10 @@ frozen_files :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena) -> (files: []
 		count        += 1
 	}
 
-	count += copy(result[count:], frozen.resources)
+	for resource in frozen.resources {
+		result[count] = {path = resource.path, data = resource.data}
+		count        += 1
+	}
 
 	for &file in result[:count] {
 		if path_is_absolute(file.path) {

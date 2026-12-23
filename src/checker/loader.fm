@@ -197,10 +197,7 @@ module_source_path :: proc(arena: ^memory.Arena, folder, name: string) -> string
 @(private = "file")
 module_load_identity :: proc(program: ^Program, path, disk_base: string, file := NO_FILE, token := u32(0)) -> (identity: string, ok: bool) {
 	if disk_base == "" || path == "" do return "", true
-	if path_is_absolute(path) do return path, true
-	if path == "." do return disk_base, true
-	// Both paths are normalized. Only leading parents can change components at the join.
-	identity = path_join(program.arena, disk_base, path) if path != ".." && !strings.has_prefix(path, "../") else module_source_path(program.arena, disk_base, path)
+	identity = disk_path_identity(memory.arena_allocator(program.arena), path, disk_base)
 	if identity == "" {
 		storage_error(program, file, token, "cannot allocate the source comparison path", "E3208")
 		return "", false
@@ -294,13 +291,11 @@ collection_module_resolve :: proc(program: ^Program, file: File_Id, token: u32, 
 
 // The output path of the file at `path` in module `module_index`: the output path of the module followed by the rest of
 // `path`, or `path` for a module of the program, whose output path is its path.
-module_file_output_path :: proc(program: ^Program, module_index: Module_Id, path: string) -> string {
+module_file_output_path :: proc(program: ^Program, module_index: Module_Id, path: string) -> (string, bool) {
 	module := &program.modules[module_index]
-	if len(module.collection) == 0 || module.output_path == module.path || !strings.has_prefix(path, module.path) do return path
-	b   := strings.builder_make(0, memory.arena_allocator(program.arena))
-	_, _ = strings.builder_write_string(&b, module.output_path)
-	_, _ = strings.builder_write_string(&b, path[len(module.path):])
-	return strings.to_string(&b)
+	if len(module.collection) == 0 || module.output_path == module.path || !strings.has_prefix(path, module.path) do return path, true
+	output, failure := strings.concatenate([]string {module.output_path, path[len(module.path):]}, memory.arena_allocator(program.arena))
+	return output, failure == .None
 }
 
 extract_file_private :: proc(src: string) -> u8 {
@@ -332,7 +327,7 @@ extract_file_private :: proc(src: string) -> u8 {
 load_synthetic_file :: proc(program: ^Program, path: string, src: string, module_index: Module_Id) -> bool {
 	toks, lex_ok := lexer.tokenize(src, memory.arena_allocator(program.arena))
 	if !lex_ok {
-		program_error(program, NO_FILE, 0, "lexical error in synthetic module", toks.error_id)
+		program_lexer_error(program, path, src, toks)
 		return false
 	}
 	ast, parse_ok := parser.parse_file(src, toks, memory.arena_allocator(program.arena))
@@ -908,9 +903,14 @@ load_single_file :: proc(program: ^Program, task: ^Load_File_Task) -> bool {
 					t2 := program.timing_clock() if program.timing_clock != nil else 0
 					toks, lex_ok := lexer.tokenize(src, memory.arena_allocator(cache.arena))
 					if !lex_ok {
-						if toks.error_id == "E3370" do src = memory.arena_clone(program.arena, src) or_return
+						// A diagnostic retains the source after the cache drops this attempt.
+						owned, copied := memory.arena_clone(program.arena, src)
 						memory.arena_reset(cache.arena, cache_mark)
-						program_lexer_error(program, path, src, toks)
+						if !copied {
+							storage_error(program, NO_FILE, 0, "the loader cannot retain the rejected source", "E5004")
+							return false
+						}
+						program_lexer_error(program, path, owned, toks)
 						return false
 					}
 					t3 := program.timing_clock() if program.timing_clock != nil else 0
@@ -1040,20 +1040,30 @@ load_read_source :: proc(program: ^Program, path: string, resolved_path: string,
 }
 
 commit_source_file :: proc(program: ^Program, source_file: Source_File, lines: build_tags.Lines, parse_ok: bool, source_input: bool = true, storage: ^Source_File = nil) -> bool {
+	file := source_file
+	if !parse_ok && parser.storage_error(file.ast.error_id) {
+		storage_error(program, NO_FILE, 0, file.ast.error_text, file.ast.error_id)
+		return false
+	}
+	if file.node_types == nil {
+		allocated: bool
+		file.node_types, file.node_symbols, allocated = allocate_node_bindings(program.arena, file.ast.node_count)
+		if !allocated {
+			storage_error(program, NO_FILE, 0, "cannot allocate the source file bindings", "E3206")
+			return false
+		}
+	}
+	named: bool
+	file.output_path, named = module_file_output_path(program, file.module_index, file.path)
+	if !named {
+		storage_error(program, NO_FILE, 0, "cannot allocate the source file output path", "E3208")
+		return false
+	}
 	file_id, added := add_source_file(program, storage)
 	if !added {
 		storage_error(program, NO_FILE, 0, "cannot grow the source file table", "E3206")
 		return false
 	}
-	file := source_file
-	if file.node_types == nil {
-		count        := int(file.ast.node_count + 1)
-		type\ _bytes := memory.arena_allocate_bytes(program.arena, count * size_of(u32), align_of(u32)) or_return
-		symbol_bytes := memory.arena_allocate_bytes(program.arena, count * size_of(u32), align_of(u32)) or_return
-		file.node_types   = ([^]Type_Id)(raw_data(type_bytes))[:count]
-		file.node_symbols = ([^]u32)(raw_data(symbol_bytes))[:count]
-	}
-	file.output_path        = module_file_output_path(program, file.module_index, file.path)
 	file.origin_file        = file_id
 	file.source_input       = source_input
 	program.files[file_id]^ = file
@@ -1252,9 +1262,7 @@ load_worker_parse :: proc(program: ^Program, arena: ^memory.Arena, task: ^Load_F
 	tokens      := lexer.tokenize(source, memory.arena_allocator(arena)) or_return
 	parse_start := program.timing_clock() if program.timing_clock != nil else 0
 	ast         := parser.parse_file(source, tokens, memory.arena_allocator(arena)) or_return
-	count       := int(ast.node_count + 1)
-	type_bytes  := memory.arena_allocate_bytes(arena, count * size_of(u32), align_of(u32)) or_return
-	symbol_bytes := memory.arena_allocate_bytes(arena, count * size_of(u32), align_of(u32)) or_return
+	node_types, node_symbols := allocate_node_bindings(arena, ast.node_count) or_return
 	if len(ast.tokens) >= MIN_PREPARED_PROCEDURES {
 		mark    := memory.arena_mark(arena)
 		records := prepare_procedures(arena, &ast, ast.nodes[ast.root].a)
@@ -1273,8 +1281,8 @@ load_worker_parse :: proc(program: ^Program, arena: ^memory.Arena, task: ^Load_F
 	task.parse_ns     = parse_end - parse_start
 	task.ast = ast
 	task.file_private = extract_file_private(source)
-	task.node_types   = ([^]Type_Id)(raw_data(type_bytes))[:count]
-	task.node_symbols = ([^]u32)(raw_data(symbol_bytes))[:count]
+	task.node_types   = node_types
+	task.node_symbols = node_symbols
 	return true
 }
 
@@ -1822,7 +1830,8 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 		}
 	}
 	disk_base := load_paths.working_directory if load_paths.compare_disk else ""
-	override_identities := load_override_identities(program, disk_base) or_return
+	program.load_directory = disk_base
+	override_identities   := load_override_identities(program, disk_base) or_return
 
 	logical_source, linked_member: string
 	if !structured_root && program.source_table == nil && editor_source != nil && strings.has_suffix(norm_root, ".fm") {
@@ -1957,6 +1966,18 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 				}
 
 				for name in fm_names {
+					if !host_path.is_component(name) {
+						// A path join can discard the module folder for this name.
+						separator     := "" if strings.has_suffix(mod.path, "/") else "/"
+						path, failure := strings.concatenate({mod.path, separator, name}, memory.arena_allocator(program.arena))
+						if failure != .None {
+							storage_error(program, NO_FILE, 0, "cannot allocate the source file path", "E3208")
+							return false
+						}
+						program_error_path(program, path, "the source file name contains a drive prefix or a path separator", "E3222")
+						names_failed = true
+						continue
+					}
 					tags := build_tags.name_tags(name)
 					if tags.fault != .None {
 						// Each fault of the folder is reported before the load stops: the names come sorted, so the
@@ -2168,12 +2189,12 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 					trimmed_syn := strings.trim_space(extra_source)
 					if !strings.has_prefix(trimmed_syn, "#module ") && !strings.has_prefix(trimmed_syn, "#+build") && !strings.has_prefix(trimmed_syn, "#+private") {
 						mod_hdr_name := mod.name if len(mod.name) > 0 else "main"
-						hb     := strings.builder_make(0, memory.arena_allocator(program.arena))
-						_, _    = strings.builder_write_string(&hb, "#module ")
-						_, _    = strings.builder_write_string(&hb, mod_hdr_name)
-						_       = strings.builder_write_byte(&hb, '\n')
-						_, _    = strings.builder_write_string(&hb, extra_source)
-						syn_src = strings.to_string(&hb)
+						failure: memory.Allocator_Error
+						syn_src, failure = strings.concatenate([]string {"#module ", mod_hdr_name, "\n", extra_source}, memory.arena_allocator(program.arena))
+						if failure != .None {
+							storage_error(program, NO_FILE, 0, "the loader cannot store the additional source", "E5004")
+							return false
+						}
 					}
 					if !load_synthetic_file(program, "<harness>", syn_src, mod_id) do return false
 				}

@@ -98,6 +98,17 @@ If several collections contain the file, use the longest normalized root. If the
 A unit path never contains an absolute path or a parent component.
 Keep the loader paths and module identities. Export still uses the captured loader paths and refuses inputs outside its allowed roots.
 
+Portable capture uses one virtual project folder for loader metadata, resources and replay.
+Start at `/formula`. If a relative `#load` leaves the project and returns, retain the shortest project suffix that resolves all captured requests.
+If the suffix reaches the volume root, omit the synthetic prefix so that extra parents still stop at the root.
+If a requested absolute resource name already exposes the project beneath `/formula`, use that project folder to avoid relocation collisions.
+For a capture from `/`, keep `/` if a requested absolute name under `/formula` matches the relocated path of another resource.
+Index only the requested absolute names under `/formula`. Scan the resource paths once to find a match.
+This avoids comparing every pair of resources. Release the index after choosing the folder. If allocation fails, refuse capture.
+A drive-qualified volume root does not overlap the unqualified virtual folder. Keep the default folder if the absolute names do not collide.
+Only mutable text reads contribute to this choice, including cache hits. Relative requests do not create new resource aliases.
+Keep absolute aliases and relocated resource paths in the same checked namespace. Reject duplicate names before publishing the graph.
+
 Module and import objects use roles 11 and 12. Each starts with a little-endian u32 count.
 The module record stores path, resolved folder, output path, collection, name and qualifier in that order.
 Three separate bytes mark intrinsics, library and implicit modules. Each byte must be zero or one.
@@ -325,6 +336,25 @@ The compiler does not classify text when it builds directly from FMDB. The inter
 3. History answers what changed and from which parents. A revision references a snapshot. A view references a selection. A selection does not own the program.
 
 Text enters through lexer and parser. Structured input enters through checked decoding and a direct syntax adapter.
+For text replacements, the workspace must distinguish storage failure from invalid input without inspecting token flags.
+Files, fragments and token ranges report E3001 for a refused lexer name buffer and E3180 for refused syntax nodes.
+An invalid identifier break keeps E3370. A name buffer with the wrong byte range gets E3002.
+Before parsing starts, failure returns no tree. Release private storage and leave caller storage with the caller.
+
+Whole files and fragments take the same token list. Only the grammar at the root differs.
+Report the first fault in token order, including a bad literal in a fragment that no later pass reads.
+Parallel readers already retry the whole file if a chunk contains a bad literal.
+Reject a token or node range outside the caller's storage before taking the slice.
+
+File registration publishes the bindings and the output path together. If either allocation fails,
+leave the file table unchanged. A worker can defer a parse. The coordinator must report its failure.
+Build a synthetic module header and its source in one allocation. A missing suffix can remove declarations.
+
+Before joining a directory entry to a source root, check that it stays one path component.
+The loader, LPF, source conversion, embedded builds and migration interpret drive prefixes
+and backslashes on all hosts. A name from a listing cannot change the directory that supplied it.
+Keep explicit import paths separate. Their drive and separator syntax is intentional.
+
 The implicit-ID form of role 16 is a stream of slots. Decode it directly into the consumer's token and node arrays.
 The consumer supplies category tables. Only the adapter chooses native kinds. Never persist these kinds, padding or pointers.
 Keep the arrays private until the decoder has checked every field, ordinal, root, attribute target and graph component.
@@ -342,11 +372,43 @@ Both feed the same checker, compile-time evaluator, lowering, SSA optimization, 
 Never perform AST → text → lexer → parser → AST on the structured path. Keep a spelling mirror for diagnostics and lossless export.
 A trusted capture includes observed resources and definitions. Reject a missing resource or mismatched configuration. Do not resolve it on the host.
 The loader can borrow source text. A `#load` result has a different lifetime and identity.
-Give each normalized path one writable address per program, including empty files. Repeated reads reuse it.
+Give each normalized path one writable address per image, including empty files. Repeated reads reuse it.
+Give each `#run` its own copy of this storage. Writes in a run do not change the recorded input or seed later runs.
+For text on disk, compare relative and absolute names from the loader's working directory.
+Keep the original path for input reports and use the comparison path for resource identity.
+Do not resolve links for this comparison. Check declared inputs before looking for a hit.
+Virtual files and closed source tables keep their own paths.
 Build paths in the caller's scratch storage. Retain the completed path and digest with the bytes before publishing the entry.
 Failure to store a path must never substitute another resource, even in a closed source table.
-Two names can refer to the same input buffer. The program must keep their image entries distinct
-and leave the input buffer unchanged. Apply this rule to closed text inputs and captured resources alike.
+Two names can refer to the same input buffer. The emitted image and the interpreter use the checked file identity
+instead of the contents to keep their entries distinct. Apply this rule to closed text inputs and captured resources alike.
+
+Portable capture relocates the resource path, which also determines the export destination.
+Capture a disk resource under its comparison path so either request order produces one row.
+If relocation rejects a resource, report its first normalized path. An allocation failure names no rejected path.
+If a relative name from a captured source has no exact match, compare it from the capture's folder.
+Use the virtual root as that folder for portable captures. Replay never uses the host working directory.
+If an absolute load requested the original normalized path and relocation changes it, record that exact name separately.
+Record the name even if a relative load read the same path first. Relative loads alone add no host paths.
+The resource table stores these names as an optional sparse column in row order.
+The source model owns one name index for captured resources. The loader stores normalized paths.
+A stored path can be relative, including leading parent segments. Reject empty, non-normalized and NUL-containing paths.
+An extra read name must be absolute, already normalized and free of NUL.
+Require a root after a Windows drive prefix. A name such as `C:input` depends on the drive's current directory.
+Reject any repeated key, including a collision between a normalized path and a read name.
+Use the loader's lexical normalization, including Windows drive prefixes and UNC roots.
+The codec checks the index before encoding and after decoding. Full inspection releases it before reporting the index digest.
+Direct compilation keeps the decoded index for lookup. Export checks the same table when it reads the capture.
+The index checks names as stored. It does not resolve a path against a capture root or check that the program requests it.
+The checker resolves each request. Export checks the destination separately.
+Both names select one resource and one writable address. Only an absolute request can use the additional name.
+No name permits filesystem access during replay.
+Only mutable text reads record absolute requests, including during lowering for an early `#run`.
+Sealed inputs and native lowering use the existing entries without updating them.
+Paths calculated from relocated loader metadata can use the relocated resource path directly.
+Export uses the resource path alone. The extra name does not authorize an export destination or change the source text.
+Source locations in generated code use the loader path. An absolute entry can therefore change a runtime diagnostic after relocation.
+Compare executable bytes with the same logical entry paths and resource identities. Check the original spelling separately in the export.
 
 Keep `source export` available to a pre-commit hook. `source export --check` must detect drift without writing.
 Check for extra inputs before publication. An extra `.fm` file can alter the text build even if the expected files match.

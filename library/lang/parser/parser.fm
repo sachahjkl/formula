@@ -5723,10 +5723,40 @@ shrink_node_buffer :: proc(raw_bytes: []u8, nodes: []Ast_Node, node_count: u32, 
 	return nodes[:used_count]
 }
 
+@(private = "file")
+parse_names :: proc(source: string, tokens: []lexer.Token, allocator: Allocator, failure: ^Ast, storage: []u8 = nil) -> (names: string, ok: bool) {
+	names, failure.error_id = lexer.identifier_names_checked(source, tokens, allocator, storage = storage)
+	switch failure.error_id {
+	case "": return names, true
+	case "E3001": failure.error_text = "the lexer cannot allocate identifier names"
+	case "E3002": failure.error_text = "the identifier byte range does not match the source"
+	case "E3370": failure.error_text = "invalid identifier break"
+	}
+	return "", false
+}
+
+@(private = "file")
+allocate_parse_buffers :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator, location: Source_Place, failure: ^Ast, token_range := false) -> (names: string, raw_bytes: []u8, nodes: []Ast_Node, ok: bool) {
+	if token_list.has_alignment do names = parse_names(source, token_list.tokens, allocator, failure) or_return
+	raw_bytes, nodes, ok = alloc_node_buffer(token_list.count, allocator, location, token_range)
+	if !ok {
+		memory.free_string(names, allocator, location)
+		failure.error_id   = "E3180"
+		failure.error_text = "the parser cannot allocate syntax nodes"
+		return "", nil, nil, false
+	}
+	return
+}
+
+// Reports whether token or syntax storage failed. A caller cannot recover by editing the source.
+storage_error :: proc "contextless" (id: string) -> bool {
+	return id == "E3001" || id == "E3104" || id == "E3177" || id == "E3180"
+}
+
 // Tokenizes and parses a complete Formula source file into an `Ast`.
 parse_source :: proc(source: string, allocator: Allocator = context.allocator, location := #caller_location) -> (ast: Ast, ok: bool) {
 	tokens, tok_ok := lexer.tokenize(source, allocator, location)
-	if !tok_ok do return Ast { error_id = tokens.error_id }, false
+	if !tok_ok do return Ast { error_id = tokens.error_id, error_text = lexer.token_error_message(tokens.error_id) }, false
 	ast_out, parse_ok := parse_file(source, tokens, allocator, location)
 	if !parse_ok && len(ast_out.nodes) == 0 {
 		memory.free_slice(tokens.tokens, allocator, location)
@@ -5736,21 +5766,45 @@ parse_source :: proc(source: string, allocator: Allocator = context.allocator, l
 
 // Parses a complete tokenized Formula source file into an `Ast`.
 parse_file :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator, location := #caller_location) -> (ast: Ast, ok: bool) {
-	return parse_file_spans(source, token_list, false, allocator, location)
+	return parse_token_list(source, token_list, .File, allocator, location)
 }
 
 // Parses a file as `parse_file` does, and records the span of each statement and each expression too, as of each
 // declaration: a tool that cuts them (`formula report`) reads `Ast_Node.span_start` and `Ast_Node.span_end`.
 parse_file_with_spans :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator, location := #caller_location) -> (ast: Ast, ok: bool) {
-	return parse_file_spans(source, token_list, true, allocator, location)
+	return parse_token_list(source, token_list, .File, allocator, location, record_spans = true)
 }
 
 @(private = "file")
-parse_file_spans :: proc(source: string, token_list: lexer.Token_List, record_spans: bool, allocator: Allocator, location: Source_Place) -> (ast: Ast, ok: bool) {
-	names: string
-	if token_list.has_alignment do names = lexer.identifier_names(source, token_list.tokens, allocator) or_return
-	raw_bytes, nodes, alloc_ok := alloc_node_buffer(token_list.count, allocator, location)
-	if !alloc_ok do return Ast { error_text = "the parser cannot allocate syntax nodes", error_id = "E3180" }, false
+Parse_Form :: enum u8 { File, Declarations, Fields, Statements, Expression }
+
+@(private = "file")
+parse_module_header :: proc(p: ^Parser) -> (root: u32, name: string) {
+	if peek_kind(p) != .Directive || token_str(p, p.cursor) != "#module" {
+		parser_fail(p, "expected `#module` header at start of file", "E3349")
+	} else {
+		_ = advance(p)
+	}
+	token := expect(p, .Identifier, "expected module name", "E3350")
+	return node_new(p, .File, token), token_str(p, token)
+}
+
+@(private = "file")
+parse_declaration_list :: proc(p: ^Parser) -> (head, tail: u32) {
+	for peek_kind(p) != .End_Of_File && !p.had_error {
+		skip_semicolons(p)
+		if peek_kind(p) == .End_Of_File do break
+		declaration := parse_declaration(p)
+		list_append_chain(p, &head, &tail, declaration)
+		skip_semicolons(p)
+	}
+
+	return
+}
+
+@(private = "file")
+parse_token_list :: proc(source: string, token_list: lexer.Token_List, form: Parse_Form, allocator: Allocator, location: Source_Place, record_spans := false) -> (ast: Ast, ok: bool) {
+	names, raw_bytes, nodes := allocate_parse_buffers(source, token_list, allocator, location, &ast) or_return
 
 	tok_limit := u32(len(token_list.tokens) - 1) if len(token_list.tokens) > 0 else u32(0)
 	p := Parser {
@@ -5767,29 +5821,40 @@ parse_file_spans :: proc(source: string, token_list: lexer.Token_List, record_sp
 		record_spans = record_spans,
 	}
 
-	if peek_kind(&p) != .Directive || token_str(&p, p.cursor) != "#module" {
-		parser_fail(&p, "expected `#module` header at start of file", "E3349")
-	} else {
-		_ = advance(&p)
-	}
-	mod_tok     := expect(&p, .Identifier, "expected module name", "E3350")
-	module_name := token_str(&p, mod_tok)
-
-	root := node_new(&p, .File, mod_tok)
-	head := NO_NODE
-	tail := NO_NODE
-
-	for peek_kind(&p) != .End_Of_File && !p.had_error {
+	root, head  := NO_NODE, NO_NODE
+	module_name := ""
+	switch form {
+	case .File, .Declarations:
+		if form == .File do root, module_name = parse_module_header(&p)
+		else do root = node_new(&p, .File, 0)
+		head, _ = parse_declaration_list(&p)
+	case .Fields:
+		root      = node_new(&p, .File, 0)
+		variadic := false
+		head      = parse_param_list(&p, .End_Of_File, &variadic)
 		skip_semicolons(&p)
-		if peek_kind(&p) == .End_Of_File do break
-		decl := parse_declaration(&p)
-		list_append_chain(&p, &head, &tail, decl)
+		if !p.had_error && peek_kind(&p) != .End_Of_File do parser_fail(&p, "unexpected token in #insert struct fields", "E3351")
+	case .Statements:
+		root  = node_new(&p, .Stmt_Block, 0)
+		tail := NO_NODE
+
+		for peek_kind(&p) != .End_Of_File && !p.had_error {
+			skip_semicolons(&p)
+			if peek_kind(&p) == .End_Of_File do break
+			statement := parse_statement(&p)
+			list_append(&p, &head, &tail, statement)
+			skip_semicolons(&p)
+		}
+	case .Expression:
+		root = node_new(&p, .File, 0)
+		head = parse_expression(&p, true)
 		skip_semicolons(&p)
+		if !p.had_error && peek_kind(&p) != .End_Of_File do parser_fail(&p, "unexpected tokens after #insert expression", "E3352")
 	}
 
 	p.nodes[root].a = head
-	// A literal with a problem (`lexer.literal_problem`) is an error of the file at the literal, in a constant that
-	// nothing reads, an attribute or an import path too. The first error of the file wins.
+	if form == .Expression && head != NO_NODE && p.node_count > EXPRESSION_NEST_LIMIT do expression_nest_check(&p, root)
+	// A literal can precede the syntax error that stopped this parse, even in an unused fragment.
 	if token_list.first_literal_problem != 0 {
 		literal_token := token_list.first_literal_problem - 1
 		if !p.had_error || literal_token < p.error_token {
@@ -5846,184 +5911,22 @@ code_node_source :: proc(ast: Ast, node: u32) -> string {
 
 // Parses a `#insert` declaration fragment (0 or more top-level declarations without `module` header).
 parse_decls_fragment :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator, location := #caller_location) -> (ast: Ast, ok: bool) {
-	names: string
-	if token_list.has_alignment do names = lexer.identifier_names(source, token_list.tokens, allocator) or_return
-	raw_bytes, nodes, alloc_ok := alloc_node_buffer(token_list.count, allocator, location)
-	if !alloc_ok do return Ast { error_text = "the parser cannot allocate syntax nodes", error_id = "E3180" }, false
-	tok_limit := u32(len(token_list.tokens) - 1) if len(token_list.tokens) > 0 else u32(0)
-	p := Parser {
-		.names,
-		depth       = first_depth,
-		source      = source,
-		tokens      = token_list.tokens,
-		cursor      = 0,
-		token_limit = tok_limit,
-		nodes       = nodes,
-		node_count  = 1,
-		allocator   = allocator,
-		location    = location,
-	}
-	root := node_new(&p, .File, 0)
-	head := NO_NODE
-	tail := NO_NODE
-
-	for peek_kind(&p) != .End_Of_File && !p.had_error {
-		skip_semicolons(&p)
-		if peek_kind(&p) == .End_Of_File do break
-		decl := parse_declaration(&p)
-		list_append_chain(&p, &head, &tail, decl)
-		skip_semicolons(&p)
-	}
-
-	p.nodes[root].a = head
-	trimmed_nodes  := shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator, location)
-	result := Ast {
-		.names,
-		source      = source,
-		tokens      = token_list.tokens,
-		nodes       = trimmed_nodes,
-		node_count  = p.node_count,
-		root        = root,
-		had_error   = p.had_error,
-		error_token = p.error_token,
-		error_text  = p.error_text,
-		error_id    = p.error_id,
-	}
-	return result, !p.had_error
+	return parse_token_list(source, token_list, .Declarations, allocator, location)
 }
 
 // Parses a `#insert` struct-field fragment (0 or more struct fields).
 parse_fields_fragment :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator, location := #caller_location) -> (ast: Ast, ok: bool) {
-	names: string
-	if token_list.has_alignment do names = lexer.identifier_names(source, token_list.tokens, allocator) or_return
-	raw_bytes, nodes, alloc_ok := alloc_node_buffer(token_list.count, allocator, location)
-	if !alloc_ok do return Ast { error_text = "the parser cannot allocate syntax nodes", error_id = "E3180" }, false
-	tok_limit := u32(len(token_list.tokens) - 1) if len(token_list.tokens) > 0 else u32(0)
-	p := Parser {
-		.names,
-		depth       = first_depth,
-		source      = source,
-		tokens      = token_list.tokens,
-		cursor      = 0,
-		token_limit = tok_limit,
-		nodes       = nodes,
-		node_count  = 1,
-		allocator   = allocator,
-		location    = location,
-	}
-	root   := node_new(&p, .File, 0)
-	dummy  := false
-	fields := parse_param_list(&p, .End_Of_File, &dummy)
-	skip_semicolons(&p)
-	if !p.had_error && peek_kind(&p) != .End_Of_File {
-		parser_fail(&p, "unexpected token in #insert struct fields", "E3351")
-	}
-	p.nodes[root].a = fields
-	trimmed_nodes  := shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator, location)
-	result := Ast {
-		.names,
-		source      = source,
-		tokens      = token_list.tokens,
-		nodes       = trimmed_nodes,
-		node_count  = p.node_count,
-		root        = root,
-		had_error   = p.had_error,
-		error_token = p.error_token,
-		error_text  = p.error_text,
-		error_id    = p.error_id,
-	}
-	return result, !p.had_error
+	return parse_token_list(source, token_list, .Fields, allocator, location)
 }
 
 // Parses a `#insert` statement fragment (0 or more statements).
 parse_stmts_fragment :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator, location := #caller_location) -> (ast: Ast, ok: bool) {
-	names: string
-	if token_list.has_alignment do names = lexer.identifier_names(source, token_list.tokens, allocator) or_return
-	raw_bytes, nodes, alloc_ok := alloc_node_buffer(token_list.count, allocator, location)
-	if !alloc_ok do return Ast { error_text = "the parser cannot allocate syntax nodes", error_id = "E3180" }, false
-	tok_limit := u32(len(token_list.tokens) - 1) if len(token_list.tokens) > 0 else u32(0)
-	p := Parser {
-		.names,
-		depth       = first_depth,
-		source      = source,
-		tokens      = token_list.tokens,
-		cursor      = 0,
-		token_limit = tok_limit,
-		nodes       = nodes,
-		node_count  = 1,
-		allocator   = allocator,
-		location    = location,
-	}
-	root := node_new(&p, .Stmt_Block, 0)
-	head := NO_NODE
-	tail := NO_NODE
-
-	for peek_kind(&p) != .End_Of_File && !p.had_error {
-		skip_semicolons(&p)
-		if peek_kind(&p) == .End_Of_File do break
-		stmt := parse_statement(&p)
-		list_append(&p, &head, &tail, stmt)
-		skip_semicolons(&p)
-	}
-
-	p.nodes[root].a = head
-	trimmed_nodes  := shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator, location)
-	result := Ast {
-		.names,
-		source      = source,
-		tokens      = token_list.tokens,
-		nodes       = trimmed_nodes,
-		node_count  = p.node_count,
-		root        = root,
-		had_error   = p.had_error,
-		error_token = p.error_token,
-		error_text  = p.error_text,
-		error_id    = p.error_id,
-	}
-	return result, !p.had_error
+	return parse_token_list(source, token_list, .Statements, allocator, location)
 }
 
 // Parses a `#insert` expression fragment (exactly one expression).
 parse_expr_fragment :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator, location := #caller_location) -> (ast: Ast, ok: bool) {
-	names: string
-	if token_list.has_alignment do names = lexer.identifier_names(source, token_list.tokens, allocator) or_return
-	raw_bytes, nodes, alloc_ok := alloc_node_buffer(token_list.count, allocator, location)
-	if !alloc_ok do return Ast { error_text = "the parser cannot allocate syntax nodes", error_id = "E3180" }, false
-	tok_limit := u32(len(token_list.tokens) - 1) if len(token_list.tokens) > 0 else u32(0)
-	p := Parser {
-		.names,
-		depth       = first_depth,
-		source      = source,
-		tokens      = token_list.tokens,
-		cursor      = 0,
-		token_limit = tok_limit,
-		nodes       = nodes,
-		node_count  = 1,
-		allocator   = allocator,
-		location    = location,
-	}
-	root := node_new(&p, .File, 0)
-	expr := parse_expression(&p, true)
-	skip_semicolons(&p)
-	if !p.had_error && peek_kind(&p) != .End_Of_File {
-		parser_fail(&p, "unexpected tokens after #insert expression", "E3352")
-	}
-	p.nodes[root].a = expr
-	if expr != NO_NODE && p.node_count > EXPRESSION_NEST_LIMIT do expression_nest_check(&p, root)
-	trimmed_nodes := shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator, location)
-	result := Ast {
-		.names,
-		source      = source,
-		tokens      = token_list.tokens,
-		nodes       = trimmed_nodes,
-		node_count  = p.node_count,
-		root        = root,
-		had_error   = p.had_error,
-		error_token = p.error_token,
-		error_text  = p.error_text,
-		error_id    = p.error_id,
-	}
-	return result, !p.had_error
+	return parse_token_list(source, token_list, .Expression, allocator, location)
 }
 
 // Result of parsing one top-level declaration chunk inside a shared global token stream.
@@ -6034,10 +5937,13 @@ Chunk_Parse_Result :: struct {
 }
 
 // Parses tokens in `all_tokens[tok_start ..< tok_end]` directly into `all_nodes[node_start ..< node_limit]`
-// with zero copy and zero node-index relocation.
+// without relocating nodes. Reserve node zero. Invalid ranges return E3002 before writing to caller storage.
 parse_token_range_direct :: proc(source: string, all_tokens: []lexer.Token, tok_start: u32, tok_end: u32, all_nodes: []Ast_Node, node_start: u32, node_limit: u32, parse_header: bool, allocator: Allocator, location := #caller_location, name_storage: []u8 = nil, may_have_alignment := true) -> (res: Chunk_Parse_Result, ok: bool) {
+	if tok_start > tok_end || int(tok_end) > len(all_tokens) || node_start == NO_NODE || node_start > node_limit || int(node_limit) > len(all_nodes) {
+		return invalid_parse_range()
+	}
 	names: string
-	if may_have_alignment do names = lexer.identifier_names(source, all_tokens[tok_start:tok_end], allocator, storage = name_storage) or_return
+	if may_have_alignment do names = parse_names(source, all_tokens[tok_start:tok_end], allocator, &res.ast, name_storage) or_return
 	p := Parser {
 		.names,
 		depth       = first_depth,
@@ -6050,41 +5956,29 @@ parse_token_range_direct :: proc(source: string, all_tokens: []lexer.Token, tok_
 		allocator   = allocator,
 		location    = location,
 	}
+	res, ok       = parse_declaration_chunk(&p, parse_header)
+	res.ast.nodes = all_nodes
+	return
+}
 
+@(private = "file")
+invalid_parse_range :: proc() -> (Chunk_Parse_Result, bool) {
+	return Chunk_Parse_Result {ast = {error_id = "E3002", error_text = "the token or node range is outside the parser storage"}}, false
+}
+
+@(private = "file")
+parse_declaration_chunk :: proc(p: ^Parser, parse_header: bool) -> (Chunk_Parse_Result, bool) {
 	root        := NO_NODE
 	module_name := ""
-	if parse_header {
-		if peek_kind(&p) != .Directive || token_str(&p, p.cursor) != "#module" {
-			parser_fail(&p, "expected `#module` header at start of file", "E3349")
-		} else {
-			_ = advance(&p)
-		}
-		mod_tok    := expect(&p, .Identifier, "expected module name", "E3350")
-		module_name = token_str(&p, mod_tok)
-		root        = node_new(&p, .File, mod_tok)
-	}
-
-	head := NO_NODE
-	tail := NO_NODE
-
-	for peek_kind(&p) != .End_Of_File && !p.had_error {
-		skip_semicolons(&p)
-		if peek_kind(&p) == .End_Of_File do break
-		decl := parse_declaration(&p)
-		list_append_chain(&p, &head, &tail, decl)
-		skip_semicolons(&p)
-	}
-
-	if root != NO_NODE {
-		p.nodes[root].a = head
-	}
+	if parse_header do root, module_name = parse_module_header(p)
+	head, tail := parse_declaration_list(p)
+	if root != NO_NODE do p.nodes[root].a = head
 
 	return Chunk_Parse_Result {
 		ast = Ast {
-			.names,
-			source      = source,
-			tokens      = all_tokens,
-			nodes       = all_nodes,
+			names       = p.names,
+			source      = p.source,
+			tokens      = p.tokens,
 			node_count  = p.node_count,
 			root        = root,
 			module_name = module_name,
@@ -6103,10 +5997,9 @@ parse_token_range_direct :: proc(source: string, all_tokens: []lexer.Token, tok_
 // Parses tokens in `all_tokens[tok_start ..< tok_end]` directly against global token indices.
 // When `parse_header` is true, parses `#module <name>` and emits the `.File` root node at index 1.
 parse_token_range :: proc(source: string, all_tokens: []lexer.Token, tok_start: u32, tok_end: u32, parse_header: bool, allocator: Allocator = context.allocator, location := #caller_location) -> (res: Chunk_Parse_Result, ok: bool) {
-	names := lexer.identifier_names(source, all_tokens[tok_start:tok_end], allocator) or_return
-	span  := int(tok_end - tok_start)
-	raw_bytes, nodes, alloc_ok := alloc_node_buffer(span, allocator, location, token_range = true)
-	if !alloc_ok do return Chunk_Parse_Result { ast = { error_text = "the parser cannot allocate syntax nodes", error_id = "E3180" } }, false
+	if tok_start > tok_end || int(tok_end) > len(all_tokens) do return invalid_parse_range()
+	tokens := lexer.Token_List {tokens = all_tokens[tok_start:tok_end], count = int(tok_end - tok_start), has_alignment = true}
+	names, raw_bytes, nodes := allocate_parse_buffers(source, tokens, allocator, location, &res.ast, token_range = true) or_return
 
 	p := Parser {
 		.names,
@@ -6121,54 +6014,9 @@ parse_token_range :: proc(source: string, all_tokens: []lexer.Token, tok_start: 
 		location    = location,
 	}
 
-	root        := NO_NODE
-	module_name := ""
-	if parse_header {
-		if peek_kind(&p) != .Directive || token_str(&p, p.cursor) != "#module" {
-			parser_fail(&p, "expected `#module` header at start of file", "E3349")
-		} else {
-			_ = advance(&p)
-		}
-		mod_tok    := expect(&p, .Identifier, "expected module name", "E3350")
-		module_name = token_str(&p, mod_tok)
-		root        = node_new(&p, .File, mod_tok)
-	}
-
-	head := NO_NODE
-	tail := NO_NODE
-
-	for peek_kind(&p) != .End_Of_File && !p.had_error {
-		skip_semicolons(&p)
-		if peek_kind(&p) == .End_Of_File do break
-		decl := parse_declaration(&p)
-		list_append_chain(&p, &head, &tail, decl)
-		skip_semicolons(&p)
-	}
-
-	if root != NO_NODE {
-		p.nodes[root].a = head
-	}
-	trimmed_nodes := shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator, location)
-
-	return Chunk_Parse_Result {
-		ast = Ast {
-			.names,
-			source      = source,
-			tokens      = all_tokens,
-			nodes       = trimmed_nodes,
-			node_count  = p.node_count,
-			root        = root,
-			module_name = module_name,
-			has_imports = p.has_imports,
-			analysis_allows = p.analysis_allows,
-			had_error       = p.had_error,
-			error_token     = p.error_token,
-			error_text      = p.error_text,
-			error_id        = p.error_id,
-		},
-		decl_head = head,
-		decl_tail = tail,
-	}, !p.had_error
+	res, ok       = parse_declaration_chunk(&p, parse_header)
+	res.ast.nodes = shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator, location)
+	return
 }
 
 // Copies `src[1 ..< len(src)]` into `dst[dst_offset ..]` while shifting all child node indices by `node_shift`.

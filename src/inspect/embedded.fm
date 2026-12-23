@@ -14,58 +14,59 @@ build_report :: #import "std:devenv/build/report"
 #import "std:sort"
 #import "std:strings"
 
-// Maximum number of regular files staged across the project and the standard library.
-EMBEDDED_FILES :: 16_384
-// Maximum total file content in bytes staged across the project and the standard library.
-EMBEDDED_BYTES :: 64 << 20
-// Virtual folder for the staged standard library. This name is reserved at the project root.
+// Only the standard library can populate this virtual folder.
 EMBEDDED_LIBRARY :: ".formula-build-std"
 
-// Staging state shared by input folder walks.
-// `files` holds logical paths and file content in traversal order. `bytes` is the sum of their content lengths.
-// Keep the storage for both the array and the path and content strings alive while the input table uses them.
 Embedded_Inputs :: struct {
 	files: collections.Array(checker.Source_Override),
 	bytes: int,
 }
 
-// Appends regular files under the host `folder` with logical paths under `virtual`.
-// Pass non-null `inputs` with consistent file and byte counts. Start a top-level walk at `depth` zero.
-// An empty `virtual` marks the project root. The walk skips .git entries and the project's top-level build entry.
-// It refuses an entry named `EMBEDDED_LIBRARY` at the project root and skips entries other than regular files and directories.
-// Supply a scratch allocator in context for directory listings, logical paths, file content and generated error text.
-// Use the same allocator for `inputs.files` to keep all staging allocations in one arena.
-// Returns an empty string on success or an error on read, allocation, depth or input limit failure.
-// A failure can leave staged files in `inputs`. Keep their storage alive while they are used.
-embedded_stage :: proc(inputs: ^Embedded_Inputs, folder, virtual: string, depth: int, cancellation: ^Atomic(bool) = nil) -> string {
-	if inspection_cancelled(cancellation) do return "Build cancelled."
-	if depth > 64 do return format.to_string("Input folders are nested too deeply: {}", folder)
-	entries, failure := os.read_directory(folder)
-	if failure != .None do return format.to_string("Cannot read {} ({}).", folder, failure)
+// The caller treats an empty string as success. Keep a static error on allocation failure.
+embedded_read_error :: proc(name: string, failure: os.Error) -> string {
+	message := format.to_string("Cannot read {} ({}).", name, failure)
+	if message == "" do return "Cannot read a build input."
+	return message
+}
 
-	for entry in entries {
+// Stage one tree in the caller's arena. Discard both trees on any failure.
+// Only the project root has an empty virtual path.
+embedded_stage :: proc(inputs: ^Embedded_Inputs, folder, virtual: string, cancellation: ^Atomic(bool) = nil) -> string {
+	if inspection_cancelled(cancellation) do return "Build cancelled."
+	walker := os.walker_make(folder, os.heap_allocator())
+	defer os.walker_destroy(&walker)
+
+	for {
 		if inspection_cancelled(cancellation) do return "Build cancelled."
-		if entry.name == ".git" || (virtual == "" && entry.name == "build") do continue
-		if virtual == "" && entry.name == EMBEDDED_LIBRARY do return format.to_string("Reserved input folder: {}.", entry.fullpath)
-		if entry.type != .Regular && entry.type != .Directory do continue
-		logical := path.join(virtual, entry.name)
-		if logical == "" do return "Cannot allocate an input path."
-		if entry.type == .Directory {
-			problem := embedded_stage(inputs, entry.fullpath, logical, depth + 1, cancellation)
-			if problem != "" do return problem
+		entry        := os.walker_walk(&walker) or_break
+		project_root := virtual == "" && walker.relative_path == entry.name
+		if entry.name == ".git" || (project_root && entry.name == "build") {
+			os.walker_skip(&walker)
 			continue
 		}
-		if inputs.files.count >= EMBEDDED_FILES || entry.size > i64(EMBEDDED_BYTES - inputs.bytes) {
-			return "Input table exceeds 16,384 files or 64 MiB."
+		if project_root && entry.name == EMBEDDED_LIBRARY {
+			return strings.concatenate({"Reserved input folder: ", entry.fullpath, "."}) or_else "Reserved input folder: .formula-build-std."
 		}
+		if entry.type != .Directory && entry.type != .Regular do continue
+		if !path.is_component(entry.name) {
+			return strings.concatenate({"Invalid input name: ", entry.fullpath, "."}) or_else "Invalid input name."
+		}
+		if entry.type != .Regular do continue
+		relative := walker.relative_path
+		#if BUILD_WINDOWS {
+			relative = strings.replace_all(relative, "\\", "/") or { return "Cannot allocate an input path." }
+		}
+		logical := path.join(virtual, relative)
+		if logical == "" do return "Cannot allocate an input path."
 		bytes, read_error := os.read_entire_file(entry.fullpath)
-		if read_error != .None do return format.to_string("Cannot read {} ({}).", entry.fullpath, read_error)
-		if len(bytes) > EMBEDDED_BYTES - inputs.bytes do return "Input table exceeds 64 MiB."
+		if read_error != .None do return embedded_read_error(entry.fullpath, read_error)
 		if collections.append(&inputs.files, checker.Source_Override { path = logical, source = transmute(string) bytes }) != .None {
 			return "Cannot grow the input table."
 		}
 		inputs.bytes += len(bytes)
 	}
+
+	if walker.error != .None do return embedded_read_error(walker.error_path, walker.error)
 
 	return ""
 }
@@ -145,7 +146,7 @@ embedded_procedures :: proc(report: ^build_report.Embedded_Report, program: ^che
 // Give the call exclusive access to the checker interpreter hooks until it returns.
 // Releases its staging and compiler arenas before returning. Returned allocated data uses `allocator`.
 // Use an arena or another allocator that can reclaim allocations for the whole call, including partial results.
-// On failure, `ok` is false. Read `failure` and `diagnostics`; both can be empty if copying a staging error fails.
+// On failure, read `failure` and `diagnostics`. Setup errors always have a nonempty message.
 compile_embedded :: proc(request: ^build_report.Embedded_Request, allocator: Allocator, cancellation: ^Atomic(bool) = nil) -> build_report.Embedded_Report {
 	if inspection_cancelled(cancellation) do return { failure = "Build cancelled." }
 	report: build_report.Embedded_Report
@@ -157,18 +158,20 @@ compile_embedded :: proc(request: ^build_report.Embedded_Request, allocator: All
 			return report
 		}
 
-		staging := os.arena_reserve(128 << 20) or { report.failure = "Cannot reserve input storage."; return report }
-		defer os.arena_release(staging)
-		report.library = strings.clone(commands.resolve_formula_library_path(&staging)) or { report.failure = "Cannot copy the library path."; return report }
+		arena := commands.command_arena_reserve() or { report.failure = "Cannot reserve compiler storage."; return report }
+		defer commands.command_arena_release(&arena)
+		report.library = strings.clone(commands.resolve_formula_library_path(&arena)) or { report.failure = "Cannot copy the library path."; return report }
 		if report.library == "" { report.failure = "Cannot locate the Formula library."; return report }
 		table: checker.Source_Table
-		push_context (allocator = memory.arena_allocator(&staging)) {
+		staging := memory.growing_arena_make(os.page_allocator())
+		defer memory.growing_arena_destroy(&staging)
+		push_context (allocator = memory.growing_arena_allocator(&staging)) {
 			inputs  := Embedded_Inputs {files = collections.array_make(checker.Source_Override, 0)}
-			problem := embedded_stage(&inputs, report.root, "", 0, cancellation)
-			if problem == "" do problem = embedded_stage(&inputs, report.library, EMBEDDED_LIBRARY, 0, cancellation)
+			problem := embedded_stage(&inputs, report.root, "", cancellation)
+			if problem == "" do problem = embedded_stage(&inputs, report.library, EMBEDDED_LIBRARY, cancellation)
 			if inspection_cancelled(cancellation) do return { failure = "Build cancelled." }
 			if problem != "" {
-				report.failure = strings.clone(problem, allocator) or { return report }
+				report.failure = strings.clone(problem, allocator) or_else "Cannot copy the input error."
 				return report
 			}
 			files := collections.to_slice(&inputs.files)
@@ -179,8 +182,6 @@ compile_embedded :: proc(request: ^build_report.Embedded_Request, allocator: All
 		}
 
 		if inspection_cancelled(cancellation) do return { failure = "Build cancelled." }
-		arena := os.arena_reserve(checker.WS_ARENA_SIZE) or { report.failure = "Cannot reserve compiler storage."; return report }
-		defer os.arena_release(arena)
 		compiler_allocator := memory.arena_allocator(&arena)
 		push_context (allocator = compiler_allocator, temp_allocator = compiler_allocator) {
 			program := checker.program_create(&arena) or { report.failure = "Cannot initialize the compiler."; return report }
@@ -220,10 +221,12 @@ compile_embedded :: proc(request: ^build_report.Embedded_Request, allocator: All
 					if inspection_cancelled(cancellation) do return { failure = "Build cancelled." }
 					report.ok, report.failure = false, "Cannot copy procedure details."
 				}
-				text, text_error     := strings.clone(checker.program_error_text(&program, false))
-				report.diagnostics, _ = strings.split_lines(text)
-				if text_error != .None || (text != "" && len(report.diagnostics) == 0) {
+				text, text_error  := strings.clone(checker.program_error_text(&program, false))
+				lines, line_error := strings.split_lines(text)
+				if text_error != .None || line_error != .None || (text != "" && len(lines) == 0) {
 					report.ok, report.failure = false, "Cannot copy compiler diagnostics."
+				} else {
+					report.diagnostics = lines
 				}
 			}
 			if !report.ok && len(report.diagnostics) == 0 && report.failure == "" do report.failure = "The compiler stopped without a diagnostic."

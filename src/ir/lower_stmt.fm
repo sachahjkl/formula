@@ -230,6 +230,23 @@ lower_bit_field_base :: proc(lower: ^Lowerer, target: u32) -> (backing: checker.
 	return backing, through_pointer
 }
 
+lower_read_bit_field_backing :: proc(lower: ^Lowerer, address: Value_Id, local_index: u32, kind: Ir_Type, wide: bool, swap: bool, bits: u32) -> (Value_Id, Value_Id) #no_bounds_check {
+	raw: Value_Id
+	upper := NO_VALUE
+	if address == NO_VALUE {
+		raw = lower_read_variable(lower, local_index, lower.current_block)
+	} else {
+		raw = lower_load(lower, address, kind, 0)
+		if wide do upper = lower_load(lower, address, kind, 8)
+		if lower.volatile_writes && !lower.failed {
+			lower_flag_add(lower, raw, FLAG_VOLATILE)
+			if wide do lower_flag_add(lower, upper, FLAG_VOLATILE)
+		}
+	}
+	if swap do raw = lower_byte_swap(lower, raw, kind, bits)
+	return raw, upper
+}
+
 // A multiple assignment supplies a staged value. A single assignment evaluates its right side after the address.
 lower_assign_bit_field :: proc(lower: ^Lowerer, target: u32, backing: checker.Type_Id, through_pointer: bool, operator: lexer.Token_Kind, token: u32, right := parser.NO_NODE, staged := NO_VALUE, staged_high := NO_VALUE) #no_bounds_check {
 	p        := lower.program
@@ -251,52 +268,63 @@ lower_assign_bit_field :: proc(lower: ^Lowerer, target: u32, backing: checker.Ty
 		if lower.failed do return
 	}
 	value, high := staged, staged_high
-	if right != parser.NO_NODE {
-		if operator == .Assign && type_is_int128(p, field.type_id) {
-			value, high = lower_expr_i128(lower, right, field.type_id)
+	logical     := operator == .Logical_And_Assign || operator == .Logical_Or_Assign
+	if right != parser.NO_NODE && !logical {
+		if operator == .Shift_Left_Assign || operator == .Shift_Right_Assign {
+			value = lower_shift_count(lower, right)
+			if type_is_int128(p, field.type_id) do high = ir_constant_new(lower.function, .Integer_64, 0)
 		} else {
-			value = lower_assign_rhs(lower, operator, field.type_id, right)
+			value, high = lower_bit_field_value(lower, right, field.type_id)
 		}
 	}
 	if lower.failed do return
 
-	// Read the backing now so the field update preserves writes by right-hand calls and earlier targets.
-	if backing_type.size == 16 && !backing_type.is_big_endian {
-		if operator != .Assign {
-			current := lower_wide_bit_field_read(lower, address, field_id)
-			value    = lower_assign_combine(lower, operator, field.type_id, current, value, token)
-		}
-		if !lower.failed do lower_wide_bit_field_write(lower, address, field_id, value, high)
-		return
+	wide := backing_type.size == 16 && !backing_type.is_big_endian
+	kind := Ir_Type.Integer_64
+	if !wide {
+		scalar: bool
+		kind, scalar = ir_type_from_checker(p, backing)
+		if !scalar { lower_reject(lower, target); return }
 	}
-
-	kind, scalar := ir_type_from_checker(p, backing)
-	if !scalar { lower_reject(lower, target); return }
-	raw: Value_Id
-	if address == NO_VALUE {
-		raw = lower_read_variable(lower, local_index, lower.current_block)
-	} else {
-		raw = lower_load(lower, address, kind, 0)
-		if lower.volatile_writes && !lower.failed do lower_flag_add(lower, raw, FLAG_VOLATILE)
-	}
-	swap := backing_type.is_big_endian && backing_type.size > 1
-	bits := backing_type.size * 8
-	if swap do raw = lower_byte_swap(lower, raw, kind, bits)
-	offset := u16(field.bit_offset)
-	width  := u16(field.bit_width)
+	swap       := backing_type.is_big_endian && backing_type.size > 1
+	bits       := backing_type.size * 8
+	raw, upper := lower_read_bit_field_backing(lower, address, local_index, kind, wide, swap, bits)
+	done       := NO_BLOCK
+	offset     := u16(field.bit_offset)
+	width      := u16(field.bit_width)
 	if operator != .Assign {
-		current := lower_bit_field_extract(lower, raw, kind, offset, width, field.type_id)
-		value    = lower_assign_combine(lower, operator, field.type_id, current, value, token)
+		if type_is_int128(p, field.type_id) {
+			low, current_high := lower_bit_field_extract_128(lower, raw, upper, kind, field_id)
+			binary, _         := checker.assign_binary_operator(operator)
+			value, high        = lower_i128_arithmetic(lower, binary, checker.type_is_signed(p, field.type_id), low, current_high, value, high, token)
+		} else {
+			current := lower_wide_bit_field_extract(lower, raw, upper, field_id) if wide else lower_bit_field_extract(lower, raw, kind, offset, width, field.type_id)
+			if logical {
+				value, done = lower_logical_rhs(lower, field.type_id, current, right, operator == .Logical_And_Assign)
+				if lower.failed do return
+				// The right operand can change neighbouring fields through an alias.
+				if address != NO_VALUE do raw, upper = lower_read_bit_field_backing(lower, address, local_index, kind, wide, swap, bits)
+			} else {
+				value = lower_assign_combine(lower, operator, field.type_id, current, value, token)
+			}
+		}
 	}
 	if lower.failed do return
-	updated := lower_bit_field_insert(lower, raw, kind, offset, width, value, field.type_id)
-	if swap do updated = lower_byte_swap(lower, updated, kind, bits)
-	if lower.failed do return
-	if address == NO_VALUE {
-		lower_write_variable(lower, local_index, lower.current_block, updated)
+	if wide {
+		new_low, new_high := lower_wide_bit_field_insert(lower, raw, upper, field_id, value, high)
+		lower_store(lower, address, new_low, 0)
+		lower_store(lower, address, new_high, 8)
 	} else {
-		lower_store(lower, address, updated, 0)
+		updated := lower_bit_field_insert(lower, raw, kind, offset, width, value, field.type_id)
+		if swap do updated = lower_byte_swap(lower, updated, kind, bits)
+		if lower.failed do return
+		if address == NO_VALUE {
+			lower_write_variable(lower, local_index, lower.current_block, updated)
+		} else {
+			lower_store(lower, address, updated, 0)
+		}
 	}
+	if !lower.failed && done != NO_BLOCK do lower_logical_join(lower, done)
 }
 
 // `a op= b` on a vector whose operator has no vector operation in the IR: each lane through a slot, with the scalar rule

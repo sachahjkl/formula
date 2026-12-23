@@ -1,0 +1,173 @@
+#+build linux
+#module elf_executable_displacements
+
+#import "std:binary/elf"
+#import "std:binary/image"
+#import "std:bytes"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+INTERPRETER :: "/lib64/ld-linux-x86-64.so.2"
+
+ENVIRONMENT_SOURCE :: `#module app
+#import "std:sys/posix"
+
+GAP :: #config(GAP, 9216)
+first: [1 << 30]u8
+second: [(1 << 30) - GAP]u8
+
+main :: proc() -> int {
+	first[0] = 12
+	second[0] = 30
+	if posix.environ == nil do return 11
+	return int(first[0]) + int(second[0])
+}
+`
+
+TLS_SOURCE :: `#module app
+#import "std:threads"
+
+GAP :: #config(GAP, 9216)
+first: [1 << 30]u8
+second: [(1 << 30) - GAP]u8
+@(thread_local) singleton: u64
+
+main :: proc() -> int {
+	first[0] = 12
+	second[0] = 30
+	singleton = 11
+	if singleton != 11 || threads.thread_local_block_size != 64 do return 13
+	return int(first[0]) + int(second[0])
+}
+`
+
+@(test)
+test_static_startup_displacements :: proc(t: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(t, found, "the test needs the compiler path") do return
+	folder, failure := os.make_directory_temp("", "formula ELF startup *")
+	if !testing.expect_value(t, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	source := path.join(folder, "input.fm")
+	output := path.join(folder, "output")
+	cases := [2]struct { source, reference: string } {
+		{ENVIRONMENT_SOURCE, "the ELF startup environment"},
+		{TLS_SOURCE, "the ELF startup thread-local size store"},
+	}
+
+	for test_case in cases {
+		if !testing.expect_value(t, os.write_entire_file(source, transmute([]u8) test_case.source), os.Error.None) do return
+		refused, refused_error := os.process_run({command = {compiler, "build", source, "-o", output}})
+		if !testing.expect_value(t, refused_error, os.Error.None) do return
+		diagnostics := string(refused.stderr_bytes)
+		testing.expect(t, refused.exit_code != 0 && strings.contains(diagnostics, "E7095") && strings.contains(diagnostics, test_case.reference), diagnostics)
+		_, output_error := os.file_size_path(output)
+		testing.expect_value(t, output_error, os.Error.Not_Found)
+
+		accepted, accepted_error := os.process_run({command = {compiler, "build", source, "--define", "GAP=16384", "-o", output}})
+		if !testing.expect_value(t, accepted_error, os.Error.None) || !testing.expect(t, accepted.exit_code == 0, string(accepted.stderr_bytes)) do return
+		size, size_error := os.file_size_path(output)
+		testing.expect(t, size_error == .None && size > 0 && size < 64 * 1024, "ELF keeps the zero tail out of the file")
+		run, run_error := os.process_run({command = {output}})
+		testing.expect_value(t, run_error, os.Error.None)
+		testing.expect_value(t, run.exit_code, 42)
+		testing.expect_value(t, os.remove(output), os.Error.None)
+	}
+}
+
+@(test)
+test_dynamic_thread_offset_boundary :: proc(t: ^testing.T) {
+	code: [0x1000]u8
+	locals     := image.Thread_Local.[{name = "first", size = 1}]
+	references := u32.[8, 4, 0]
+	program := image.Image {
+		bytes        = code[:],
+		rodata_start = len(code),
+		data_start   = len(code),
+		entry        = -1,
+		initialize_arguments = -1,
+		environment        = -1,
+		thread_local_size  = 1 << 31,
+		thread_local_align = 1,
+		thread_locals      = locals[:],
+		code_references    = references[:],
+	}
+	failure: elf.Displacement_Error
+	file := elf.dynamic_executable_file(program, 0, nil, INTERPRETER, "", context.allocator, displacement_error = &failure)
+	header, header_error := elf.parse_header(file)
+	if !testing.expect_value(t, header_error, elf.Parse_Error.None) do return
+	text, section_error := elf.parse_section_header(file, header, 3)
+	if !testing.expect_value(t, section_error, elf.Parse_Error.None) do return
+	text_bytes, read_error := elf.section_header_bytes(file, text)
+	if !testing.expect_value(t, read_error, elf.Parse_Error.None) do return
+	testing.expect_value(t, bytes.unchecked_get_u32_le(text_bytes[8:]), u32(0x8000_0000))
+	testing.expect_value(t, failure.reference, "")
+
+	program.thread_local_size += 1
+	file = elf.dynamic_executable_file(program, 0, nil, INTERPRETER, "", context.allocator, displacement_error = &failure)
+	testing.expect_value(t, len(file), 0)
+	testing.expect_value(t, failure.reference, "an ELF thread-local variable")
+	testing.expect_value(t, failure.value, -int(1 << 31) - 1)
+
+	locals[0].place = 1
+	file = elf.dynamic_executable_file(program, 0, nil, INTERPRETER, "", context.allocator, displacement_error = &failure)
+	testing.expect(t, len(file) > 0 && len(file) < 64 * 1024, "a larger thread-local block fits when its actual displacement fits")
+	testing.expect_value(t, failure.reference, "")
+}
+
+@(test)
+test_dynamic_c_entry_out_of_range :: proc(t: ^testing.T) {
+	code: [0x1000]u8
+	libraries := elf.Import_Library.[{library_name = "libc.so.6"}]
+	program := image.Image {
+		bytes        = code[:],
+		rodata_start = len(code),
+		data_start   = len(code),
+		entry_result = true,
+		context_default      = -1,
+		initialize_arguments = -1,
+		environment = 1 << 31,
+	}
+	failure: elf.Displacement_Error
+	file := elf.dynamic_executable_file(program, 0, libraries[:], INTERPRETER, "", context.allocator, displacement_error = &failure)
+	testing.expect_value(t, len(file), 0)
+	testing.expect_value(t, failure.reference, "the ELF C entry environment")
+	testing.expect(t, failure.value >= int(1 << 31), "the environment reference is outside the positive limit")
+
+	program.environment = -1
+	program.initialize_arguments = 1 << 31
+	file = elf.dynamic_executable_file(program, 0, libraries[:], INTERPRETER, "", context.allocator, displacement_error = &failure)
+	testing.expect_value(t, len(file), 0)
+	testing.expect_value(t, failure.reference, "the ELF C entry arguments call")
+}
+
+@(test)
+test_dynamic_import_jump_out_of_range :: proc(t: ^testing.T) {
+	// No page of the image needs backing because the writer rejects the jump before it copies the image.
+	extent :: (1 << 31) + 0x1000
+	reserved, reserve_error := os.vmem_reserve(extent)
+	if !testing.expect_value(t, reserve_error, os.Error.None) do return
+	defer os.vmem_release(raw_data(reserved), extent)
+	foreign   := image.Foreign.[{name = "puts", place = 1 << 31}]
+	libraries := elf.Import_Library.[{library_name = "libc.so.6"}]
+	program := image.Image {
+		bytes        = reserved,
+		rodata_start = extent,
+		data_start   = extent,
+		entry        = -1,
+		initialize_arguments = -1,
+		environment = -1,
+		foreign     = foreign[:],
+	}
+	scratch: [0x10000]u8
+	arena := memory.arena_make(scratch[:])
+	failure: elf.Displacement_Error
+	file := elf.dynamic_executable_file(program, 0, libraries[:], INTERPRETER, "", memory.arena_allocator(&arena), displacement_error = &failure)
+	testing.expect_value(t, len(file), 0)
+	testing.expect_value(t, failure.reference, "puts")
+	testing.expect(t, failure.value < -int(1 << 31), "the import jump is outside the negative limit")
+}

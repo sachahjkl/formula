@@ -67,13 +67,23 @@ A unit is a top-level declaration, or a polymorphic instance.
 | `Parsing` | `Typechecking` | No file is left to parse |
 | `Typechecking` | `Parsing` | Added text or code, or a new source module |
 | `Typechecking` | `Typechecked_All` | No unit is left |
-| `Typechecked_All` | `Parsing` | The build program added code during `Typechecked_All`. Bound: 16 rounds, an option |
+| `Typechecked_All` | `Parsing` | The build program queued code before or during `Typechecked_All`. Consume the pending text once. Only the build program can request another round. |
 | `Typechecked_All` | `Generating` | The build program added nothing. The layout of `Context` was closed at the first `Typechecked_All` |
 | `Generating` | `Placing` | No unit is left to generate |
 | `Placing` | `Complete` | Each output was delivered |
 | Each state but `Complete` | `Failed` | The end of a phase with a diagnostic of the error level |
 
+- **Modification mode.** Closing a wave can unblock a waiting `#run`. Retry internally only while each retry delivers a previously undelivered declaration. An empty wave returns control at `Typechecked_All`. Without added text, check outstanding names with waiting disabled.
 - **A diagnostic does not stop a phase at once.** The phase ends, so the compile gives all the diagnostics of that phase, in the order of the stable key, then stops.
+
+- **Publish complete tables.** A wave needs declaration indices before delivery. A parsed wave visits every index directly.
+  A typechecked wave reserves its index list before it marks any symbol as delivered.
+  If storage runs out, discard the previous wave and stop with E5004. Keep the first storage diagnostic.
+- **Collect inputs at snapshot time.** Only the final result reads them. Stable path order keeps the first source ahead of duplicate loads.
+  Each snapshot owns its rows in the workspace arena until reset. The interpreter copies the result into the parent program.
+- **Keep one allocation cursor per workspace.** The workspace table can move between messages. The child program and pending code builders retain the cursor address.
+  Store the arena descriptor in the parent arena. Only its pointer moves with the table. Native reports and typing replay supply their own stable descriptors.
+  Destroy each child, including a failed child, before resetting or releasing its storage. Release the parent arena last.
 
 ## 3. The wave
 

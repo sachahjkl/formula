@@ -5,7 +5,7 @@
 The Modus entry point starts with an empty context. The build supplies both allocators from its own arena.
 No allocation in the compiler depends on a host context or outlives the synchronous call.
 
-On modus a reservation consumes the process budget even before the first write. The caller can limit each scratch arena of a worker or interpreter. A nested workspace with borrowed inputs reserves the same space as the outer program. Hosts with sparse reservations keep the default address range for large procedures.
+On modus a reservation consumes the process budget even before the first write. The caller can limit each scratch arena of a worker or interpreter. Each nested workspace inherits the outer program's arena capacity for both disk and borrowed inputs. Hosts with sparse reservations keep the default address range for large procedures.
 
 Use the full reservation for a nested workspace. On Windows the buffer length counts only the pages committed so far.
 

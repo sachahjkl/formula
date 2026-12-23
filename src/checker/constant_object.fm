@@ -9,6 +9,13 @@
 #import "std:memory"
 #import "std:strings"
 
+// Converts between an integer value and its storage bits before sign normalization.
+// Bit-field constants already carry their storage bits.
+constant_integer_storage_bits :: proc "contextless" (value: u64, layout: ^Type_Info) -> u64 {
+	if layout.kind == .Int && layout.is_big_endian do return swap_scalar_bytes(value, layout.size)
+	return value
+}
+
 constant_object_put_u16 :: proc "contextless" (dst: []u8, offset: u32, value: u16) #no_bounds_check {
 	if int(offset) + 2 > len(dst) do return
 	bytes.unchecked_put_u16_le(dst[offset:], value)
@@ -119,6 +126,26 @@ constant_object_from_bytes :: proc(p: ^Program, data: []u8, align: u32, nul_term
 	return object_id, true
 }
 
+// Keep the full resource as the relocation target. The relocation holds the view offset.
+constant_object_text_target :: proc(p: ^Program, text: string, file_id, alignment: u32, nul_terminated: bool) -> (object_id: u32, ok: bool) {
+	if file_id == 0 {
+		object_id = constant_object_from_bytes(p, transmute([]u8) text, alignment, nul_terminated) or_return
+		p.constant_objects[object_id].string_storage = nul_terminated
+		return object_id, true
+	}
+	object_id    = constant_object_new(p, 0, alignment) or_return
+	object      := &p.constant_objects[object_id]
+	bytes       := p.loaded_files[file_id - 1].bytes
+	object.bytes = raw_data(bytes)[:len(bytes) + 1]
+	object.loaded_file = file_id
+	return object_id, true
+}
+
+// Turn an immutable backing into the key of the emitter's terminated text pool.
+constant_object_text_bytes :: proc "contextless" (object: ^Constant_Object) -> []u8 {
+	return object.bytes[:len(object.bytes) - 1]
+}
+
 // Inserts or overwrites a relocation at `reloc.offset` on `object_id`, keeping `relocs` sorted by `offset`
 // so canonical serialization and `constant_objects_equal` do not depend on field initialization order.
 constant_object_reloc_add :: proc(p: ^Program, object_id: u32, reloc: Constant_Reloc) -> bool {
@@ -197,7 +224,7 @@ type_needs_object_scan :: proc(p: ^Program, tid: Type_Id) -> bool {
 
 // Writes `value` of type `tid` into `p.constant_objects[object_id]` at `offset`, copying any relocations.
 constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, tid: Type_Id, value: Comptime_Value) -> bool {
-	if object_id == 0 || object_id >= p.constant_object_count || tid == TYPE_INVALID do return false
+	if object_id == 0 || object_id >= p.constant_object_count || tid == TYPE_INVALID || value.kind == .Invalid do return false
 	cur := type_unwrap_distinct(p, type_default_concrete(p, tid))
 	ensure_type_layout(p, cur)
 	t := &p.types[cur]
@@ -280,24 +307,25 @@ constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, ti
 	constant_object_relocs_clear_range(dst, offset, offset + t.size)
 
 	if t.kind == .String || t.kind == .Untyped_String {
-		if value.kind != .String && value.kind != .Bytes do return true
-		text := value.str_val
-		if len(text) == 0 {
+		if value.kind != .String && value.kind != .Bytes do return false
+		text := constant_value_text(value)
+		loaded_file, addend := program_loaded_file_view(p, text.backing)
+		if !text.has_backing && len(text.visible) == 0 && loaded_file == 0 {
 			constant_object_put_u64(dst.bytes, offset, 0)
 			constant_object_put_u64(dst.bytes, offset + 8, 0)
 			return true
 		}
-		str_obj := constant_object_from_bytes(p, transmute([]u8) text, 1, true) or_return
-		p.constant_objects[str_obj].string_storage = true
+		str_obj := constant_object_text_target(p, text.backing, loaded_file, 1, true) or_return
 		constant_object_put_u64(p.constant_objects[object_id].bytes, offset, 0)
-		constant_object_put_u64(p.constant_objects[object_id].bytes, offset + 8, u64(len(text)))
-		return constant_object_reloc_add(p, object_id, Constant_Reloc {.offset, target = str_obj, addend = 0, kind = .Object})
+		constant_object_put_u64(p.constant_objects[object_id].bytes, offset + 8, u64(len(text.visible)))
+		return constant_object_reloc_add(p, object_id, Constant_Reloc {.offset, target = str_obj, addend = addend + u32(text.offset), kind = .Object})
 	}
 	if t.kind == .Cstring {
 		if value.kind == .String || value.kind == .Bytes {
-			str_obj := constant_object_from_bytes(p, transmute([]u8) value.str_val, 1, true) or_return
+			loaded_file, addend := program_loaded_file_cstring_view(p, value.str_val)
+			str_obj := constant_object_text_target(p, value.str_val, loaded_file, 1, true) or_return
 			constant_object_put_scalar(p.constant_objects[object_id].bytes, offset, t.size, 0)
-			return constant_object_reloc_add(p, object_id, Constant_Reloc {.offset, target = str_obj, addend = 0, kind = .Object})
+			return constant_object_reloc_add(p, object_id, Constant_Reloc {.offset, target = str_obj, .addend, kind = .Object})
 		}
 		constant_object_put_scalar(dst.bytes, offset, t.size, u64(value.int_val))
 		return true
@@ -308,14 +336,15 @@ constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, ti
 			memory.bytes_zero(dst.bytes[offset:offset + t.size])
 			return true
 		}
-		if (value.kind == .Bytes || value.kind == .String) && len(value.str_val) > 0 {
+		loaded_file, addend := program_loaded_file_view(p, value.str_val)
+		if (value.kind == .Bytes || value.kind == .String) && (len(value.str_val) > 0 || loaded_file != 0) {
 			elem_t     := &p.types[type_unwrap_distinct(p, t.element_type)]
 			elem_align := elem_t.align if elem_t.align >= 1 else u32(1)
-			buf_obj    := constant_object_from_bytes(p, transmute([]u8) value.str_val, elem_align, false) or_return
+			buf_obj    := constant_object_text_target(p, value.str_val, loaded_file, elem_align, false) or_return
 			elem_count := u64(len(value.str_val)) / u64(elem_t.size) if elem_t.size > 1 else u64(len(value.str_val))
 			constant_object_put_u64(p.constant_objects[object_id].bytes, offset, 0)
 			constant_object_put_u64(p.constant_objects[object_id].bytes, offset + 8, elem_count)
-			return constant_object_reloc_add(p, object_id, Constant_Reloc {.offset, target = buf_obj, addend = 0, kind = .Object})
+			return constant_object_reloc_add(p, object_id, Constant_Reloc {.offset, target = buf_obj, .addend, kind = .Object})
 		}
 		constant_object_put_u64(dst.bytes, offset, 0)
 		constant_object_put_u64(dst.bytes, offset + 8, 0)
@@ -363,18 +392,20 @@ constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, ti
 		if cur == TYPE_TYPEID && value.int_val > 0 && u64(value.int_val) < u64(p.type_count) {
 			constant_typeid_record(p, Type_Id(value.int_val))
 		}
-		constant_object_put_scalar(dst.bytes, offset, t.size, u64(value.int_val), value.int_hi)
+		bits := constant_integer_storage_bits(u64(value.int_val), t)
+		constant_object_put_scalar(dst.bytes, offset, t.size, bits, value.int_hi)
 		return true
 	}
-	if t.kind == .Union && value.kind == .Int && value.int_val == 0 && !t.is_no_nil {
-		if int(offset + t.size) <= len(dst.bytes) do memory.bytes_zero(dst.bytes[offset:offset + t.size])
+	nullable := (t.kind == .Union && !t.is_no_nil) || t.kind == .Closure || t.kind == .Rel_Pointer || t.kind == .Rel_Slice
+	if nullable && value.kind == .Int && value.int_val == 0 && value.int_hi == 0 {
+		memory.bytes_zero(dst.bytes[offset:offset + t.size])
 		return true
 	}
-	return true
+	return false
 }
 
 // Reads a `Comptime_Value` of type `tid` from `(object_id, byte_offset)`.
-// Scalars, strings, and byte slices unpack directly; aggregates and relocated pointers remain `.Object` views.
+// Only unpack text when the file or the literal table can reproduce its address.
 constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32, tid: Type_Id) -> Comptime_Value {
 	if object_id == 0 || object_id >= p.constant_object_count || tid == TYPE_INVALID do return {}
 	cur := type_unwrap_distinct(p, type_default_concrete(p, tid))
@@ -390,7 +421,8 @@ constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32
 		if t.size == 16 {
 			return Comptime_Value {kind = .Int, type_id = tid, int_val = i64(low), int_hi = high}
 		}
-		return Comptime_Value {kind = .Int, type_id = tid, int_val = comptime_normalize_int(p, tid, i64(low))}
+		value := constant_integer_storage_bits(low, t)
+		return Comptime_Value {kind = .Int, type_id = tid, int_val = comptime_normalize_int(p, tid, i64(value))}
 	case .Float:
 		if t.size == 4 {
 			bits := constant_object_get_u32(obj.bytes, byte_offset)
@@ -405,13 +437,17 @@ constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32
 		}
 		return Comptime_Value {kind = .Int, type_id = tid, int_val = 0}
 	case .String:
-		length := constant_object_get_u64(obj.bytes, byte_offset + 8)
-		if length == 0 do return Comptime_Value { kind = .String, type_id = tid }
+		length     := constant_object_get_u64(obj.bytes, byte_offset + 8)
 		rel, found := constant_object_reloc_find(obj, byte_offset)
 		if found && rel.kind == .Object && rel.target > 0 && rel.target < p.constant_object_count {
 			target := &p.constant_objects[rel.target]
 			if u64(rel.addend) + length <= u64(len(target.bytes)) {
-				return Comptime_Value {kind = .String, type_id = tid, str_val = string(target.bytes[rel.addend:rel.addend + u32(length)])}
+				visible := transmute(string) target.bytes[rel.addend:rel.addend + u32(length)]
+				if target.string_storage || target.loaded_file != 0 {
+					backing := transmute(string) constant_object_text_bytes(target)
+					return constant_text_value({.visible, .backing, offset = int(rel.addend), has_backing = true}, tid)
+				}
+				return Comptime_Value {kind = .Object, type_id = tid, .object_id, .byte_offset, str_val = visible}
 			}
 		}
 		return Comptime_Value {kind = .String, type_id = tid}
@@ -419,12 +455,15 @@ constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32
 		rel, found := constant_object_reloc_find(obj, byte_offset)
 		if found && rel.kind == .Object && rel.target > 0 && rel.target < p.constant_object_count {
 			target := &p.constant_objects[rel.target]
-			if int(rel.addend) < len(target.bytes) {
+			if target.loaded_file != 0 || target.string_storage {
+				backing := constant_object_text_bytes(target)
+				if int(rel.addend) <= len(backing) do return Comptime_Value { kind = .String, type_id = tid, str_val = transmute(string) backing[rel.addend:] }
+			} else if int(rel.addend) < len(target.bytes) {
 				end := int(rel.addend)
 
 				for end < len(target.bytes) && target.bytes[end] != 0 do end += 1
 
-				return Comptime_Value {kind = .String, type_id = tid, str_val = string(target.bytes[int(rel.addend):end])}
+				return Comptime_Value {kind = .Object, type_id = tid, .object_id, .byte_offset, str_val = string(target.bytes[int(rel.addend):end])}
 			}
 		}
 		if found do return Comptime_Value { kind = .Object, type_id = tid, .object_id, .byte_offset }
@@ -437,15 +476,16 @@ constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32
 		return Comptime_Value {kind = .Int, type_id = tid, int_val = i64(raw)}
 	case .Slice:
 		if type_unwrap_distinct(p, t.element_type) == TYPE_U8 {
-			length := constant_object_get_u64(obj.bytes, byte_offset + 8)
-			if length == 0 do return Comptime_Value { kind = .Bytes, type_id = tid }
+			length     := constant_object_get_u64(obj.bytes, byte_offset + 8)
 			rel, found := constant_object_reloc_find(obj, byte_offset)
 			if found && rel.kind == .Object && rel.target > 0 && rel.target < p.constant_object_count {
 				target := &p.constant_objects[rel.target]
 				if u64(rel.addend) + length <= u64(len(target.bytes)) {
+					if target.loaded_file == 0 do return Comptime_Value { kind = .Object, type_id = tid, .object_id, .byte_offset }
 					return Comptime_Value {kind = .Bytes, type_id = tid, str_val = string(target.bytes[rel.addend:rel.addend + u32(length)])}
 				}
 			}
+			if length == 0 do return Comptime_Value { kind = .Bytes, type_id = tid }
 		}
 		return Comptime_Value {kind = .Object, type_id = tid, .object_id, .byte_offset}
 	case:
@@ -575,7 +615,7 @@ constant_object_index :: proc(p: ^Program, value: Comptime_Value, index: u64) ->
 		return code, code.kind == .Code
 	}
 	if value.type_id == TYPE_INVALID do return {}, false
-	if value.kind == .Bytes || value.kind == .String {
+	if value.kind == .Bytes || value.kind == .String || value.kind == .Object && raw_data(value.str_val) != nil {
 		if index >= u64(len(value.str_val)) do return {}, false
 		return Comptime_Value {kind = .Int, type_id = TYPE_U8, int_val = i64(value.str_val[index])}, true
 	}
@@ -614,7 +654,7 @@ constant_object_index :: proc(p: ^Program, value: Comptime_Value, index: u64) ->
 // Returns the element count of a slice, array, or `#simd` `Comptime_Value`.
 constant_object_length :: proc(p: ^Program, value: Comptime_Value) -> (length: u64, ok: bool) {
 	if value.kind == .Code_Arguments do return u64(value.int_val), true
-	if value.kind == .Bytes || value.kind == .String do return u64(len(value.str_val)), true
+	if value.kind == .Bytes || value.kind == .String || value.kind == .Object && raw_data(value.str_val) != nil do return u64(len(value.str_val)), true
 	if value.kind != .Object || value.object_id == 0 || value.object_id >= p.constant_object_count || value.type_id == TYPE_INVALID do return 0, false
 	cur := type_unwrap_distinct(p, value.type_id)
 	t   := &p.types[cur]
@@ -672,6 +712,16 @@ constant_object_append_contents :: proc(p: ^Program, builder: ^strings.Builder, 
 			_, _ = strings.builder_write_i64(builder, i64(rel.kind))
 			_    = strings.builder_write_byte(builder, ':')
 			if rel.kind == .Object {
+				if rel.target < p.constant_object_count {
+					if file_id := p.constant_objects[rel.target].loaded_file; file_id != 0 {
+						_    = strings.builder_write_byte(builder, 'f')
+						_, _ = strings.builder_write_i64(builder, i64(file_id))
+						_    = strings.builder_write_byte(builder, '+')
+						_, _ = strings.builder_write_i64(builder, i64(rel.addend))
+						_    = strings.builder_write_byte(builder, ';')
+						continue
+					}
+				}
 				// Map target object ID to first-seen traversal index so structurally identical graphs hash identically.
 				mapped := -1
 

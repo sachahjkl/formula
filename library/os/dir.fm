@@ -299,6 +299,7 @@ file_info_name_less :: proc(left: File_Info, right: File_Info) -> bool {
 
 // Reads directory entries at path (excluding `.` and `..`) sorted by UTF-8 name,
 // allocating each entry's name, fullpath, and the returned `File_Info` slice with allocator.
+// On Linux, metadata describes the entry itself, as in `lstat`. A failed lookup discards the listing.
 read_directory :: proc(path: string, allocator: Allocator = context.allocator, location := #caller_location) -> (entries: []File_Info, err: Error) {
 	if len(path) == 0 || allocator.procedure == nil do return nil, .Invalid_Argument
 	result, read_err := platform_read_directory(path, allocator, location)
@@ -463,47 +464,30 @@ join_child_path_alloc :: proc(parent_dir: string, child_name: string, allocator:
 	return transmute(string)(buf[:cursor])
 }
 
-@(private)
-copy_directory_recursive :: proc(src_dir: string, dst_dir: string, allocator: Allocator, depth: int, location: Source_Place) -> Error {
-	if depth > 64 do return .IO_Error
-	entries, list_err := read_directory(src_dir, allocator, location)
-	if list_err != .None do return list_err
-	defer file_info_slice_destroy(entries, allocator, location)
+// Reports whether child equals parent or lies below it. Compare normalized absolute paths with '/' separators.
+// Windows uses simple Unicode case folding. This comparison does not resolve links or access the file system.
+directory_contains :: proc "contextless" (parent, child: string) -> bool {
+	if parent == "" || child == "" do return false
+	directory, candidate := parent, child
 
-	for entry in entries {
-		dst_child, join_err := join_child_path_alloc(dst_dir, entry.name, allocator, location)
-		if join_err != .None do return join_err
-		defer memory.free(dst_child, allocator, location)
-
-		if entry.type == .Directory {
-			mk_err := make_directory_all(dst_child, entry.mode if transmute(u32) entry.mode != 0 else Permissions_Default_Directory)
-			if mk_err != .None do return mk_err
-			sub_err := copy_directory_recursive(entry.fullpath, dst_child, allocator, depth + 1, location)
-			if sub_err != .None do return sub_err
-		} else if entry.type == .Symlink {
-			#if target.OS == .Linux {
-				link_target, link_err := read_link(entry.fullpath, allocator, location)
-				if link_err != .None do return link_err
-				defer memory.free(link_target, allocator, location)
-				_        = remove(dst_child)
-				sym_err := symlink(link_target, dst_child)
-				if sym_err != .None do return sym_err
-			} else {
-				if !entry.is_dir {
-					cp_err := copy_file(entry.fullpath, dst_child)
-					if cp_err != .None do return cp_err
-				}
-			}
-		} else if entry.type == .Regular {
-			cp_err := copy_file(entry.fullpath, dst_child)
-			if cp_err != .None do return cp_err
+	for {
+		left, rest, more    := strings.cut_byte(directory, '/')
+		right, tail, nested := strings.cut_byte(candidate, '/')
+		#if target.OS == .Windows {
+			if !strings.equal_fold(left, right) do return false
+		} else {
+			if left != right do return false
 		}
+		if !more do return true
+		if !nested do return false
+		if rest == "" do return true
+		directory, candidate = rest, tail
 	}
-
-	return .None
 }
 
-// Recursively creates destination and copies every file and subdirectory from source into it.
+// Copies source into destination. Use separate, stable trees without shared files or bind mounts.
+// Both roots must support canonical_path. A failed copy can leave directories and files in place.
+// Linux copies symbolic links verbatim. Windows skips directory reparse points.
 copy_directory_all :: proc(source: string, destination: string, location := #caller_location) -> Error {
 	if len(source) == 0 || len(destination) == 0 do return .Invalid_Argument
 	#if target.OS == .Linux || target.OS == .Windows {
@@ -511,9 +495,83 @@ copy_directory_all :: proc(source: string, destination: string, location := #cal
 			if !exists(source) do return .Not_Found
 			return .Invalid_Dir
 		}
+		allocator := heap_allocator()
+		input, source_error := canonical_path(source, allocator, location)
+		if source_error != .None do return source_error
+		defer memory.free(input, allocator, location)
 		mk_err := make_directory_all(destination)
 		if mk_err != .None do return mk_err
-		return copy_directory_recursive(source, destination, heap_allocator(), 0, location)
+		output, destination_error := canonical_path(destination, allocator, location)
+		if destination_error != .None do return destination_error
+		defer memory.free(output, allocator, location)
+		if directory_contains(input, output) || directory_contains(output, input) do return .Invalid_Argument
+
+		walker := walker_make(source, allocator, location)
+		defer walker_destroy(&walker, location)
+
+		for {
+			entry, found := walker_walk(&walker, location)
+			if !found do return walker.error
+			child, join_error := join_child_path_alloc(destination, walker.relative_path, allocator, location)
+			if join_error != .None do return join_error
+			defer memory.free(child, allocator, location)
+
+			if entry.type == .Symlink {
+				#if target.OS == .Linux {
+					link, failure := read_link(entry.fullpath, allocator, location)
+					if failure != .None do return failure
+					defer memory.free(link, allocator, location)
+					_ = remove(child)
+					if status := symlink(link, child); status != .None do return status
+					continue
+				} else {
+					if entry.is_dir do continue
+				}
+			} else if entry.type != .Regular && entry.type != .Directory {
+				continue
+			}
+
+			// An existing output link can redirect writes back into the input tree.
+			existing, status := lstat(child, Allocator {}, location)
+			if status != .None && status != .Not_Found do return status
+			if status == .None && existing.type == .Symlink do return .Invalid_Argument
+			if entry.type == .Directory {
+				if status == .None {
+					if existing.type != .Directory do return .Invalid_Dir
+					continue
+				}
+				mode := entry.mode if transmute(u32) entry.mode != 0 else Permissions_Default_Directory
+				if failure := make_directory(child, mode); failure != .None do return failure
+			} else {
+				if failure := copy_file(entry.fullpath, child); failure != .None do return failure
+			}
+		}
+	} else {
+		return .Unsupported
+	}
+}
+
+// Removes a file, link or directory tree without descending into links or junctions.
+remove_all :: proc(path: string) -> Error {
+	if len(path) == 0 do return .Invalid_Argument
+	#if target.OS == .Linux || target.OS == .Windows {
+		root         := directory_without_trailing_separator(path)
+		info, status := lstat(root, Allocator {})
+		if status != .None do return status
+		if root != path && info.type != .Directory && info.type != .Symlink do return .Invalid_Dir
+		if info.type == .Directory {
+			walker := walker_make(root, heap_allocator())
+			defer walker_destroy(&walker)
+
+			for {
+				entry, found := walker_next(&walker, true, #caller_location)
+				if !found do break
+				if failure := platform_remove_entry(entry); failure != .None do return failure
+			}
+
+			if walker.error != .None do return walker.error
+		}
+		return platform_remove_entry(info)
 	} else {
 		return .Unsupported
 	}
@@ -525,53 +583,113 @@ Walker_Frame :: struct {
 	index:   int,
 }
 
-// Depth-first recursive directory traversal state initialized by `walker_make`,
-// advanced with `walker_walk`, and released with `walker_destroy`.
+// Depth-first directory traversal. After iteration check error before using accumulated results.
+// On failure error_path borrows the root argument or a parent listing until walker_destroy.
+// relative_path borrows the current entry and uses native separators.
 Walker :: struct {
-	allocator: Allocator,
-	stack:     collections.Array(Walker_Frame),
+	allocator:     Allocator,
+	stack:         collections.Array(Walker_Frame),
+	pending:       string,
+	root_length:   int,
+	relative_path: string,
+	error:         Error,
+	error_path:    string,
 }
 
-// Creates a depth-first directory `Walker` rooted at root_path.
-// Entries inside each directory are yielded in deterministic UTF-8 name order.
+@(private)
+directory_without_trailing_separator :: proc(directory: string) -> string {
+	// A trailing separator can force lstat to follow the final link.
+	end := len(directory)
+
+	for end > 1 && is_path_separator(directory[end - 1]) {
+		#if target.OS == .Windows {
+			if end == 3 && directory[1] == ':' do break
+		}
+		end -= 1
+	}
+
+	return directory[:end]
+}
+
+@(private)
+walker_enter :: proc(walker: ^Walker, directory: string, location: Source_Place) -> Error {
+	// A directory can have been replaced by a link since the parent was listed.
+	info, status := lstat(directory_without_trailing_separator(directory), Allocator {}, location)
+	if status != .None do return status
+	if info.type != .Directory do return .Invalid_Dir
+	entries, failure := read_directory(directory, walker.allocator, location)
+	if failure != .None do return failure
+	if len(entries) == 0 do return .None
+	if walker.stack.count == 0 do walker.root_length = len(entries[0].fullpath) - len(entries[0].name)
+	if collections.append(&walker.stack, Walker_Frame { entries = entries }, location) != .None {
+		file_info_slice_destroy(entries, walker.allocator, location)
+		return .Out_Of_Memory
+	}
+	return .None
+}
+
+// Creates a walker in deterministic UTF-8 name order. Keep root_path alive on failure.
 walker_make :: proc(root_path: string, allocator: Allocator = context.allocator, location := #caller_location) -> Walker {
 	walker := Walker {
 		allocator = allocator,
-		stack     = collections.array_make(Walker_Frame, 8, allocator, location),
+		stack     = collections.array_make(Walker_Frame, 0, allocator, location),
 	}
-	if len(root_path) == 0 || allocator.procedure == nil do return walker
-	entries, err := read_directory(root_path, allocator, location)
-	if err == .None && len(entries) > 0 {
-		if collections.append(&walker.stack, Walker_Frame { entries = entries, index = 0 }, location) != .None {
-			file_info_slice_destroy(entries, allocator, location)
-		}
-	}
+	walker.error = walker_enter(&walker, root_path, location)
+	if walker.error != .None do walker.error_path = root_path
 	return walker
 }
 
-// Yields the next `File_Info` entry in depth-first pre-order, descending into subdirectories
-// (without following symbolic links). Returned strings stay valid until the next `walker_walk`
-// or `walker_destroy` call.
+// Skips the last directory returned by walker_walk before opening it. Other entries have no effect.
+walker_skip :: proc(walker: ^Walker) {
+	if walker != nil do walker.pending = ""
+}
+
+// Yields entries in depth-first pre-order without descending into symbolic links.
+// Returned strings stay valid until the next walker_walk or walker_destroy call.
+// On false, check walker.error and walker.error_path for the first failure.
 walker_walk :: proc(walker: ^Walker, location := #caller_location) -> (info: File_Info, ok: bool) {
-	if walker == nil do return {}, false
+	return walker_next(walker, false, location)
+}
+
+@(private)
+walker_next :: proc(walker: ^Walker, post_order: bool, location := #caller_location) -> (info: File_Info, ok: bool) {
+	if walker == nil || walker.error != .None do return {}, false
+	walker.relative_path = ""
 
 	for walker.stack.count > 0 {
+		if walker.pending != "" {
+			directory     := walker.pending
+			walker.pending = ""
+			depth         := walker.stack.count
+			walker.error   = walker_enter(walker, directory, location)
+			if walker.error != .None {
+				walker.error_path = directory
+				return {}, false
+			}
+			if post_order && depth == walker.stack.count {
+				// An empty child has no frame to pop.
+				parent := collections.to_slice(&walker.stack)[depth - 1]
+				return parent.entries[parent.index - 1], true
+			}
+		}
+
 		frames := collections.to_slice(&walker.stack)
 		top    := walker.stack.count - 1
 		if frames[top].index >= len(frames[top].entries) {
 			finished, popped := collections.pop(&walker.stack)
 			if popped do file_info_slice_destroy(finished.entries, walker.allocator, location)
+			if post_order && top > 0 {
+				parent := frames[top - 1]
+				return parent.entries[parent.index - 1], true
+			}
 			continue
 		}
 		entry := frames[top].entries[frames[top].index]
-		frames[top].index += 1
-		if entry.type == .Directory && walker.stack.count < 128 {
-			child_entries, child_err := read_directory(entry.fullpath, walker.allocator, location)
-			if child_err == .None && len(child_entries) > 0 {
-				if collections.append(&walker.stack, Walker_Frame { entries = child_entries, index = 0 }, location) != .None {
-					file_info_slice_destroy(child_entries, walker.allocator, location)
-				}
-			}
+		frames[top].index   += 1
+		walker.relative_path = entry.fullpath[walker.root_length:]
+		if entry.type == .Directory {
+			walker.pending = entry.fullpath
+			if post_order do continue
 		}
 		return entry, true
 	}
@@ -589,4 +707,5 @@ walker_destroy :: proc(walker: ^Walker, location := #caller_location) {
 	}
 
 	collections.destroy(&walker.stack, location)
+	walker^ = {}
 }

@@ -40,12 +40,13 @@ Interpret_Saved_Symbol :: struct {
 }
 
 Interpret_Allocation :: struct {
-	start:  u64,
-	size:   u32,
-	align:  u32,
-	symbol: u32,
-	object: u32,
-	text:   bool,
+	start:       u64,
+	size:        u32,
+	align:       u32,
+	symbol:      u32,
+	object:      u32,
+	loaded_file: u32,
+	text:        bool,
 }
 
 // A procedure as the interpreter runs it: its IR, lowered once for the compile, and the values that do not change
@@ -113,6 +114,8 @@ Interpreter :: struct {
 	symbol_runs:      [^]u32,
 	symbol_capacity:  u32,
 	object_addresses: collections.Map(u32, u64),
+	loaded_file_addresses: collections.Map(u32, u64),
+	text\      _addresses: collections.Map(string, u64),
 	uses_retained_storage: bool,
 	descriptor_addresses:  []u64,
 	// Sorted log of every `interpreter.data` allocation during the current run, for O(log N) relocation during commit.
@@ -245,11 +248,17 @@ interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, n
 	saved_eval     := interpreter.evaluation
 	saved_owns     := interpreter.owns_globals
 	saved_objects  := interpreter.object_addresses
+	saved_loads    := interpreter.loaded_file_addresses
+	saved_text     := interpreter.text_addresses
 	saved_retained := interpreter.uses_retained_storage
 	interpreter.object_addresses      = {allocator = memory.arena_allocator(&interpreter.data)}
+	interpreter.loaded_file_addresses = {allocator = memory.arena_allocator(&interpreter.data)}
+	interpreter.text_addresses        = {allocator = memory.arena_allocator(&interpreter.data)}
 	interpreter.uses_retained_storage = false
 	defer {
 		interpreter.object_addresses      = saved_objects
+		interpreter.loaded_file_addresses = saved_loads
+		interpreter.text_addresses        = saved_text
 		interpreter.uses_retained_storage = saved_retained
 	}
 	saved_failed  := interpreter.failed
@@ -440,11 +449,17 @@ interpret_run_modify :: proc(program: ^checker.Program, file_index: checker.File
 	saved_eval     := interpreter.evaluation
 	saved_owns     := interpreter.owns_globals
 	saved_objects  := interpreter.object_addresses
+	saved_loads    := interpreter.loaded_file_addresses
+	saved_text     := interpreter.text_addresses
 	saved_retained := interpreter.uses_retained_storage
 	interpreter.object_addresses      = {allocator = memory.arena_allocator(&interpreter.data)}
+	interpreter.loaded_file_addresses = {allocator = memory.arena_allocator(&interpreter.data)}
+	interpreter.text_addresses        = {allocator = memory.arena_allocator(&interpreter.data)}
 	interpreter.uses_retained_storage = false
 	defer {
 		interpreter.object_addresses      = saved_objects
+		interpreter.loaded_file_addresses = saved_loads
+		interpreter.text_addresses        = saved_text
 		interpreter.uses_retained_storage = saved_retained
 	}
 	saved_failed  := interpreter.failed
@@ -830,15 +845,13 @@ interpret_statics :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 		case .Rodata_Address:
 			string_index := function.operand_a[v]
 			if string_index >= function.string_count do return false
-			text := function.strings[string_index].text
-			address, allocated := interpret_allocate(interpreter, u32(len(text)) + 1, 1, true)
-			if !allocated do return false
-			interpreter.data_allocations[interpreter.data_allocation_count - 1].text = true
-			if len(text) > 0 {
-				target, _ := interpret_host(interpreter, address, u32(len(text)))
-				_ = memory.bytes_copy(([^]u8)(target)[:len(text)], transmute([]u8) text)
+			literal := &function.strings[string_index]
+			if literal.loaded_file != 0 {
+				address := interpret_loaded_file_address(interpreter, literal.loaded_file) or_return
+				procedure.statics[index] = address + u64(literal.file_offset)
+				continue
 			}
-			procedure.statics[index] = address
+			procedure.statics[index] = interpret_text_address(interpreter, literal.text) or_return
 		case .Procedure_Address:
 			procedure.statics[index] = interpret_procedure_address(interpreter, u64(function.operand_a[v])) or_return
 		case .Global_Address:
@@ -850,6 +863,36 @@ interpret_statics :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 
 	procedure.statics_run = interpreter.run
 	return true
+}
+
+// Keep the checked bytes as the key so the table never reads through a pointer of the run.
+interpret_text_address :: proc(interpreter: ^Interpreter, text: string) -> (address: u64, ok: bool) {
+	if u64(len(text)) >= checker.U32_MAX do return 0, false
+	if existing, found := collections.map_get(&interpreter.text_addresses, text); found do return existing, true
+	size   := u32(len(text))
+	address = interpret_allocate(interpreter, size + 1, 1, true) or_return
+	interpreter.data_allocations[interpreter.data_allocation_count - 1].text = true
+	if size != 0 {
+		place := interpret_host(interpreter, address, size) or_return
+		_      = memory.bytes_copy(([^]u8)(place)[:size], transmute([]u8) text)
+	}
+	if collections.map_set(&interpreter.text_addresses, text, address) != .None do return 0, false
+	return address, true
+}
+
+// Each run owns its resource bytes. The checker keeps the original build input.
+interpret_loaded_file_address :: proc(interpreter: ^Interpreter, identifier: u32) -> (address: u64, ok: bool) {
+	if existing, found := collections.map_get(&interpreter.loaded_file_addresses, identifier); found do return existing, true
+	program   := interpreter.program
+	bytes     := program.loaded_files[identifier - 1].bytes
+	size      := u32(len(bytes))
+	alignment := checker.program_loaded_file_alignment(program)
+	address    = interpret_allocate(interpreter, size + 1, alignment, true) or_return
+	interpreter.data_allocations[interpreter.data_allocation_count - 1].loaded_file = identifier
+	place := interpret_host(interpreter, address, size) or_return
+	_      = memory.bytes_copy(([^]u8)(place)[:size], bytes)
+	if collections.map_set(&interpreter.loaded_file_addresses, identifier, address) != .None do return 0, false
+	return address, true
 }
 
 // Makes the default record of the context of the run at its first use, in the data of the run: the allocator of the run in
@@ -1283,10 +1326,8 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 			}
 			registers[v] = read_a if first else read_b
 		case .Byte_Swap:
-			bits    := function.operand_c[v]
-			swapped := intrinsics.byte_swap(read_a)
-			if bits == 16 do swapped = u64(intrinsics.byte_swap(u16(read_a)))
-			if bits == 32 do swapped = u64(intrinsics.byte_swap(u32(read_a)))
+			bits        := function.operand_c[v]
+			swapped     := checker.swap_scalar_bytes(read_a, bits / 8)
 			registers[v] = interpret_normalize(kind, swapped)
 		case .Count_Leading_Zeros, .Count_Trailing_Zeros, .Count_Ones:
 			// Of the bits of the type only: the canonical form of a negative value repeats its sign above them.
@@ -2385,7 +2426,8 @@ interpret_scalar_of :: proc(interpreter: ^Interpreter, type_id: checker.Type_Id,
 		if value.kind == .Code do return u64(value.int_val), true
 	case .Int, .Bool, .Enum, .Bit_Set, .Bit_Field, .Typeid:
 		if value.kind != .Int || t.size > 8 do return 0, false
-		return interpret_normalize(interpret_ir_kind(program, type_id), u64(value.int_val)), true
+		bits = checker.constant_integer_storage_bits(u64(value.int_val), t)
+		return interpret_normalize(interpret_ir_kind(program, type_id), bits), true
 	case .Float:
 		if value.kind == .Float do return interpret_f32_bits(f32(value.float_val)) if t.size == 4 else interpret_f64_bits(value.float_val), true
 		if value.kind == .Int do return interpret_f32_bits(f32(value.int_val)) if t.size == 4 else interpret_f64_bits(f64(value.int_val)), true
@@ -2422,14 +2464,11 @@ interpret_scalar_for_run :: proc(interpreter: ^Interpreter, type_id: checker.Typ
 	t := &program.types[checker.type_unwrap_distinct(program, type_id)]
 	if t.kind == .Cstring && (value.kind == .String || value.kind == .Bytes) {
 		text := value.str_val
-		data, allocated := interpret_allocate(interpreter, u32(len(text)) + 1, 1, true)
-		if !allocated do return 0, false
-		if len(text) > 0 {
-			place, inside := interpret_host(interpreter, data, u32(len(text)))
-			if !inside do return 0, false
-			_ = memory.bytes_copy(([^]u8)(place)[:len(text)], transmute([]u8) text)
+		if identifier, offset := checker.program_loaded_file_cstring_view(program, text); identifier != 0 {
+			base := interpret_loaded_file_address(interpreter, identifier) or_return
+			return base + u64(offset), true
 		}
-		return data, true
+		return interpret_text_address(interpreter, text)
 	}
 	return interpret_scalar_of(interpreter, type_id, value)
 }
@@ -2482,6 +2521,17 @@ interpret_write_object_slice :: proc(interpreter: ^Interpreter, dst_addr: u64, r
 				target_addr = base + u64(rel.addend)
 			case .Object:
 				if rel.target == 0 || rel.target >= program.constant_object_count do return false
+				if identifier := program.constant_objects[rel.target].loaded_file; identifier != 0 {
+					target_addr = interpret_loaded_file_address(interpreter, identifier) or_return
+					if !interpret_store(interpreter, patch_addr, interpreter.pointer_kind, target_addr + u64(rel.addend)) do return false
+					continue
+				}
+				if child := &program.constant_objects[rel.target]; child.string_storage {
+					text       := transmute(string) checker.constant_object_text_bytes(child)
+					target_addr = interpret_text_address(interpreter, text) or_return
+					if !interpret_store(interpreter, patch_addr, interpreter.pointer_kind, target_addr + u64(rel.addend)) do return false
+					continue
+				}
 				caddr, found := collections.map_get(&interpreter.object_addresses, rel.target)
 				if !found {
 					child := &program.constant_objects[rel.target]
@@ -2530,6 +2580,22 @@ interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: 
 	if value.kind == .Object {
 		if t.size == 0 do return true
 		return interpret_write_object_slice(interpreter, address, value.object_id, value.byte_offset, t.size)
+	}
+	if (t.kind == .String || t.kind == .Slice && !t.is_soa) && (value.kind == .String || value.kind == .Bytes) {
+		text := checker.constant_value_text(value)
+		if identifier, offset := checker.program_loaded_file_view(program, text.backing); identifier != 0 {
+			data  := interpret_loaded_file_address(interpreter, identifier) or_return
+			count := len(value.str_val)
+			if t.kind == .Slice {
+				size := program.types[t.element_type].size
+				if size > 1 do count /= int(size)
+			}
+			return interpret_store(interpreter, address, .Integer_64, data + u64(offset) + u64(text.offset)) && interpret_store(interpreter, address + 8, .Integer_64, u64(count))
+		}
+		if text.has_backing && t.kind == .String {
+			data := interpret_text_address(interpreter, text.backing) or_return
+			return interpret_store(interpreter, address, .Integer_64, data + u64(text.offset)) && interpret_store(interpreter, address + 8, .Integer_64, u64(len(text.visible)))
+		}
 	}
 	#partial switch t.kind {
 	case .String:
@@ -2778,6 +2844,17 @@ commit_copy_backing :: proc(state: ^Commit_State, object: u32, address: u64, siz
 	return true
 }
 
+// A file result keeps the resource identity only while it still has the checked bytes.
+@(private = "file")
+commit_loaded_text :: proc(interpreter: ^Interpreter, allocation: Interpret_Allocation) -> (string, bool) {
+	if allocation.loaded_file == 0 do return "", false
+	program := interpreter.program
+	bytes   := program.loaded_files[allocation.loaded_file - 1].bytes
+	place   := interpret_host(interpreter, allocation.start, allocation.size) or_return
+	actual  := transmute(string)([^]u8)(place)[:allocation.size]
+	return transmute(string) bytes, actual == transmute(string) raw_data(bytes)[:len(bytes) + 1]
+}
+
 @(private = "file")
 commit_patch_less :: proc "contextless" (left, right: Commit_Patch) -> bool {
 	if left.source != right.source do return left.source < right.source
@@ -2854,7 +2931,11 @@ commit_backing :: proc(state: ^Commit_State, allocation: Interpret_Allocation, o
 
 	backing.object = checker.constant_object_new(program, 0, allocation.align) or_return
 	backing.target = backing.object
-	if allocation.text {
+	if bytes, unchanged := commit_loaded_text(interpreter, allocation); unchanged {
+		object := &program.constant_objects[backing.object]
+		object.loaded_file = allocation.loaded_file
+		object.bytes       = raw_data(bytes)[:len(bytes) + 1]
+	} else if allocation.text {
 		if !commit_storage_ok(state, collections.array_append(&state.text_ranges, { .allocation, object = backing.object, first = offset, end = offset + size })) do return {}, false
 		backing.text_range = u32(state.text_ranges.count)
 	} else {
@@ -2944,6 +3025,8 @@ commit_address :: proc(state: ^Commit_State, source, offset, address_size: u32, 
 		text.end   = max(text.end, addend + size)
 		if full_backing && !text.full {
 			if !commit_copy_backing(state, backing.object, allocation.start, allocation.size) do return 0, 0, false
+			backing_bytes := program.constant_objects[backing.object].bytes
+			program.constant_objects[backing.object].string_storage = backing_bytes[len(backing_bytes) - 1] == 0
 			text.full = true
 		}
 	}
@@ -3043,11 +3126,11 @@ commit_walk :: proc(state: ^Commit_State) -> bool #no_bounds_check {
 				ptr    := checker.constant_object_get_u64(obj.bytes, at)
 				length := checker.constant_object_get_u64(obj.bytes, at + 8)
 				if length > checker.U32_MAX do return false
-				if length == 0 {
+				if ptr == 0 && length == 0 {
 					if !commit_storage_ok(state, collections.array_append(&state.patches, { source = item.object_id, width = 8, relocation = { offset = at } })) do return false
 					continue
 				}
-				_, _ = commit_address(state, item.object_id, at, 8, ptr, u32(length)) or_return
+				_, _ = commit_address(state, item.object_id, at, 8, ptr, u32(length), full_backing = true) or_return
 			case .Cstring:
 				ptr, _ := checker.constant_object_get_scalar(obj.bytes, at, it.size)
 				if ptr == 0 || ptr < INTERPRET_MEMORY_BASE do continue
@@ -3074,7 +3157,8 @@ commit_walk :: proc(state: ^Commit_State) -> bool #no_bounds_check {
 					commit_fail(state, "`#run` result holds a cstring without a terminator in its allocation", "E7090")
 					return false
 				}
-				_, _ = commit_address(state, item.object_id, at, it.size, ptr, clen + 1) or_return
+				// The first NUL limits cstring operations, not the backing bytes of the literal.
+				_, _ = commit_address(state, item.object_id, at, it.size, ptr, clen + 1, full_backing = true) or_return
 			case .Array, .Slice:
 				indirect     := it.kind == .Slice
 				columns      := it.field_count if it.is_soa else u32(1)
@@ -3221,6 +3305,10 @@ interpret_read_scalar_result :: proc(state: ^Commit_State, type_id: checker.Type
 		return checker.quoted_value(program, checker.File_Id(file), node), true
 	case .Int, .Bool, .Enum, .Bit_Set, .Bit_Field, .Typeid:
 		if t.size > 8 do return {}, false
+		if t.kind == .Int && t.is_big_endian {
+			decoded := checker.constant_integer_storage_bits(bits, t)
+			return checker.Comptime_Value {kind = .Int, .type_id, int_val = checker.comptime_normalize_int(program, type_id, i64(decoded))}, true
+		}
 		return checker.Comptime_Value {kind = .Int, .type_id, int_val = i64(interpret_normalize(interpret_ir_kind(program, type_id), bits))}, true
 	case .Float:
 		number := f64(interpret_f32(bits)) if t.size == 4 else interpret_f64(bits)
@@ -3259,8 +3347,28 @@ interpret_read_value :: proc(state: ^Commit_State, address: u64, type_id: checke
 	case .String:
 		data, data_ok     := interpret_load(interpreter, address, .Integer_64)
 		length, length_ok := interpret_load(interpreter, address + 8, .Integer_64)
-		if !data_ok || !length_ok || length > 1 << 31 do return {}, false
-		if length == 0 do return checker.Comptime_Value { kind = .String, .type_id }, true
+		if !data_ok || !length_ok || length > checker.U32_MAX do return {}, false
+		if data == 0 && length == 0 do return checker.Comptime_Value { kind = .String, .type_id }, true
+		if data >= interpreter.data_base {
+			allocations := interpreter.data_allocations[interpreter.data_allocation_start:interpreter.data_allocation_count]
+			if allocation, found := commit_find_allocation(allocations, data); found {
+				offset := int(data - allocation.start)
+				if bytes, unchanged := commit_loaded_text(interpreter, allocation); unchanged && offset + int(length) <= len(bytes) {
+					return checker.constant_text_value({visible = bytes[offset:offset + int(length)], backing = bytes, .offset, has_backing = true}, type_id), true
+				}
+				if allocation.text || allocation.loaded_file != 0 {
+					if length > u64(allocation.size) - u64(offset) do return {}, false
+					place := interpret_host(interpreter, allocation.start, allocation.size) or_return
+					bytes := ([^]u8)(place)[:allocation.size]
+					// Text storage supplies its own terminator unless the view includes that byte.
+					if offset + int(length) < len(bytes) && bytes[len(bytes) - 1] == 0 do bytes = bytes[:len(bytes) - 1]
+					backing := memory.arena_allocate_bytes_uninitialized(program.arena, len(bytes), 1) or_return
+					_        = memory.bytes_copy(backing, bytes)
+					text    := transmute(string) backing
+					return checker.constant_text_value({visible = text[offset:offset + int(length)], backing = text, .offset, has_backing = true}, type_id), true
+				}
+			}
+		}
 		place, inside := interpret_host(interpreter, data, u32(length))
 		if !inside do return {}, false
 		copy, copy_ok := memory.arena_allocate_bytes_uninitialized(program.arena, int(length), 1)

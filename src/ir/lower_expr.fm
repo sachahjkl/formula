@@ -74,7 +74,7 @@ lower_byte_swap :: proc(lower: ^Lowerer, value: Value_Id, kind: Ir_Type, bits: u
 	if lower.failed || value == NO_VALUE do return NO_VALUE
 	if bits <= 8 do return value
 	if ir_is_constant(lower.function, value) {
-		swapped := i64(ir_byte_swap_u64(u64(lower.function.constants[value]), bits))
+		swapped := i64(checker.swap_scalar_bytes(u64(lower.function.constants[value]), bits / 8))
 		return ir_constant_new(lower.function, kind, ir_canonical(kind, swapped))
 	}
 	v := lower_emit(lower, .Byte_Swap, kind)
@@ -212,18 +212,17 @@ lower_load :: proc(lower: ^Lowerer, addr: Value_Id, kind: Ir_Type, disp: i64 = 0
 	return v
 }
 
-// The address of the bytes of the constant string `node` in read-only data, for a `cstring` or a `[^]u8`: each string
-// there ends with a NUL (`rodata_add_string`).
+// Use a terminated copy when the view ends before the resource terminator.
 lower_cstring_constant :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 	text, ok := checker.eval_const_string_in(lower.function.arena, lower.program, lower.file_index, node)
 	if !ok do return lower_fail(lower, node)
-	return lower_rodata_text(lower, text)
+	return lower_rodata_text(lower, text, require_terminator = true)
 }
 
-// The address of `text` in read-only data, where a NUL follows it, also when the text is empty.
-lower_rodata_text :: proc(lower: ^Lowerer, text: string) -> Value_Id #no_bounds_check {
+// The address of static text or a view of a checked file.
+lower_rodata_text :: proc(lower: ^Lowerer, text: string, require_terminator := false) -> Value_Id #no_bounds_check {
 	address := ir_value_new(lower.function, .Rodata_Address, .Integer_64, NO_BLOCK)
-	lower.function.operand_a[address] = ir_string_add(lower.function, text, lower.program)
+	lower.function.operand_a[address] = ir_string_add(lower.function, text, lower.program, require_terminator)
 	return address
 }
 
@@ -2218,10 +2217,7 @@ lower_comptime_value_scalar :: proc(lower: ^Lowerer, tid: checker.Type_Id, cv: c
 		return lower_load(lower, addr, kind)
 	}
 	if p.types[checker.type_unwrap_distinct(p, tid)].kind == .Cstring && cv.kind == .String {
-		str_idx := ir_string_add(lower.function, cv.str_val, p)
-		raddr   := ir_value_new(lower.function, .Rodata_Address, .Integer_64, NO_BLOCK)
-		lower.function.operand_a[raddr] = str_idx
-		return raddr
+		return lower_rodata_text(lower, cv.str_val, require_terminator = true)
 	}
 	if p.types[checker.type_unwrap_distinct(p, tid)].kind == .Proc && cv.kind == .Int {
 		if cv.int_val == 0 do return ir_constant_new(lower.function, kind, 0)
@@ -2233,17 +2229,14 @@ lower_comptime_value_scalar :: proc(lower: ^Lowerer, tid: checker.Type_Id, cv: c
 		if kind == .Float_32 do return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32) f32(cv.float_val))))
 		return ir_constant_new(lower.function, .Float_64, i64(transmute(u64) cv.float_val))
 	}
-	if cv.kind == .Code do return ir_constant_new(lower.function, kind, cv.int_val)
 	if cv.kind == .Int {
 		if ir_type_is_float(kind) {
 			fv := checker.comptime_integer_float(p, cv)
 			if kind == .Float_32 do return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32) f32(fv))))
 			return ir_constant_new(lower.function, .Float_64, i64(transmute(u64) fv))
 		}
-		iv := cv.int_val
-		if type_is_big_endian(p, tid) {
-			iv = i64(ir_byte_swap_u64(u64(iv), ir_type_bits(kind)))
-		}
+		layout := &p.types[checker.type_unwrap_distinct(p, tid)]
+		iv     := i64(checker.constant_integer_storage_bits(u64(cv.int_val), layout))
 		return ir_constant_new(lower.function, kind, ir_canonical(kind, iv))
 	}
 	return lower_fail(lower)
@@ -2290,21 +2283,12 @@ lower_comptime_value_into :: proc(lower: ^Lowerer, dst_addr: Value_Id, tid: chec
 		lower_store(lower, dst_addr, ir_constant_new(lower.function, .Integer_64, i64(cv.int_hi)), 8)
 		return
 	}
-	// Text and bytes are the same pair: the address of the bytes in read-only data, then the length.
+	// Text and bytes are the same pair: the address of the bytes, then the length.
 	is_byte_slice := tinfo.kind == .Slice && !tinfo.is_soa && p.types[checker.type_unwrap_distinct(p, tinfo.element_type)].size == 1
 	if (tinfo.kind == .String || is_byte_slice) && (cv.kind == .String || cv.kind == .Bytes) {
-		if len(cv.str_val) == 0 {
-			z := ir_constant_new(lower.function, .Integer_64, 0)
-			lower_store(lower, dst_addr, z, 0)
-			lower_store(lower, dst_addr, z, 8)
-		} else {
-			str_idx := ir_string_add(lower.function, cv.str_val, p)
-			raddr   := ir_value_new(lower.function, .Rodata_Address, .Integer_64, NO_BLOCK)
-			lower.function.operand_a[raddr] = str_idx
-			slen := ir_constant_new(lower.function, .Integer_64, i64(len(cv.str_val)))
-			lower_store(lower, dst_addr, raddr, 0)
-			lower_store(lower, dst_addr, slen, 8)
-		}
+		text := checker.constant_value_text(cv)
+		lower_store(lower, dst_addr, lower_string_view_pointer(lower, text), 0)
+		lower_store(lower, dst_addr, ir_constant_new(lower.function, .Integer_64, i64(len(text.visible))), 8)
 		return
 	}
 	// A scalar/string/bytes constant coerced into a union variant (aggregates and `.Object` values take `lower_run_value_data_into`).
@@ -2916,24 +2900,19 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 		return
 	}
 
-	// Constant string identifier (`PATTERN :: "es t"`) or constant concatenation (`" " + VERSION`): emit Rodata_Address + length.
-	// A `[]u8` takes the same bytes: the constant of a `#load` is `[]u8` where its use asks for one.
-	is_byte_slice := tinfo.kind == .Slice && !tinfo.is_soa && p.types[checker.type_unwrap_distinct(p, tinfo.element_type)].size == 1
-	if (tinfo.kind == .String || is_byte_slice) && (n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Binary) {
-		if sv, sok := checker.eval_const_string_in(lower.function.arena, p, lower.file_index, node); sok {
-			if len(sv) == 0 {
-				z := ir_constant_new(lower.function, .Integer_64, 0)
-				lower_store(lower, dst_addr, z, 0)
-				lower_store(lower, dst_addr, z, 8)
-			} else {
-				str_idx := ir_string_add(lower.function, sv, p)
-				addr    := ir_value_new(lower.function, .Rodata_Address, .Integer_64, NO_BLOCK)
-				lower.function.operand_a[addr] = str_idx
-				len_c := ir_constant_new(lower.function, .Integer_64, i64(len(sv)))
-				lower_store(lower, dst_addr, addr, 0)
-				lower_store(lower, dst_addr, len_c, 8)
+	// A string or slice view pairs the address of the static bytes with its element count.
+	is_slice := tinfo.kind == .Slice && !tinfo.is_soa
+	if (tinfo.kind == .String || is_slice) && (n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Binary) {
+		if text, sok := checker.eval_const_text_in(lower.function.arena, p, lower.file_index, node); sok {
+			loaded_file, _ := checker.program_loaded_file_view(p, text.backing)
+			element_size   := p.types[checker.type_unwrap_distinct(p, tinfo.element_type)].size if is_slice else u32(1)
+			if element_size == 1 || loaded_file != 0 {
+				address := lower_string_view_pointer(lower, text)
+				length  := i64(len(text.visible)) / i64(max(1, element_size))
+				lower_store(lower, dst_addr, address, 0)
+				lower_store(lower, dst_addr, ir_constant_new(lower.function, .Integer_64, length), 8)
+				return
 			}
-			return
 		}
 	}
 
@@ -3044,15 +3023,9 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 		if src_info.kind == .Slice || src_info.kind == .String {
 			if src_info.kind == .String do elem_tid = checker.TYPE_U8
 			if src_info.kind == .String {
-				if sv, sok := checker.eval_const_string_in(lower.function.arena, p, lower.file_index, n.a); sok {
-					if len(sv) == 0 {
-						base_ptr = ir_constant_new(lower.function, .Integer_64, 0)
-					} else {
-						str_idx := ir_string_add(lower.function, sv, p)
-						base_ptr = ir_value_new(lower.function, .Rodata_Address, .Integer_64, NO_BLOCK)
-						lower.function.operand_a[base_ptr] = str_idx
-					}
-					orig_len = ir_constant_new(lower.function, .Integer_64, i64(len(sv)))
+				if text, known := lower_eval_const_string(lower, n.a); known {
+					base_ptr = lower_string_view_pointer(lower, text)
+					orig_len = ir_constant_new(lower.function, .Integer_64, i64(len(text.visible)))
 				}
 			}
 			if base_ptr == NO_VALUE {
@@ -3178,9 +3151,9 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 					}
 					position += 1
 				}
-				value := lower_convert(lower, lower_expr_scalar(lower, value_node), f.node_types[value_node], p.fields[field_id].type_id)
+				value, value_high := lower_bit_field_value(lower, value_node, p.fields[field_id].type_id)
 				if lower.failed do return
-				low, high = lower_wide_bit_field_insert(lower, low, high, field_id, value)
+				low, high = lower_wide_bit_field_insert(lower, low, high, field_id, value, value_high)
 			}
 
 			lower_store(lower, dst_addr, low, 0)
@@ -3758,11 +3731,14 @@ lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value
 		}
 		if arg_info.kind == .Cstring {
 			if text, text_ok := checker.eval_const_string_in(lower.function.arena, p, lower.file_index, arg); text_ok {
-				length := 0
+				file_id, _ := checker.program_loaded_file_cstring_view(p, text)
+				if file_id == 0 {
+					length := 0
 
-				for length < len(text) && text[length] != 0 do length += 1
+					for length < len(text) && text[length] != 0 do length += 1
 
-				return ir_constant_new(lower.function, .Integer_64, i64(length))
+					return ir_constant_new(lower.function, .Integer_64, i64(length))
+				}
 			}
 			return lower_cstring_length(lower, lower_expr_scalar(lower, arg))
 		}
@@ -5260,46 +5236,30 @@ lower_eval_const_int :: proc(lower: ^Lowerer, node: u32, expected_tid: checker.T
 	return checker.eval_const_int(p, lower.file_index, node)
 }
 
-lower_eval_const_string_ex :: proc(lower: ^Lowerer, node: u32) -> (sv: string, ok: bool) #no_bounds_check {
-	p := lower.program
-	f := p.files[lower.file_index]
-	if s, sok := checker.eval_const_string_in(lower.function.arena, p, lower.file_index, node); sok {
-		return s, true
+lower_eval_const_string :: proc(lower: ^Lowerer, node: u32) -> (checker.Constant_Text, bool) {
+	return checker.eval_const_text_in(lower.function.arena, lower.program, lower.file_index, node)
+}
+
+lower_eval_immutable_string :: proc(lower: ^Lowerer, node: u32) -> (string, bool) {
+	text       := lower_eval_const_string(lower, node) or_return
+	file_id, _ := checker.program_loaded_file_view(lower.program, text.backing)
+	return text.visible, file_id == 0
+}
+
+lower_string_view_pointer :: proc(lower: ^Lowerer, text: checker.Constant_Text) -> Value_Id {
+	if !text.has_backing && len(text.backing) == 0 {
+		file_id, _ := checker.program_loaded_file_view(lower.program, text.backing)
+		if file_id == 0 do return ir_constant_new(lower.function, .Integer_64, 0)
 	}
-	n := f.ast.nodes[node]
-	if n.kind == .Expr_Slice {
-		base_s, bok := lower_eval_const_string_ex(lower, n.a)
-		if !bok do return "", false
-		lo := i64(0)
-		if n.b != parser.NO_NODE {
-			lv, lok := checker.eval_const_int(p, lower.file_index, n.b)
-			if !lok do return "", false
-			lo = lv
-		}
-		hi := i64(len(base_s))
-		if n.c != parser.NO_NODE {
-			hv, hok := checker.eval_const_int(p, lower.file_index, n.c)
-			if !hok do return "", false
-			hi = hv
-		}
-		if lo < 0 || hi < lo || hi > i64(len(base_s)) do return "", false
-		return base_s[int(lo):int(hi)], true
-	}
-	return "", false
+	return lower_add_offset(lower, lower_rodata_text(lower, text.backing), i64(text.offset))
 }
 
 lower_string_ptr_len :: proc(lower: ^Lowerer, node: u32) -> (ptr: Value_Id, length: Value_Id) #no_bounds_check {
 	p := lower.program
 	f := p.files[lower.file_index]
-	if sv, sok := lower_eval_const_string_ex(lower, node); sok {
-		if len(sv) == 0 {
-			z := ir_constant_new(lower.function, .Integer_64, 0)
-			return z, z
-		}
-		str_idx := ir_string_add(lower.function, sv, p)
-		addr    := ir_value_new(lower.function, .Rodata_Address, .Integer_64, NO_BLOCK)
-		lower.function.operand_a[addr] = str_idx
-		return addr, ir_constant_new(lower.function, .Integer_64, i64(len(sv)))
+	if text, known := lower_eval_const_string(lower, node); known {
+		pointer := lower_string_view_pointer(lower, text)
+		return pointer, ir_constant_new(lower.function, .Integer_64, i64(len(text.visible)))
 	}
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Index || n.kind == .Expr_Deref {
@@ -5319,10 +5279,10 @@ lower_branch_string_eq :: proc(lower: ^Lowerer, a_node: u32, b_node: u32, eq_blk
 	// Fast path: one side is a short compile-time constant string (<= 8 bytes) -> unrolled byte compares!
 	const_s  := ""
 	dyn_node := parser.NO_NODE
-	if right_text, right_constant := lower_eval_const_string_ex(lower, b_node); right_constant && len(right_text) <= LOWER_INLINE_STR_CMP_MAX {
+	if right_text, right_constant := lower_eval_immutable_string(lower, b_node); right_constant && len(right_text) <= LOWER_INLINE_STR_CMP_MAX {
 		const_s  = right_text
 		dyn_node = a_node
-	} else if left_text, left_constant := lower_eval_const_string_ex(lower, a_node); left_constant && len(left_text) <= LOWER_INLINE_STR_CMP_MAX {
+	} else if left_text, left_constant := lower_eval_immutable_string(lower, a_node); left_constant && len(left_text) <= LOWER_INLINE_STR_CMP_MAX {
 		const_s  = left_text
 		dyn_node = b_node
 	}
@@ -5534,10 +5494,18 @@ lower_bit_field_extract :: proc(lower: ^Lowerer, raw_val: Value_Id, bt_kind: Ir_
 			return lower_binary(lower, .Not_Equal, .Unsigned_8, v64, z)
 		}
 	}
-	if fk == .Integer_64 do return v64
-	tr := lower_emit(lower, .Convert, fk)
-	lower.function.operand_a[tr] = u32(v64)
-	return tr
+	result := v64
+	if fk != .Integer_64 {
+		result = lower_emit(lower, .Convert, fk)
+		lower.function.operand_a[result] = u32(v64)
+	}
+	if type_is_big_endian(p, field_tid) do result = lower_byte_swap(lower, result, fk, ir_type_bits(fk))
+	return result
+}
+
+lower_bit_field_value :: proc(lower: ^Lowerer, node: u32, member_type: checker.Type_Id) -> (low: Value_Id, high: Value_Id) #no_bounds_check {
+	if type_is_int128(lower.program, member_type) do return lower_expr_i128(lower, node, member_type)
+	return lower_scalar_as(lower, node, member_type), NO_VALUE
 }
 
 // Inserts `width` bits of `val` at bit offset `off` into scalar SSA backing value `old_raw`.
@@ -5548,8 +5516,9 @@ lower_bit_field_insert :: proc(lower: ^Lowerer, old_raw: Value_Id, bt_kind: Ir_T
 	if is_bool {
 		fv = lower_normalize_to_bool(lower, fv)
 	}
+	fk := ir_value_type(lower.function, fv)
+	if type_is_big_endian(p, field_tid) do fv = lower_byte_swap(lower, fv, fk, ir_type_bits(fk))
 	v64 := fv
-	fk  := ir_value_type(lower.function, fv)
 	if fk != .Integer_64 {
 		v64 = lower_emit(lower, .Convert, .Integer_64)
 		lower.function.operand_a[v64] = u32(fv)
@@ -5585,7 +5554,6 @@ lower_bit_field_read_128 :: proc(lower: ^Lowerer, node: u32, backing: checker.Ty
 	field := &p.fields[f.node_symbols[node]]
 	info  := &p.types[backing]
 	offset, width := u16(field.bit_offset), u16(field.bit_width)
-	word_type     := checker.TYPE_I64 if checker.type_is_signed(p, field.type_id) else checker.TYPE_U64
 
 	if info.size <= 8 {
 		kind, scalar := ir_type_from_checker(p, backing)
@@ -5594,21 +5562,30 @@ lower_bit_field_read_128 :: proc(lower: ^Lowerer, node: u32, backing: checker.Ty
 		if through_pointer do raw = lower_place_load(lower, node, raw, kind)
 		if lower.failed do return NO_VALUE, NO_VALUE
 		if info.is_big_endian && info.size > 1 do raw = lower_byte_swap(lower, raw, kind, info.size * 8)
-		return lower_i128_widen_scalar(lower, lower_bit_field_extract(lower, raw, kind, offset, width, word_type), word_type)
+		return lower_bit_field_extract_128(lower, raw, NO_VALUE, kind, f.node_symbols[node])
 	}
 
 	address := lower_expr_scalar(lower, base) if through_pointer else lower_value_address(lower, base, f.node_types[base])
 	if lower.failed do return NO_VALUE, NO_VALUE
-	if offset >= 64 {
-		raw := lower_place_load(lower, node, lower_add_offset(lower, address, 8), .Integer_64)
-		return lower_i128_widen_scalar(lower, lower_bit_field_extract(lower, raw, .Integer_64, offset - 64, width, word_type), word_type)
-	}
+	low, high = NO_VALUE, NO_VALUE
+	if offset < 64 do low = lower_place_load(lower, node, address, .Integer_64)
+	if offset + width > 64 do high = lower_place_load(lower, node, lower_add_offset(lower, address, 8), .Integer_64)
+	return lower_bit_field_extract_128(lower, low, high, .Integer_64, f.node_symbols[node])
+}
 
-	low = lower_place_load(lower, node, address, .Integer_64)
-	if offset + width <= 64 {
-		return lower_i128_widen_scalar(lower, lower_bit_field_extract(lower, low, .Integer_64, offset, width, word_type), word_type)
+// A compound assignment must extract from the same words it updates.
+lower_bit_field_extract_128 :: proc(lower: ^Lowerer, raw, upper: Value_Id, kind: Ir_Type, field_id: u32) -> (low: Value_Id, high: Value_Id) #no_bounds_check {
+	field         := &lower.program.fields[field_id]
+	offset, width := u16(field.bit_offset), u16(field.bit_width)
+	word_type     := checker.TYPE_I64 if checker.type_is_signed(lower.program, field.type_id) else checker.TYPE_U64
+	low, high      = raw, upper
+	if offset >= 64 {
+		low     = high
+		offset -= 64
 	}
-	high = lower_place_load(lower, node, lower_add_offset(lower, address, 8), .Integer_64)
+	if offset + width <= 64 {
+		return lower_i128_widen_scalar(lower, lower_bit_field_extract(lower, low, kind, offset, width, word_type), word_type)
+	}
 	if offset != 0 {
 		shift := ir_constant_new(lower.function, .Integer_64, i64(offset))
 		carry := ir_constant_new(lower.function, .Integer_64, i64(64 - offset))
@@ -5624,9 +5601,13 @@ lower_bit_field_read_128 :: proc(lower: ^Lowerer, node: u32, backing: checker.Ty
 // A `bit_field` of 16 bytes is two words in memory. A field in one word is a field of
 // that word; a field that crosses from the first word to the second joins the two parts first.
 lower_wide_bit_field_read :: proc(lower: ^Lowerer, address: Value_Id, field_id: u32) -> Value_Id #no_bounds_check {
+	low  := lower_load(lower, address, .Integer_64, 0)
+	high := lower_load(lower, address, .Integer_64, 8)
+	return lower_wide_bit_field_extract(lower, low, high, field_id)
+}
+
+lower_wide_bit_field_extract :: proc(lower: ^Lowerer, low, high: Value_Id, field_id: u32) -> Value_Id #no_bounds_check {
 	field  := &lower.program.fields[field_id]
-	low    := lower_load(lower, address, .Integer_64, 0)
-	high   := lower_load(lower, address, .Integer_64, 8)
 	offset := u16(field.bit_offset)
 	width  := u16(field.bit_width)
 	word   := low
@@ -5642,20 +5623,7 @@ lower_wide_bit_field_read :: proc(lower: ^Lowerer, address: Value_Id, field_id: 
 	return lower_bit_field_extract(lower, word, .Integer_64, offset, width, field.type_id)
 }
 
-// Writes `value` (of the type of the field) into field `field_id` of the wide `bit_field` at `address`.
-lower_wide_bit_field_write :: proc(lower: ^Lowerer, address: Value_Id, field_id: u32, value: Value_Id, value_high: Value_Id) #no_bounds_check {
-	low  := lower_load(lower, address, .Integer_64, 0)
-	high := lower_load(lower, address, .Integer_64, 8)
-	if lower.volatile_writes && !lower.failed {
-		lower_flag_add(lower, low, FLAG_VOLATILE)
-		lower_flag_add(lower, high, FLAG_VOLATILE)
-	}
-	new_low, new_high := lower_wide_bit_field_insert(lower, low, high, field_id, value, value_high)
-	lower_store(lower, address, new_low, 0)
-	lower_store(lower, address, new_high, 8)
-}
-
-lower_wide_bit_field_insert :: proc(lower: ^Lowerer, low: Value_Id, high: Value_Id, field_id: u32, value: Value_Id, value_high := NO_VALUE) -> (new_low: Value_Id, new_high: Value_Id) #no_bounds_check {
+lower_wide_bit_field_insert :: proc(lower: ^Lowerer, low: Value_Id, high: Value_Id, field_id: u32, value: Value_Id, value_high: Value_Id) -> (new_low: Value_Id, new_high: Value_Id) #no_bounds_check {
 	field  := &lower.program.fields[field_id]
 	offset := u16(field.bit_offset)
 	width  := u16(field.bit_width)
@@ -6334,6 +6302,37 @@ lower_integer_float :: proc(lower: ^Lowerer, node: u32, target: checker.Type_Id)
 	return ir_constant_new(lower.function, .Float_64, i64(transmute(u64) number))
 }
 
+// Calls and casts use the same conversion from checked operands.
+@(private = "file")
+lower_scalar_conversion :: proc(lower: ^Lowerer, operand: u32, target: checker.Type_Id) -> Value_Id #no_bounds_check {
+	p      := lower.program
+	source := p.files[lower.file_index].node_types[operand]
+	if source == checker.TYPE_UNTYPED_INT && checker.type_is_float(p, target) {
+		if value := lower_integer_float(lower, operand, target); value != NO_VALUE do return value
+	}
+	if type_is_int128(p, source) && type_is_scalar(p, target) {
+		low, high := lower_expr_i128(lower, operand, source)
+		if checker.type_is_float(p, target) do return lower_i128_to_float(lower, low, high, checker.type_is_signed(p, source), target)
+		return lower_convert(lower, low, checker.TYPE_U64, target)
+	}
+	if vector_conversion_needs_lanes(p, source, target) do return lower_vector_convert(lower, operand, target)
+	target_kind, target_scalar := ir_type_from_checker(p, target)
+	if !target_scalar || source == checker.TYPE_INVALID do return lower_fail(lower, operand)
+	if !type_is_scalar(p, source) {
+		source_kind := p.types[checker.type_unwrap_distinct(p, source)].kind
+		if ir_type_is_vector(target_kind) || source_kind == .Simd || type_is_int128(p, source) do return lower_fail(lower, operand)
+		// Static text needs a terminator. A runtime string already supplies its data pointer.
+		if p.types[checker.type_unwrap_distinct(p, target)].kind == .Cstring {
+			if text, known := checker.eval_const_string_in(lower.function.arena, p, lower.file_index, operand); known {
+				return lower_rodata_text(lower, text, require_terminator = true)
+			}
+		}
+		return lower_load(lower, lower_value_address(lower, operand, source), target_kind)
+	}
+	value := lower_expr_scalar(lower, operand)
+	return lower_convert(lower, value, source, target)
+}
+
 // Lowers a scalar expression to an SSA value.
 lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 	if lower.failed || node == parser.NO_NODE do return lower_fail(lower, node)
@@ -6395,7 +6394,7 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 		cv, ok := checker.eval_const_int(p, lower.file_index, node)
 		if !ok do return lower_fail(lower, node)
 		if type_is_big_endian(p, tid) {
-			cv = i64(ir_byte_swap_u64(u64(cv), ir_type_bits(kind)))
+			cv = i64(checker.swap_scalar_bytes(u64(cv), ir_type_bits(kind) / 8))
 		}
 		return ir_constant_new(lower.function, kind, ir_canonical(kind, cv))
 
@@ -6451,10 +6450,8 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 					fid  = bt.first_field + pos
 					pos += 1
 				}
-				fld := &p.fields[fid]
-				fv  := lower_expr_scalar(lower, val_node)
-				if lower.failed do return NO_VALUE
-				fv = lower_convert(lower, fv, f.node_types[val_node], fld.type_id)
+				fld   := &p.fields[fid]
+				fv, _ := lower_bit_field_value(lower, val_node, fld.type_id)
 				if lower.failed do return NO_VALUE
 				acc = lower_bit_field_insert(lower, acc, kind, u16(fld.bit_offset), u16(fld.bit_width), fv, fld.type_id)
 				if lower.failed do return NO_VALUE
@@ -6597,8 +6594,11 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 				}
 				cv, cok := checker.eval_const_int(p, lower.file_index, node)
 				if !cok do return lower_fail(lower, node)
-				if type_is_big_endian(p, tid) && !type_is_big_endian(p, s.type_id) {
-					cv = i64(ir_byte_swap_u64(u64(cv), ir_type_bits(kind)))
+				if type_is_big_endian(p, tid) {
+					layout := &p.types[checker.type_unwrap_distinct(p, tid)]
+					if layout.kind == .Int || !type_is_big_endian(p, s.type_id) {
+						cv = i64(checker.swap_scalar_bytes(u64(cv), layout.size))
+					}
 				}
 				return ir_constant_new(lower.function, kind, ir_canonical(kind, cv))
 			}
@@ -6657,6 +6657,10 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 			}
 			cv, cok := lower_eval_const_int(lower, node, tid)
 			if !cok do return lower_fail(lower, node)
+			if type_is_big_endian(p, tid) {
+				layout := &p.types[checker.type_unwrap_distinct(p, tid)]
+				cv      = i64(checker.constant_integer_storage_bits(u64(cv), layout))
+			}
 			return ir_constant_new(lower.function, kind, ir_canonical(kind, cv))
 		}
 		if n.a != parser.NO_NODE && f.node_types[n.a] != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, f.node_types[n.a])].kind == .Bit_Set {
@@ -6776,7 +6780,7 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 			return lower_load(lower, lower_binary(lower, .Add, .Integer_64, lanes, offset), kind)
 		}
 		if n.kind == .Expr_Index {
-			if sv, sok := checker.eval_const_string_in(lower.function.arena, p, lower.file_index, n.a); sok {
+			if sv, sok := lower_eval_immutable_string(lower, n.a); sok {
 				if idx_v, iok := checker.eval_const_int(p, lower.file_index, n.b); iok && idx_v >= 0 && idx_v < i64(len(sv)) {
 					return ir_constant_new(lower.function, .Unsigned_8, i64(sv[idx_v]))
 				}
@@ -7021,18 +7025,7 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 		return lower_arithmetic_leave(lower, node, lower_scalar_operand(lower, n.a))
 
 	case .Expr_Cast:
-		src_t := f.node_types[n.b]
-		if src_t == checker.TYPE_UNTYPED_INT && checker.type_is_float(p, tid) {
-			if value := lower_integer_float(lower, n.b, tid); value != NO_VALUE do return value
-		}
-		if type_is_int128(p, src_t) && type_is_scalar(p, tid) {
-			lo, hi := lower_expr_i128(lower, n.b, src_t)
-			if checker.type_is_float(p, tid) do return lower_i128_to_float(lower, lo, hi, checker.type_is_signed(p, src_t), tid)
-			return lower_convert(lower, lo, checker.TYPE_U64, tid)
-		}
-		if vector_conversion_needs_lanes(p, src_t, tid) do return lower_vector_convert(lower, n.b, tid)
-		val := lower_expr_scalar(lower, n.b)
-		return lower_convert(lower, val, src_t, tid)
+		return lower_scalar_conversion(lower, n.b, tid)
 
 	case .Expr_Transmute:
 		src_ir, ok1 := ir_type_from_checker(p, f.node_types[n.b])
@@ -7136,33 +7129,9 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 
 	case .Expr_Call:
 		call_sym := f.node_symbols[node]
-		// Type conversion call: `u32(x)`, `f64(x)`, `int(x)`, `rawptr(x)`, etc.
 		if checker.node_sym_is_type(call_sym) {
-			target_t := checker.node_sym_type_id(call_sym)
 			if n.b == parser.NO_NODE || f.ast.nodes[n.b].next != parser.NO_NODE do return lower_fail(lower, node)
-			src_t := f.node_types[n.b]
-			if src_t == checker.TYPE_UNTYPED_INT && checker.type_is_float(p, target_t) {
-				if value := lower_integer_float(lower, n.b, target_t); value != NO_VALUE do return value
-			}
-			if type_is_int128(p, src_t) && type_is_scalar(p, target_t) {
-				lo, hi := lower_expr_i128(lower, n.b, src_t)
-				if checker.type_is_float(p, target_t) do return lower_i128_to_float(lower, lo, hi, checker.type_is_signed(p, src_t), target_t)
-				return lower_convert(lower, lo, checker.TYPE_U64, target_t)
-			}
-			if vector_conversion_needs_lanes(p, src_t, target_t) do return lower_vector_convert(lower, n.b, target_t)
-			target_kind, target_scalar := ir_type_from_checker(p, target_t)
-			source_kind := p.types[checker.type_unwrap_distinct(p, src_t)].kind if src_t != checker.TYPE_INVALID else checker.Type_Kind.Void
-			// An aggregate to a scalar reads the first bytes of the value: `cstring(text)` is
-			// the pointer of the string. A constant string keeps its NUL in read-only data, also when it is empty.
-			if target_scalar && !ir_type_is_vector(target_kind) && !type_is_scalar(p, src_t) && !type_is_int128(p, src_t) && source_kind != .Simd && src_t != checker.TYPE_INVALID {
-				if p.types[checker.type_unwrap_distinct(p, target_t)].kind == .Cstring {
-					if _, text_ok := checker.eval_const_string_in(lower.function.arena, p, lower.file_index, n.b); text_ok do return lower_cstring_constant(lower, n.b)
-				}
-				return lower_load(lower, lower_value_address(lower, n.b, src_t), target_kind)
-			}
-			if !type_is_scalar(p, src_t) || !target_scalar do return lower_fail(lower, node)
-			val := lower_expr_scalar(lower, n.b)
-			return lower_convert(lower, val, src_t, target_t)
+			return lower_scalar_conversion(lower, n.b, checker.node_sym_type_id(call_sym))
 		}
 		if call_sym >= checker.EXPAND_SYMBOL_BASE && call_sym < checker.BUILTIN_SYMBOL_BASE {
 			return lower_expand_call(lower, node, NO_VALUE)

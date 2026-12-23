@@ -11,6 +11,7 @@
 #import "std:path"
 #import "std:storage/objects"
 #import "std:storage/pack"
+#import "std:strings"
 #import "std:testing"
 
 @(test)
@@ -39,6 +40,27 @@ export_builtin_library_on_another_drive :: proc(test: ^testing.T) {
 	if !testing.expect(test, copied) do return
 	if !testing.expect(test, checker.check_program(&program), checker.program_error_text(&program, false)) do return
 	if !testing.expect_value(test, program.loaded_file_count, u32(1)) do return
+
+	portable_data, portable_ok := checker.freeze_syntax(&snapshot, &program, "C:/work/project", portable = true)
+	if !testing.expect(test, portable_ok) do return
+	portable_pin := blake3.digest_hex(blake3.hash_bytes(portable_data))
+	portable_graph, portable_read := checker.read_frozen_syntax(portable_data, string(portable_pin[:]), allocator)
+	if !testing.expect(test, portable_read) do return
+	replay_arena, reserved_replay := os.arena_reserve(256 << 20)
+	if !testing.expect(test, reserved_replay) do return
+	defer os.arena_release(replay_arena)
+	replay, reopened := checker.program_create(&replay_arena)
+	if !testing.expect(test, reopened) do return
+	defer checker.program_destroy(&replay)
+	replay.analysis_disabled = true
+	replay.target_os         = "Linux"
+	if !testing.expect(test, checker.load_frozen_syntax(&replay, &portable_graph)) do return
+	if !testing.expect(test, checker.check_program(&replay), checker.program_error_text(&replay, false)) do return
+	portable_files, portable_exported := checker.frozen_files(&portable_graph, &arena)
+	if !testing.expect(test, portable_exported && len(portable_files) == 2) do return
+	testing.expect_value(test, string(portable_files[0].data), inputs[0].source)
+	testing.expect_value(test, portable_files[1].path, "library/info.txt")
+	testing.expect_value(test, portable_files[1].read_name, "")
 
 	for spelling, index in ["D:/sdk/library/info.txt", "D:/sdk/library-extra/info.txt", "E:/sdk/library/info.txt", "D:/sdk/library/info.txt"] {
 		program.loaded_files[0].path = spelling
@@ -76,6 +98,252 @@ export_builtin_library_on_another_drive :: proc(test: ^testing.T) {
 	program.arena = &arena
 	testing.expect(test, !allocated)
 	testing.expect_value(test, rejected_path, "")
+}
+
+@(test)
+portable_load_identity :: proc(test: ^testing.T) {
+	fixtures := [4]struct { folder: string, absolute_first, relative_only: bool } {
+		{folder = "/project"},
+		{folder = "/project", absolute_first = true},
+		{folder = "/formula"},
+		{folder = "/project", relative_only = true},
+	}
+
+	for fixture, fixture_index in fixtures {
+		arena, reserved := os.arena_reserve(256 << 20)
+		if !testing.expect(test, reserved) do return
+		defer os.arena_release(arena)
+		allocator     := memory.arena_allocator(&arena)
+		resource_path := path.join(fixture.folder, "empty.txt", allocator = allocator)
+		absolute_path, path_error := strings.concatenate({fixture.folder, "/./empty.txt"}, allocator)
+		if !testing.expect_value(test, path_error, .None) do return
+		requests := string.["empty.txt", absolute_path]
+		if fixture.absolute_first do requests[0], requests[1] = requests[1], requests[0]
+		if fixture.relative_only do requests[1] = "empty.txt"
+		program, created := checker.program_create(&arena)
+		if !testing.expect(test, created) do return
+		defer checker.program_destroy(&program)
+		program.analysis_disabled = true
+		source_text := `#module app
+payload :: #load(#filepath + "empty.txt", string)
+main :: proc() -> int { return len(payload) }
+`
+		if fixture.relative_only do source_text = "#module app\nmain :: proc() -> int { return 0 }\n"
+		inputs := checker.Source_Override.[
+			{path = resource_path},
+			{path = path.join(fixture.folder, "main.fm", allocator = allocator), source = source_text},
+			{path = path.join(fixture.folder, "other.txt", allocator = allocator)},
+		]
+		table := checker.Source_Table {files = inputs[:]}
+		if !testing.expect(test, checker.source_table_bind(&program, &table)) do return
+		if !testing.expect(test, checker.load_program(&program, inputs[1].path), checker.program_error_text(&program, false)) do return
+		if fixture_index == 0 do checker.program_add_collection(&program, "std", "/formula", .Builtin)
+		snapshot, captured := checker.capture_syntax_snapshot(&program, allocator)
+		if !testing.expect(test, captured) do return
+		if !fixture.relative_only {
+			_, cached := checker.program_read_load_file(allocator, &program, 0, requests[0])
+			if !testing.expect(test, cached) do return
+			program.sealed_inputs = true
+			if !expect_read_only_hit(test, &program, allocator, absolute_path) do return
+			program.sealed_inputs = false
+			program.in_codegen    = true
+			if !expect_read_only_hit(test, &program, allocator, absolute_path) do return
+			_, native_miss := checker.program_read_load_file(allocator, &program, 0, "other.txt")
+			if !testing.expect(test, !native_miss && program.loaded_file_count == 1) do return
+			program.lowering_for_run = true
+		}
+		if !expect_load_identity(test, &program, allocator, requests) do return
+		program.in_codegen       = false
+		program.lowering_for_run = false
+		testing.expect_value(test, program.loaded_files[0].requested_absolute, !fixture.relative_only)
+		if !testing.expect(test, checker.check_program(&program), checker.program_error_text(&program, false)) do return
+		if fixture_index == 0 do expect_capture_allocation_failure(test, &program, &snapshot, fixture.folder)
+
+		for mode in 0..<3 {
+			collision := mode == 2
+			if collision {
+				if fixture_index != 0 do continue
+				// The installed resource's original name collides with the project's relocated key.
+				program.loaded_files[1].path = "/formula/empty.txt"
+				program.loaded_files[1].requested_absolute = true
+			}
+			data, frozen := checker.freeze_syntax(&snapshot, &program, fixture.folder, portable = true, single_file = mode == 1)
+			if !testing.expect_value(test, frozen, !collision) do return
+			if collision {
+				testing.expect(test, len(data) == 0)
+				continue
+			}
+			pin         := blake3.digest_hex(blake3.hash_bytes(data))
+			graph, read := checker.read_frozen_syntax(data, string(pin[:]), allocator)
+			if !testing.expect(test, read) do return
+			replay_arena, reserved_replay := os.arena_reserve(256 << 20)
+			if !testing.expect(test, reserved_replay) do return
+			defer os.arena_release(replay_arena)
+			replay, reopened := checker.program_create(&replay_arena)
+			if !testing.expect(test, reopened) do return
+			defer checker.program_destroy(&replay)
+			replay.analysis_disabled = true
+			if !testing.expect(test, checker.load_frozen_syntax(&replay, &graph)) do return
+			if fixture_index == 0 && mode == 0 {
+				expect_resource_binding_allocation_failure(test, &graph, replay_arena.used - size_of(source.Captured_Names), allocator)
+			}
+			if !expect_load_identity(test, &replay, memory.arena_allocator(&replay_arena), requests) do return
+			if !fixture.relative_only {
+				if !expect_read_only_hit(test, &replay, allocator, absolute_path) do return
+				testing.expect(test, !replay.loaded_files[0].requested_absolute)
+			}
+			if !testing.expect(test, checker.check_program(&replay), checker.program_error_text(&replay, false)) do return
+			testing.expect_value(test, replay.loaded_file_count, u32(2))
+			if fixture.relative_only {
+				testing.expect(test, strings.index(string(data), resource_path) < 0)
+			} else if fixture.folder == "/project" {
+				_, found := checker.program_read_load_file(memory.arena_allocator(&replay_arena), &replay, 0, "../project/empty.txt")
+				testing.expect(test, !found)
+			}
+		}
+	}
+}
+
+@(test)
+disk_load_identity :: proc(test: ^testing.T) {
+	directory, directory_error := os.working_directory()
+	if !testing.expect_value(test, directory_error, .None) do return
+	defer memory.free_string(directory, context.allocator)
+
+	for absolute_first in [false, true] {
+		arena, reserved := os.arena_reserve(256 << 20)
+		if !testing.expect(test, reserved) do return
+		defer os.arena_release(arena)
+		allocator := memory.arena_allocator(&arena)
+		folder, create_error := os.make_directory_temp(".", ".formula-load-identity-*", allocator)
+		if !testing.expect_value(test, create_error, .None) do return
+		defer _ = os.remove_all(folder)
+		entry    := path.join(folder, "main.fm", allocator = allocator)
+		payload  := path.join(folder, "payload.txt", allocator = allocator)
+		other    := path.join(folder, "other.txt", allocator = allocator)
+		absolute := path.join(directory, payload, allocator = allocator)
+		if !testing.expect_value(test, os.write_entire_file(entry, transmute([]u8) string("#module app\nmain :: proc() -> int { return 0 }\n")), .None) do return
+
+		for name in [payload, other] {
+			if !testing.expect_value(test, os.write_entire_file(name, transmute([]u8) string("payload")), .None) do return
+		}
+
+		requests         := [absolute, "./payload.txt"] if absolute_first else ["./payload.txt", absolute]
+		program, created := checker.program_create(&arena)
+		if !testing.expect(test, created) do return
+		defer checker.program_destroy(&program)
+		program.analysis_disabled = true
+		if !testing.expect(test, checker.load_program(&program, entry), checker.program_error_text(&program, false)) do return
+		snapshot, captured := checker.capture_syntax_snapshot(&program, allocator)
+		if !testing.expect(test, captured) do return
+		if !testing.expect(test, checker.check_program(&program), checker.program_error_text(&program, false)) do return
+
+		_, first := checker.program_read_load_file(allocator, &program, 0, requests[0])
+		if !testing.expect(test, first) do return
+		program.sealed_inputs = true
+		if !expect_read_only_hit(test, &program, allocator, requests[1]) do return
+		program.sealed_inputs = false
+		program.in_codegen    = true
+		if !expect_read_only_hit(test, &program, allocator, requests[1]) do return
+		program.in_codegen = false
+		declared := [checker.Declared_Input {path = program.loaded_files[0].path}]
+		program.declared_inputs      = declared[:]
+		program.declared_input_count = 1
+		_, undeclared := checker.program_read_load_file(allocator, &program, 0, requests[1])
+		if !testing.expect(test, !undeclared) do return
+		program.declared_input_count = 0
+		if !expect_disk_load_identity(test, &program, allocator, requests) do return
+
+		if !testing.expect_value(test, os.remove_all(folder), .None) do return
+
+		for portable in [false, true] {
+			data, frozen := checker.freeze_syntax(&snapshot, &program, directory, portable, single_file = true)
+			if !testing.expect(test, frozen) do return
+			pin         := blake3.digest_hex(blake3.hash_bytes(data))
+			graph, read := checker.read_frozen_syntax(data, string(pin[:]), allocator)
+			if !testing.expect(test, read) do return
+			files, exported := checker.frozen_files(&graph, &arena)
+			if !testing.expect(test, exported && len(files) == 3) do return
+			replay_arena, reserved_replay := os.arena_reserve(256 << 20)
+			if !testing.expect(test, reserved_replay) do return
+			defer os.arena_release(replay_arena)
+			replay, reopened := checker.program_create(&replay_arena)
+			if !testing.expect(test, reopened) do return
+			defer checker.program_destroy(&replay)
+			replay.analysis_disabled = true
+			table := checker.Source_Table {}
+			if !testing.expect(test, checker.source_table_bind(&replay, &table)) do return
+			if !testing.expect(test, checker.load_frozen_syntax(&replay, &graph)) do return
+			if !expect_disk_load_identity(test, &replay, memory.arena_allocator(&replay_arena), requests) do return
+			if !expect_read_only_hit(test, &replay, allocator, requests[1]) do return
+			_, missing := checker.program_read_load_file(allocator, &replay, 0, "missing.txt")
+			testing.expect(test, !missing)
+		}
+	}
+}
+
+expect_disk_load_identity :: proc(test: ^testing.T, program: ^checker.Program, allocator: Allocator, requests: [2]string) -> bool {
+	first, first_read   := checker.program_read_load_file(allocator, program, 0, requests[0])
+	second, second_read := checker.program_read_load_file(allocator, program, 0, requests[1])
+	other, other_read   := checker.program_read_load_file(allocator, program, 0, "other.txt")
+	if !testing.expect(test, first_read && second_read && other_read) do return false
+	return testing.expect(test, program.loaded_file_count == 2 && string(first) == "payload" &&
+		string(other) == "payload" && raw_data(first) == raw_data(second) && raw_data(first) != raw_data(other))
+}
+
+// Leave space for the installed syntax, but not the header that binds the decoded index.
+expect_resource_binding_allocation_failure :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, capacity: int, allocator: Allocator) {
+	storage, reserved := memory.allocate_bytes_non_zeroed(capacity, align_of(checker.Loaded_File), allocator)
+	if !testing.expect_value(test, reserved, .None) do return
+	defer memory.free_slice(storage, allocator)
+	limited := memory.arena_make(storage)
+	program, created := checker.program_create(&limited)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	loaded := checker.load_frozen_syntax(&program, graph)
+	testing.expect(test, !loaded && program.syntax_loaded && program.frozen_resources == nil)
+	testing.expect_value(test, limited.used, capacity)
+}
+
+expect_capture_allocation_failure :: proc(test: ^testing.T, program: ^checker.Program, snapshot: ^checker.Syntax_Snapshot, folder: string) {
+	record_bytes :: 2 * size_of(source.Captured_File)
+	storage: [2 * record_bytes]u8
+	saved := program.arena
+	defer program.arena = saved
+
+	for capacity in int.[record_bytes, len(storage)] {
+		limited      := memory.arena_make(storage[:capacity])
+		program.arena = &limited
+		data, frozen := checker.freeze_syntax(snapshot, program, folder)
+		testing.expect(test, !frozen && len(data) == 0)
+		testing.expect_value(test, limited.used, record_bytes)
+	}
+}
+
+// Protect the resource descriptors so a store traps even when it writes the same value.
+expect_read_only_hit :: proc(test: ^testing.T, program: ^checker.Program, allocator: Allocator, name: string) -> bool {
+	size := uint(int(program.loaded_file_count) * size_of(checker.Loaded_File))
+	region, reserved := os.vmem_reserve(size)
+	if !testing.expect_value(test, reserved, .None) do return false
+	defer os.vmem_release(raw_data(region), size)
+	if !testing.expect_value(test, os.vmem_commit(raw_data(region), size), .None) do return false
+	entries  := ([^]checker.Loaded_File)(raw_data(region))[:program.loaded_file_count]
+	original := program.loaded_files
+	_         = copy(entries, original)
+	if !testing.expect_value(test, os.vmem_protect(raw_data(region), size, true, false, false), .None) do return false
+	program.loaded_files = entries
+	defer program.loaded_files = original
+	data, found := checker.program_read_load_file(allocator, program, 0, name)
+	return testing.expect(test, found && raw_data(data) == raw_data(original[0].bytes))
+}
+
+expect_load_identity :: proc(test: ^testing.T, program: ^checker.Program, allocator: Allocator, requests: [2]string) -> bool {
+	first, first_read   := checker.program_read_load_file(allocator, program, 0, requests[0])
+	second, second_read := checker.program_read_load_file(allocator, program, 0, requests[1])
+	other, other_read   := checker.program_read_load_file(allocator, program, 0, "other.txt")
+	if !testing.expect(test, first_read && second_read && other_read) do return false
+	return testing.expect(test, len(first) == 0 && len(second) == 0 && len(other) == 0 &&
+		raw_data(first) != nil && raw_data(first) == raw_data(second) && raw_data(first) != raw_data(other))
 }
 
 @(test)
