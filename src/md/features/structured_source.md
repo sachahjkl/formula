@@ -527,6 +527,50 @@ The isolated archive with RC1 `c833db4e` passed eight targeted suites in debug a
 Its concrete parameters carry no inference input. The archive checked their current declared types before accepting local reads and arithmetic.
 The full 43-step qualification predates this change.
 
+### Declaration and warning profiles at 414b09bb
+
+On 2026-12-23, split the declaration and warning intervals of twelve incremental driver checks.
+Use the native monotonic clock in an isolated release worker. Compare each rename with a clean build.
+The instrumented and ordinary workers reproduced all twelve executable digests.
+
+Under load, the median search for implicit record parameters took 3.86 ms.
+Building the name filter and checking possible matches took 3.19 ms in a separate run.
+The filter must include aliases from earlier registration waves and preserve the effects of import lookup.
+
+The private procedure index runs on the caller while workers check other rules.
+The typed scan took 3.05 ms and the token scan took 6.81 ms.
+Testing length buckets before reading ordinary token text reduced the token scan to 4.59 ms in isolation.
+These intervals overlap the worker callbacks. Do not add them to the callback durations.
+
+Of the remaining constants, the largest median was 5.78 ms for `WIDTH_TABLE`.
+Its initializer reads Unicode data and merges ranges in the interpreter.
+Any reuse must account for the loaded file as well as the code that constructs the table.
+
+### Declaration and warning costs at bb7d996a
+
+On 2026-12-23, compare `414b09bb` and `bb7d996a` on reserved workhorse.
+Use sixteen threads and the same frozen baseline driver in A–B–B–A order.
+All 48 incremental checks matched the clean diagnostics, dependencies, procedures, call graphs and executable bytes.
+Each run reproduced the same twelve executable digests.
+
+| Median of 24 trials (ms) | 414b09bb | bb7d996a |
+| --- | ---: | ---: |
+| Resolve declarations, incremental | 26.43 | 25.89 |
+| Check warnings, incremental | 11.61 | 9.49 |
+| Check procedure bodies, incremental | 116.08 | 116.76 |
+| Incremental check | 169.28 | 167.26 |
+| Clean check | 205.22 | 202.61 |
+| Incremental build | 371.86 | 367.64 |
+| Clean build | 403.56 | 402.51 |
+
+Warning time fell in all 24 pairs. Declaration resolution improved in 18 pairs.
+The complete scenario retired 0.614% fewer instructions. The incremental check remains above 50 ms.
+On twelve files with 576 private procedures, both compilers emitted the same 192 A2007 diagnostics at one and sixteen threads.
+Inactive branches referenced the other procedures through ordinary and aligned names.
+
+The isolated archive with RC1 `a3703af1` passed all 43 qualification steps in 7 minutes 12 seconds.
+It covered 1,558 test files and all sixteen determinism steps.
+
 ### Work outside procedure bodies at d7835f06
 
 Subtract the body interval from the incremental check in each reserved trial of `0b1089d1`.
