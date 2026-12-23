@@ -110,11 +110,8 @@ The allocator builds the floating-point register masks only if an interval needs
 ### Enforcement
 
 - **The module graph.** `formula:checker` and `formula:ir` never import `formula:backend/*`; only the seam does. A module cannot name a symbol of a module that it does not import, so the compiler enforces the boundary.
-- **The arm64 reach test**, in `formulatool test`: each `tests/*.fm` and `src/driver` builds with `--target linux-arm64`, in debug and release. Each build:
-  - checks, lowers, optimizes, legalizes and allocates each procedure;
-  - passes a verifier of the allocation: each register in its class, each fixed operand honored;
-  - stops only with the exit code of `Not_Implemented`;
-  - gives the same result with `--threads 1` and `--threads 16`, up to the seam.
+- **The [arm64 reach test](#landing-3-as-planned-the-reach)** checks the shared pipeline through register allocation and its verifier.
+
 - **`backend_boundary_check`**, in `formulatool check`: x86 register names, `cpu_x86_64`, `SSE` and `AVX` in the comments and names of the shared files, the lowering included. It covers what the module graph does not see.
 - **The arm64 stub is the guard, WASM is the proof.** The stub keeps the shared stages free of x86 at each build; step 6 of [one_ir.md](one_ir.md), the first real second backend, checks that the seam and the table fit a machine with no registers. Each fact that WASM needs and the table lacks grows the table in that step.
 
@@ -502,7 +499,18 @@ Decided on 2026-12-11 (night mode).
   A fault is an internal error that names the procedure, the rule, the value and the register. Refused: a verifier that reads the intervals of the allocator, which would repeat its faults. It runs on arm64, where no program runs to show a wrong allocation; on amd64 the tests run the programs.
 - **A build for arm64 builds the image of an executable, or of an object with `--emit obj`** (`codegen.compile_image`) with the machine of arm64: each reachable procedure reaches its verifier, a foreign procedure has no stub, then the build stops with the exit code 3 and the error of the selection. A refusal of a stage is an internal error with the exit code 1, as on amd64. `code`, `measure` and `report` still stop before the generation: they read code that arm64 does not write.
 - **The switch of fibers on arm64 stops the program** (`library/threads/fiber/fiber_arm64.fm`): `fiber_swap_context` needs instructions of arm64, which no selection writes yet. A procedure that traps lets each program that imports `std:threads/fiber` (`std:net/http`, so `src/driver`) reach the allocation. The selection of arm64 replaces it.
-- **The step `arm64_reach`** of `formulatool test` builds `src/driver` for `--target linux-arm64` in debug and release, with `--threads 1` and 16, which take the serial and the parallel paths of the generation, and each file of `tests/` in debug and release with the threads of the machine. A file without `main` builds as an object (`--emit obj`), whose roots are each procedure of the file. Each build must exit with 3. The step skips a test of errors (`error_*.fm`, or a file with an expected error) and a file whose `#+build` lines exclude Linux on arm64 (`build_tags.lines_read`), as the runner of the tests does. The files that test a fact of amd64, or whose `#run` builds an image or a workspace for the target, are one list with their reasons (`ARM64_REACH_EXCLUDED`), and the step fails when one of them reaches or another fails.
+- **The step `arm64_reach`** builds for `linux-arm64` in debug and release. It builds `src/driver` with one thread and 16 threads to cover serial and parallel generation.
+  Batch workers build each `tests/*.fm` with one thread. They skip error tests and files whose build tags exclude this target.
+  Each build must reach instruction selection (exit 3), except for the refusals below.
+
+  Build each file as an object first to preserve its roots and exports. If E7096 is the only error and the parser finds a test procedure,
+  rebuild with `--test --emit obj`. The generated `__fm_test_main` supplies startup for dynamic initializers.
+  Applying `--test` to every file changes the roots and defines `TEST`.
+
+  Tests of amd64 features and tests that need target code during `#run` stay in the native suite.
+  Each entry in `ARM64_REACH_EXCLUDED` must run in both modes and produce its listed diagnostic without E7096.
+  A refusal requires exit 1 and a complete JSON event stream. The final error count must match the error diagnostics.
+  An internal error or a command error invalidates the refusal.
 - **A workspace for arm64 is an error** (`compile_image`): it has no code to run, so a `#run` that compiles one fails with ``the instruction selection of `arm64` is not implemented, so a workspace has no code``. The image of an executable or of an object stops after its procedures, as no code exists to place.
 - **The verifier fits amd64 too.** On 2026-12-11 it ran after each allocation of amd64 over `src/driver` and each file of `tests/` and `tests/language`, in debug and release, and found no fault. It does not run there: the tests run the programs.
 - **The test of the verifier** (`tests/allocation_verify.fm`) builds a function of IR, allocates it for arm64 and checks that the verifier accepts it. Then it gives one value the register of another live value, a value across a call a register that the call destroys, and a value a register of the other class, and checks that the verifier names each fault.
