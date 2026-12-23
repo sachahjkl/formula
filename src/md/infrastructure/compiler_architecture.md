@@ -414,6 +414,12 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
 
 ## The check guards the lowering
 
+- **Native constant folding reads checked namespace bindings.** A generic record selector can name a constant, an enum member or a field.
+  Read the bound declaration, the enum type or the checked receiver to distinguish these cases.
+  Resolving the selector again can apply a generic record and push bindings in the program that all backend workers share.
+  Keep the constant value and its full integer width. Keep transient operator walks in worker-owned storage.
+  Checker evaluation, including probes and early `#run`, still resolves expressions that have no checked bindings.
+
 - **Constant strings keep all their bytes.** A named string and the expression that produced it must give the same length and comparisons.
   The evaluator used a fixed scratch arena for some integer results. A failed append could leave a valid prefix and report success.
   A chain of additions can exceed the native stack. Collect its pieces in evaluation order and join them once.
