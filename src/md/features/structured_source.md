@@ -459,6 +459,10 @@ In a separate run, count only the replay pass in each rename.
 Of 329 instances of `free_slice`, 148 used the proof and 181 reached the checker without a specialization plan.
 No instance with a plan failed the current proof. Check the availability of template copies before expanding the proof.
 
+The isolated archive of `2d5e6db3` with RC1 `c833db4e` passed all 43 steps in 8 minutes 10 seconds.
+The suite covered 1,552 test files and all sixteen determinism steps.
+The archive retained the concrete argument adjustments described below. It excludes the later RC1 inference changes in `a3703af1`.
+
 ### Sort calls and command-line conditions at 0b1089d1
 
 On 2026-12-23, compare `a9f65993` and `0b1089d1` on reserved workhorse.
