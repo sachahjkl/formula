@@ -395,6 +395,14 @@ Publish the current result tuple and end the same flow path as the ordinary retu
 If any part fails verification, check the site normally.
 Count terminal sites and the local and field reads within them only after publication.
 
+### Resolve a direct callee once
+
+The generic record test and the conversion test examine the same identifier in the same live scope.
+Share the local lookup and any resolved lexical symbol only within that call.
+An unresolved lexical name still needs namespace lookup for generic records. Do not treat that result as a lexical declaration.
+Keep local constants, polymorphic bindings, primitive names and expression probes in their original order.
+The next call starts a new lookup, including in an unchanged body. No symbol number crosses a revision or a scope change.
+
 ### Terminal block comparison at d41246a6
 
 On 2026-12-23, a reserved ABBA run compared release workers from `fc2d463f` and `d41246a6` on all 16 logical processors.
