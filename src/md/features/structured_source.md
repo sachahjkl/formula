@@ -403,6 +403,29 @@ An unresolved lexical name still needs namespace lookup for generic records. Do 
 Keep local constants, polymorphic bindings, primitive names and expression probes in their original order.
 The next call starts a new lookup, including in an unchanged body. No symbol number crosses a revision or a scope change.
 
+### Direct call comparison at 47573468
+
+On 2026-12-23, two instrumented release workers checked the same twelve renames of the frozen `8b1044ca` driver.
+Sharing the lookup removed 91,909 local searches per build, from 777,721 to 685,812.
+Consecutive searches for the same name fell from 210,464 to 118,555.
+In bodies with an active terminal replay range, the median fell from 460,037 to 405,544 searches.
+This range identifies candidates. It does not imply a replay hit at each call.
+
+A separate reserved ABBA run used release workers without the counters on all 16 logical processors.
+Each worker ran twice without the machine procedure cache. Each median covers 24 samples.
+
+| Worker | Edit without projection (ms) | Incremental check (ms) | Full check (ms) | Incremental build (ms) | Full build (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8b1044ca | 369.85 | 178.00 | 215.28 | 382.89 | 422.12 |
+| 47573468 | 365.96 | 172.68 | 209.25 | 376.96 | 416.35 |
+
+All 48 measured pairs and 24 instrumented pairs matched on diagnostics, inputs, imports, modifications, procedures, both call graphs and executable bytes.
+Both scope comparisons passed. The workers reused 111,047 references and 8,858 terminal blocks per build.
+Instructions fell by 0.365% over the complete scenario. Both full and incremental checks benefit from the same lookup.
+The incremental body pass alone took 118.77 ms. The 50 ms target remains open.
+A separate single-thread release build on core 4 used 16,326,829,297 instructions against 16,352,387,064 on the same sources.
+Both compilers produced the same driver bytes.
+
 ### Terminal block comparison at d41246a6
 
 On 2026-12-23, a reserved ABBA run compared release workers from `fc2d463f` and `d41246a6` on all 16 logical processors.
