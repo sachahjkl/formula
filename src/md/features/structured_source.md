@@ -554,6 +554,30 @@ Of the remaining constants, the largest median was 5.78 ms for `WIDTH_TABLE`.
 Its initializer reads Unicode data and merges ranges in the interpreter.
 Any reuse must account for the loaded file as well as the code that constructs the table.
 
+### Caller scopes and qualified calls at b7db0482
+
+On 2026-12-23, compare `59ba7389` and `b7db0482` on reserved workhorse.
+Use the same frozen driver and twelve renames in each of four runs, in A–B–B–A order.
+All 48 incremental builds matched clean builds and reproduced the same twelve images. User instructions fell by 0.34%.
+
+| Median of 24 trials | 59ba7389 | b7db0482 |
+| --- | ---: | ---: |
+| Reused local declarations | 1,535 | 1,877 |
+| Reused terminal blocks | 8,891 | 10,245 |
+| Body checks (ms) | 109.70 | 107.27 |
+| Incremental check (ms) | 153.94 | 151.05 |
+| Clean check (ms) | 186.63 | 184.40 |
+| Incremental build (ms) | 355.23 | 348.22 |
+| Clean build (ms) | 386.10 | 382.14 |
+
+Pair adjacent runs by rename. Incremental checks improved in 22 of 24 pairs (median saving 2.68 ms).
+Incremental builds improved in 19 pairs (median saving 6.84 ms).
+In a separate profile, the calling thread accounted for 15,736 of 16,310 instruction samples in the ordered body loop.
+
+The isolated archive with RC1 `711354e7` passed 43 steps, including 1,568 test files and sixteen determinism steps.
+Its SHA-256 was `884b542d43686b2f1b354b580fbad043c5afc920fd537ee854c0b6f97167e8a0`.
+The archive preserves the signature-only expansion check and restores the caller's lookup mode after expansion.
+
 ### Expression checks at 59ba7389
 
 On 2026-12-23, compare release workers on the same twelve driver renames on reserved workhorse.

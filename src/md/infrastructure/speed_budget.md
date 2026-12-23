@@ -42,6 +42,18 @@ On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met
 The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.
 Keep the Modus code quality goal: at most 1.5 times LLVM's execution time on the comparison workloads.
 
+## Caller scopes and qualified calls at b7db0482
+
+On 2026-12-23, reserved workhorse built 302,594 lines in release mode at sixteen threads without the cache.
+After 120 warmups, the median of 80 trials was 392.750 ms (770,449 lines/s).
+The last 24 trials took 393.600 ms at the median. No trial beat 302.594 ms.
+One and sixteen threads reproduced the release image. The throughput gate failed.
+
+In a separate experiment, compare dynamic strings in eight-byte chunks with an overlapping final load.
+On the same driver sources at one thread, checks fell from 3,261.14 to 3,245.13 million user instructions.
+Release builds rose from 15,851.93 to 16,387.05 million instructions. The image grew by 155,648 bytes.
+Keep the byte loop. Duplicating both loops at each comparison cost more than the checks saved.
+
 ## Expression checks at 59ba7389
 
 On 2026-12-23, reserved workhorse built 302,562 lines in release mode at sixteen threads without the cache.
