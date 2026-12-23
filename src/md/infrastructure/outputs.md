@@ -33,6 +33,18 @@ Checking an export at link time does not control ELF symbol interposition at run
 
 ### Linux amd64 compatibility target
 
+Keep the kernel and glibc minima independent. The default glibc contract stays at 2.28.
+The first additional target is 2.34. For example, a hosted descriptor cleanup routine can
+call close_range directly at 2.34. The 2.28 export table alone cannot express an optional
+call on newer hosts. Reuse the existing availability intrinsic and lexical guard checks.
+Do not infer availability from the build host or from a kernel version.
+
+Prefer the established 2.28 contract for existing symbols. For additional exports, use
+the versions from the selected reference libc. Below their minimum, emit an unversioned
+weak reference so the loader can leave the slot empty without requiring a newer version.
+Test the same slot that the call uses. A present symbol can still report a kernel error.
+Keep unknown names and invalid library qualifications as errors.
+
 Qualify glibc 2.28 separately from the Linux 4.18 kernel floor. Neither floor
 implies the other. Keep standalone executables free of a loader and shared objects.
 For hosted executables, expose the glibc floor to conditional compilation separately
@@ -54,7 +66,9 @@ Check third-party objects and runtime-loaded drivers independently.
 
 Use the default function exports of the target distribution, indexed by architecture,
 SONAME and symbol. For amd64 the first reference is Debian 10 libc6 2.28-10+deb10u1.
-Only the defaults in that reference define the target contracts. Older non-default
+The second reference adds the default libc and libm exports from Ubuntu 21.10 libc6 2.34-0ubuntu3.2.
+Search all eligible baseline providers before a new one. Otherwise, an unqualified pthread call
+can silently acquire a libc 2.34 requirement. Older non-default
 aliases, private exports and versions found only on the build host are not candidates.
 Keep the four system libraries separate. A modern loader can satisfy a versioned
 libdl or libpthread reference from libc even when the compatibility object has no code.

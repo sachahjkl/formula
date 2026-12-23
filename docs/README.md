@@ -45,6 +45,7 @@ Put flags after the command name. Run `formula <command> --help` for the full li
 - `--no-simd`: disables implicit SIMD and XMM instructions.
 - `--target linux|windows|modus|freestanding-wasm64p32`: selects the target. `linux-arm64` stops after register allocation verification.
 - `--os-minimum <version>`: the oldest system that the program supports (`target.OS_MINIMUM`): Windows `10.0.<build>`, 10.0.17763 by default, or Linux `<major>.<minor>`, 4.18 by default.
+- `--glibc-minimum <version>`: selects the Linux amd64 glibc ABI (`target.GLIBC_MINIMUM`). Use `2.28` (default) or `2.34`. This setting is independent of the kernel minimum.
 - `--collection name=folder`: binds `#import "name:path"`.
 - `--define NAME=value` (or `-D NAME=value`): defines a `#config(NAME, default)` constant.
 - `-o <path>` (or `--out <path>`): sets the output file or build output directory.
@@ -1141,6 +1142,38 @@ main :: proc() {
 
 Use `...` for extra C arguments. An explicit convention on a procedure overrides the block convention.
 If several blocks share a library, declare `libc :: #foreign "libc.so.6"` once. Then write `#foreign libc "c" { ... }`.
+
+On Linux amd64, use `glibc.available` to call a newer function when the loader finds it.
+The compiler rejects an unguarded use below the required target with `E6200`.
+The following procedure reports success and availability separately. The kernel can reject the operation even when libc supplies the function.
+
+```formula
+#module descriptor_range
+
+#import "base:target"
+#import "std:sys/linux/glibc"
+
+#foreign "libc.so.6" "c" {
+	close_range :: proc(first, last: u32, flags: i32) -> i32
+}
+
+close_descriptors :: proc(first, last: u32) -> (success, available: bool) {
+	#if target.GLIBC_MINIMUM >= glibc.GLIBC_2_34 {
+		return close_range(first, last, 0) == 0, true
+	} else {
+		if glibc.available(close_range) {
+			return close_range(first, last, 0) == 0, true
+		}
+		return false, false
+	}
+}
+```
+
+The `#if` tests the build target. The `if` tests the loaded symbol at run time.
+With a 2.34 minimum, the direct import requires `GLIBC_2.34` at startup.
+The 2.28 target keeps older exports and treats additional 2.34 exports as optional.
+These two reference sets group intermediate releases. A function introduced in 2.30 also needs a guard at the 2.28 minimum.
+Use a native executable for optional imports. Object output cannot supply their slots.
 
 Build programs emit executables and relocatable objects directly with `elf.write`, `elf.write_dynamic`, `elf.write_object`, `pe.write`, `pe.write_windows`, and `pe.write_object` (Windows COFF `.obj`).
 

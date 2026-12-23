@@ -295,6 +295,9 @@ linux_start :: proc(file: []u8, start: int, image_address: int, program: binary_
 executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allocator, location := #caller_location, owned_file_storage: []u8 = nil) -> []u8 {
 	main := entry
 	if main < 0 do return nil
+	for symbol in program.foreign {
+		if symbol.slot >= 0 do return nil
+	}
 	image   := program.bytes
 	rebases := program.rebases
 	rodata  := program.rodata_start
@@ -426,6 +429,8 @@ Resolved_Import :: struct {
 	got_address:    int,
 	version_name:   string,
 	version_index:  int,
+	weak:           bool,
+	strong:         bool,
 }
 
 // Internal resolved shared-library entry during dynamic ELF emission.
@@ -479,7 +484,7 @@ DT_FLAGS :: 30
 // ELF64 dynamic flag bit requesting eager symbol resolution at load time.
 DF_BIND_NOW :: 8
 
-// x86-64 relocation type filling a `.got` entry with the resolved symbol address.
+// x86-64 relocation type filling an import slot with the resolved symbol address.
 R_X86_64_GLOB_DAT :: 6
 
 // Section name string table for dynamic executables.
@@ -532,6 +537,13 @@ dynamic_entry :: proc(file: []u8, at: int, tag: int, value: int) {
 	put_u64(file, at + 8, value)
 }
 
+@(private)
+write_import_relocation :: proc(file: []u8, at: int, address: int, symbol_index: int) {
+	put_u64(file, at + 0, address)
+	put_u64(file, at + 8, (symbol_index << 32) | R_X86_64_GLOB_DAT)
+	put_u64(file, at + 16, 0)
+}
+
 // Reports whether the image references a procedure of an explicit import library.
 foreign_referenced :: proc(program: binary_image.Image, name: string) -> bool {
 	for symbol in program.foreign {
@@ -544,10 +556,10 @@ foreign_referenced :: proc(program: binary_image.Image, name: string) -> bool {
 // Builds a dynamic Linux x86-64 ELF executable (ET_EXEC) with `PT_PHDR`,
 // `PT_INTERP`, `PT_LOAD` segments, and `PT_DYNAMIC` linking `libraries` with
 // zero external linker. Patches each imported procedure stub in `.text` with
-// an indirect RIP-relative jump through `.got`. When a single `Import_Library`
+// an indirect RIP-relative jump through its import slot. When a single `Import_Library`
 // has empty `procedures`, all referenced foreign procedures in `workspace` are
 // imported automatically; when `procedures` is non-empty, only symbols
-// referenced by `workspace` are emitted into `.dynsym` and `.got`. Returns
+// referenced by `workspace` are emitted into `.dynsym`. Returns
 // empty on invalid inputs or missing `entry`.
 file_dynamic :: proc(
 	workspace: compiler.Workspace,
@@ -592,6 +604,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 			resolved_imports[import_count] = Resolved_Import {
 				procedure_name = "__libc_start_main",
 				version_name   = library.startup_version,
+				strong = true,
 			}
 			import_count += 1
 		}
@@ -599,8 +612,6 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 			for foreign_index in 0..<foreign_total {
 				procedure_name := program.foreign[foreign_index].name
 				if len(procedure_name) == 0 do continue
-				declaration := program.foreign[foreign_index].place
-				if declaration < 0 || declaration + 6 > rodata do ok = false
 				duplicate := false
 
 				for existing in 0..<import_count {
@@ -642,6 +653,42 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	}
 
 	if hosted && start_index < 0 do return nil
+	foreign_imports, foreign_error := memory.make_slice(int, foreign_total, allocator, location)
+	if foreign_error != .None do return nil
+	strong_count := import_count
+	weak_count   := 0
+
+	for foreign, index in program.foreign {
+		matched := -1
+
+		for import_index in 0..<import_count {
+			if resolved_imports[import_index].procedure_name == foreign.name {
+				matched = import_index
+				break
+			}
+		}
+
+		weak := foreign.slot >= 0
+		if matched < 0 {
+			if hosted || weak do return nil
+			continue
+		}
+		if foreign.place < 0 || foreign.place > rodata - 6 do return nil
+		resolved := &resolved_imports[matched]
+		if weak {
+			if resolved.strong || len(resolved.version_name) != 0 do return nil
+			slot := foreign.slot
+			if slot < data || slot > len(image) - 8 || slot - data > program.data_size - 8 || slot % 8 != 0 do return nil
+			if !resolved.weak do strong_count -= 1
+			resolved.weak = true
+			weak_count += 1
+		} else {
+			if resolved.weak do return nil
+			resolved.strong = true
+		}
+		foreign_imports[index] = matched + 1
+	}
+
 	// System V gives the loader finalizer in rdx. libc takes it in r9 and calls the same main as an object.
 	libc_start := u8.[
 		0x31, 0xED, // xor ebp, ebp
@@ -687,7 +734,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	has_versions   := len(versions) > 0
 	dynstr_size    := dynstr_cursor
 	rela_offset    := align_up(dynstr_offset + dynstr_size, 8)
-	rela_size      := import_count * 24
+	rela_size      := (strong_count + weak_count) * 24
 	dynamic_ro_end := rela_offset + rela_size
 	versym_offset  := align_up(dynamic_ro_end, 2)
 	versym_size    := (1 + import_count) * 2
@@ -706,7 +753,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	if has_versions do dynamic_entry_count += 3
 	dynamic_size := dynamic_entry_count * 16
 	got_offset   := align_up(dynamic_offset + dynamic_size, 8)
-	got_size     := import_count * 8
+	got_size     := strong_count * 8
 	if got_size == 0 do got_size = 8
 	dynamic_rw_size := (got_offset + got_size) - dynamic_rw_offset
 
@@ -769,11 +816,21 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 		// Write `.interp` string inside page 0.
 		_ = put_cstring(result, INTERP_OFFSET, interpreter)
 
+		// Weak imports use the slots in the image. Only the strong imports need entries in `.got`.
+		relocation := 0
+
+		for &resolved, index in resolved_imports[:import_count] {
+			if resolved.weak do continue
+			resolved.got_address = BASE + got_offset + relocation * 8
+			write_import_relocation(result, rela_offset + relocation * 24, resolved.got_address, index + 1)
+			relocation += 1
+		}
+
 		if hosted {
 			copy(result[STUB:STUB + len(stub)], stub)
 			at := STUB + len(stub)
 			put_u32(result, STUB + 21, BASE + at)
-			put_u32(result, STUB + 27, got_offset + start_index * 8 - (STUB + 31))
+			put_u32(result, STUB + 27, resolved_imports[start_index].got_address - (BASE + STUB + 31))
 			code := Object_Bytes {bytes = result[at:0x1000]}
 			fixups: [2]Object_Fixup
 			count := object_start(program, at - image_offset, &code, fixups[:])
@@ -809,50 +866,31 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 			write_import_versions(result, dynstr_offset, versym_offset, verneed_offset, resolved_libraries[:library_count], resolved_imports[:import_count], versions, version_library_count)
 		}
 
-		// Write `.dynsym` and `.rela.dyn` (`R_X86_64_GLOB_DAT`), then patch every
-		// matching referenced foreign stub in `.text`.
+		// Write `.dynsym`, then patch every matching stub and relocate each weak slot.
 		for import_index in 0..<import_count {
+			resolved := &resolved_imports[import_index]
 			symbol_entry := dynsym_offset + (1 + import_index) * 24
-			put_u32(result, symbol_entry + 0, resolved_imports[import_index].name_offset)
-			result[symbol_entry + 4] = 0x12 // STB_GLOBAL | STT_FUNC
+			put_u32(result, symbol_entry + 0, resolved.name_offset)
+			result[symbol_entry + 4] = 0x22 if resolved.weak else 0x12 // STB_WEAK or STB_GLOBAL, with STT_FUNC
 			result[symbol_entry + 5] = 0
 			put_u16(result, symbol_entry + 6, 0) // SHN_UNDEF
 			put_u64(result, symbol_entry + 8, 0)
 			put_u64(result, symbol_entry + 16, 0)
-
-			got_address := BASE + got_offset + import_index * 8
-			resolved_imports[import_index].got_address = got_address
-
-			rela_entry := rela_offset + import_index * 24
-			put_u64(result, rela_entry + 0, got_address)
-			put_u64(result, rela_entry + 8, ((1 + import_index) << 32) | R_X86_64_GLOB_DAT)
-			put_u64(result, rela_entry + 16, 0)
 		}
 
-		for foreign_index in 0..<foreign_total {
-			foreign_name := program.foreign[foreign_index].name
-			matched      := -1
-
-			for import_index in 0..<import_count {
-				if resolved_imports[import_index].procedure_name == foreign_name {
-					matched = import_index
-					break
-				}
+		for foreign, index in program.foreign {
+			symbol_index := foreign_imports[index]
+			if symbol_index == 0 do continue
+			slot_address := resolved_imports[symbol_index - 1].got_address
+			if foreign.slot >= 0 {
+				slot_address = image_address + foreign.slot
+				write_import_relocation(result, rela_offset + relocation * 24, slot_address, symbol_index)
+				relocation += 1
 			}
-
-			if matched < 0 {
-				if hosted do return nil
-				continue
-			}
-			declaration := program.foreign[foreign_index].place
-			if declaration < 0 || declaration + 6 > rodata {
-				ok = false
-				break
-			}
-			jump_at := image_offset + declaration
+			jump_at := image_offset + foreign.place
 			result[jump_at + 0] = 0xFF
 			result[jump_at + 1] = 0x25
-			put_u32(result, jump_at + 2, resolved_imports[matched].got_address - (image_address + declaration + 6))
+			put_u32(result, jump_at + 2, slot_address - (BASE + jump_at + 6))
 		}
 
 		// Write `.dynamic`.

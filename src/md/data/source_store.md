@@ -65,7 +65,7 @@ Declaration    { id, kind, name, syntax: SyntaxTree }
 SyntaxTree     { nodes: Node[], tokens: Token[], strings: StringTable }
 Node           { id, kind, children: ChildRange, tokens: TokenRange }
 Token          { id, kind, spelling: StringId }
-Configuration  { target OS, architecture, minimum OS, modes, defines, roots, collections, package selections }
+Configuration  { target OS, architecture, minimum OS, minimum glibc, modes, defines, roots, collections, package selections }
 Resource       { virtual path, observation kind, exact bytes or observed absence }
 Revision       { change ID, description, ordered parents, snapshot, change set }
 ChangeSet      { expected base, operations, anchors, donors, identity decisions }
@@ -176,7 +176,7 @@ The following offsets are relative to one object. Keep container and pack header
 | `0x0003` | Source unit |
 | `0x0004` | Declaration |
 | `0x0005` | Resource |
-| `0x0006` | Configuration |
+| `0x0006` | Reserved (former configuration) |
 | `0x0007` | Revision |
 | `0x0008` | Change set |
 | `0x0010` | Compact file syntax |
@@ -186,6 +186,7 @@ The following offsets are relative to one object. Keep container and pack header
 | `0x000d` | Captured resource table |
 | `0x000e` | Edit operations |
 | `0x000f` | File keys |
+| `0x0015` | Configuration |
 
 Use fixed unsigned little-endian fields and explicit lengths. Preserve UTF-8 bytes without normalization. Keep arbitrary resource bytes distinct from strings.
 Define permanent wire numbers for node kinds, token kinds and field tags. Never serialize enum ordinals, pointers, compiler slots, allocator state or native padding.
@@ -282,9 +283,12 @@ Records use encounter order. For each file in origin order emit its declarations
 Emit the program metadata last. Require every reference to consume its exact record in order.
 Reject surplus records, missing records, aliases, wrong origins, incompatible schemas and trailing bytes.
 A source file with nonempty text has a unit. Synthetic and empty files store their text in their metadata.
-After the files, emit exactly one configuration (6), module table (11), import table (12),
+After the files, emit exactly one configuration (21), module table (11), import table (12),
 captured resource table (13) and edit operations record (14), in that order. Empty tables still encode a zero count.
 The configuration owns the folder, build options, collections and defines. Keep module and import order because file spans index those tables.
+The configuration ends with the glibc minimum as a little-endian `u64`. Zero selects the target default.
+An explicit minimum encodes the major version in bits 48–63 and the minor version in bits 32–47. The lower bits are zero.
+Accept only 2.28 and 2.34 as explicit minima, and only for Linux amd64. Reject the former configuration kind.
 Captured resources retain loader paths and bytes. They differ from standalone relative-path resource objects (5).
 Role 13 contains a little-endian `u32` count followed by that many path and data pairs.
 Each part starts with its byte length as a little-endian `u32`. An empty file still has a path.
