@@ -197,6 +197,11 @@ Reuse the current kind to exclude contextual `or` and ternary suffixes.
 Only a candidate postfix ternary needs a scan for a newline.
 An identifier mask already locates the first delimiter. Only a short tail needs the scalar byte test.
 
+A callback parameter or result can introduce the only type variable in the enclosing signature.
+Pass the same polymorphism flag through named and unnamed types, including nested callbacks and return tuples.
+Inference must not depend on an unrelated generic parameter.
+The flag identifies a generic declaration. The checker still decides which arguments supply a type.
+
 - **The lexer** (`std:lang/lexer`) reads 8 bytes at a time with operations of 64-bit integers (SWAR): whitespace, names, comments and strings. It finds a keyword by a switch on its first byte. A token is its kind (`u16`), its start and its length (`u32`).
 - **Size line tables before writing offsets.** Count line feeds before allocating so a file needs one exact-size table and no scratch storage. Share byte counting with `std:strings` through `std:simd`. Both passes need exact masks: a borrow from an adjacent byte can otherwise add a false match. Read only complete blocks, then scan the remaining bytes.
   A file worker builds the table while its source is hot. The file owns it with the AST. Deferred files and failed allocations still use the lazy path before code generation shares the tables.

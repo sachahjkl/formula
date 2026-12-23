@@ -458,13 +458,29 @@ record_expression_flag :: proc(p: ^Program, file_index: File_Id, node: u32, flag
 	return true
 }
 
-bind_argument_type :: proc(bc: ^Body_Checker, node: u32, parameter_type: Type_Id, argument_type: Type_Id, other_conversion := false) -> bool {
+@(private)
+Call_Borrow_Check :: struct {
+	defer_match: bool,
+	deferred:    bool,
+	arguments:   ^collections.Stack(u32),
+}
+
+bind_argument_type :: proc(bc: ^Body_Checker, node: u32, parameter_type: Type_Id, argument_type: Type_Id, other_conversion := false, borrow_check: ^Call_Borrow_Check = nil) -> bool {
 	p := bc.program
 	if types_assignable(p, parameter_type, argument_type) {
 		checker_record_any_coercion(bc, node, parameter_type, argument_type)
 		return true
 	}
-	if can_borrow_array_argument(p, bc.file_index, node, parameter_type, argument_type) do return record_expression_flag(p, bc.file_index, node, .Borrow_Array)
+	if can_borrow_array_argument(p, bc.file_index, node, parameter_type, argument_type) {
+		if borrow_check == nil do return record_expression_flag(p, bc.file_index, node, .Borrow_Array)
+		if borrow_check.defer_match {
+			borrow_check.deferred = true
+			return false
+		}
+		if borrow_check.arguments == nil || collections.stack_push(borrow_check.arguments, node) do return true
+		storage_error(p, bc.file_index, error_place_node(node), "the checker cannot store borrowed arguments", "E5004")
+		return false
+	}
 	if other_conversion do return true
 	program_error_type(p, bc.file_index, error_place_node(node), "argument", argument_type, parameter_type)
 	return false
@@ -498,10 +514,14 @@ check_variadic_argument_form :: proc(p: ^Program, file: File_Id, token: u32, pre
 }
 
 @(private)
-bind_variadic_argument :: proc(bc: ^Body_Checker, node: u32, slice_type: Type_Id, form: Variadic_Argument_Form) -> bool {
-	expected := slice_type if form == .Slice else bc.program.types[slice_type].element_type
+bind_variadic_argument :: proc(bc: ^Body_Checker, node: u32, slice_type: Type_Id, form: Variadic_Argument_Form, original_element := TYPE_INVALID, borrow_check: ^Call_Borrow_Check = nil) -> bool {
+	p        := bc.program
+	expected := slice_type if form == .Slice else p.types[slice_type].element_type
 	actual   := check_expr(bc, node, expected)
-	return !bc.hit_polymorphic_call && actual != TYPE_INVALID && bind_argument_type(bc, node, expected, actual)
+	if bc.hit_polymorphic_call || actual == TYPE_INVALID do return false
+	widen := original_element != TYPE_INVALID && form == .Elements && original_element != expected &&
+	types_assignable(p, original_element, actual) && types_modify_convertible(p, expected, actual)
+	return bind_argument_type(bc, node, expected, actual, widen, borrow_check)
 }
 
 // Binds positional, named (`name = value`), and defaulted arguments for a concrete procedure call.
@@ -681,15 +701,27 @@ bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: Typ
 	return true
 }
 
+@(private)
+Argument_Context :: enum u8 { None, Literal, Callback }
+
+@(private)
+contextual_group_callback_fits :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> bool {
+	p := bc.program
+	if p.types[type_unwrap_distinct(p, expected)].kind != .Proc do return false
+	answer, valid := probe_expression(p, bc.file_index, node, bc, false, p.files[bc.file_index].ast.nodes[node].token, expected)
+	return valid && answer != 0
+}
+
 // Tests whether candidate procedure `cand_sym` matches the call's argument shape and types.
 match_proc_candidate :: proc(
 	p: ^Program,
 	file_index: File_Id,
 	arg_nodes: []u32,
 	arg_types: []Type_Id,
-	arg_needs_exp: []bool,
+	argument_contexts: []Argument_Context,
 	cand_sym: u32,
 	borrows_array: ^bool,
+	body: ^Body_Checker = nil,
 ) -> (matched: bool, exact: bool) {
 	msym := p.symbols[cand_sym]
 	if msym.kind != .Proc || msym.is_polymorphic || msym.type_id == TYPE_INVALID do return false, false
@@ -738,7 +770,8 @@ match_proc_candidate :: proc(
 				if .C_Vararg not_in vpf.flags && !variadic_argument_fits(variadic_form, form) do return false, false
 				variadic_form = form
 				exp_vt       := vslice if form == .Slice else p.types[vslice].element_type
-				if arg_needs_exp[i] {
+				if argument_contexts[i] != .None {
+					if argument_contexts[i] == .Callback && !contextual_group_callback_fits(body, val_node, exp_vt) do return false, false
 					all_exact = false
 				} else {
 					at := arg_types[i]
@@ -762,7 +795,8 @@ match_proc_candidate :: proc(
 		given[target_idx] = true
 
 		param_type := p.fields[pt.first_field + target_idx].type_id
-		if arg_needs_exp[i] {
+		if argument_contexts[i] != .None {
+			if argument_contexts[i] == .Callback && !contextual_group_callback_fits(body, val_node, param_type) do return false, false
 			vn := f.ast.nodes[val_node]
 			if vn.kind == .Expr_Selector && vn.a == parser.NO_NODE {
 				ensure_type_layout(p, param_type)
@@ -800,13 +834,13 @@ resolve_proc_group_call :: proc(bc: ^Body_Checker, group_sym: u32, call_node: u3
 	cn := f.ast.nodes[call_node]
 
 	// The arrays of the frame hold the usual counts of arguments; the arena of the program holds more.
-	node\   _storage: [MAX_PROC_PARAMS]u32
-	type\   _storage: [MAX_PROC_PARAMS]Type_Id
-	expected_storage: [MAX_PROC_PARAMS]bool
-	arg_nodes     := node_storage[:]
-	arg_types     := type_storage[:]
-	arg_needs_exp := expected_storage[:]
-	total         := 0
+	node\     _storage: [MAX_PROC_PARAMS]u32
+	type\     _storage: [MAX_PROC_PARAMS]Type_Id
+	context\  _storage: [MAX_PROC_PARAMS]Argument_Context
+	arg_nodes         := node_storage[:]
+	arg_types         := type_storage[:]
+	argument_contexts := context_storage[:]
+	total := 0
 
 	for node := cn.b; node != parser.NO_NODE; node = f.ast.nodes[node].next do total += 1
 
@@ -818,12 +852,13 @@ resolve_proc_group_call :: proc(bc: ^Body_Checker, group_sym: u32, call_node: u3
 			storage_error(p, bc.file_index, cn.token, "the arena of the checker is exhausted", "E5004")
 			return 0, false
 		}
-		arg_nodes     = ([^]u32)(raw_data(raw_nodes))[:total]
-		arg_types     = ([^]Type_Id)(raw_data(raw_types))[:total]
-		arg_needs_exp = ([^]bool)(raw_data(raw_expected))[:total]
+		arg_nodes         = ([^]u32)(raw_data(raw_nodes))[:total]
+		arg_types         = ([^]Type_Id)(raw_data(raw_types))[:total]
+		argument_contexts = ([^]Argument_Context)(raw_data(raw_expected))[:total]
 	}
 	argc := 0
 	cur  := cn.b
+	has_callback := false
 
 	for cur != parser.NO_NODE && argc < total {
 		an       := f.ast.nodes[cur]
@@ -831,7 +866,10 @@ resolve_proc_group_call :: proc(bc: ^Body_Checker, group_sym: u32, call_node: u3
 		vn       := f.ast.nodes[val_node]
 		arg_nodes[argc] = cur
 		if (vn.kind == .Expr_Selector && vn.a == parser.NO_NODE) || (vn.kind == .Expr_Compound && vn.a == parser.NO_NODE) {
-			arg_needs_exp[argc] = true
+			argument_contexts[argc] = .Literal
+		} else if contextual_callback_argument(bc, val_node) {
+			argument_contexts[argc] = .Callback
+			has_callback = true
 		} else {
 			at := check_expr(bc, val_node, TYPE_INVALID)
 			if bc.hit_polymorphic_call || at == TYPE_INVALID do return 0, false
@@ -841,10 +879,50 @@ resolve_proc_group_call :: proc(bc: ^Body_Checker, group_sym: u32, call_node: u3
 		cur   = an.next
 	}
 
-	return select_group_member(bc, group_sym, call_node, arg_nodes[:argc], arg_types[:argc], arg_needs_exp[:argc])
+	return select_group_member(bc, group_sym, call_node, arg_nodes[:argc], arg_types[:argc], argument_contexts[:argc], has_callback = has_callback)
 }
 
-select_group_member :: proc(bc: ^Body_Checker, group_sym, call_node: u32, arg_nodes: []u32, arg_types: []Type_Id, arg_needs_exp: []bool, iterator: ^Iterator_Expansion = nil) -> (winner: u32, ok: bool) {
+@(private)
+probe_group_member :: proc(bc: ^Body_Checker, candidate, call: u32, iterator: ^Iterator_Expansion, has_callback: bool, defer_borrow: ^bool = nil) -> u32 {
+	p := bc.program
+	borrow_check := Call_Borrow_Check {defer_match = defer_borrow != nil}
+	defer if defer_borrow != nil do defer_borrow^ = borrow_check.deferred
+	expands := p.symbols[candidate].is_expand
+	if has_callback {
+		token         := p.files[bc.file_index].ast.nodes[call].token
+		answer, valid := probe_expression(p, bc.file_index, call, bc, false, token, group_candidate = candidate, borrow_check = &borrow_check)
+		if !valid || answer == 0 do return 0
+		if expands do return candidate
+		instance, bound := instantiate_poly_proc(bc, candidate, call)
+		return instance if bound else 0
+	}
+
+	borrow_storage: [8]u32 = ---
+	borrowed_arguments: collections.Stack(u32)
+	if !expands && !borrow_check.defer_match {
+		borrowed_arguments     = collections.stack_make(borrow_storage, memory.arena_allocator(p.arena))
+		borrow_check.arguments = &borrowed_arguments
+	}
+
+	saved  := suppress_begin(p)
+	result := u32(0)
+	if expands {
+		if expand_macro_call(bc, candidate, call, iterator, signature_only = true, borrow_check = &borrow_check) != TYPE_INVALID do result = candidate
+	} else if instance, bound := instantiate_poly_proc(bc, candidate, call, &borrow_check); bound {
+		result = instance
+	}
+	if !suppress_end(p, saved) || result == 0 do return 0
+
+	// A rejected candidate must not leave a borrow on an argument of the winner.
+	for index in 0..<borrowed_arguments.count {
+		argument := borrowed_arguments.items[index]
+		if !record_expression_flag(p, bc.file_index, argument, .Borrow_Array) do return 0
+	}
+
+	return result
+}
+
+select_group_member :: proc(bc: ^Body_Checker, group_sym, call_node: u32, arg_nodes: []u32, arg_types: []Type_Id, argument_contexts: []Argument_Context, iterator: ^Iterator_Expansion = nil, has_callback := false) -> (winner: u32, ok: bool) {
 	p  := bc.program
 	cn := p.files[bc.file_index].ast.nodes[call_node]
 	if !p.symbols[group_sym].checked do resolve_proc_group_members(p, group_sym)
@@ -860,7 +938,8 @@ select_group_member :: proc(bc: ^Body_Checker, group_sym, call_node: u32, arg_no
 		cand := p.group_members[gsym.kind_data.group.first_member + m]
 		if iterator != nil && (!p.symbols[cand].is_expand || !iterator_signature(p, p.symbols[cand].type_id)) do continue
 		borrows_array  := false
-		matched, exact := match_proc_candidate(p, bc.file_index, arg_nodes, arg_types, arg_needs_exp, cand, &borrows_array)
+		matched, exact := match_proc_candidate(p, bc.file_index, arg_nodes, arg_types, argument_contexts, cand, &borrows_array, bc)
+		if p.table_full || p.parallel_abort do return 0, false
 		if matched {
 			if borrows_array {
 				borrow_count += 1
@@ -889,27 +968,22 @@ select_group_member :: proc(bc: ^Body_Checker, group_sym, call_node: u32, arg_no
 		return 0, false
 	} else {
 		// A slice borrow loses to a matching polymorphic array parameter too.
-		first_deferred := gsym.kind_data.group.member_count
+		deferred_storage: [8]u32 = ---
+		deferred_members        := collections.stack_make(deferred_storage, memory.arena_allocator(p.arena))
+		errors := p.error_count
 
 		for m in 0..<gsym.kind_data.group.member_count {
 			cand := p.group_members[gsym.kind_data.group.first_member + m]
 			if !p.symbols[cand].is_polymorphic do continue
 			if iterator != nil && !p.symbols[cand].is_expand do continue
-			if p.symbols[cand].is_expand {
-				saved     := suppress_begin(p)
-				signature := expand_macro_call(bc, cand, call_node, iterator, signature_only = true)
-				clean     := suppress_end(p, saved)
-				if p.table_full || p.parallel_abort do return 0, false
-				if clean && signature != TYPE_INVALID do return cand, true
-				continue
+			deferred := false
+			member   := probe_group_member(bc, cand, call_node, iterator, has_callback, &deferred if iterator == nil else nil)
+			if p.table_full || p.parallel_abort || p.error_count != errors do return 0, false
+			if member != 0 do return member, true
+			if deferred && !collections.stack_push(&deferred_members, cand) {
+				storage_error(p, bc.file_index, cn.token, "the checker cannot store deferred overloads", "E5004")
+				return 0, false
 			}
-			saved_sup := suppress_begin(p)
-			deferred  := false
-			inst_sym, inst_ok := instantiate_poly_proc(bc, cand, call_node, &deferred)
-			clean := suppress_end(p, saved_sup)
-			if p.table_full || p.parallel_abort do return 0, false
-			if deferred && m < first_deferred do first_deferred = m
-			if inst_ok && clean do return inst_sym, true
 		}
 
 		if borrow_count == 1 {
@@ -918,13 +992,10 @@ select_group_member :: proc(bc: ^Body_Checker, group_sym, call_node: u32, arg_no
 			program_error(p, bc.file_index, cn.token, "ambiguous call to procedure group: multiple overloads match", "E4010")
 			return 0, false
 		} else {
-			for m in first_deferred..<gsym.kind_data.group.member_count {
-				cand := p.group_members[gsym.kind_data.group.first_member + m]
-				if !p.symbols[cand].is_polymorphic || p.symbols[cand].is_expand do continue
-				saved_sup         := suppress_begin(p)
-				inst_sym, inst_ok := instantiate_poly_proc(bc, cand, call_node)
-				if suppress_end(p, saved_sup) && inst_ok do return inst_sym, true
-				if p.table_full || p.parallel_abort do return 0, false
+			for cand in deferred_members.items[:deferred_members.count] {
+				member := probe_group_member(bc, cand, call_node, iterator, has_callback)
+				if p.table_full || p.parallel_abort || p.error_count != errors do return 0, false
+				if member != 0 do return member, true
 			}
 
 			program_error(p, bc.file_index, error_place_node(call_node), "no procedure of the group takes these arguments", "E4011")
@@ -1308,15 +1379,16 @@ Untyped_Answer :: enum u8 {
 // literal its values, before its own type: they wait on a list of the body (`check_levels`) instead of the stack of the
 // thread, so the depth of a chain is bounded by memory (src/md/infrastructure/compiler_architecture.md, "The job
 // system"). The levels run their parts in the order of the recursive form of this walk.
-check_expr_chain :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
+check_expr_chain :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, defer_inference := false) -> Type_Id {
 	base    := bc.check_levels.count
 	current := node
 	current_expected := expected
+	current_deferred := defer_inference
 	result := TYPE_INVALID
 
 	for {
 		for {
-			level_result, operand, operand_expected, descend, compound := check_expr_enter(bc, current, current_expected, TYPING_PROFILE_ENABLED && current != node)
+			level_result, operand, operand_expected, descend, compound := check_expr_enter(bc, current, current_expected, TYPING_PROFILE_ENABLED && current != node, current_deferred)
 			if !descend {
 				result = level_result
 				break
@@ -1328,6 +1400,7 @@ check_expr_chain :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Typ
 			}
 			current = operand
 			current_expected = operand_expected
+			current_deferred = compound != 0 && bc.compound_states.items[compound - 1].value_kind == .Inferred_Element
 		}
 
 		// Give the type to the levels that wait for it, until a compound literal asks for its next value.
@@ -1343,6 +1416,7 @@ check_expr_chain :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Typ
 				if descend {
 					current = value
 					current_expected = value_expected
+					current_deferred = bc.compound_states.items[level.compound - 1].value_kind == .Inferred_Element
 					resumed = true
 					continue
 				}
@@ -1373,7 +1447,7 @@ body_check_level_push :: proc(bc: ^Body_Checker, level: Check_Level) -> bool {
 // The part of `check_expr` for `node` before an operand. `descend` asks for `operand`, checked with `operand_expected`,
 // which the level then gets (`check_expr_leave`, `check_compound_resume`); `compound` names the state of a compound
 // literal. Else `result` is the type of `node`.
-check_expr_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, visit: bool) -> (result: Type_Id, operand: u32, operand_expected: Type_Id, descend: bool, compound: u32) {
+check_expr_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, visit, defer_inference: bool) -> (result: Type_Id, operand: u32, operand_expected: Type_Id, descend: bool, compound: u32) {
 	if #unlikely(node == parser.NO_NODE) do return TYPE_VOID, parser.NO_NODE, TYPE_INVALID, false, 0
 	p := bc.program
 	if #unlikely(p.parallel_abort) do return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
@@ -1399,7 +1473,7 @@ check_expr_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, visit:
 	if n.kind == .Expr_Compound {
 		previous := typing_enter(p, .Collections, visit)
 		defer typing_leave(p, previous)
-		return check_compound_enter(bc, node, expected)
+		return check_compound_enter(bc, node, expected, defer_inference)
 	}
 	return check_expr(bc, node, expected), parser.NO_NODE, TYPE_INVALID, false, 0
 }
@@ -1685,15 +1759,17 @@ Compound_State :: struct {
 	max_len:    u32,
 	pos_idx:    u32,
 	has_shorthand:   bool,
+	defer_inference: bool,
 	concrete\ _type: Type_Id,
 	default\  _type: Type_Id,
 }
 
-// What a compound literal does after a step: check a value, end with its type, or fail with no type for its node.
+// The next action or the outcome of checking a compound literal.
 Compound_Step :: enum u8 {
 	Descend,
 	Done,
 	Fail,
+	Needs_Context,
 }
 
 // The start of a compound literal: its type, then its first value. A literal with no value to check ends here.
@@ -1874,8 +1950,7 @@ inferred_element_error :: proc(bc: ^Body_Checker, node: u32, actual: Type_Id, ex
 	program_error_message(bc.program, bc.file_index, error_place_node(node), message_two("the bracket literal cannot infer one element type from ", subject_type(actual), " and ", subject_type(expected), ""), "E4024")
 }
 
-// Keep both passes in the compound walk. A nested array supplies a concrete
-// type on the first pass, so the second pass does not visit it again.
+// In the first pass, a nested array either supplies a concrete type or waits for a destination.
 check_inferred_array_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound_State) -> (step: Compound_Step, value: u32, value_expected: Type_Id) {
 	p := bc.program
 	f := p.files[bc.file_index]
@@ -1886,6 +1961,10 @@ check_inferred_array_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound
 			element_type := state.concrete_type
 			if element_type == TYPE_INVALID do element_type = state.default_type
 			if element_type == TYPE_INVALID {
+				if state.defer_inference {
+					f.node_types[node] = TYPE_INVALID
+					return .Needs_Context, parser.NO_NODE, TYPE_INVALID
+				}
 				program_error(p, bc.file_index, error_place_node(node), "cannot infer the element type of a bracket literal; use T.[...]", "E4025")
 				return .Fail, parser.NO_NODE, TYPE_INVALID
 			}
@@ -1916,8 +1995,10 @@ check_inferred_array_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound
 		}
 		element_type  := p.types[state.type_id].element_type
 		state.pos_idx += 1
+		actual        := f.node_types[current]
+		// The first pass leaves a nested bracket untyped only if it needs a destination.
+		needs_context = needs_context || (actual == TYPE_INVALID && is_bracket_literal(f, current))
 		if !needs_context {
-			actual := f.node_types[current]
 			if actual == element_type do continue
 			kind := p.types[type_unwrap_distinct(p, element_type)].kind
 			if kind == .Array || kind == .Simd || !types_assignable(p, element_type, actual) {
@@ -1930,9 +2011,11 @@ check_inferred_array_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound
 	}
 }
 
-check_inferred_array_enter :: proc(bc: ^Body_Checker, node: u32) -> (result: Type_Id, operand: u32, operand_expected: Type_Id, descend: bool, compound: u32) {
-	state := Compound_State {form = .Inferred_Array, next_element = bc.program.files[bc.file_index].ast.nodes[node].b}
+check_inferred_array_enter :: proc(bc: ^Body_Checker, node: u32, defer_inference: bool) -> (result: Type_Id, operand: u32, operand_expected: Type_Id, descend: bool, compound: u32) {
+	state := Compound_State {form = .Inferred_Array, next_element = bc.program.files[bc.file_index].ast.nodes[node].b, .defer_inference}
 	step, value, value_expected := check_inferred_array_next(bc, node, &state)
+	// A deferred array contributes no type, like nil. Only inference callers see this result.
+	if step == .Needs_Context do return TYPE_NIL, parser.NO_NODE, TYPE_INVALID, false, 0
 	if step != .Descend do return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
 	if !collections.stack_push(&bc.compound_states, state) {
 		storage_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
@@ -2007,14 +2090,14 @@ check_block_result :: proc(bc: ^Body_Checker, block: parser.Ast_Node, expected: 
 	return actual
 }
 
-check_compound_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> (result: Type_Id, operand: u32, operand_expected: Type_Id, descend: bool, compound: u32) {
+check_compound_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, defer_inference: bool) -> (result: Type_Id, operand: u32, operand_expected: Type_Id, descend: bool, compound: u32) {
 	p   := bc.program
 	f   := p.files[bc.file_index]
 	n   := &f.ast.nodes[node]
 	tid := TYPE_INVALID
 	if n.a == parser.NO_NODE {
 		if expected == TYPE_INVALID {
-			if is_bracket_literal(f, node) do return check_inferred_array_enter(bc, node)
+			if is_bracket_literal(f, node) do return check_inferred_array_enter(bc, node, defer_inference)
 			program_error(p, bc.file_index, error_place_node(node), "cannot infer type of untyped compound literal", "E4028")
 			return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
 		}
@@ -2432,6 +2515,8 @@ check_compound_resume :: proc(bc: ^Body_Checker, level: Check_Level, value_type:
 		return value, value_expected, true, TYPE_INVALID
 	case .Done:
 		return parser.NO_NODE, TYPE_INVALID, false, check_expr_finish(bc, level.node, level.expected, state.type_id)
+	case .Needs_Context:
+		return parser.NO_NODE, TYPE_INVALID, false, TYPE_NIL
 	case .Fail:
 	}
 	return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
@@ -2949,9 +3034,9 @@ binary_is_untyped_const_int :: proc(bc: ^Body_Checker, node: u32, left_untyped: 
 CHECK_RECURSION_DEPTH :: u32(64)
 
 // An operand of an operator or of a literal, checked by recursion one level deeper.
-check_operand :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
+check_operand :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, defer_inference := false) -> Type_Id {
 	bc.chain_depth += 1
-	result         := check_expr(bc, node, expected)
+	result         := check_expr(bc, node, expected, defer_inference)
 	bc.chain_depth -= 1
 	return result
 }
@@ -3234,15 +3319,15 @@ binary_is_arithmetic :: proc(tk: lexer.Token_Kind) -> bool {
 	return !(tk == .Logical_And || tk == .Logical_Or || tk == .Keyword_In || tk == .Keyword_Not_In || binary_is_comparison(tk) || lexer.takes_shift_count(tk) || tk == .Plus_Question || tk == .Minus_Question || tk == .Star_Question)
 }
 
-check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id #expand {
+check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, defer_inference := false) -> Type_Id #expand {
 	#if TYPING_PROFILE_ENABLED {
-		if #unlikely(bc.program.typing_profile != nil) do return typing_check_expr(bc, node, expected)
+		if #unlikely(bc.program.typing_profile != nil) do return typing_check_expr(bc, node, expected, defer_inference)
 	}
-	return check_expr_body(bc, node, expected)
+	return check_expr_body(bc, node, expected, defer_inference = defer_inference)
 }
 
 @(private)
-check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, template_declaration := false) -> Type_Id {
+check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, template_declaration := false, defer_inference := false) -> Type_Id {
 	if #unlikely(node == parser.NO_NODE) do return TYPE_VOID
 	p := bc.program
 	if #unlikely(p.parallel_abort) do return TYPE_INVALID
@@ -3890,11 +3975,15 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 		result = target_type
 	case .Expr_Compound:
 		// The same parts as a level of `check_expr_chain`, with each value checked by recursion.
-		if bc.chain_depth >= CHECK_RECURSION_DEPTH do return check_expr_chain(bc, node, expected)
-		literal_type, value, value_expected, descend, compound := check_compound_enter(bc, node, expected)
+		if bc.chain_depth >= CHECK_RECURSION_DEPTH do return check_expr_chain(bc, node, expected, defer_inference)
+		literal_type, value, value_expected, descend, compound := check_compound_enter(bc, node, expected, defer_inference)
 		level := Check_Level {.node, .expected, .compound}
 
-		for descend do value, value_expected, descend, literal_type = check_compound_resume(bc, level, check_operand(bc, value, value_expected))
+		for descend {
+			infer_element := bc.compound_states.items[compound - 1].value_kind == .Inferred_Element
+			actual        := check_operand(bc, value, value_expected, defer_inference = infer_element)
+			value, value_expected, descend, literal_type = check_compound_resume(bc, level, actual)
+		}
 
 		if compound != 0 do bc.compound_states.count -= 1
 		return literal_type

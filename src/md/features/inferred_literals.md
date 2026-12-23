@@ -11,15 +11,24 @@ choose an element type alone. Check those values once the element type is
 known. An empty literal also needs a destination.
 
 A nested bracket literal infers its own fixed array type. For example,
-`[[1, 2], [3, 4]]` is a `[2][2]int`. Sibling arrays must have the same
-type. Inference neither pads rows nor broadcasts scalars into them.
-An explicit array or slice destination supplies the type for the whole
-literal and each nested element.
+`[[1, 2], [3, 4]]` is a `[2][2]int`. A nested literal without an element
+type waits for a sibling that supplies one. For example, `[[.Red], [Color.Blue]]`
+infers `[2][1]Color`. Sibling arrays that infer a type independently must
+still agree. The destination checks the length of each deferred array.
+Inference neither pads rows nor broadcasts scalars into them. An explicit
+array or slice destination supplies the type for the whole literal and
+each nested element.
+
+Fixed polymorphic arguments, variadic elements and named variadic slices
+use the same rule, including for `#expand`. If a bracket literal cannot
+infer a type, a later argument can supply a missing binding through its
+parameter pattern. If no argument supplies the type, the call fails.
 
 A bracket literal after a bare `for` supplies a collection. The condition
 of a three-part `for` still expects `bool`.
 
-Use the compound literal checker's existing walk for inference so deep
-literals keep their pending work off the thread stack. The checker revisits
-only elements that need the inferred type. Constants, `#run`, and runtime
-lowering then use the same fixed array type.
+Use the compound literal checker's existing walk for inference. Distinguish
+the absence of type evidence from a check failure. Propagate this result
+through nested literals without scanning each subtree again. Revisit deferred
+elements only after the checker has a destination type. Constants, `#run`,
+and runtime lowering then use the same fixed array type.

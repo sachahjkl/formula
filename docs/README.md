@@ -597,6 +597,7 @@ main :: proc() {
 
 `sum(values)` infers `T` as `i32` from the array elements. A `[]T` parameter borrows the whole array without copying its elements. Writes through the slice change the array. Use `sum(values[1:])` to skip the first element. If an overload takes the exact array type, it wins. Use `sum(values[:])` to select the slice overload.
 The implicit view requires a writable fixed array with the same element type. It does not extend the lifetime of the array.
+The same priority applies to `#expand` members and to variadic arguments passed as a slice.
 
 The compiler generates one instance per distinct set of type arguments. `where` restricts the allowed types. `$T/interface S` requires a struct with every field of `S`, directly or through `using`.
 
@@ -730,9 +731,14 @@ The compiler binds type arguments before checking dependent constants. In `value
 - `is_constant(expr)` checks without executing the expression. Unlike `compiles`, it reports errors in the expression.
 
 A lambda infers its parameter types from a call or an expected procedure type.
+For `callback: proc(T) -> T, source: $T`, the source supplies `T` in a direct call or a procedure group.
+In `callback: proc(value: $T) -> T, source: T`, pass a typed callback. The source checks the type that the callback supplies.
 An expression supplies its result. A block can return multiple values.
 For recursion, use `#this`. Without an expected signature, establish the result type before the recursive call.
 Use an explicit closure to capture a runtime local.
+
+If `#modify` widens the type of `..$T` or `..T`, the call converts each separate argument to the final element type.
+A spread or named slice must already have the final element type.
 
 #### Declare a free operator
 
