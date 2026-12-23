@@ -578,6 +578,18 @@ The isolated archive with RC1 `711354e7` passed 43 steps, including 1,568 test f
 Its SHA-256 was `884b542d43686b2f1b354b580fbad043c5afc920fd537ee854c0b6f97167e8a0`.
 The archive preserves the signature-only expansion check and restores the caller's lookup mode after expansion.
 
+### Parallel work inside specializations
+
+On a shared host, trace each successful serial call to `check_instance_body` during the same twelve renames at `b7db0482`.
+All twelve images matched the uninstrumented worker. Each check ran 3,480 instance bodies.
+Of these, 1,705 left eight counts unchanged: files, types, fields, symbols, compile-time values, constant objects, instances and expansions.
+The median sum of their intervals was 7.25 ms. Unchanged counts do not prove that a body left shared data untouched.
+They also say nothing about whether a subsequent caller needs its result before publication.
+
+Scheduling only these bodies cannot close the gap to 50 ms. Include the callers and nested instances in the design.
+Separate the work that discovers dependencies from publication of symbols, types and diagnostics in source order.
+Keep the current checker as the reference for edits that change overloads, inferred types or the order of template requests.
+
 ### Expression checks at 59ba7389
 
 On 2026-12-23, compare release workers on the same twelve driver renames on reserved workhorse.
