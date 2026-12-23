@@ -405,6 +405,17 @@ The candidate won 16 of 32 pairs. Separately, `formulatool measure --self-build`
 After 120 warmups, 80 samples gave a median of 392.050 ms for 303,120 lines (773,167 lines/s).
 None met the 303.120 ms budget. The throughput check exited with status 1.
 
+### Check conditions independently of their branches
+
+On the first driver rename at c41a9bc5, 1,796 unchanged procedures without a complete answer started with a binary if condition.
+Among 6,347 ordinary fallbacks, the trace stopped at 1,187 selectors and 1,130 binary expressions.
+These counts describe the first failed trace, not all expressions in each procedure.
+
+An unsupported branch or suffix must not force another expression walk for an independent condition.
+Record a bit for the condition only after the ordinary checker agrees on every symbol and type.
+Reuse the terminal read rules and resolve all comparisons against current bindings before publishing any of them.
+Keep short-circuit operands pure. Leave scope, flow, initializers, branch joins and diagnostics to the statement checker.
+
 ### Direct selector answers
 
 Resolve the receiver and namespace in the current body before consuming the parent's direct field answer.
