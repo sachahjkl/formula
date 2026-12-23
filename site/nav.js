@@ -124,39 +124,71 @@
 		}
 	});
 
-	// Subtle scroll-spy on the right "On this page" outline.
-	const outlineLinks = outline ? Array.from(outline.querySelectorAll('a[href^="#"]')) : [];
-	if (outlineLinks.length > 0) {
-		const targets = outlineLinks
-			.map((a) => ({ a, el: document.getElementById(a.getAttribute("href").slice(1)) }))
-			.filter((t) => t.el !== null);
-		let current = null;
-		let scheduled = false;
-		const updateSpy = () => {
-			scheduled = false;
-			if (targets.length === 0) return;
-			// A jump puts a heading at its scroll margin, which covers the bar at each width (style.css, --bar-offset);
-			// the heading is current from 35 px under that place.
-			const cut = (parseFloat(getComputedStyle(targets[0].el).scrollMarginTop) || 61) + 35;
-			let active = targets[0];
-			for (const t of targets) {
-				if (t.el.getBoundingClientRect().top <= cut) active = t;
-				else break;
+	// Scrolling the document as well as the sidebar can undo an anchor jump.
+	const reveal = (panel, link) => {
+		if (!link || panel.scrollHeight <= panel.clientHeight) return;
+		const bounds = panel.getBoundingClientRect();
+		const item = link.getBoundingClientRect();
+		if (item.top < bounds.top || item.bottom > bounds.bottom) {
+			panel.scrollTop += item.top - bounds.top - (panel.clientHeight - item.height) / 2;
+		}
+	};
+	const tree = document.querySelector(".tree");
+	const currentPage = tree?.querySelector('a[aria-current="page"]');
+	const targets = outline ? [...outline.querySelectorAll('a[href^="#"]')]
+		.map((a) => ({ a, el: document.getElementById(a.hash.slice(1)) }))
+		.filter((target) => target.el) : [];
+	const byHash = new Map(targets.map((target) => [target.a.hash, target]));
+	const activeTarget = () => {
+		const margin = parseFloat(getComputedStyle(targets[0].el).scrollMarginTop) || 61;
+		const requested = byHash.get(location.hash);
+		const bottom = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1;
+		// Near the footer several fragment jumps can end at the same scroll position.
+		if (requested) {
+			const top = requested.el.getBoundingClientRect().top;
+			if (Math.abs(top - margin) <= 1 || (bottom && top >= margin)) return requested;
+		}
+		if (bottom && window.scrollY > 0) return targets[targets.length - 1];
+
+		let start = 0;
+		let end = targets.length;
+		while (start + 1 < end) {
+			const middle = Math.floor((start + end) / 2);
+			if (targets[middle].el.getBoundingClientRect().top <= margin + 35) start = middle;
+			else end = middle;
+		}
+		return targets[start];
+	};
+	let current = null;
+	let scheduled = false;
+	let refresh = false;
+	const updateSidebars = () => {
+		scheduled = false;
+		if (refresh && window.innerWidth >= 720) reveal(tree, currentPage);
+		if (targets.length) {
+			const active = activeTarget().a;
+			if (active !== current) {
+				current?.removeAttribute("aria-current");
+				active.setAttribute("aria-current", "location");
+				current = active;
+				refresh = true;
 			}
-			if (active.a !== current) {
-				if (current) current.removeAttribute("aria-current");
-				active.a.setAttribute("aria-current", "location");
-				current = active.a;
-			}
-		};
-		const onScroll = () => {
-			if (!scheduled) {
-				scheduled = true;
-				requestAnimationFrame(updateSpy);
-			}
-		};
-		updateSpy();
-		window.addEventListener("scroll", onScroll, { passive: true });
+			if (refresh && window.innerWidth >= 1100) reveal(outline, current);
+		}
+		refresh = false;
+	};
+	const scheduleUpdate = (event) => {
+		refresh ||= event.type !== "scroll";
+		if (!scheduled) {
+			scheduled = true;
+			requestAnimationFrame(updateSidebars);
+		}
+	};
+	if (currentPage || targets.length) {
+		for (const event of ["pageshow", "resize", "hashchange"]) window.addEventListener(event, scheduleUpdate);
+		if (targets.length) window.addEventListener("scroll", scheduleUpdate, { passive: true });
+		refresh = true;
+		updateSidebars();
 	}
 
 	// Keep the in-page links usable when this script is absent.

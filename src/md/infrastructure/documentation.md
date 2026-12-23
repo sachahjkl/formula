@@ -82,6 +82,11 @@ The docs check extracts every Formula block from the guide HTML and decodes it w
 - **Unified search (`build/site/search-index.json` + `site/nav.js`):** indexes Guide sections, Notes pages, every Reference module and symbol, and each version of the changelog, so `/` search works from every page on the site.
 - **Addresses for search engines:** each page names one canonical address under `SITE_ADDRESS`, the form that the links of the site use (`guide/`, `ref/std/strings/`, `changelog`). GitHub Pages answers for the same page at `x.html`, `x` and `x/index.html`; without a canonical link, a search engine splits one page into several. `sitemap.xml` lists the same addresses, from the list that writes the pages, so a page cannot be written and left out of it. `robots.txt` names the sitemap. The home page carries `WebSite` structured data, which gives the name that a search engine shows for the site.
 
+Desktop sidebars scroll independently to reveal the current link. Moving the document
+to reveal a sidebar link can undo the original anchor jump. At the end of the page,
+several anchors can share the same scroll position. Prefer the requested heading if
+it cannot reach its scroll margin. Otherwise select the last heading on a full scroll.
+
 ## Home page examples
 
 Put a short introduction beside a set of runnable language examples. Use the
