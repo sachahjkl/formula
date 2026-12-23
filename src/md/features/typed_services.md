@@ -484,6 +484,28 @@ The Windows source provider fixture used host separators in a table that require
 At `acb22fc8` the fixture normalizes its paths before binding them. The checker still rejects noncanonical paths.
 Thirteen Linux suites and nine Windows suites under Wine passed in debug and release.
 
+### Injected generation clock qualification
+
+On 2026-12-23, a scripted clock advanced seven nanoseconds per read during a measurement of `src/driver`.
+The sink requested checker passes, procedures and procedure parts. It rejected any use of its own clock.
+At `12d4f838`, only the 15 checker passes appeared. At `dab47aeb`, the sink also received generation details.
+
+| Source | Passes | Procedures | Parts | Clock reads |
+| --- | ---: | ---: | ---: | ---: |
+| Services `dab47aeb` | 15 | 10,308 | 41,232 | 51,556 |
+| Services with RC1 `2bd43c70` | 15 | 10,412 | 41,648 | 52,076 |
+
+For each source, all four ordered event streams matched byte for byte across debug and release at one and sixteen configured threads.
+Injected detail collection used a single generation worker. Native traces on the services driver showed one and sixteen generation workers respectively.
+For each source and mode, the two measured images matched both ordinary builds byte for byte.
+The release image also matched the self-hosted compiler. The scripted intervals test event boundaries and do not measure throughput.
+
+The focused fixture included an assembly procedure and a chain of service calls. It checked the read count, zero times and a short image write.
+Nineteen Linux suites and fourteen Windows suites under Wine passed in both modes.
+The isolated archive with RC1 passed all 43 steps in 7 minutes 3 seconds, including the sixteen determinism steps.
+The archive kept the services tab and classified service interfaces in the shared declaration predicate.
+No later RC1 changes are part of this result.
+
 ## Delivery order and acceptance
 
 1. Bind real and simulated clocks and files using current constructs. Prove that two instances never share state.
