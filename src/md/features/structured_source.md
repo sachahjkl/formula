@@ -283,6 +283,15 @@ Only six of 24 paired checks improved. Both versions reused 788 answers and 490 
 Selective invalidation improves plan selection in the regression. It gives no measured speedup on this corpus.
 The 50 ms target still requires reducing work inside procedure bodies.
 
+### Direct selector answers
+
+Resolve the receiver and namespace in the current body before consuming the parent's direct field answer.
+Use the position slice for this block only. Expansion nodes belong to another file even when their node numbers coincide.
+Verify the current record kind, finished layout, field bounds and name.
+Publish the current field and type. Never carry the parent's field number, offset or type into another program.
+An inline compile-time object still needs value projection. A column, missing field or promoted field needs its own lookup.
+Keep ordinary expression completion for conversions and diagnostics. Index construction still records positions in the new arena.
+
 ### Reuse must account for observations
 
 Separate a source digest, a checked dependency summary and a build cache key.
@@ -493,8 +502,12 @@ Count terminal sites and the local and field reads within them only after public
 
 The generic record test and the conversion test examine the same identifier in the same live scope.
 Share the local lookup and any resolved lexical symbol only within that call.
+Pass the decoded identifier directly to lexical resolution. Record a completed miss separately from a skipped search.
+Reuse that miss for conversion only when no deferred imports, record scopes or namespace extensions can intervene.
 An unresolved lexical name still needs namespace lookup for generic records. Do not treat that result as a lexical declaration.
-Keep local constants, polymorphic bindings, primitive names and expression probes in their original order.
+If a local constant names a procedure, it masks an outer conversion with the same spelling.
+Keep the normal expression path so the reference belongs to the local alias.
+Apply the same rule when the program has no generic records. Keep expression probes first.
 For a qualified name with a single identifier as its base, share the local masking check and the import and member lookups in `Call_Lookup`.
 Check visibility on the declaration before following its alias. Keep the import use from the ordinary lookup.
 A visible generic record in an ordinary import uses the selected symbol for its application. Record the callee reference at the same place.
