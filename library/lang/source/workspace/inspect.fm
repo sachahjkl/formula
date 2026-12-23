@@ -14,14 +14,17 @@ Program_Counts :: struct {
 
 @(private)
 Program_Inspection :: struct {
-	allocator:   Allocator,
-	modules:     []source.Module_Record,
-	imports:     []source.Import_Record,
+	allocator:  Allocator,
+	modules:    []source.Module_Record,
+	imports:    []source.Import_Record,
+	operations: codec.Operations,
+	origins, destinations: []source.Relocation,
 	next_import: int,
 	counts:      Program_Counts,
 }
 
-// Verify an authenticated program prefix from open_catalog without reconstructing text.
+// Verify an authenticated program prefix from open_catalog, including declaration roots and relocations.
+// The inspection does not reconstruct text.
 // The allocator must support individual frees. No allocations escape. Failure returns zero counts.
 inspect_program :: proc(program: []database.Entry, allocator: Allocator) -> (counts: Program_Counts, error: codec.Error) {
 	directory, tables, valid := file_directory_tables(program)
@@ -29,6 +32,7 @@ inspect_program :: proc(program: []database.Entry, allocator: Allocator) -> (cou
 	state := Program_Inspection {.allocator}
 	defer memory.free_slice(state.modules, allocator)
 	defer memory.free_slice(state.imports, allocator)
+	defer codec.destroy_operations(&state.operations, allocator)
 
 	for kind, index in codec.PROGRAM_TABLES {
 		entry := tables[index]
@@ -41,7 +45,9 @@ inspect_program :: proc(program: []database.Entry, allocator: Allocator) -> (cou
 			resources, failure := codec.decode_resources(entry.data, entry.key, allocator)
 			if failure != .None do return {}, failure
 			memory.free_slice(resources, allocator)
-		case .Configuration, .Operations:
+		case .Operations:
+			state.operations, error = codec.decode_operations(entry.data, entry.key, allocator)
+		case .Configuration:
 			_, error = codec.decode_metadata(kind, entry.data, entry.key)
 		case:
 			return {}, .Unsupported_Kind
@@ -52,7 +58,10 @@ inspect_program :: proc(program: []database.Entry, allocator: Allocator) -> (cou
 	// The module codec guarantees a nonempty, contiguous partition starting at zero.
 	last := state.modules[len(state.modules) - 1]
 	if int(last.first_file + last.file_count) != directory.file_count do return {}, .Invalid_Range
+	state.origins      = source.relocation_entries(state.operations.relocations)
+	state.destinations = source.relocation_entries_by_location(state.operations.relocations)
 	if failure := check_file_records(program, directory, &state); failure != .None do return {}, failure
+	if len(state.origins) != 0 || len(state.destinations) != 0 do return {}, .Invalid_Identity
 	if state.next_import != len(state.imports) do return {}, .Invalid_Range
 	return state.counts, .None
 }
@@ -69,10 +78,12 @@ inspect_file :: proc(state: ^Program_Inspection, records: []database.Entry) -> c
 
 	encoded := records[last - 1]
 	if encoded.key != file.syntax do return .Invalid_Digest
-	value, syntax_error := codec.decode_syntax(encoded.data, file.syntax, state.allocator)
+	value, identity_index, syntax_error := codec.decode_indexed_syntax(encoded.data, file.syntax, state.allocator)
 	if syntax_error != .None do return syntax_error
 	defer codec.destroy_syntax(&value, state.allocator)
+	defer codec.destroy_syntax_index(&identity_index, state.allocator)
 	if value.origin != index + 1 do return .Invalid_Identity
+	if !inspect_file_relocations(state, file.source_input, &value, identity_index) do return .Invalid_Identity
 	length := int(value.source_length)
 	if len(value.tokens) > length + 1 do return .Invalid_Size
 
@@ -93,7 +104,7 @@ inspect_file :: proc(state: ^Program_Inspection, records: []database.Entry) -> c
 	if file.unit == (blake3.Digest {}) {
 		if last != 1 || len(file.inline_source) != length do return .Invalid_Size
 	} else {
-		error := inspect_unit(records[:last - 1], file.unit, value.origin, length, state.allocator)
+		error := inspect_unit(records[:last - 1], file.unit, &value, identity_index, state.operations.relocations, state.allocator)
 		if error != .None do return error
 	}
 
@@ -108,27 +119,72 @@ inspect_file :: proc(state: ^Program_Inspection, records: []database.Entry) -> c
 }
 
 @(private = "file")
-inspect_unit :: proc(records: []database.Entry, key: blake3.Digest, origin: u32, length: int, allocator: Allocator) -> codec.Error {
+inspect_file_relocations :: proc(state: ^Program_Inspection, input: bool, syntax: ^source.Syntax, index: codec.Syntax_Identity_Index) -> bool {
+	// Each sorted view advances in file order. A deleted destination need not name a live slot.
+	for len(state.destinations) != 0 && source.identity_file_number(state.destinations[0].location) == syntax.origin {
+		if !input do return false
+		state.destinations = state.destinations[1:]
+	}
+
+	for len(state.origins) != 0 && source.identity_file_number(state.origins[0].identity) == syntax.origin {
+		if !input do return false
+		identity := state.origins[0].identity
+		local    := source.identity_local_id(identity)
+		if source.identity_is_token(identity) {
+			if codec.syntax_token_slot(index, syntax, local) >= 0 do return false
+		} else {
+			slot := codec.syntax_node_slot(index, syntax, local)
+			if slot >= 0 && syntax.nodes[slot].category != .Invalid do return false
+		}
+		state.origins = state.origins[1:]
+	}
+
+	return true
+}
+
+@(private = "file")
+inspect_unit :: proc(records: []database.Entry, key: blake3.Digest, syntax: ^source.Syntax,
+	index: codec.Syntax_Identity_Index, relocations: source.Relocation_Table, allocator: Allocator) -> codec.Error {
+	length := int(syntax.source_length)
 	if len(records) == 0 || length == 0 do return .Invalid_Size
 	last := len(records) - 1
 	if records[last].key != key do return .Invalid_Digest
 	unit, failure := codec.decode_unit(records[last].data, key, allocator)
 	if failure != .None do return failure
 	defer codec.destroy_unit(&unit, allocator)
-	if unit.origin != origin do return .Invalid_Identity
+	if unit.origin != syntax.origin do return .Invalid_Identity
 	if len(unit.declarations) != last do return .Invalid_Size
-	remaining := length
+	file := codec.syntax_node_slot(index, syntax, syntax.root)
+	// The syntax decoder has verified the file root and every link.
+	next_root := syntax.nodes[file].operands[0]
+	cursor    := 0
 
-	for reference, index in unit.declarations {
-		entry := records[index]
+	for reference, position in unit.declarations {
+		entry := records[position]
 		if entry.key != reference.address do return .Invalid_Digest
 		view, error := codec.graph_declaration_view(entry.data, entry.key, allocator)
 		if error != .None do return error
 		defer codec.destroy_graph_declaration_view(&view, allocator)
-		remaining -= len(reference.gap) + len(view.spelling)
-		if remaining < 0 do return .Invalid_Size
+		if len(reference.gap) > length - cursor do return .Invalid_Size
+		cursor += len(reference.gap)
+		if len(view.spelling) > length - cursor do return .Invalid_Size
+		end := cursor + len(view.spelling)
+
+		for root in view.roots {
+			if next_root == 0 do return .Invalid_Range
+			slot := codec.syntax_node_slot(index, syntax, next_root)
+			node := &syntax.nodes[slot]
+			if !source.is_declaration(node.category) || int(node.start) != cursor || int(node.end) != end do return .Invalid_Range
+			physical         := source.node_identity(syntax.origin, node.identity)
+			location, public := source.relocation_resolve(relocations, root)
+			if !public || location != physical do return .Invalid_Identity
+			next_root = node.next
+		}
+
+		cursor = end
 	}
 
-	if remaining != len(unit.final_gap) do return .Invalid_Size
+	if length - cursor != len(unit.final_gap) do return .Invalid_Size
+	if next_root != 0 do return .Invalid_Range
 	return .None
 }

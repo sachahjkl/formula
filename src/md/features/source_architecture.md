@@ -326,6 +326,14 @@ Text enters through lexer and parser. Structured input enters through checked de
 The implicit-ID form of role 16 is a stream of slots. Decode it directly into the consumer's token and node arrays.
 The consumer supplies category tables. Only the adapter chooses native kinds. Never persist these kinds, padding or pointers.
 Keep the arrays private until the decoder has checked every field, ordinal, root, attribute target and graph component.
+Full catalog inspection checks unit declaration groups against the syntax links from `File.a`.
+Each linked root must be a declaration. Its public identity and byte range must match the group in encounter order.
+The operation table has one reader for the checker and the catalog. Resolve public root IDs to their physical locations.
+Full catalog inspection visits each relocation in file order using the table's two sorted views.
+Both endpoints must name input files. The public ID must no longer name a physical node or token in its origin file.
+A retired destination remains valid. Release the syntax indexes after inspecting each file.
+Use direct slots for dense IDs and a sorted index for explicit IDs. Do not reconstruct text or check bindings.
+Lightweight directory, object and selective reads do not compare unit declarations with syntax links.
 Use the caller's scratch allocator for decompression and visits. Explicit IDs need the identity index, even for an edited file inside a dense project.
 Decode that file into persistent records and resolve its references once. Both paths use the same authenticated payload and field reader.
 Both feed the same checker, compile-time evaluator, lowering, SSA optimization, register allocation, backends, output writers and linker.
