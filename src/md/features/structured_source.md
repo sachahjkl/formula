@@ -474,7 +474,23 @@ All 64 uncached builds of the same candidate sources matched the one-thread fixe
 Median check times fell from 169.70 to 167.35 ms, but total build times rose from 397.85 to 400.55 ms.
 After 120 warmups, the candidate built 303,200 lines in 388.95 ms at the median of 80 samples (779,535 lines/s).
 No sample exceeded one million lines/s. Each series uses its own candidate sources for the full builds.
-Compare changes within each series. The next comparison must isolate the cost of replaying conditions with the new lookup code.
+Compare changes within each series.
+
+### Ordinary conditions with the same name lookup code (149ea28f)
+
+Compare 104a5af2 and 149ea28f in A–B–B–A order on the reserved host.
+The checker and tool changes relative to c41a9bc5 have the same stable Git patch ID as 0fd7a986 to 104a5af2.
+This isolates condition replay while keeping the five lookup changes.
+
+All 48 incremental checks matched full builds and the reference images.
+The median body pass fell from 109.03 to 105.55 ms. The median incremental check fell from 153.66 to 149.84 ms.
+Twenty of 24 paired checks improved. The median paired change was −3.71 ms.
+The median incremental build fell from 359.29 to 356.90 ms. The rename worker used 0.289% fewer user instructions.
+Other passes still took 44.24 ms at the median. Reducing the body pass alone leaves only 5.76 ms for it.
+
+All 64 uncached builds of the candidate sources matched the one-thread fixed point and the zero-C bootstrap image.
+Median build times were 393.50 and 392.55 ms. After 120 warmups, the candidate built 303,160 lines
+in 390.60 ms at the median of 80 samples (776,139 lines/s). No sample exceeded one million lines/s.
 
 ### Direct selector answers
 
