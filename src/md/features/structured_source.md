@@ -439,6 +439,26 @@ Check the slice element binding and its current layout. Use the current type for
 Use ordinary size resolution, arithmetic and call effect checks. Leave targets with discarded-result checks to the ordinary checker.
 If the shape or bindings fail the proof, check the body normally.
 
+### Slice forwarding at 2d5e6db3
+
+On 2026-12-23, compare the workers of `d7835f06` and `2d5e6db3` on reserved workhorse.
+Use the frozen baseline driver at sixteen threads in A–B–B–A order.
+The twelve renames in each run matched the clean diagnostics, dependencies, procedure lists, call graphs and executable bytes.
+All four runs reproduced the same twelve digests.
+
+| Worker | Incremental check (ms) | Clean check (ms) | Incremental bodies (ms) | Incremental build (ms) | Clean build (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| d7835f06 | 172.12 | 205.41 | 117.81 | 370.56 | 406.85 |
+| 2d5e6db3 | 172.68 | 203.55 | 118.69 | 373.81 | 401.00 |
+
+Each column gives the median of 24 trials. The scenario retired 0.004% more instructions.
+Complete specialization replays increased from 161 to 309. The median incremental check outside the body interval was 53.94 ms.
+This change extends coverage without a measured latency gain.
+
+In a separate run, count only the replay pass in each rename.
+Of 329 instances of `free_slice`, 148 used the proof and 181 reached the checker without a specialization plan.
+No instance with a plan failed the current proof. Check the availability of template copies before expanding the proof.
+
 ### Sort calls and command-line conditions at 0b1089d1
 
 On 2026-12-23, compare `a9f65993` and `0b1089d1` on reserved workhorse.
