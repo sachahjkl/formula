@@ -1,0 +1,146 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+@(private)
+Predicate_Site :: struct {
+	node, group, width: u32,
+	leaf: Type_Id,
+}
+
+@(private)
+semantic_predicate :: proc(body: ^Body_Checker, block, root: u32) -> bool {
+	p := body.program
+	file := p.files[body.file_index]
+	queries := p.semantic_queries
+	input := &queries.files[body.file_index]
+	signature := &p.types[body.proc_type]
+	base := p.symbols[body.proc_symbol].kind_data.procedure.first_local
+	if p.operators != nil || signature.field_count == 0 || p.local_count != base + signature.field_count ||
+	body.using_count != 0 || body.local_const_count != 0 || body.has_hygienic_scopes || body.comptime_for_count != 0 ||
+	body.run_input.first_local != 0 || body.in_yield_block || body.in_modify_block || body.infer_lambda_result ||
+	body.defer_depth != 0 || body.expand_depth != 0 || body.scope_depth != 0 || body.closure_loop != nil ||
+	body.assignment_target || body.unevaluated_operand || body.hit_polymorphic_call ||
+	!semantic_query_allowed(p, body.file_index, block) do return false
+	end := parsed_body_range_end(file, body.file_index, block)
+	if end == parser.NO_NODE || end > input.nodes || (p.parallel_mode && end > p.pass4_ast_edits.end) do return false
+	key := u64(body.file_index) << 32 | u64(block)
+	if queries.replay_only {
+		if !input.unchanged && !semantic_rename_preserves_procedure(body, block) do return false
+		entry, found := semantic_find(p, body.file_index, key)
+		if !found || entry.details == nil || len(entry.details.predicate) == 0 do return false
+		return replay_predicate(body, file, block + 1, end, entry.details.predicate)
+	}
+
+	buffer: [32]Parameter_Read = ---
+	boundaries: [16]u32 = ---
+	pending: [16]u32 = ---
+	reads := walk_stack_make(buffer)
+	ends := walk_stack_make(boundaries)
+	work := walk_stack_make(pending)
+	defer collections.stack_release(&reads)
+	defer collections.stack_release(&ends)
+	defer collections.stack_release(&work)
+	walk_push(&work, root)
+	for work.count != 0 {
+		work.count -= 1
+		node := work.items[work.count]
+		if !terminal_slot_available(file, node, block + 1, end) do return false
+		value := &file.ast.nodes[node]
+		if value.flags != 0 || value.kind != .Expr_Binary do return false
+		operator := file.ast.tokens[value.token].kind
+		if operator == .Logical_And || operator == .Logical_Or {
+			walk_push(&work, value.b)
+			walk_push(&work, value.a)
+			walk_push(&reads, {.node, type_id = TYPE_BOOL})
+		} else if !resolve_terminal_comparison(body, file, node, block + 1, end, nil, &reads, &ends) do return false
+		walk_push(&ends, reads.count)
+	}
+
+	diagnostics, cycles := p.diagnostic_count, p.cycle_count
+	check_stmt(body, block)
+	if p.error_count != 0 || diagnostics != p.diagnostic_count || cycles != p.cycle_count ||
+	p.table_full || p.parallel_abort || body.hit_polymorphic_call || !verified_parameter_reads(file, reads.items[:reads.count]) do return true
+	first := u32(0)
+	for finish in ends.items[:ends.count] {
+		leaf := reads.items[first].type_id
+		if finish - first > 2 || leaf < TYPE_BOOL || leaf > TYPE_STRING do return true
+		first = finish
+	}
+	sites, allocated := memory.arena_allocate_slice(queries.arena, Predicate_Site, int(ends.count))
+	if !allocated do return true
+	groups := collections.Map(u64, u32) {allocator = memory.arena_allocator(p.arena)}
+	first = 0
+	next := u32(0)
+	for finish, index in ends.items[:ends.count] {
+		read := reads.items[first]
+		width := finish - first
+		first = finish
+		sites[index] = {node = read.node, leaf = read.type_id}
+		if width == 1 && read.symbol == 0 do continue
+		// Local and field numbers are only keys in this check. The child receives a dense position.
+		identity := u64(reads.items[finish - 1].symbol) << 32
+		if width == 2 do identity |= u64(read.symbol) + 1
+		group, known := collections.map_get(&groups, identity)
+		if !known {
+			group = next
+			if collections.map_set(&groups, identity, group) != .None do return true
+			next += width
+		}
+		sites[index].group = group
+		sites[index].width = width
+	}
+	semantic_save(p, key, {predicate = sites})
+	return true
+}
+
+@(private = "file")
+replay_predicate :: proc(body: ^Body_Checker, file: ^Source_File, first, end: u32, sites: []Predicate_Site) -> bool {
+	p := body.program
+	buffer: [16]Parameter_Read = ---
+	reads := walk_stack_make(buffer)
+	defer collections.stack_release(&reads)
+	groups, uses := 0, 0
+	for site in sites {
+		if !terminal_slot_available(file, site.node, first, end) do return false
+		if site.width == 0 do continue
+		if site.width == 2 && !terminal_slot_available(file, file.ast.nodes[site.node].a, first, end) do return false
+		if site.group == reads.count {
+			if !resolve_terminal_read(body, file, site.node, first, end, nil, &reads) ||
+			reads.count != site.group + site.width do return false
+			groups += 1
+		}
+		if reads.items[site.group].type_id != site.leaf do return false
+		uses += 1
+	}
+
+	previous := p.active_bc
+	p.active_bc = body
+	defer p.active_bc = previous
+	body_push_scope(body)
+	defer body_pop_scope(body)
+	if p.table_full || p.parallel_abort do return true
+	for site in sites {
+		file.node_types[site.node] = site.leaf
+		if site.width == 0 do continue
+		read := &reads.items[site.group]
+		file.node_symbols[site.node] = read.symbol
+		root := &reads.items[site.group + site.width - 1]
+		if site.width == 2 {
+			receiver := file.ast.nodes[site.node].a
+			file.node_symbols[receiver] = root.symbol
+			file.node_types[receiver] = root.type_id
+		}
+		binding := &body_bindings(body)[root.binding]
+		if binding.marks != 0 do body_binding_use(body, binding)
+	}
+	body.flow.reachable = false
+	p.semantic_queries.stats.reused += 1
+	p.semantic_queries.stats.bodies += 1
+	p.semantic_queries.stats.predicate_groups += groups
+	p.semantic_queries.stats.predicate_uses += uses
+	p.semantic_queries.stats.predicate_bodies += 1
+	return true
+}

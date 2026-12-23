@@ -318,6 +318,17 @@ For 302,889 lines, 80 samples gave a median of 394.800 ms (767,196 lines/s). Non
 Reject both implementations. Validating each lookup still visits every reference and adds work to ordinary checks.
 Future reuse must amortize validation across multiple references before entering expression dispatch.
 
+### Group dependencies before checking a predicate
+
+For a single return of comparisons joined by logical operators, keep a flat list of sites.
+During capture, group reads by parameter and direct field. Discard these temporary identities after grouping.
+Keep only source nodes, group positions and primitive leaf types. Require the ordinary check to confirm every annotation.
+Replay only unchanged syntax. Exclude integer edits, custom operators, generated nodes, captures and promoted fields.
+Resolve one representative per group against the current scope and layout before publishing any annotation.
+Require the same primitive leaf type. A changed record offset is safe because the current field supplies the offset.
+An invalid last group must leave all earlier sites untouched. Keep the ordinary checker for the entire body on failure.
+Short-circuit operands contain only parameter reads and literals. They cannot write state or call a procedure.
+
 ### Direct selector answers
 
 Resolve the receiver and namespace in the current body before consuming the parent's direct field answer.
