@@ -114,6 +114,11 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
 - **`formula upgrade`** shows the two versions, a spinner while it finds the release, a download bar (the MiB done and in total, the rate, the time left), the check of the signature ([upgrade.md](upgrade.md)), the install, and the link to the changelog of the new version.
 - **An internal compiler error is shown as one**: a box titled "Bug in formula" that says the problem in the words of the user and that the code of the user is not its cause, the line of code and its place, how to report the bug (`formula report <file>` and the address of the issues), and the line of the compiler for the developers of formula ([diagnostics.md](diagnostics.md), "Internal errors").
 - **`--format json`** writes the same events as one JSON object per line: `phase`, `progress`, `diagnostic` (with its place, its length, its labels and its suggestions with their replacement), `result`. Its fields are stable after 1.0.
+- **Memory failures bypass the display buffers.** Send text to standard error and JSON to standard output, or use the supplied writer. Keep these errors visible in quiet mode.
+  Clear any live region before writing the error. Use the same message and JSON fields as for other command errors.
+  Write the single text fragment of each memory error line directly. Other JSON command errors still format marked fragments as Markdown.
+  Record a failed write if the writer cannot accept the complete memory error.
+  Report an arena reservation failure separately from an allocation failure during source inspection.
 - **Decoration needs a terminal.** With no terminal (a pipe, a file, CI), the plain reporter writes the same words as plain lines, one for each phase, then the result (scene 4 of [recordings.md](recordings.md)); the live region does not exist. On a terminal with `NO_COLOR` or `--color never`, the terminal reporter keeps its live region and its glyphs, with no color.
 
 ### formulatool
