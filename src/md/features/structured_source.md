@@ -251,6 +251,38 @@ Count direct edits and additional invalidated callers separately. Count retained
 Keep the previous checks for other edits. If the rename proof or declaration identity is missing, decline reuse.
 This proof permits reuse of syntax plans only. It does not cover all inputs to the checker or establish semantic equivalence.
 
+### Direct caller invalidation (167664a5)
+
+A regression renames a procedure to both shorter and longer names. Only one of two concrete inner instances calls the changed procedure through a bridge.
+The union invalidates both outer uses, including the recursive callers. The independent template shares the edited file.
+Three procedures contain edits, seven callers lose their plans and two procedures in the edited file retain theirs.
+The test also checks reversed edits, an older parent, shifted diagnostics, local context and expansion calls at one and sixteen threads.
+
+Reject the extra syntax traversal. It followed non-call references and raised the median edit without projection from 332.29 to 358.10 ms.
+The replacement uses recorded call edges. Separate instrumented runs on a shared host measured 23.02 and 1.04 ms to construct the two indexes.
+The second index has 20,763 symbol slots and 72,501 edges. Its three arrays occupy 539,164 bytes, excluding arena alignment.
+Median propagation took 0.117 ms for an indexed edit and 0.050 ms for build replay.
+The twelve driver renames each touch two procedures, invalidate four further callers and retain three procedures in edited files.
+
+On a reserved host, compare 87a51238 and 167664a5 in A–B–B–A order on the same frozen driver.
+All 48 comparisons match the full diagnostics, inputs, imports, modifications, procedures, both call graph directions and executable bytes.
+The two candidate runs also match the reference output digests and database bytes.
+Medians in milliseconds across 24 trials per version:
+
+| Operation | 87a51238 | 167664a5 |
+| --- | ---: | ---: |
+| Incremental edit without projection | 332.65 | 333.73 |
+| Incremental procedure bodies | 107.03 | 107.91 |
+| Incremental check | 150.92 | 151.49 |
+| Full check | 181.94 | 182.83 |
+| Incremental build | 349.59 | 351.18 |
+| Full build | 377.63 | 381.64 |
+
+The worker used 0.104% more instructions. The paired median check increased by 1.18 ms.
+Only six of 24 paired checks improved. Both versions reused 788 answers and 490 specialized bodies per rename.
+Selective invalidation improves plan selection in the regression. It gives no measured speedup on this corpus.
+The 50 ms target still requires reducing work inside procedure bodies.
+
 ### Reuse must account for observations
 
 Separate a source digest, a checked dependency summary and a build cache key.
