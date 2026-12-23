@@ -374,6 +374,17 @@ The ordinary check confirms the plan before the index records a whole-body answe
 On replay, resolve the whole list before publishing any reads. Publish the current node types, binding uses and result tuple.
 Use the same proof in a worker's owned body range. If a link in the proof fails, check the full body normally.
 
+### Whole bodies that forward record parameters
+
+Extend the existing operation trace for a single return of a direct call in the same module.
+Keep only parameter slots, argument shapes and the public identity of the callee.
+Use the ordinary check to confirm that the original call and each read need no conversion.
+
+Resolve each argument in the current scope. Allow named structures and plain pointers to named structures.
+Compare each argument's exact current type with the corresponding current parameter type of the callee.
+Check the current callee, call effects, context requirements and result before publishing any operation.
+If a proof fails, check the whole body normally. Reuse the existing call dependency and publication path.
+
 ### Terminal blocks in unchanged bodies
 
 The parent index marks checked terminal sites with one bit per syntax slot in files with a verified site.

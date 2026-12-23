@@ -31,6 +31,7 @@ Semantic_Operation_Data :: struct #raw_union {
 	typed: struct {
 		value: Semantic_Value,
 		slot:  u32,
+		forward_record: bool,
 	},
 }
 
@@ -70,7 +71,7 @@ Operation_Scratch :: struct {
 Semantic_Value :: struct {
 	primitive: Type_Id,
 	kind:      Type_Kind,
-	multi, volatile: bool,
+	multi, volatile, record: bool,
 }
 
 @(private)
@@ -85,6 +86,22 @@ semantic_value :: proc(p: ^Program, type: Type_Id) -> Semantic_Value {
 	return {primitive = type}
 }
 
+// Record shapes select a proof. Equality of current types is checked at the call.
+@(private)
+semantic_argument_value :: proc(p: ^Program, type: Type_Id) -> Semantic_Value {
+	value := semantic_value(p, type)
+	if value.primitive != TYPE_INVALID || !type_id_valid(p, type) do return value
+	info := &p.types[type]
+	record := info
+	if info.kind == .Pointer {
+		if info.is_multi || info.is_volatile || !type_id_valid(p, info.element_type) do return {}
+		record = &p.types[info.element_type]
+	}
+	if record.kind != .Struct || !record.layout_done || record.is_soa || record.is_anonymous ||
+	len(type_declaration_name(record)) == 0 do return {}
+	return {kind = info.kind, record = true}
+}
+
 // Count before checking, then fill the same sequence from the checked nodes.
 // An incomplete condition never contributes a prefix of one of its arms.
 @(private = "file")
@@ -94,6 +111,8 @@ Semantic_Trace :: struct {
 	callee_rejected: bool,
 	stack_exhausted: bool,
 	local_only:      bool,
+	forward_return:  bool,
+	forward_record:  bool,
 	transfer_parameters:     u32,
 	requires_loop_signature: bool,
 	body:       ^Body_Checker,
@@ -124,6 +143,10 @@ trace_operation :: proc(trace: ^Semantic_Trace, kind: Semantic_Operation_Kind, n
 		if binding < LOCAL_SYMBOL_BASE + trace.base || binding - LOCAL_SYMBOL_BASE >= p.local_count do return false
 		operation.data.typed.slot  = binding - LOCAL_SYMBOL_BASE - trace.base
 		operation.data.typed.value = semantic_value(p, file.node_types[target])
+		if kind == .Read && trace.forward_return && operation.data.typed.value.primitive == TYPE_INVALID {
+			operation.data.typed.value = semantic_argument_value(p, file.node_types[target])
+			trace.forward_record |= operation.data.typed.value.record
+		}
 	case .Call:
 		symbol := file.node_symbols[node]
 		if symbol == 0 || symbol >= p.symbol_count || symbol != file.node_symbols[file.ast.nodes[node].a] do return false
@@ -131,6 +154,7 @@ trace_operation :: proc(trace: ^Semantic_Trace, kind: Semantic_Operation_Kind, n
 		if target.kind != .Proc || u32(target.file_index) >= p.syntax_file_count do return false
 		operation.declaration = syntax_procedure_identity(p.semantic_queries.graph, target.file_index, target.decl_node)
 		if operation.declaration == 0 do return false
+		operation.data.typed.forward_record = trace.forward_record
 		if file.node_types[node] == TYPE_VOID {
 			operation.data.typed.value = {primitive = TYPE_VOID}
 		} else {
@@ -426,6 +450,21 @@ trace_statement :: proc(trace: ^Semantic_Trace, current: u32, depth: int, in_loo
 	return false
 }
 
+@(private = "file")
+forwarded_parameter :: proc(body: ^Body_Checker, file: ^Source_File, node, local: u32) -> bool {
+	expression := &file.ast.nodes[node]
+	if expression.kind != .Expr_Ident || expression.flags != 0 || expression.b != 0 do return false
+	name := node_tok_text(body.program, body.file_index, expression.token)
+	if name == "_" do return false
+	binding, found := body_lookup_local_binding(body, name)
+	if !found do return false
+	entry    := &body_bindings(body)[binding]
+	variable := &body.program.locals[local]
+	return entry.local_id == local && !entry.is_scope_param && variable.is_param &&
+		variable.static_symbol == 0 && variable.zip_count == 0 && !variable.is_ref &&
+		!variable.is_soa_ref && !variable.holds_local_closure
+}
+
 // Resolve the complete block before publishing even its first binding. A miss can still use check_stmt.
 @(private = "file")
 resolve_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, base, parameters: u32, expected: Type_Id, scratch: ^Operation_Scratch, previous: Primitive_Signature, edited_trace := false, transfer := TYPE_INVALID) -> (resolved: []Resolved_Operation, ok: bool) {
@@ -433,6 +472,12 @@ resolve_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation
 	// A nil result on success means that every type is already a primitive in the trace.
 	if previous.result != 0 do return nil, previous == primitive_signature(p, base, parameters, expected)
 	file := p.files[body.file_index]
+	call := len(operations) - 2
+	forward_record := call >= 0 && operations[call + 1].kind == .Return &&
+		operations[call].kind == .Call && operations[call].data.typed.forward_record
+	if forward_record && (body.has_hygienic_scopes || body.scope_depth != 0 || body.defer_depth != 0 ||
+	body.unevaluated_operand || body.in_modify_block || body.infer_lambda_result || body.closure_loop != nil ||
+	body.run_input.first_local != 0) do return
 	locals: []Type_Id
 	if len(operations) <= len(scratch.resolved) {
 		resolved = scratch.resolved[:len(operations)]
@@ -475,19 +520,34 @@ resolve_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation
 			if local.slot >= count do return
 			type := p.locals[base + local.slot].type_id if local.slot < parameters else locals[local.slot - parameters]
 			if operation.kind == .Write && (local.slot < parameters || type > TYPE_STRING || resolved[index - 1].type_id != type) do return
-			if transfer == TYPE_INVALID && (local.value.primitive == TYPE_INVALID || local.value != semantic_value(p, type)) do return
+			if forward_record {
+				if operation.kind != .Read || local.slot >= parameters ||
+				!forwarded_parameter(body, file, operation.node, base + local.slot) do return
+				current := semantic_argument_value(p, type)
+				if current != local.value || (current.primitive == TYPE_INVALID && !current.record) do return
+			} else if transfer == TYPE_INVALID && (local.value.primitive == TYPE_INVALID || local.value != semantic_value(p, type)) do return
 			resolved[index] = {type_id = type, symbol = LOCAL_SYMBOL_BASE + base + local.slot}
 		case .Call:
-			name := node_tok_text(p, body.file_index, file.ast.nodes[node.a].token)
+			callee := &file.ast.nodes[node.a]
+			name := node_tok_text(p, body.file_index, callee.token)
 			if is_expression_probe(name) || primitive_type_lookup(name) != TYPE_INVALID do return
 			statement := operation.data.typed.value.primitive == TYPE_VOID
-			direct    := edited_trace || p.parallel_mode || statement
-			symbol    := lookup_file_declaration(p, body.module_index, body.file_index, name) if direct else lookup_module_symbol_in_file(p, body.module_index, body.file_index, name)
+			direct    := edited_trace || p.parallel_mode || statement || forward_record
+			symbol: u32
+			if forward_record {
+				if index != call || node.kind != .Expr_Call || node.flags != 0 ||
+				callee.kind != .Expr_Ident || callee.flags != 0 || callee.b != 0 || name == "_" ||
+				body_find_local_binding(body, name) >= 0 do return
+				symbol = lexical_declaration(p, body.file_index, callee.token, name)
+			} else {
+				symbol = lookup_file_declaration(p, body.module_index, body.file_index, name) if direct else lookup_module_symbol_in_file(p, body.module_index, body.file_index, name)
+			}
 			if symbol == 0 do return
 			target := &p.symbols[symbol]
 			if target.kind != .Proc || target.is_polymorphic || target.is_expand || target.alias_target != 0 ||
 			target.removed || target.type_id == TYPE_INVALID || target.marks & SYMBOL_MARK_WEAK_IMPORT != 0 ||
 			syntax_procedure_identity(p.semantic_queries.graph, target.file_index, target.decl_node) != operation.declaration do return
+			if forward_record && (target.module_index != body.module_index || symbol == p.task_transfer_symbol) do return
 			if direct {
 				if symbol == body.proc_symbol || u32(target.file_index) >= p.syntax_file_count do return
 				origin := p.files[target.file_index]
@@ -501,15 +561,16 @@ resolve_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation
 			signature := &p.types[target.type_id]
 			if operation.data.typed.value.primitive == TYPE_INVALID || operation.data.typed.value != semantic_call_result(p, target) do return
 			result := signature.kind_data.procedure_returns.type_id
-			if !statement && p.parallel_mode && !p.types[result].layout_done do return
+			if !statement && (p.parallel_mode || forward_record) && !p.types[result].layout_done do return
 			argument := node.b
-			if int(signature.field_count) > index do return
+			if int(signature.field_count) > index || (forward_record && int(signature.field_count) != index) do return
 
 			for offset in 0..<signature.field_count {
 				if argument == parser.NO_NODE do return
 				field := p.fields[signature.first_field + offset]
 				input := index - int(signature.field_count - offset)
 				if operations[input].node != argument || resolved[input].type_id != field.type_id || .Variadic in field.flags do return
+				if forward_record && .Scope_Caller in field.flags do return
 				argument = file.ast.nodes[argument].next
 			}
 
@@ -845,6 +906,10 @@ semantic_call_block :: proc(body: ^Body_Checker, block: u32, specialization: ^Sp
 	if queries.replay_only do return len(operations) != 0
 	if len(operations) == 0 {
 		trace := Semantic_Trace {.body, .file, .base, local_only = specialization != nil}
+		statement := &file.ast.nodes[first]
+		trace.forward_return = specialization == nil && statement.kind == .Stmt_Return &&
+			statement.next == parser.NO_NODE && statement.a != parser.NO_NODE &&
+			file.ast.nodes[statement.a].kind == .Expr_Call
 		if element != TYPE_INVALID do trace.transfer_parameters = parameters
 		stop       := first
 		statements := 0
