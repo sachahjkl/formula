@@ -12,6 +12,8 @@ the worker can reserve one exact block of node indices. Fill it in AST order:
 concatenating lists by kind changes the order for mixed triggers.
 
 Index the counts and subscribers by the parser's full node kind enum.
+Keep each kind's subscribers contiguous in the shared plan. The file workers
+can then count and fill the batches without following links for each node.
 The command rejects triggers that include the invalid sentinel or a value
 outside the enum. The checker skips those values when it receives a pack
 directly.

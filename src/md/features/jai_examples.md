@@ -163,6 +163,14 @@ A slice, array or nested pointer cannot reinterpret its elements. The selected
 instance supplies `p.E` in the signature and body. Only argument evaluation
 projects storage, once, including in an expansion.
 
+Before scanning procedure signatures, build a negative name filter from
+every registered polymorphic type, including names that resolve through
+aliases. Build it again for each declaration wave. A new signature can name
+a template from another module or an earlier wave. Keep ordinary lookup for
+possible matches so file-private shadowing and reference tracking still work.
+On a qualified miss, look up the import to preserve its use marker and
+request resolution when the import is deferred.
+
 ## Free operators (24)
 
 An operator is a module procedure. Keep `operator` available as an ordinary
