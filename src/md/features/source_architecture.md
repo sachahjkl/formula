@@ -60,6 +60,8 @@ Keep three kinds of limits separate:
   A short string has a one-byte length. Check positions, tokens and nodes against their 32-bit limits for each file.
   Include the end token and the reserved node at index zero. Files do not share a byte limit.
   Keep compact checks out of the compiler graph, including queries on its declarations.
+  The editor checks a compact revision with the same compiler arena as a command.
+  A smaller private arena can reject a valid spelling before the checker sees its first declaration.
 - The checker reserves address ranges for types, fields, symbols and locals. Workers borrow stable addresses in those ranges.
   Growing one table by copying it invalidates pointers in other workers. Any replacement must preserve addresses and deterministic IDs.
   Worker budgets can only defer work to the coordinator. Compare diagnostics and executable bytes after a retry.
