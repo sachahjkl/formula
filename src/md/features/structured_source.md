@@ -414,6 +414,33 @@ An unresolved lexical name still needs namespace lookup for generic records. Do 
 Keep local constants, polymorphic bindings, primitive names and expression probes in their original order.
 The next call starts a new lookup, including in an unchanged body. No symbol number crosses a revision or a scope change.
 
+### Body checks and record forwarding at 170e8c87
+
+On 2026-12-23, compare release workers from `4a0ec026` and `170e8c87` on the same frozen driver.
+The candidate includes the first-child traversal from `a18329a3` and record forwarding.
+Run A–B–B–A on reserved workhorse with sixteen threads and twelve distinct renames per run.
+All 48 incremental builds matched their clean builds for diagnostics, inputs, imports, modifications, procedures, call edges and executable bytes.
+All four runs also matched the same twelve executable digests.
+
+| Worker | Incremental check (ms) | Clean check (ms) | Incremental bodies (ms) | Incremental build (ms) | Clean build (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4a0ec026 | 171.89 | 209.64 | 118.90 | 368.98 | 412.72 |
+| 170e8c87 | 172.00 | 205.80 | 118.33 | 375.04 | 407.20 |
+
+These are medians of 24 observations per worker. The scenario retired 0.185% fewer instructions.
+The incremental check showed no speed gain. Whole bodies rose from 95 to 96 per build.
+A separate run identified the additional caller as `x509_verify_self_signed`. Both versions reused 687 prefixes.
+
+Profile the baseline separately under load. Match monotonic sample times to the twelve incremental body intervals.
+Of 6,784 user cycle samples, 9.43% fell in `check_expr_body` and 3.35% in `walk_ast_subtree`.
+The last worker sample fell within 29 ms of the first sample in each interval. The calling thread continued through the remaining work.
+
+In a separate instrumented run, 7,826 of 9,183 bodies had ready worker results after retries.
+The ordered loop took 107.23 ms in median. Its 789 calls that grew the generic instance table took 76.40 ms together.
+Across the loop, 1,439 outer calls to `check_instance_body` took 40.41 ms, including nested work.
+These intervals overlap. Their durations cannot be added.
+The next experiment must distinguish the cost of constructing instances from checking their bodies and resuming callers in declaration order.
+
 ### Direct call comparison at 47573468
 
 On 2026-12-23, two instrumented release workers checked the same twelve renames of the frozen `8b1044ca` driver.

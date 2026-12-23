@@ -42,6 +42,20 @@ On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met
 The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.
 Keep the Modus code quality goal: at most 1.5 times LLVM's execution time on the comparison workloads.
 
+## AST traversal and record forwarding at 170e8c87
+
+On 2026-12-23, workhorse ran the release self-build gate at sixteen threads with the cache disabled.
+The candidate compiled 301,714 lines. After 120 warmups, the median of 80 samples was 415.750 ms (725,710 lines/s).
+The last 24 had a median of 414.100 ms. All images matched the single-thread reference and the installed compiler.
+No sample beat 301.714 ms. The throughput gate failed.
+
+On the same reserved host, alternate the order of the two compilers for 40 pairs on the sources of `4a0ec026`.
+The baseline median was 422.65 ms. The candidate median was 420.15 ms and it won 24 pairs.
+All 80 images matched the baseline reference. This small difference does not establish a sustained throughput gain.
+
+Separately, on core 4 under load, the first-child change alone reduced instructions from 16,330,838,790 to 16,300,619,877 per build.
+The four single-thread builds in A–B–B–A order used identical sources and produced identical bytes.
+
 ## Structured task transfers at 99c97a41
 
 On 2026-12-23, the reserved workhorse built 301,107 lines with 16 threads and no compiler cache.
