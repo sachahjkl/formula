@@ -227,6 +227,14 @@ If the argument is itself a call, its argument range takes precedence.
 Do not add ranges to unrelated nodes in place of the parser's optional
 inspection spans.
 
+### Reference streams after a rename
+
+A direct rename preserves node and token identities. It can still change an active branch in another file.
+Validate both ordered reference streams against current bindings, including shorthand and scope-only uses.
+Only a complete match permits copying the checked parent streams directly into the child arena.
+If either stream differs, rebuild both from current declarations and spans. Never keep a slice into the parent index.
+Splices and relocations use the ordinary reconstruction path.
+
 ### Reuse must account for observations
 
 Separate a source digest, a checked dependency summary and a build cache key.
@@ -336,6 +344,17 @@ All 48 rename pairs matched on diagnostics, inputs, imports, procedures, both ca
 Each renamed executable also matched across the four runs.
 Six release pairs reused 418 machine procedures each. The mixed fixture reused 13, with seven specialization prefixes and 28 length comparisons.
 Both release images matched their respective baselines. All CLI builds of the fixture returned 42 with identical service reports and bytes.
+
+### Whole bodies that return parameter reads
+
+For a body with one explicit return, verify each result in source order.
+Accept a list of parameter reads and direct field chains, including chains through plain pointers.
+Use the selector-prefix resolver for each chain. Check the current binding, each field and the exact type in each result slot.
+Reject conversions, promoted fields and reads with effects that the proof cannot reproduce.
+
+The ordinary check confirms the plan before the index records a whole-body answer. The answer stores no local, field or type identifiers.
+On replay, resolve the whole list before publishing any reads. Publish the current node types, binding uses and result tuple.
+Use the same proof in a worker's owned body range. If a link in the proof fails, check the full body normally.
 
 ### Reserved host profile at 99c97a41
 
