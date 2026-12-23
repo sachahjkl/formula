@@ -1,0 +1,126 @@
+#module semantic_call_groups
+
+semantic :: #import "structured_semantics.fm"
+#import "formula:checker"
+#import "std:bytes"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+CALLERS :: `#module application
+pipeline :: proc(value: Input) -> int {
+	first := step(value)
+	send(first)
+	second := step(first)
+	send(second)
+	if second < 0 {
+		second := step(first)
+		send(second)
+		return finish(second)
+	}
+	first := step(second)
+	send(first)
+	return finish(first)
+}
+main :: proc() -> int { return pipeline(39) }
+`
+
+TARGETS :: `#module application
+#if #defined(WIDE) { Input :: u64 } else { Input :: int }
+#if #defined(SHIFT) {
+	before :: proc(a, b, c: int) -> int { sum := a + b; return sum + c }
+}
+step :: proc(value: int) -> int { return value + 1 }
+send :: proc(value: int) {}
+#if #defined(WRONG) {
+	finish :: proc(value: bool) -> int { return int(value) }
+} else #if #defined(REBOUND) {
+	finish :: proc(value: int) -> int { return value + 1 }
+} else {
+	finish :: proc(value: int) -> int { return value }
+}
+`
+
+@(test)
+many_call_groups :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	allocator := memory.arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-many-groups-*", allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	defer _ = os.remove_all(folder)
+	groups :: 64
+	source := strings.builder_make(0, allocator)
+	_, _ = strings.builder_write_string(&source, "#module application\n")
+	for index in 0..<groups do _, _ = format.writeln_builder(&source, "next_{} :: proc(value: int) -> int {{ return value + 1 }}", index)
+	_, _ = strings.builder_write_string(&source, "chain :: proc(a, b, c, d: int) -> int {\nvalue := a + b + c + d\n")
+	for index in 0..<groups {
+		_, _ = format.writeln_builder(&source, "value := next_{}(value)", index)
+		_, _ = format.writeln_builder(&source, "value := next_{}(value)", index)
+	}
+	_, _ = strings.builder_write_string(&source, "return value\n}\nmain :: proc() -> int { return chain(1, 2, 3, 4) }\n")
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) strings.to_string(&source)), .None) do return
+	data, frozen := semantic.freeze_semantic_fixture(test, folder, &arena)
+	if !frozen do return
+	graph, opened := semantic.read_semantic_graph(test, data, allocator)
+	if !opened do return
+	parent, captured := semantic.check_small_semantic_graph(test, &graph, &arena, true)
+	if !captured || !testing.expect(test, parent.checked, parent.diagnostics) do return
+	for threads in u32.[1, 16] {
+		replay, ok := semantic.check_small_semantic_graph(test, &graph, &arena, true, &parent.index,
+			replay_only = true, replay_threads = threads)
+		if !ok || !testing.expect(test, replay.checked, replay.diagnostics) do return
+		testing.expect_value(test, replay.call_groups, groups)
+		testing.expect_value(test, replay.grouped_calls, groups * 2)
+		testing.expect_value(test, replay.grouped_locals, groups * 2 + 1)
+		testing.expect_value(test, replay.context_edges, parent.context_edges)
+		testing.expect(test, bytes.equal(parent.image, replay.image))
+	}
+}
+
+@(test)
+call_groups :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	allocator := memory.arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-call-groups-*", allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	defer _ = os.remove_all(folder)
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) CALLERS), .None) do return
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "targets.fm"), transmute([]u8) TARGETS), .None) do return
+	data, frozen := semantic.freeze_semantic_fixture(test, folder, &arena)
+	if !frozen do return
+	graph, opened := semantic.read_semantic_graph(test, data, allocator)
+	if !opened do return
+	parent, captured := semantic.check_small_semantic_graph(test, &graph, &arena, true)
+	if !captured || !testing.expect(test, parent.checked, parent.diagnostics) do return
+	for define in string.["", "SHIFT", "REBOUND", "WRONG", "WIDE"] {
+		clean, checked := semantic.check_small_semantic_graph(test, &graph, &arena, false, define = define, warnings = true)
+		if !checked do return
+		for threads in u32.[1, 16] {
+			replay, ok := semantic.check_small_semantic_graph(test, &graph, &arena, true, &parent.index,
+				define = define, replay_only = true, replay_threads = threads, warnings = true)
+			if !ok do return
+			grouped := define == "" || define == "SHIFT"
+			testing.expect_value(test, replay.call_groups, 3 if grouped else 0)
+			testing.expect_value(test, replay.grouped_calls, 10 if grouped else 0)
+			testing.expect_value(test, replay.grouped_locals, 4 if grouped else 0)
+			testing.expect_value(test, replay.diagnostics, clean.diagnostics)
+			if define == "WRONG" || define == "WIDE" {
+				testing.expect(test, !clean.checked && !replay.checked && len(clean.diagnostics) != 0)
+				continue
+			}
+			if !testing.expect(test, clean.checked && replay.checked, clean.diagnostics) do return
+			testing.expect_value(test, replay.context_edges, clean.context_edges)
+			testing.expect(test, replay.context_edges >= 10)
+			testing.expect(test, bytes.equal(clean.image, replay.image))
+			if define == "REBOUND" do testing.expect(test, !bytes.equal(parent.image, replay.image))
+			if threads == 1 do testing.expect(test, checker.syntax_scopes_preserved(&graph, &clean.index, &replay.index, &arena))
+		}
+	}
+}

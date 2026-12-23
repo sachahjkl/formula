@@ -360,6 +360,19 @@ The candidate won 15 of 32 pairs. Separately, `formulatool measure --self-build`
 After 120 warmups, 80 samples gave a median of 392.800 ms for 303,000 lines (771,385 lines/s).
 None met the 303.000 ms budget. The throughput check exited with status 1.
 
+### Validate calls before publishing inferred locals
+
+The file binding index rejects a changed declaration or signature. It does not publish a symbol for an individual body.
+For a complete sequence of direct calls and inferred locals, retain the primitive parameter and result types.
+Group calls by declaration only after ordinary resolution has proved every argument, initializer and return.
+Require the same spelling at each grouped call. Exclude aliases, indirect calls, loops, custom operators and edited calls.
+Keep primitive arithmetic, assignments and branches in their checked order. Preserve the flow journal at every join.
+Check the source range at capture. Workers must reserve space for all locals and all calls, including repeated calls.
+Validate the current parameter types and one complete call per group before publishing the first local.
+The same exact primitive inputs and results determine each inferred local in declaration order.
+Keep local slots relative to the current procedure. Never store a previous program's symbol in the plan.
+Publish every use, context edge and effect at its own call site. A failed dependency leaves the whole body available for ordinary checking.
+
 ### Direct selector answers
 
 Resolve the receiver and namespace in the current body before consuming the parent's direct field answer.
