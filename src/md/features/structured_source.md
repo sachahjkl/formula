@@ -462,6 +462,20 @@ The twelve renamed graphs matched the full builds and the reference images.
 The collision test checks both ends of eight-byte and sixteen-byte names after shadowing.
 Removing the final eight-byte comparison confused distinct locals in the compiler itself.
 
+### Reserved name lookup measurements (104a5af2)
+
+Compare 0fd7a986 and 104a5af2 in A–B–B–A order on the reserved host.
+All 48 incremental checks matched full builds and the reference images.
+The median body pass fell from 110.63 to 108.97 ms. The median incremental check fell from 155.29 to 153.16 ms.
+Sixteen of 24 paired checks improved. The median incremental build fell from 362.72 to 357.97 ms.
+The rename worker used 0.332% fewer user instructions.
+
+All 64 uncached builds of the same candidate sources matched the one-thread fixed point.
+Median check times fell from 169.70 to 167.35 ms, but total build times rose from 397.85 to 400.55 ms.
+After 120 warmups, the candidate built 303,200 lines in 388.95 ms at the median of 80 samples (779,535 lines/s).
+No sample exceeded one million lines/s. Each series uses its own candidate sources for the full builds.
+Compare changes within each series. The next comparison must isolate the cost of replaying conditions with the new lookup code.
+
 ### Direct selector answers
 
 Resolve the receiver and namespace in the current body before consuming the parent's direct field answer.
