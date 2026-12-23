@@ -448,6 +448,10 @@ Keep the seed able to compile the primary compiler before using new syntax there
 Bind the benchmark clock once at the entry of the headless source worker.
 Keep the signed nanosecond result: zero is a valid sample and negative readings indicate failure.
 Use a scripted provider to verify elapsed time without relying on the host scheduler.
+Use the injected measurement clock for checker pass boundaries as well as build phases.
+Borrow the state and reader through `Check_Steps` only during the synchronous checker call.
+Take one reading at each transition and share it between the adjacent passes.
+Skip pass readings when no sink subscribes to them. Keep per-procedure generation spans on the native path.
 Test a failed source read, a failed output write and a fixed clock through real compiler entry points.
 Route final artifacts through a synchronous writer. The writer borrows each image only for the call.
 Check the byte count before reporting success. Report the first image size even if a debug annex follows.
