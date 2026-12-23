@@ -1,0 +1,227 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+@(private)
+prepare_terminal_sites :: proc(body: ^Body_Checker, block: u32) {
+	p := body.program
+	file := body.file_index
+	queries := p.semantic_queries
+	previous := p.previous_queries
+	if previous != nil && int(file) < len(previous.files) do body.terminal_sites = previous.files[file].terminal_sites
+	if queries.replay_only && len(body.terminal_sites) == 0 do return
+	if !semantic_source_query_allowed(p, file, block) do return
+	end := parsed_body_range_end(p.files[file], file, block)
+	if end == parser.NO_NODE || end <= block || end > queries.files[file].nodes do return
+	if p.parallel_mode && (!semantic_worker_node(p, file, block) || end > p.pass4_ast_edits.end) do return
+	if len(body.terminal_sites) != 0 {
+		input := &queries.files[file]
+		if !input.unchanged && !semantic_rename_preserves_procedure(body, block) do body.terminal_sites = nil
+	}
+	if queries.replay_only && len(body.terminal_sites) == 0 do return
+	body.terminal_first = block
+	body.terminal_end = end
+	body.capture_terminal_sites = !queries.replay_only
+}
+
+@(private = "file")
+terminal_slot_available :: proc(file: ^Source_File, node, first, end: u32) -> bool #force_inline {
+	return node >= first && node < end && file.node_types[node] == TYPE_INVALID && file.node_symbols[node] == 0
+}
+
+@(private = "file")
+terminal_literal :: proc(p: ^Program, file: ^Source_File, value: ^parser.Ast_Node, expected: Type_Id) -> bool {
+	type := &p.types[type_unwrap_distinct(p, expected)]
+	#partial switch value.kind {
+	case .Expr_Bool:
+		return type.kind == .Bool
+	case .Expr_Int:
+		return type.kind == .Int && !integer_literal_needs_range_check(file, value.token, type.size)
+	case .Expr_String:
+		return expected == TYPE_STRING || expected == TYPE_CSTRING
+	case .Expr_Nil:
+		return type.kind == .Pointer || type.kind == .Slice || type.kind == .Rawptr || type.kind == .Cstring
+	}
+	return false
+}
+
+@(private = "file")
+resolve_terminal_read :: proc(body: ^Body_Checker, file: ^Source_File, node, first, end: u32, planned: []Read_Declaration, reads: ^collections.Stack(Parameter_Read)) -> bool {
+	base := body.program.symbols[body.proc_symbol].kind_data.procedure.first_local
+	start := reads.count
+	if resolve_parameter_read(body, node, base, 0, first, end, nil, reads, statement_replay = true,
+	planned = planned, field_hint = false) != .Ready do return false
+	for read in reads.items[start:reads.count] {
+		if file.node_types[read.node] != TYPE_INVALID do return false
+	}
+	return true
+}
+
+@(private = "file")
+Terminal_Block :: struct {
+	declarations: collections.Stack(Read_Declaration),
+	statement: u32,
+	tuple: Type_Id,
+}
+
+@(private = "file")
+resolve_terminal_block :: proc(body: ^Body_Checker, file: ^Source_File, root, end: u32, braced: bool, plan: ^Terminal_Block, reads: ^collections.Stack(Parameter_Read), ends: ^collections.Stack(u32)) -> bool {
+	p := body.program
+	nodes := file.ast.nodes
+	first := root + 1 if braced else root
+	current := nodes[root].a if braced else root
+
+	for terminal_slot_available(file, current, first, end) && nodes[current].kind == .Stmt_Var_Decl {
+		statement := &nodes[current]
+		count := plan.declarations.count
+		if !braced || statement.flags != 0 || statement.b != parser.NO_NODE ||
+		!terminal_slot_available(file, statement.a, first, end) ||
+		!terminal_slot_available(file, statement.c, first, end) do return false
+		target := &nodes[statement.a]
+		if target.kind != .Field || target.flags != 0 || target.next != parser.NO_NODE ||
+		nodes[statement.c].next != parser.NO_NODE do return false
+		name := node_tok_text(p, body.file_index, target.token)
+		if name == "_" do return false
+		start := reads.count
+		if !resolve_terminal_read(body, file, statement.c, first, end, plan.declarations.items[:count], reads) do return false
+		type := reads.items[start].type_id
+		if !plain_return_read_type(p, type) || inferred_local_type(p, type, convert_relative = false) != type do return false
+		if !collections.stack_push(&plan.declarations, {statement = current, .name, first = start, end = reads.count, type_id = type}) do return false
+		current = statement.next
+	}
+
+	if !terminal_slot_available(file, current, first, end) do return false
+	statement := &nodes[current]
+	if statement.kind != .Stmt_Return || statement.flags != 0 || statement.next != parser.NO_NODE do return false
+	plan.statement = current
+	results := p.types[body.proc_type].kind_data.procedure_returns
+	if results.count > 1 {
+		tuple := results.type_id
+		if !type_id_valid(p, tuple) || p.types[tuple].kind != .Tuple ||
+		p.types[tuple].field_count != results.count do return false
+		plan.tuple = tuple
+	}
+	value := statement.a
+	for index in 0..<results.count {
+		field := &p.fields[results.first_field + index]
+		type := field.type_id
+		if len(field.name) != 0 || .Has_Default in field.flags || !plain_return_read_type(p, type) ||
+		(results.count == 1 && type != results.type_id) ||
+		(plan.tuple != TYPE_INVALID && p.fields[p.types[plan.tuple].first_field + index].type_id != type) ||
+		!terminal_slot_available(file, value, first, end) || nodes[value].flags != 0 do return false
+		start := reads.count
+		if terminal_literal(p, file, &nodes[value], type) {
+			if !collections.stack_push(reads, {node = value, type_id = type}) do return false
+		} else if !resolve_terminal_read(body, file, value, first, end, plan.declarations.items[:plan.declarations.count], reads) ||
+		reads.items[start].type_id != type do return false
+		if !collections.stack_push(ends, reads.count) do return false
+		value = nodes[value].next
+	}
+	return value == parser.NO_NODE
+}
+
+@(private = "file")
+record_terminal_site :: proc(body: ^Body_Checker, root: u32) {
+	queries := body.program.semantic_queries
+	input := &queries.files[body.file_index]
+	if len(input.terminal_sites) == 0 {
+		sites, allocated := memory.arena_allocate_slice(queries.arena, u8, (int(input.nodes) + 7) / 8)
+		if !allocated do return
+		input.terminal_sites = sites
+	}
+	input.terminal_sites[root >> 3] |= u8(1) << (root & 7)
+}
+
+@(private)
+check_terminal_site :: proc(body: ^Body_Checker, root: u32, braced: bool) -> bool {
+	if root < body.terminal_first || root >= body.terminal_end do return false
+	bit := u8(1) << (root & 7)
+	replay := int(root >> 3) < len(body.terminal_sites) && body.terminal_sites[root >> 3] & bit != 0
+	if !replay && !body.capture_terminal_sites do return false
+	p := body.program
+	if body.defer_depth != 0 || body.expand_depth != 0 || body.comptime_for_count != 0 ||
+	body.has_hygienic_scopes || body.run_input.first_local != 0 || body.closure_loop != nil ||
+	body.in_yield_block || body.in_modify_block || body.infer_lambda_result || body.assignment_target ||
+	body.unevaluated_operand || !type_id_valid(p, body.proc_type) || p.types[body.proc_type].kind != .Proc ||
+	p.symbols[body.proc_symbol].file_index != body.file_index ||
+	!semantic_source_query_allowed(p, body.file_index, root) do return false
+
+	file := p.files[body.file_index]
+	end := body.terminal_end
+	if braced {
+		if file.ast.nodes[root].flags != 0 do return false
+		end = parsed_body_range_end(file, body.file_index, root)
+		if end == parser.NO_NODE || end <= root || end > body.terminal_end do return false
+	}
+	read_buffer: [16]Parameter_Read = ---
+	range_buffer: [4]u32 = ---
+	reads := walk_stack_make(read_buffer)
+	ends  := walk_stack_make(range_buffer)
+	defer collections.stack_release(&reads)
+	defer collections.stack_release(&ends)
+	declaration_buffer: [4]Read_Declaration = ---
+	plan := Terminal_Block {declarations = walk_stack_make(declaration_buffer)}
+	defer collections.stack_release(&plan.declarations)
+	if !resolve_terminal_block(body, file, root, end, braced, &plan, &reads, &ends) do return false
+	declarations := plan.declarations.items[:plan.declarations.count]
+	operands := reads.items[:reads.count]
+	if p.parallel_mode && (p.local_count > p.parallel_local_limit ||
+	u32(len(declarations)) > p.parallel_local_limit - p.local_count) do return false
+
+	if !replay {
+		diagnostics, cycles, base := p.diagnostic_count, p.cycle_count, p.local_count
+		if braced {
+			// A verified whole block already covers its final return.
+			body.capture_terminal_sites = false
+			check_scoped_statement_list(body, file.ast.nodes[root].a)
+			body.capture_terminal_sites = true
+		} else {
+			check_statement_return(body, root)
+		}
+		if p.error_count != 0 || p.diagnostic_count != diagnostics || p.cycle_count != cycles ||
+		p.table_full || p.parallel_abort || body.hit_polymorphic_call || body.flow.reachable ||
+		p.local_count - base != u32(len(declarations)) ||
+		file.node_types[plan.statement] != plan.tuple || !verified_parameter_reads(file, operands) do return true
+		for &declaration, index in declarations {
+			if !verified_read_declaration(file, &declaration, operands[declaration.first:declaration.end], base + u32(index)) do return true
+		}
+		record_terminal_site(body, root)
+		return true
+	}
+
+	if publish_terminal_block(body, file, &plan, operands, ends.items[:ends.count], braced) && body.capture_terminal_sites {
+		record_terminal_site(body, root)
+	}
+	return true
+}
+
+@(private = "file")
+publish_terminal_block :: proc(body: ^Body_Checker, file: ^Source_File, plan: ^Terminal_Block, reads: []Parameter_Read, ends: []u32, braced: bool) -> bool {
+	p := body.program
+	if braced do body_push_scope(body)
+	defer if braced do body_pop_scope(body)
+	if p.table_full || p.parallel_abort do return false
+	read_count := 0
+	first := u32(0)
+	for &declaration in plan.declarations.items[:plan.declarations.count] {
+		if !publish_read_declaration(body, file, &declaration, reads[first:declaration.end]) do return false
+		read_count += int(declaration.end - first)
+		first = declaration.end
+	}
+	for end in ends {
+		if end == first + 1 && reads[first].symbol == 0 {
+			file.node_types[reads[first].node] = reads[first].type_id
+		} else {
+			publish_parameter_read(body, file, reads[first:end])
+			read_count += int(end - first)
+		}
+		first = end
+	}
+	file.node_types[plan.statement] = plan.tuple
+	body.flow.reachable = false
+	p.semantic_queries.stats.terminal_blocks += 1
+	p.semantic_queries.stats.terminal_reads  += read_count
+	return true
+}

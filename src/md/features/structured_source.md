@@ -374,6 +374,27 @@ The ordinary check confirms the plan before the index records a whole-body answe
 On replay, resolve the whole list before publishing any reads. Publish the current node types, binding uses and result tuple.
 Use the same proof in a worker's owned body range. If a link in the proof fails, check the full body normally.
 
+### Terminal blocks in unchanged bodies
+
+The parent index marks checked terminal sites with one bit per syntax slot in files with a verified site.
+The bit carries no binding, layout, type or flow state.
+Use it only in an unchanged parsed procedure, including a verified rename outside its body.
+For a worker, require the entire procedure range to belong to that worker.
+
+A site is a terminal return or a braced list of ordinary inferred declarations followed by a return.
+This includes both forms of an `if` arm. The surrounding statement still checks the condition and joins its branches.
+Resolve all reads before publishing any result. Use the live lexical scope and current direct field layouts.
+Within a list, add each provisional local after resolving its initializer. Check every return slot against the current signature.
+Allow plain literals that need no conversion or evaluation.
+Leave calls, writes, embedded control flow, named or default results, and special scopes to the ordinary check.
+Also exclude implicit, promoted, volatile and relative reads. Grow the provisional declaration list on demand.
+
+The ordinary check confirms each site before it can enter the index.
+Publish uses and inferred locals in source order. Use the ordinary scope and initializer operations for a braced list.
+Publish the current result tuple and end the same flow path as the ordinary return.
+If any part fails verification, check the site normally.
+Count terminal sites and the local and field reads within them only after publication.
+
 ### Statement reuse at c86dd719
 
 On 2026-12-23, two reserved ABBA runs compared release workers from `245454bb` and `c86dd719` on the same frozen `245454bb` driver.
