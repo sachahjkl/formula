@@ -439,6 +439,13 @@ Check the slice element binding and its current layout. Use the current type for
 Use ordinary size resolution, arithmetic and call effect checks. Leave targets with discarded-result checks to the ordinary checker.
 If the shape or bindings fail the proof, check the body normally.
 
+For the overload pass that defers array borrows, a prepared copy without a specialization plan can carry a syntax shape bit.
+The bit belongs to a copy of an unchanged declaration. It contains no checked bindings or types.
+Under error suppression, use this bit only to try the full proof with the current bindings and types.
+Do not restore a specialization plan or record syntax references on this path.
+Keep ordinary arithmetic, layout and call effect checks. If the proof fails, leave the body and overload order to the ordinary checker.
+Exclude expression probes, syntax use tracking and checks that already have errors.
+
 ### Slice forwarding at 2d5e6db3
 
 On 2026-12-23, compare the workers of `d7835f06` and `2d5e6db3` on reserved workhorse.
@@ -457,7 +464,16 @@ This change extends coverage without a measured latency gain.
 
 In a separate run, count only the replay pass in each rename.
 Of 329 instances of `free_slice`, 148 used the proof and 181 reached the checker without a specialization plan.
-No instance with a plan failed the current proof. Check the availability of template copies before expanding the proof.
+No instance with a plan failed the current proof.
+
+Tracing the outermost diagnostic suppression on `b7973d08` located all 2,172 missing plans in
+`select_group_member`. It instantiates a candidate while testing its arguments.
+`take_template_copy` records the request but omits the specialization under suppression.
+Compare the real `memory.free` group against a separately indexed direct call to `memory.free_slice`.
+Changing the element layout must change the byte count in both builds.
+Switching from the group to a direct call must preserve the references of the current graph.
+Exercise the same call shape with a service-dependent target. Two lexical providers must keep distinct dispatch targets.
+Removing a provider must produce the same diagnostic as a clean check.
 
 The isolated archive of `2d5e6db3` with RC1 `c833db4e` passed all 43 steps in 8 minutes 10 seconds.
 The suite covered 1,552 test files and all sixteen determinism steps.

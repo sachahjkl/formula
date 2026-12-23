@@ -1537,7 +1537,8 @@ lambda_result :: proc(p: ^Program, signature, result: Type_Id) -> bool {
 }
 
 @(private = "file")
-check_instance_body :: proc(p: ^Program, symbol, first_binding: u32, scope: ^Nested_Scope, specialization: ^Specialization, mask: []bool, expected_result := TYPE_INVALID) -> bool {
+check_instance_body :: proc(p: ^Program, symbol, first_binding: u32, scope: ^Nested_Scope, specialization: ^Specialization,
+	mask: []bool, expected_result: Type_Id, try_suppressed_forwarding: bool) -> bool {
 	instance    := p.symbols[symbol]
 	declaration := p.files[instance.file_index].ast.nodes[instance.decl_node]
 	if declaration.c == parser.NO_NODE do return true
@@ -1557,8 +1558,12 @@ check_instance_body :: proc(p: ^Program, symbol, first_binding: u32, scope: ^Nes
 		if p.types[instance.type_id].kind_data.procedure_returns.count != 0 && stmt_can_fallthrough(p, instance.file_index, declaration.c) {
 			program_error(p, instance.file_index, declaration.token, "procedure with return value must end with a return", "E5108")
 		}
-	} else if scope != nil || specialization == nil || !slice.equal(specialization.mask, mask) || !semantic_call_block(&body, declaration.c, specialization) {
-		check_stmt(&body, declaration.c)
+	} else {
+		replayed := try_suppressed_forwarding && suppressed_slice_forwarding(&body, declaration.c)
+		if !replayed && (scope != nil || specialization == nil || !slice.equal(specialization.mask, mask) ||
+			!semantic_call_block(&body, declaration.c, specialization)) {
+			check_stmt(&body, declaration.c)
+		}
 	}
 	p.symbols[symbol].kind_data.procedure.local_count = p.local_count - p.symbols[symbol].kind_data.procedure.first_local
 	return true
@@ -1974,7 +1979,11 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 		bindings, &binding_count, scope, arg_types, infer = false, shared = declaration != nil) do return 0, false
 	key_types, ordered_is_val, ordered_vals := ordered_arguments(p, bc.file_index, cn.token, ordered_names, bindings[:binding_count],
 		"cannot infer polymorphic type parameter", first_result) or_return
-	new_sid       := specialize_procedure(p, template_sym, bc.file_index, cn.token, ordered_names, key_types, ordered_is_val, ordered_vals, comptime_mask) or_return
+	// Only the first polymorphic overload pass defers array borrows.
+	overload_forwarding := defer_borrow != nil && p.suppress_errors && !bc.unevaluated_operand &&
+		bc.proc_symbol != 0 && bc.expand_depth == 0 && !bc.in_yield_block
+	new_sid := specialize_procedure(p, template_sym, bc.file_index, cn.token, ordered_names, key_types, ordered_is_val,
+		ordered_vals, comptime_mask, overload_forwarding = overload_forwarding) or_return
 	result, bound := bind_instance_arguments(bc, new_sid, cn.token, comptime_mask, var_idx, cargs[:tparam_count], has_arg[:tparam_count], has_modify)
 	if bound && repeatable && !has_modify && !borrows_array && p.error_count == 0 do remember_inference(bc, template_sym, result, tparams[:tparam_count], arg_types[:tparam_count])
 	return result, bound
@@ -1982,7 +1991,8 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 
 @(private)
 specialize_procedure :: proc(p: ^Program, template_sym: u32, file: File_Id, tok: u32, ordered_names: []string,
-	key_types: []Type_Id, ordered_is_val: []bool, ordered_vals: []i64, comptime_mask: []bool, expected_result := TYPE_INVALID) -> (u32, bool) {
+	key_types: []Type_Id, ordered_is_val: []bool, ordered_vals: []i64, comptime_mask: []bool,
+	expected_result := TYPE_INVALID, overload_forwarding := false) -> (u32, bool) {
 	tsym  := p.symbols[template_sym]
 	tf    := p.files[tsym.file_index]
 	tdecl := tf.ast.nodes[tsym.decl_node]
@@ -2046,7 +2056,10 @@ specialize_procedure :: proc(p: ^Program, template_sym: u32, file: File_Id, tok:
 
 		// Clone only the polymorphic procedure's AST subtree (with fresh per-instance `node_types` and `node_symbols`).
 		specialization: ^Specialization
-		inst_file_id, inst_decl_node        := clone_subtree_for_expand(p, tsym.file_index, tsym.decl_node, file, tok, template_sym, specialization = &specialization) or_return
+		slice_forwarding: bool
+		shape := &slice_forwarding if overload_forwarding && scope == nil && !has_modify else nil
+		inst_file_id, inst_decl_node := clone_subtree_for_expand(p, tsym.file_index, tsym.decl_node, file, tok, template_sym,
+			specialization = &specialization, slice_forwarding = shape) or_return
 		p.files[inst_file_id].operator_scope = operator_scope
 		inst_tdecl := p.files[inst_file_id].ast.nodes[inst_decl_node]
 
@@ -2094,7 +2107,7 @@ specialize_procedure :: proc(p: ^Program, template_sym: u32, file: File_Id, tok:
 		cache_procedure(p, &instance, template_sym, key_types, ordered_is_val, ordered_vals, new_sid, operator_scope)
 		if p.table_full do return 0, false
 		check_proc_defaults(p, new_sid)
-		if !check_instance_body(p, new_sid, first_binding, scope, specialization, comptime_mask, expected_result) do return 0, false
+		if !check_instance_body(p, new_sid, first_binding, scope, specialization, comptime_mask, expected_result, slice_forwarding) do return 0, false
 	}
 	if p.table_full do return 0, false
 	return new_sid, true
@@ -2176,7 +2189,8 @@ clone_template_file :: proc(arena: ^memory.Arena, source: ^Source_File, root, co
 	return file, true
 }
 
-clone_subtree_for_expand :: proc(p: ^Program, src_file_idx: File_Id, root_decl_node: u32, err_file: File_Id, err_tok: u32, template: u32 = 0, replacement_original: u32 = 0, specialization: ^^Specialization = nil) -> (inst_file_id: File_Id, cloned_decl_node: u32, ok: bool) {
+clone_subtree_for_expand :: proc(p: ^Program, src_file_idx: File_Id, root_decl_node: u32, err_file: File_Id, err_tok: u32, template: u32 = 0,
+	replacement_original: u32 = 0, specialization: ^^Specialization = nil, slice_forwarding: ^bool = nil) -> (inst_file_id: File_Id, cloned_decl_node: u32, ok: bool) {
 	source := p.files[src_file_idx]
 	file: ^Source_File
 	iterations: ^Iteration_Plan
@@ -2188,6 +2202,7 @@ clone_subtree_for_expand :: proc(p: ^Program, src_file_idx: File_Id, root_decl_n
 		if entry != nil {
 			pristine = entry.pristine
 			file     = entry.file
+			if slice_forwarding != nil do slice_forwarding^ = entry.request.specialization == nil && entry.slice_forwarding
 		} else if replacement_original == 0 {
 			pristine = template_syntax(p, template, src_file_idx, root_decl_node)
 		}
