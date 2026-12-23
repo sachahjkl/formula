@@ -446,6 +446,27 @@ Do not restore a specialization plan or record syntax references on this path.
 Keep ordinary arithmetic, layout and call effect checks. If the proof fails, leave the body and overload order to the ordinary checker.
 Exclude expression probes, syntax use tracking and checks that already have errors.
 
+### Overload selection at f706540e
+
+On 2026-12-23, compare `b7973d08` and `f706540e` on reserved workhorse.
+Use sixteen threads and the same frozen baseline driver in A–B–B–A order.
+All 48 comparisons matched clean builds, including diagnostics, dependencies, call graphs and executable bytes.
+Both workers reproduced the same twelve digests.
+
+| Worker | Incremental check (ms) | Clean check (ms) | Incremental bodies (ms) | Incremental build (ms) | Clean build (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| b7973d08 | 171.52 | 205.52 | 117.00 | 376.76 | 409.12 |
+| f706540e | 171.78 | 205.86 | 117.21 | 370.42 | 406.79 |
+
+Each column gives the median of 24 trials. The scenario retired 0.0063% more instructions.
+The candidate won 13 of 24 paired incremental checks. These trials establish no sustained latency gain.
+Complete specialization replays increased from 309 to 490 on every rename.
+A separate instrumented run attributed all 181 additional replays to overload selection for `free_slice`.
+All 148 ordinary replays remained active. Checks that track syntax uses still take the ordinary overload path.
+
+The two service providers recorded 12 and 24 bytes. Text and FMDB builds returned 36 at one and sixteen threads in both modes.
+The isolated archive with RC1 `a3703af1` passed 15 targeted suites. The last full qualification predates this change.
+
 ### Slice forwarding at 2d5e6db3
 
 On 2026-12-23, compare the workers of `d7835f06` and `2d5e6db3` on reserved workhorse.
