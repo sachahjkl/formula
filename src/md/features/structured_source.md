@@ -374,6 +374,28 @@ The ordinary check confirms the plan before the index records a whole-body answe
 On replay, resolve the whole list before publishing any reads. Publish the current node types, binding uses and result tuple.
 Use the same proof in a worker's owned body range. If a link in the proof fails, check the full body normally.
 
+### Statement reuse at c86dd719
+
+On 2026-12-23, two reserved ABBA runs compared release workers from `245454bb` and `c86dd719` on the same frozen `245454bb` driver.
+Each worker ran twelve renames without the machine procedure cache. Each median covers 24 samples per version.
+The first run pinned the process to core 4. The second allowed all 16 logical processors.
+
+| Affinity and worker | Edit without projection (ms) | Incremental check (ms) | Full check (ms) | Incremental build (ms) | Full build (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Core 4, baseline | 346.73 | 284.29 | 298.76 | 1082.86 | 1101.17 |
+| Core 4, statement reuse | 351.09 | 285.53 | 299.47 | 1118.73 | 1132.89 |
+| All cores, baseline | 356.19 | 170.96 | 210.12 | 371.12 | 412.18 |
+| All cores, statement reuse | 358.97 | 171.74 | 209.80 | 374.56 | 408.25 |
+
+Both workers reused 110,933 references per rename. The new worker also reused 1,516 local declarations in each edit and build.
+All 96 pairs agreed on diagnostics, inputs, imports, modifications, procedures, both call graphs and executable bytes.
+Each rename produced identical executable bytes across runs as measured by its digest.
+Both scope comparisons passed. The Workbench also retained the declaration inside a branch across 24 successive renames and index eviction.
+
+The change did not speed up the workload. Instructions rose by 0.048% on core 4 and 0.050% on all cores.
+With all cores available, checking bodies alone took 118.38 ms. Replaying individual declarations leaves most statement and expression visits in place.
+The next proof needs to skip a larger region, including its references, while detecting changes to every external binding.
+
 ### Reserved rename comparison at cbfcb2a0
 
 On 2026-12-23, two ABBA runs compared release workers on the same frozen driver from `3f602674`.
