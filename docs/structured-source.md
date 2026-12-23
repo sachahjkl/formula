@@ -78,7 +78,11 @@ The current physical file number can differ from the original file number in a m
 The command verifies the index, program root, file group, file metadata and syntax for the selected file.
 It cannot detect damage to unrelated payloads. After an append, obtain the new index digest.
 
-Full `inspect` verifies the whole file against the pin without running the checker.
+Full `inspect --syntax-digest HEX` verifies the whole file against the pin and checks the active catalog before reporting `index_digest`.
+It verifies each file's syntax and optional unit, including their physical file numbers.
+It checks which files belong to each module and verifies the file, target module and string token of each import.
+It checks each unit's declaration count, order and addresses, including compressed records.
+It does not reconstruct source text or run the checker.
 It reports the active branch and both parent addresses for a merge.
 `compressed_objects` counts compressed objects. `active_bytes_saved` measures the space saved in the current catalog's payloads.
 These figures exclude old generations. Formula uses LZ4 only when the stored object shrinks.

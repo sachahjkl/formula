@@ -145,6 +145,15 @@ The full graph adapter checks all five table keys. It reads configuration and op
 The typed decoders verify the modules, imports and resources after the adapter reads the configuration.
 
 `std:lang/source/workspace` checks the slot order and file record roles in an authenticated FMDB catalog.
+Full program inspection belongs here. The command authenticates the file and history and reports statistics across the entire catalog.
+After authenticating the file, the command checks and counts object roles before opening the workspace catalog and verifying history and program records.
+This order preserves the specific diagnostic for unknown or retired roles.
+Use the directory slots to bound each file. The lightweight check reads record headers. Full inspection uses typed decoders instead.
+The module codec guarantees contiguous ranges from zero. Check their final extent and each file's membership.
+Nonempty import ranges must partition the imports in file order. Synthetic files can retain an empty range starting at zero.
+Check the importing file, target module and string token against the decoded tables. Leave name resolution to the checker.
+Keep only module and import descriptors across files. Release each declaration view and each file's data with the caller's allocator.
+Return counts only after all checks succeed. Preserve allocation errors.
 Its selective reader follows the pinned root to one key group, file record and syntax object.
 It validates each payload it uses. It does not validate unrelated files or verify workspace history.
 The reader releases its temporary records and file tables, even if an allocation fails.

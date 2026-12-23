@@ -1,0 +1,134 @@
+#module workspace
+
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:lang/source/codec"
+#import "std:lang/source/query"
+#import "std:memory"
+#import "std:storage/database"
+
+// Syntax totals for the active program, including implicit files.
+Program_Counts :: struct {
+	files, nodes, tokens, declarations, binary_expressions, returns: int,
+}
+
+@(private)
+Program_Inspection :: struct {
+	allocator:   Allocator,
+	modules:     []source.Module_Record,
+	imports:     []source.Import_Record,
+	next_import: int,
+	counts:      Program_Counts,
+}
+
+// Verify an authenticated program prefix from open_catalog without reconstructing text.
+// The allocator must support individual frees. No allocations escape. Failure returns zero counts.
+inspect_program :: proc(program: []database.Entry, allocator: Allocator) -> (counts: Program_Counts, error: codec.Error) {
+	directory, tables, valid := file_directory_tables(program)
+	if !valid do return {}, .Invalid_Range
+	state := Program_Inspection {.allocator}
+	defer memory.free_slice(state.modules, allocator)
+	defer memory.free_slice(state.imports, allocator)
+
+	for kind, index in codec.PROGRAM_TABLES {
+		entry := tables[index]
+		switch kind {
+		case .Modules:
+			state.modules, error = codec.decode_modules(entry.data, entry.key, allocator)
+		case .Imports:
+			state.imports, error = codec.decode_imports(entry.data, entry.key, allocator)
+		case .Resources:
+			resources, failure := codec.decode_resources(entry.data, entry.key, allocator)
+			if failure != .None do return {}, failure
+			memory.free_slice(resources, allocator)
+		case .Configuration, .Operations:
+			_, error = codec.decode_metadata(kind, entry.data, entry.key)
+		case:
+			return {}, .Unsupported_Kind
+		}
+		if error != .None do return {}, error
+	}
+
+	// The module codec guarantees a nonempty, contiguous partition starting at zero.
+	last := state.modules[len(state.modules) - 1]
+	if int(last.first_file + last.file_count) != directory.file_count do return {}, .Invalid_Range
+	if failure := check_file_records(program, directory, &state); failure != .None do return {}, failure
+	if state.next_import != len(state.imports) do return {}, .Invalid_Range
+	return state.counts, .None
+}
+
+@(private)
+inspect_file :: proc(state: ^Program_Inspection, records: []database.Entry) -> codec.Error {
+	last := len(records) - 1
+	file, failure := codec.decode_file(records[last].data, records[last].key)
+	if failure != .None do return failure
+	index := u32(state.counts.files)
+	if int(file.module_index) >= len(state.modules) do return .Invalid_Range
+	owner := state.modules[file.module_index]
+	if index < owner.first_file || index >= owner.first_file + owner.file_count do return .Invalid_Range
+
+	encoded := records[last - 1]
+	if encoded.key != file.syntax do return .Invalid_Digest
+	value, syntax_error := codec.decode_syntax(encoded.data, file.syntax, state.allocator)
+	if syntax_error != .None do return syntax_error
+	defer codec.destroy_syntax(&value, state.allocator)
+	if value.origin != index + 1 do return .Invalid_Identity
+	length := int(value.source_length)
+	if len(value.tokens) > length + 1 do return .Invalid_Size
+
+	// Synthetic files can keep an empty range at zero after earlier imports.
+	end := int(file.first_import + file.import_count)
+	if end > len(state.imports) do return .Invalid_Range
+	if file.import_count != 0 {
+		if int(file.first_import) != state.next_import do return .Invalid_Range
+
+		for binding in state.imports[state.next_import:end] {
+			if binding.file_index != index || int(binding.target_module) >= len(state.modules) ||
+			int(binding.token) >= len(value.tokens) || value.tokens[binding.token].category != .String_Literal do return .Invalid_Range
+		}
+
+		state.next_import = end
+	}
+
+	if file.unit == (blake3.Digest {}) {
+		if last != 1 || len(file.inline_source) != length do return .Invalid_Size
+	} else {
+		error := inspect_unit(records[:last - 1], file.unit, value.origin, length, state.allocator)
+		if error != .None do return error
+	}
+
+	definitions, expressions, statements := query.count_code(&value)
+	state.counts.files        += 1
+	state.counts.nodes        += len(value.nodes)
+	state.counts.tokens       += len(value.tokens)
+	state.counts.declarations += definitions
+	state.counts.binary_expressions += expressions
+	state.counts.returns += statements
+	return .None
+}
+
+@(private = "file")
+inspect_unit :: proc(records: []database.Entry, key: blake3.Digest, origin: u32, length: int, allocator: Allocator) -> codec.Error {
+	if len(records) == 0 || length == 0 do return .Invalid_Size
+	last := len(records) - 1
+	if records[last].key != key do return .Invalid_Digest
+	unit, failure := codec.decode_unit(records[last].data, key, allocator)
+	if failure != .None do return failure
+	defer codec.destroy_unit(&unit, allocator)
+	if unit.origin != origin do return .Invalid_Identity
+	if len(unit.declarations) != last do return .Invalid_Size
+	remaining := length
+
+	for reference, index in unit.declarations {
+		entry := records[index]
+		if entry.key != reference.address do return .Invalid_Digest
+		view, error := codec.graph_declaration_view(entry.data, entry.key, allocator)
+		if error != .None do return error
+		defer codec.destroy_graph_declaration_view(&view, allocator)
+		remaining -= len(reference.gap) + len(view.spelling)
+		if remaining < 0 do return .Invalid_Size
+	}
+
+	if remaining != len(unit.final_gap) do return .Invalid_Size
+	return .None
+}

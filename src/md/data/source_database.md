@@ -357,7 +357,13 @@ With `--in-place`, `database.append_indexed` allocates only the suffix for publi
 `database.commit_indexed` seeks to the end of the same locked file before writing.
 Linux uses advisory flock. Windows locks the full byte range with LockFileEx. Other targets refuse the operation.
 The normal reader verifies the complete file against an external digest. Only recovery accepts an authenticated prefix.
-Keep that digest outside the database. The source inspector checks object headers and decodes syntax, without resolving symbols.
+Keep that digest outside the database. A new pin can authenticate damaged bytes.
+Before reporting an index digest, full inspection verifies the active catalog with the source codecs.
+Each file range must contain the referenced syntax and optional unit in physical file order.
+The unit must name exactly the preceding declarations in order. Gaps and spellings must account for the syntax source length.
+Use physical origins for syntax and units. A moved declaration can retain an identity from another file.
+Discard temporary data after each file. Do not reconstruct text or resolve symbols.
+Selective inspection checks only the index and the records needed to reach and decode the selected syntax.
 The generic catalog does not verify the semantics of its opaque payloads.
 
 ## Indexed edit measurements
