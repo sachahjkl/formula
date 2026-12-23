@@ -1,0 +1,328 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+@(private)
+Task_Transfer_Use :: struct {
+	site: Service_Site,
+	procedure: u32,
+	next: ^Task_Transfer_Use,
+}
+
+@(private)
+register_task_transfer :: proc(p: ^Program, module: Module_Id) #expand {
+	if p.modules[module].output_path != "std:threads" do return
+	symbol := lookup_module_declaration(p, module, "task_transfer")
+	if symbol != 0 && p.symbols[symbol].kind == .Proc do p.task_transfer_symbol = symbol
+}
+
+@(private)
+task_transfer_error :: proc(p: ^Program, site: Service_Site) {
+	program_error(p, site.file, error_place_node(site.node),
+		"`task_transfer` needs an exclusive local service state in a task array submitted once to `task_group_run`", "E6456")
+}
+
+@(private)
+reject_task_transfer_reference :: proc(p: ^Program, file: File_Id, node, symbol: u32) -> bool #expand {
+	if symbol == 0 || symbol != p.task_transfer_symbol do return false
+	program_error(p, file, error_place_node(node), "`task_transfer` cannot be used as a procedure value", "E6456")
+	return true
+}
+
+@(private)
+reject_folded_task_transfer :: proc(evaluation: ^Comptime_Eval, file: File_Id, node, symbol: u32) -> bool {
+	p := evaluation.program
+	if !reject_task_transfer_reference(p, file, node, symbol) do return false
+	evaluation.had_error = true
+	evaluation.error_reported = true
+	return true
+}
+
+@(private)
+record_task_transfer :: proc(body: ^Body_Checker, node: u32, call: ^parser.Ast_Node) -> bool {
+	p := body.program
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return false
+	}
+	site := Service_Site {body.file_index, node}
+	if body.run_input.first_local != 0 || body.run_input.file == NO_FILE {
+		program_error(p, site.file, error_place_node(node), "`#run` cannot evaluate `task_transfer`", "E6456")
+		return false
+	}
+	file := p.files[site.file]
+	if body.proc_symbol == 0 || body.unevaluated_operand || p.checking_probe ||
+		file.node_symbols[call.a] != p.task_transfer_symbol || p.symbols[body.proc_symbol].file_index != site.file {
+		task_transfer_error(p, site)
+		return false
+	}
+	use, allocated := memory.arena_allocate(p.arena, Task_Transfer_Use)
+	if !allocated {
+		storage_error(p, site.file, call.token, "the checker cannot store the task transfer", "E5004")
+		return false
+	}
+	use^ = {site, procedure = body.proc_symbol, next = p.task_transfer_uses}
+	p.task_transfer_uses = use
+	return true
+}
+
+@(private = "file")
+Task_Transfer_Proof :: struct {
+	check: ^Service_Task_Check,
+	body: ^Service_Task_Body,
+	task_type, entry_type: Type_Id,
+	group: u32,
+	declarations: collections.Map(u32, u32),
+	owners: collections.Map(u32, u32),
+	arrays: collections.Map(u32, u32),
+}
+
+@(private = "file")
+task_transfer_declaration :: proc(p: ^Program, body: ^Service_Task_Body, node: parser.Ast_Node) -> u32 {
+	if node.kind != .Stmt_Var_Decl || node.flags != 0 || node.a == parser.NO_NODE || node.c == parser.NO_NODE do return 0
+	file := p.files[body.file]
+	if file.ast.nodes[node.a].next != parser.NO_NODE || file.ast.nodes[node.c].next != parser.NO_NODE do return 0
+	symbol := file.node_symbols[node.a]
+	if service_task_local(body, symbol) == nil do return 0
+	local := &p.locals[symbol - LOCAL_SYMBOL_BASE]
+	if local.is_ref || local.is_soa_ref || local.is_param || local.static_symbol != 0 do return 0
+	return symbol
+}
+
+@(private = "file")
+task_transfer_group_argument :: proc(proof: ^Task_Transfer_Proof, symbol, statement: u32) -> u32 {
+	p := proof.check.program
+	file := p.files[proof.body.file]
+	nodes := file.ast.nodes
+	if statement == parser.NO_NODE do return 0
+	next := nodes[statement]
+	group: u32
+	#partial switch next.kind {
+	case .Stmt_If:
+		group = next.a
+		if nodes[group].kind == .Expr_Unary && file.ast.tokens[nodes[group].token].kind == .Bang do group = nodes[group].a
+	case .Stmt_Assign:
+		if next.a == parser.NO_NODE || nodes[next.a].kind != .Expr_Ident || nodes[next.a].next != parser.NO_NODE ||
+			node_tok_text(p, proof.body.file, nodes[next.a].token) != "_" do return 0
+		group = next.b
+	case .Stmt_Var_Decl:
+		if task_transfer_declaration(p, proof.body, next) == 0 do return 0
+		group = next.c
+	case:
+		return 0
+	}
+	if group == parser.NO_NODE || nodes[group].kind != .Expr_Call || nodes[group].next != parser.NO_NODE ||
+		nodes[group].flags & parser.NODE_FLAG_WITH != 0 || file.node_symbols[group] != proof.group ||
+		file.node_symbols[nodes[group].a] != proof.group do return 0
+	callee := nodes[nodes[group].a]
+	if callee.kind != .Expr_Ident && callee.kind != .Expr_Selector do return 0
+	slice := nodes[group].b
+	if slice == parser.NO_NODE || nodes[slice].kind != .Expr_Slice || nodes[slice].next != parser.NO_NODE ||
+		nodes[slice].b != parser.NO_NODE || nodes[slice].c != parser.NO_NODE do return 0
+	base := nodes[slice].a
+	if base == parser.NO_NODE || nodes[base].kind != .Expr_Ident || file.node_symbols[base] != symbol do return 0
+	return base
+}
+
+@(private = "file")
+task_transfer_slot :: proc(proof: ^Task_Transfer_Proof, slot: u32) -> (known: bool, ok: bool) {
+	check := proof.check
+	p := check.program
+	body := proof.body
+	file := p.files[body.file]
+	nodes := file.ast.nodes
+	if nodes[slot].kind != .Expr_Compound || file.node_types[slot] != proof.task_type || nodes[slot].c != parser.NO_NODE do return false, true
+	entry, transfer := u32(0), u32(0)
+	for field := nodes[slot].b; field != parser.NO_NODE; field = nodes[field].next {
+		if nodes[field].kind != .Field_Init do return false, true
+		switch node_tok_text(p, body.file, nodes[field].token) {
+		case "entry": entry = nodes[field].a
+		case "data": transfer = nodes[field].a
+		case: return false, true
+		}
+	}
+	if transfer == 0 || nodes[transfer].kind != .Expr_Call || file.node_symbols[transfer] != p.task_transfer_symbol {
+		if entry == 0 || nodes[entry].kind == .Expr_Nil do return true, true
+		return service_task_callback(p, body, entry) != 0, true
+	}
+	site := Service_Site {body.file, transfer}
+	address := nodes[transfer].b
+	if address == parser.NO_NODE || nodes[address].next != parser.NO_NODE ||
+		nodes[address].kind != .Expr_Unary || file.ast.tokens[nodes[address].token].kind != .Ampersand ||
+		nodes[nodes[address].a].kind != .Expr_Ident {
+		task_transfer_error(p, site)
+		return true, true
+	}
+	reference := nodes[address].a
+	origin := service_task_origin(p, body, address)
+	declaration, declared := collections.map_get(&proof.declarations, origin.symbol)
+	if origin.kind != .Local || origin.projected || !declared || collections.map_has(&proof.owners, origin.symbol) {
+		task_transfer_error(p, site)
+		return true, true
+	}
+	state := p.locals[origin.symbol - LOCAL_SYMBOL_BASE].type_id
+	initializer := nodes[declaration].c
+	if !service_task_payload_type(check, state) {
+		if check.failed do return false, false
+		task_transfer_error(p, site)
+		return true, true
+	}
+	safe := service_task_local_value(check, body, initializer) or_return
+	if !safe {
+		task_transfer_error(p, site)
+		return true, true
+	}
+	// The ordinary task proof also checks the worker's use of the payload.
+	// Require a declaration here so no procedure value can stand in for it.
+	callback := file.node_symbols[entry] if entry != 0 else u32(0)
+	if callback == 0 || callback >= p.symbol_count || p.symbols[callback].kind != .Proc ||
+		(nodes[entry].kind != .Expr_Ident && nodes[entry].kind != .Expr_Selector) {
+		task_transfer_error(p, site)
+		return true, true
+	}
+	callback = resolve_symbol_alias(p, callback)
+	worker := service_task_target(check, callback)
+	signature := &p.types[p.symbols[callback].type_id]
+	expected := &p.types[type_unwrap_distinct(p, proof.entry_type)]
+	if !worker.borrowed || worker.unknown || worker.parameter != 1 || p.types[worker.receiver].element_type != state ||
+		signature.calling_convention != .Contextless || !proc_abi_assignable(expected, signature) ||
+		!proc_shape_assignable(p, expected, signature) {
+		task_transfer_error(p, site)
+		return true, true
+	}
+	return true, collections.map_set(&proof.owners, origin.symbol, reference) == .None &&
+		collections.map_set(&check.transfers, service_task_site_key(site), true) == .None &&
+		collections.map_set(&check.callbacks, service_task_site_key({body.file, entry}), true) == .None
+}
+
+@(private = "file")
+task_transfer_array :: proc(proof: ^Task_Transfer_Proof, symbol: u32, statement: parser.Ast_Node) -> bool {
+	check := proof.check
+	p := check.program
+	file := p.files[proof.body.file]
+	nodes := file.ast.nodes
+	array := statement.c
+	type := &p.types[p.locals[symbol - LOCAL_SYMBOL_BASE].type_id]
+	if type.kind != .Array || type.element_type != proof.task_type ||
+		nodes[array].kind != .Expr_Compound || nodes[array].c != parser.NO_NODE do return true
+	array_use := task_transfer_group_argument(proof, symbol, statement.next)
+	if array_use == 0 do return true
+	array_local := service_task_local(proof.body, symbol)
+	if array_local.changed || array_local.address_taken do return true
+	first := proof.owners.count
+	errors := p.error_count
+	unsupported := parser.NO_NODE
+	for slot := nodes[array].b; slot != parser.NO_NODE; slot = nodes[slot].next {
+		known := task_transfer_slot(proof, slot) or_return
+		if errors != p.error_count do return true
+		if !known && unsupported == parser.NO_NODE do unsupported = slot
+	}
+	if first == proof.owners.count do return true
+	if unsupported != parser.NO_NODE {
+		task_transfer_error(p, {proof.body.file, unsupported})
+		return true
+	}
+	return collections.map_set(&proof.arrays, symbol, array_use) == .None
+}
+
+@(private = "file")
+task_transfer_uses_clean :: proc(proof: ^Task_Transfer_Proof) -> bool {
+	p := proof.check.program
+	body := proof.body
+	file := p.files[body.file]
+	nodes := file.ast.nodes
+	for item in body.nodes.items[:body.nodes.count] {
+		node := nodes[item.node]
+		// Nested bodies are outside this walk. Refuse them before assuming
+		// that the walk contains all uses of the state and slots.
+		if node.kind == .Expr_Proc_Lit || node.kind == .Decl_Proc do return false
+		if node.kind != .Expr_Ident do continue
+		symbol := file.node_symbols[item.node]
+		if use, owner := collections.map_get(&proof.owners, symbol); owner && item.node != use {
+			declaration, _ := collections.map_get(&proof.declarations, symbol)
+			if item.node != nodes[declaration].a do return false
+		}
+		array_use, found := collections.map_get(&proof.arrays, symbol)
+		if !found || item.node == array_use do continue
+		declaration, _ := collections.map_get(&proof.declarations, symbol)
+		if item.node == nodes[declaration].a do continue
+		index := nodes[item.parent]
+		selector := nodes[item.grandparent]
+		if index.kind != .Expr_Index || index.a != item.node ||
+			selector.kind != .Expr_Selector || selector.a != item.parent do return false
+		name := node_tok_text(p, body.file, selector.token)
+		if name != "status" && name != "error_code" do return false
+		if (int(item.grandparent) < len(file.any_temp_locals) && file.any_temp_locals[item.grandparent] == ANY_TEMP_DIRECT_LVALUE) ||
+			has_call_flag(file, item.grandparent, .Borrow_Array) do return false
+	}
+	return true
+}
+
+@(private = "file")
+task_transfer_body :: proc(check: ^Service_Task_Check, use: ^Task_Transfer_Use, task_type, entry_type: Type_Id, group: u32) -> bool {
+	p := check.program
+	body := service_task_body(check, use.procedure)
+	if body == nil do return false
+	if !body.complete || body.file != use.site.file do return true
+	symbol := &p.symbols[use.procedure]
+	file := p.files[body.file]
+	nodes := file.ast.nodes
+	block := nodes[symbol.decl_node].c
+	if nodes[block].kind != .Stmt_Block do return true
+	proof := Task_Transfer_Proof {
+		.check, .body, .task_type, .entry_type, .group,
+		declarations = {allocator = check.allocator},
+		owners = {allocator = check.allocator},
+		arrays = {allocator = check.allocator},
+	}
+	defer collections.map_destroy(&proof.declarations)
+	defer collections.map_destroy(&proof.owners)
+	defer collections.map_destroy(&proof.arrays)
+	errors := p.error_count
+	for statement := nodes[block].a; statement != parser.NO_NODE; statement = nodes[statement].next {
+		declaration := nodes[statement]
+		local := task_transfer_declaration(p, body, declaration)
+		if local == 0 do continue
+		if !task_transfer_array(&proof, local, declaration) do return false
+		if p.error_count != errors do return true
+		if collections.map_set(&proof.declarations, local, statement) != .None do return false
+	}
+	if proof.owners.count != 0 && !task_transfer_uses_clean(&proof) do task_transfer_error(p, use.site)
+	return true
+}
+
+@(private)
+check_task_transfers :: proc(check: ^Service_Task_Check) -> bool {
+	p := check.program
+	module := p.symbols[p.task_transfer_symbol].module_index
+	task := lookup_module_declaration(p, module, "Task")
+	group := lookup_module_declaration(p, module, "task_group_run")
+	if task == 0 || group == 0 {
+		task_transfer_error(p, p.task_transfer_uses.site)
+		return true
+	}
+	task_type := p.symbols[task].type_id
+	field, found := lookup_struct_field(p, task_type, "entry")
+	if !found {
+		task_transfer_error(p, p.task_transfer_uses.site)
+		return true
+	}
+
+	checked := collections.Map(u32, bool) {allocator = check.allocator}
+	defer collections.map_destroy(&checked)
+	errors := p.error_count
+	for use := p.task_transfer_uses; use != nil; use = use.next {
+		if collections.map_has(&checked, use.procedure) do continue
+		if collections.map_set(&checked, use.procedure, true) != .None ||
+			!task_transfer_body(check, use, task_type, p.fields[field].type_id, group) do return false
+		if p.error_count != errors do return true
+	}
+	for use := p.task_transfer_uses; use != nil; use = use.next {
+		if collections.map_has(&check.transfers, service_task_site_key(use.site)) do continue
+		task_transfer_error(p, use.site)
+		return true
+	}
+	return true
+}

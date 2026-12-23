@@ -40,6 +40,14 @@ monotonic deadline on each retry and rounds the remaining time up to 100 ns.
 
 The `std:` collection (`library/`) gives Formula programs a self-contained, deeply data-oriented, arena-first standard library that compiles with zero C library, zero garbage collector, zero global mutable state, and byte-identical output for the same inputs. It serves freestanding/Modus modules, hosted Linux and Windows tools, build programs, and the self-hosted Formula compiler from one codebase.
 
+## Structured task ownership
+
+`std:threads.task_transfer` marks the point where a caller gives one local service state to one task.
+The marker preserves the address. It allocates no storage and changes no thread ABI.
+The compiler checks the call and its uses. The group keeps the caller's stack frame live until every started worker finishes.
+The caller loses access even if submission fails. Only the slot status and error code report the outcome.
+Use an ordinary loan when the caller must read the state after the join.
+
 ## Folder hierarchy
 
 The AMD64 assembler reads a subset of NASM syntax and writes ELF64 objects. It shares the instruction encoder with the compiler. External names and the base of a relocated data block come from the source. The assembler knows no module entry or interrupt convention. The assembler and the modus linker use a caller-supplied scratch allocator for the entire build, including the result.

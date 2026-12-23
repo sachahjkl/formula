@@ -258,6 +258,43 @@ Resolve thread entry points by their checked declaration and index their special
 A procedure value grants the task-group completion guarantee only if the checker resolves its
 target. Follow long local alias chains and verify nested payloads without using the native stack.
 
+The exact standard declaration of `task_transfer` marks an explicit transfer. It is not a procedure
+value, a compile-time operation, or an identity rule that applies to procedures with the same type.
+Queue the proof from checked calls to that declaration. Do not walk bodies for the transfer proof
+when no call names the marker. Reject any marker call without a proof, even without service bindings.
+
+Give each transferred slot a direct address of an earlier local value in the procedure body.
+Require the existing payload layout and worker lifetime proofs. Use the checked worker signature
+and provider receiver type to match the value to its worker.
+Initialize a direct local fixed array of named task slots and submit its full slice in the next statement.
+Require each callback in that array to have a known target or to be nil.
+Use a direct call to the standard group as a local initializer, a discarded result or an if condition.
+Do not admit a transfer in a loop, a deferred statement or a procedure with nested procedure declarations.
+The value has no other use, including a second transfer, a loan, an address, or a capture.
+The slot array has one use for submission. After submission, only scalar reads of its result fields are allowed.
+This proof makes the transfer unconditional at the marker. A failed submission, cancellation or join
+does not give the state back to the caller. A group without a marker keeps the ordinary loan rules.
+
+### Transfer qualification
+
+The [PNG header example](../../../examples/service_task_transfer/README.md) transfers two independent 33-byte headers.
+The worker reads through a service and calls the standard PNG decoder. The caller observes only the group result and slot errors.
+Debug and release builds from text and a portable database at one and sixteen threads agreed on reports and bytes within each mode.
+Each build accepted two repository images and returned 6 for a corrupt header. A short read returned 10 before submission.
+The group reported 6 in all 192 runs with one or both checksums damaged.
+
+Seven rejected edits preserved every database byte and matched text diagnostics.
+They covered double transfer of exclusive or shareable state, access after success or failure, reading a slot payload,
+and detached submission with or without a service declaration.
+The compiler from `74e04b9c` with the marker added to its library could freeze the detached call without a service.
+Both inspection and compilation rejected that authenticated generation with E6456 after removing the source.
+
+On Linux AMD64, the release versions with loans and transfers both used 351 bytes for `check_headers` and 176 for the worker.
+The caller emitted no call to the marker. The executable retained the marker symbol and grew from 55,144 to 55,200 bytes.
+An ABBA comparison on core 4 used the same driver sources from `74e04b9c` and the same library with the unused marker.
+At one thread, the baseline and candidate compilers used 16,304.56 and 16,305.18 million user instructions respectively (+0.004%).
+All four release builds had SHA-256 `87f73aea647618c3a4bac7c79faaa7fe257ad0f907d90ebecc67ed5e851c0325`.
+
 ## Deterministic simulation
 
 Reuse existing OS and allocator operations. Keep platform details in system files.
