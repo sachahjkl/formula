@@ -1,0 +1,214 @@
+#module checker
+
+#import "std:lang/parser"
+
+// Each replay builds this proof from the current file and checker tables.
+@(private = "file")
+Slice_Forwarding :: struct {
+	call, pointer, byte_count, length, size: u32,
+	slice_binding: int,
+	element: Type_Id,
+	target: u32,
+}
+
+@(private = "file")
+forwarding_identifier :: proc(file: ^Source_File, node: u32) -> bool {
+	if node == parser.NO_NODE do return false
+	value := &file.ast.nodes[node]
+	return value.kind == .Expr_Ident && value.flags == 0 && value.a == 0 && value.b == 0
+}
+
+// Exclude every binding that takes precedence over the builtin or direct procedure.
+@(private = "file")
+forwarding_callee :: proc(body: ^Body_Checker, file: ^Source_File, node: u32) -> (name: string, declaration: u32, ok: bool) {
+	if !forwarding_identifier(file, node) do return
+	p := body.program
+	token := file.ast.nodes[node].token
+	name = node_tok_text(p, body.file_index, token)
+	if name == "_" || is_expression_probe(name) || primitive_type_lookup(name) != TYPE_INVALID ||
+		body_find_local_binding(body, name) >= 0 do return
+	if _, shadowed := lookup_poly_binding(p, name); shadowed do return
+	return name, lexical_declaration(p, body.file_index, token, name), true
+}
+
+@(private = "file")
+forwarding_builtin :: proc(body: ^Body_Checker, file: ^Source_File, node, operation: u32) -> bool {
+	if node == parser.NO_NODE do return false
+	call := &file.ast.nodes[node]
+	if call.kind != .Expr_Call || call.flags != 0 || call.b == parser.NO_NODE ||
+		file.ast.nodes[call.b].next != parser.NO_NODE do return false
+	name, declaration, found := forwarding_callee(body, file, call.a)
+	return found && declaration == 0 && builtin_lookup(name) == operation
+}
+
+@(private = "file")
+forwarding_parameter :: proc(body: ^Body_Checker, file: ^Source_File, node, base: u32) -> (binding: int, found: bool) {
+	if !forwarding_identifier(file, node) do return
+	name := node_tok_text(body.program, body.file_index, file.ast.nodes[node].token)
+	if name == "_" do return
+	binding = body_find_local_binding(body, name)
+	if binding < 0 do return
+	entry := &body_bindings(body)[binding]
+	local := entry.local_id
+	if entry.is_scope_param || local < base || local < body.run_input.first_local || local >= body.program.local_count do return
+	info := &body.program.locals[local]
+	return binding, info.is_param && info.static_symbol == 0 && info.zip_count == 0 && !info.is_ref && !info.is_soa_ref
+}
+
+@(private = "file")
+prove_slice_forwarding :: proc(body: ^Body_Checker, file: ^Source_File, statement, base: u32) -> (proof: Slice_Forwarding, ok: bool) {
+	p := body.program
+	nodes := file.ast.nodes
+	if nodes[statement].kind != .Stmt_Expr || nodes[statement].flags != 0 || nodes[statement].next != parser.NO_NODE do return
+	proof.call = nodes[statement].a
+	if proof.call == parser.NO_NODE do return
+	call := &nodes[proof.call]
+	if call.kind != .Expr_Call || call.flags != 0 || call.b == parser.NO_NODE do return
+	proof.pointer = call.b
+	proof.byte_count = nodes[proof.pointer].next
+	if proof.byte_count == parser.NO_NODE do return
+	product := &nodes[proof.byte_count]
+	if product.kind != .Expr_Binary || product.flags != 0 || file.ast.tokens[product.token].kind != .Star do return
+	proof.length, proof.size = product.a, product.b
+	if !forwarding_builtin(body, file, proof.pointer, BUILTIN_RAW_DATA) ||
+		!forwarding_builtin(body, file, proof.length, BUILTIN_LEN) ||
+		!forwarding_builtin(body, file, proof.size, BUILTIN_SIZE_OF) do return
+
+	pointer_input := nodes[proof.pointer].b
+	length_input := nodes[proof.length].b
+	binding := forwarding_parameter(body, file, pointer_input, base) or_return
+	other := forwarding_parameter(body, file, length_input, base) or_return
+	if binding != other do return
+	proof.slice_binding = binding
+	slice_type := p.locals[body_bindings(body)[binding].local_id].type_id
+	slice := &p.types[slice_type]
+	if slice.kind != .Slice || slice.is_soa || slice.index_enum != TYPE_INVALID || !slice.layout_done do return
+	proof.element = slice.element_type
+	if !type_id_valid(p, proof.element) || partial_record(p, proof.element) != nil do return
+	length_name := node_tok_text(p, body.file_index, nodes[length_input].token)
+	if _, shadowed := lookup_poly_binding(p, length_name); shadowed do return
+
+	size_input := nodes[proof.size].b
+	size_node := &nodes[size_input]
+	if !forwarding_identifier(file, size_input) &&
+		(size_node.kind != .Type_Named || size_node.flags != 0 || size_node.a != 0 || size_node.b != parser.NO_NODE) do return
+	size_name := node_tok_text(p, body.file_index, size_node.token)
+	if body_find_local_binding(body, size_name) >= 0 || size_name == "#this" do return
+	global := lookup_module_symbol_in_file(p, body.module_index, body.file_index, size_name)
+	if global != 0 && (p.symbols[global].kind == .Global || p.symbols[global].kind == .Const) do return
+	element := lookup_poly_binding(p, size_name) or_return
+	if element != proof.element do return
+
+	_, target := forwarding_callee(body, file, call.a) or_return
+	if target == 0 || target == p.task_transfer_symbol do return
+	procedure := &p.symbols[target]
+	if procedure.kind != .Proc || procedure.type_id == TYPE_INVALID || procedure.is_polymorphic || procedure.is_expand ||
+		procedure.alias_target != 0 || procedure.removed || procedure.require_results ||
+		procedure.marks & SYMBOL_MARK_WEAK_IMPORT != 0 do return
+	signature := &p.types[procedure.type_id]
+	if signature.kind != .Proc || signature.is_c_vararg || signature.is_noreturn || signature.field_count < 2 ||
+		signature.kind_data.procedure_returns.count != 0 || signature.kind_data.procedure_returns.type_id != TYPE_VOID do return
+	fields := p.fields[signature.first_field:signature.first_field + signature.field_count]
+	pointer_type := &p.types[fields[0].type_id]
+	if fields[0].type_id != TYPE_RAWPTR && (pointer_type.kind != .Pointer || !pointer_type.is_multi ||
+		pointer_type.is_volatile || pointer_type.element_type != proof.element) do return
+	if fields[1].type_id != TYPE_INT do return
+
+	argument := nodes[proof.byte_count].next
+	for field, index in fields {
+		if field.flags & {.Variadic, .C_Vararg, .Scope_Caller} != {} do return
+		if index < 2 do continue
+		parameter := forwarding_parameter(body, file, argument, base) or_return
+		type := p.locals[body_bindings(body)[parameter].local_id].type_id
+		if type != field.type_id || p.types[type].kind == .Tuple do return
+		argument = nodes[argument].next
+	}
+	if argument != parser.NO_NODE do return
+	proof.target = target
+	return proof, true
+}
+
+@(private = "file")
+forwarding_read :: proc(body: ^Body_Checker, file: ^Source_File, node: u32, index: int) {
+	binding := &body_bindings(body)[index]
+	if binding.marks != 0 do body_binding_use(body, binding)
+	file.node_symbols[node] = LOCAL_SYMBOL_BASE + binding.local_id
+	file.node_types[node]   = body.program.locals[binding.local_id].type_id
+}
+
+@(private = "file")
+publish_slice_forwarding :: proc(body: ^Body_Checker, file: ^Source_File, proof: Slice_Forwarding) {
+	p := body.program
+	nodes := file.ast.nodes
+	call := &nodes[proof.call]
+	signature := p.symbols[proof.target].type_id
+	body_push_scope(body)
+	defer body_pop_scope(body)
+	if p.table_full do return
+	previous_body, previous_call := p.active_bc, body.statement_call
+	p.active_bc, body.statement_call = body, proof.call
+	defer p.active_bc, body.statement_call = previous_body, previous_call
+	syntax_record_use(p, body.file_index, call.a, proof.target)
+	file.node_symbols[call.a] = proof.target
+	file.node_types[call.a]   = signature
+
+	pointer := &nodes[proof.pointer]
+	forwarding_read(body, file, pointer.b, proof.slice_binding)
+	file.node_symbols[pointer.a]     = BUILTIN_SYMBOL_BASE + BUILTIN_RAW_DATA
+	file.node_types[pointer.a]       = TYPE_VOID
+	file.node_symbols[proof.pointer] = BUILTIN_SYMBOL_BASE + BUILTIN_RAW_DATA
+	file.node_types[proof.pointer]   = type_pointer(p, proof.element, true)
+	if p.table_full do return
+
+	length := &nodes[proof.length]
+	forwarding_read(body, file, length.b, proof.slice_binding)
+	file.node_symbols[length.a]     = BUILTIN_SYMBOL_BASE + BUILTIN_LEN
+	file.node_types[length.a]       = TYPE_VOID
+	file.node_symbols[proof.length] = BUILTIN_SYMBOL_BASE + BUILTIN_LEN
+	file.node_types[proof.length]   = TYPE_INT
+
+	// Use ordinary size resolution and arithmetic so layout work and diagnostics stay current.
+	type, _ := check_binary_arithmetic(body, proof.byte_count, TYPE_INT, TYPE_INT, .No)
+	if p.table_full || !bind_argument_type(body, proof.byte_count, TYPE_INT, type) do return
+	for argument := nodes[proof.byte_count].next; argument != parser.NO_NODE; argument = nodes[argument].next {
+		name := node_tok_text(p, body.file_index, nodes[argument].token)
+		forwarding_read(body, file, argument, body_find_local_binding(body, name))
+	}
+
+	file.node_symbols[proof.call] = proof.target
+	file.node_types[proof.call]   = TYPE_VOID
+	check_call_effects(body, proof.call, call, proof.target, signature)
+	if p.error_count == 0 && !p.table_full {
+		p.semantic_queries.stats.specialization_slice_forwarding += 1
+		p.semantic_queries.stats.specialization_bodies += 1
+	}
+}
+
+@(private)
+specialization_slice_forwarding :: proc(body: ^Body_Checker, saved: ^Specialization, block, first, base: u32) -> bool {
+	p := body.program
+	queries := p.semantic_queries
+	if queries.replay_only && !saved.slice_forwarding do return false
+	if !specialization_replay_allowed(body) || p.parallel_abort || p.in_codegen || p.operators != nil || p.computed_binding != nil ||
+		body.has_hygienic_scopes || body.unevaluated_operand || body.hit_polymorphic_call || body.in_yield_block ||
+		p.symbols[body.proc_symbol].file_index != body.file_index do return false
+	file := p.files[body.file_index]
+	proof := prove_slice_forwarding(body, file, first, base) or_return
+	if queries.replay_only {
+		publish_slice_forwarding(body, file, proof)
+		return true
+	}
+
+	diagnostics, cycles := p.diagnostic_count, p.cycle_count
+	check_stmt(body, block)
+	if p.error_count == 0 && !p.table_full && !p.parallel_abort && !body.hit_polymorphic_call &&
+		p.diagnostic_count == diagnostics && p.cycle_count == cycles &&
+		file.node_symbols[proof.call] == proof.target && file.node_types[proof.call] == TYPE_VOID &&
+		file.node_types[proof.byte_count] == TYPE_INT && file.node_types[file.ast.nodes[proof.size].b] == proof.element &&
+		file.node_symbols[proof.pointer] == BUILTIN_SYMBOL_BASE + BUILTIN_RAW_DATA &&
+		file.node_symbols[proof.length] == BUILTIN_SYMBOL_BASE + BUILTIN_LEN &&
+		file.node_symbols[proof.size] == BUILTIN_SYMBOL_BASE + BUILTIN_SIZE_OF {
+		saved.slice_forwarding = true
+	}
+	return true
+}

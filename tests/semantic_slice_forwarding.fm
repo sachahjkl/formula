@@ -1,0 +1,138 @@
+#module semantic_slice_forwarding
+
+semantic :: #import "structured_semantics.fm"
+#import "formula:backend/amd64"
+#import "formula:checker"
+#import "std:bytes"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+SOURCE :: `#module application
+
+forward :: proc(destination: ^int, items: []$Element, adjustment: int) {
+	consume(raw_data(items), len(items) * size_of(Element), destination, adjustment)
+}
+
+main :: proc() -> int {
+	first: [3]i32
+	second: [2]Record
+	value: int
+	forward(&value, first[:], 1)
+	forward(&value, second[:], 2)
+	return value
+}
+`
+
+DEPENDENCY :: `#module application
+
+#add_context bias: int = 5
+
+#if #defined(SHADOW) {
+	len :: proc(values: []$Item) -> int { return 1 }
+}
+#if #defined(SIZE_SHADOW) {
+	Element :: int(0)
+}
+
+#if #defined(REBOUND) {
+	consume :: proc(pointer: rawptr, byte_count: int, destination: ^int, adjustment: int) {
+		destination^ += byte_count + 2 * adjustment
+	}
+} else #if #defined(INCOMPATIBLE) {
+	consume :: proc(pointer: rawptr, byte_count: bool, destination: ^int, adjustment: int) {}
+} else #if #defined(RESULT) {
+	@(require_results)
+	consume :: proc(pointer: rawptr, byte_count: int, destination: ^int, adjustment: int) -> int {
+		return byte_count
+	}
+} else {
+	consume :: proc(pointer: rawptr, byte_count: int, destination: ^int, adjustment: int) {
+		if pointer != nil do destination^ += byte_count + adjustment + offset()
+	}
+}
+`
+
+INITIAL :: "Record :: struct { item: i32 }\noffset :: proc() -> int { return 0 }\n"
+EDITED :: "Record :: struct { item, padding: i64 }\noffset :: proc() -> int { return context.bias }\n"
+
+@(test)
+replay_slice_forwarding :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	allocator := memory.arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-slice-forwarding-*")
+	if !testing.expect_value(test, failure, .None) do return
+	defer _ = os.remove_all(folder)
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) SOURCE), .None) do return
+	dependency := path.join(folder, "dependency.fm")
+	initial_parts := [DEPENDENCY, INITIAL]
+	initial, initial_error := strings.concatenate(initial_parts[:], allocator)
+	if !testing.expect_value(test, initial_error, .None) do return
+	if !testing.expect_value(test, os.write_entire_file(dependency, transmute([]u8) initial), .None) do return
+	prior_data, frozen := semantic.freeze_semantic_fixture(test, folder, &arena)
+	if !frozen do return
+	prior, opened := semantic.read_semantic_graph(test, prior_data, allocator)
+	if !opened do return
+	parent, captured := semantic.check_small_semantic_graph(test, &prior, &arena, true)
+	if !captured || !testing.expect(test, parent.checked, parent.diagnostics) do return
+
+	// Change both the element layout and the context read without changing the generic body.
+	edited_parts := [DEPENDENCY, EDITED]
+	edited, edited_error := strings.concatenate(edited_parts[:], allocator)
+	if !testing.expect_value(test, edited_error, .None) do return
+	if !testing.expect_value(test, os.write_entire_file(dependency, transmute([]u8) edited), .None) do return
+	child_data, child_frozen := semantic.freeze_semantic_fixture(test, folder, &arena)
+	if !child_frozen do return
+	child, child_opened := semantic.read_semantic_graph(test, child_data, allocator)
+	if !child_opened do return
+
+	for define in string.["", "REBOUND", "SHADOW", "SIZE_SHADOW", "INCOMPATIBLE", "RESULT"] {
+		clean, clean_checked := semantic.check_small_semantic_graph(test, &child, &arena, false, define = define)
+		if !clean_checked do return
+		diagnostic := ""
+		#partial switch define {
+		case "INCOMPATIBLE": diagnostic = "argument"
+		case "RESULT": diagnostic = "is not used"
+		}
+		if diagnostic == "" {
+			if !testing.expect(test, clean.checked, clean.diagnostics) do return
+			testing.expect(test, !bytes.equal(parent.image, clean.image))
+		} else if !testing.expect(test, !clean.checked && strings.contains(clean.diagnostics, diagnostic), clean.diagnostics) do return
+		for threads in u32.[1, 16] {
+			compare_replay(test, &child, &parent.index, &clean, &arena, define, threads)
+		}
+	}
+}
+
+@(private = "file")
+compare_replay :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, previous: ^checker.Syntax_Index,
+	clean: ^semantic.Semantic_Replay, arena: ^memory.Arena, define: string, threads: u32) {
+	scratch, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(scratch)
+	program, created := checker.program_create(&scratch)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	machine := amd64.machine_make(.X86_64)
+	program.machine = &machine
+	program.target_os = "Linux"
+	program.analysis_disabled = true
+	program.thread_count = threads
+	if !testing.expect(test, checker.load_frozen_syntax(&program, graph)) do return
+	if define != "" do checker.program_add_define(&program, define, "true")
+	stats: checker.Semantic_Query_Stats
+	checked := checker.check_frozen(&program, graph, previous, &scratch, &stats, closed_executable = true)
+	testing.expect_value(test, checked, clean.checked)
+	testing.expect_value(test, checker.program_error_text(&program, false), clean.diagnostics)
+	reused := 2 if define == "" || define == "REBOUND" else 0
+	testing.expectf(test, stats.specialization_slice_forwarding == reused,
+		"{} ({} threads): {} slice forwarding bodies", define, threads, stats.specialization_slice_forwarding)
+	if checked {
+		image, compiled := semantic.semantic_executable(test, &program, &scratch, arena)
+		if compiled do testing.expect(test, bytes.equal(image, clean.image))
+	}
+}

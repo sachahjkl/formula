@@ -431,6 +431,14 @@ An unresolved lexical name still needs namespace lookup for generic records. Do 
 Keep local constants, polymorphic bindings, primitive names and expression probes in their original order.
 The next call starts a new lookup, including in an unchanged body. No symbol number crosses a revision or a scope change.
 
+### Slice forwarding in specializations
+
+Retain only a proof marker for a checked body that forwards a slice pointer, its byte count, and unchanged parameters.
+Resolve the current callee, parameter reads and intrinsics before publishing any result.
+Check the slice element binding and its current layout. Use the current type for the size operand.
+Use ordinary size resolution, arithmetic and call effect checks. Leave targets with discarded-result checks to the ordinary checker.
+If the shape or bindings fail the proof, check the body normally.
+
 ### Sort calls and command-line conditions at 0b1089d1
 
 On 2026-12-23, compare `a9f65993` and `0b1089d1` on reserved workhorse.
@@ -457,6 +465,26 @@ An extra fixture placed arithmetic arguments beyond the first 64 parameters and 
 The isolated archive with RC1 `c833db4e` passed eight targeted suites in debug and release.
 Its concrete parameters carry no inference input. The archive checked their current declared types before accepting local reads and arithmetic.
 The full 43-step qualification predates this change.
+
+### Work outside procedure bodies at d7835f06
+
+Subtract the body interval from the incremental check in each reserved trial of `0b1089d1`.
+All 24 differences exceed 50 ms. The minimum was 51.32 ms, the median 52.97 ms and the maximum 59.28 ms.
+This measures the remaining work with the current schedule. Optimizing only the body walk cannot meet the target on this workload.
+
+On the same code, an isolated worker recorded the fifteen check intervals for twelve renames under load.
+The median was 29.00 ms for declaration resolution, 11.84 ms for warnings and 6.54 ms for registration.
+A second run aligned user cycle samples with the monotonic intervals of each incremental check.
+The procedure worker accounted for 318 of 1,510 resolution samples. Token text lookup accounted for 200.
+Rule dispatch and node batching in `analyze_rules` accounted for 463 of 2,391 warning samples.
+These counts include concurrent workers. They do not measure elapsed time on the critical path.
+
+In the ordered loop, separate ordinary checks from complete replay, prefix replay and the copy worker.
+Per rename, 3,088 instances entered the ordinary statement checker, 161 replayed complete bodies,
+53 replayed prefixes and 176 used the copy worker. A prefix still checks the remaining statements.
+Exclude nested body intervals from the enclosing instance. Among ordinary checks, `free_slice` occurred 329 times,
+`make_slice` 178 times and `make_slice_non_zeroed` 91 times.
+All twelve executable digests matched across the ordinary worker and the three instrumented runs.
 
 ### Body checks and record forwarding at 170e8c87
 
