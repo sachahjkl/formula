@@ -464,6 +464,111 @@ Semantic_Replay :: struct {
 }
 
 @(test)
+replay_deep_integer_body :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the retained graph arena") do return
+	defer os.arena_release(arena)
+	allocator := memory.arena_allocator(&arena)
+
+	folder, folder_error := os.make_directory_temp("", "formula-deep-integer-replay-*")
+	if !testing.expect_value(test, folder_error, .None) do return
+	defer _ = os.remove_all(folder)
+
+	terms :: 160
+	parts: [terms + 2]string
+	parts[0] = `#module application
+answer :: int(997)
+deep_integer_body :: proc(seed: int) -> int {
+	total := seed - answer - 991`
+
+	for index in 1..=terms do parts[index] = " + seed * 2"
+
+	parts[terms + 1] = `
+	total = total - seed * 2
+	if total < seed * 2 {
+		total = total - seed
+	}
+	return total - seed
+}
+main :: proc() -> int {
+	return deep_integer_body(4)
+}
+`
+	main, joined := strings.concatenate(parts, allocator)
+	if !testing.expect_value(test, joined, .None) do return
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) main), .None) do return
+	data, frozen := freeze_semantic_fixture(test, folder, &arena)
+	if !frozen do return
+	graph, opened := read_semantic_graph(test, data, allocator)
+	if !opened do return
+
+	initial, captured := check_deep_integer_graph(test, &graph, &arena, true)
+	if !captured do return
+	fresh, checked   := check_deep_integer_graph(test, &graph, &arena, false)
+	cached, replayed := check_deep_integer_graph(test, &graph, &arena, true, &initial.index)
+	if !checked || !replayed do return
+	expect_semantic_match(test, &fresh, &cached)
+	testing.expect_value(test, cached.bodies, 1)
+	testing.expect_value(test, cached.prefixes, 0)
+
+	// Both edits reach the deepest part of the trace. One changes a literal and one changes a bound constant.
+	for value in u64.[991, 997] {
+		items, failure := slice.clone(cached.index.items, allocator)
+		if !testing.expect_value(test, failure, .None) do return
+		edits := 0
+
+		for &item in items {
+			if item.kind != .Expr_Int || item.value != value do continue
+			item.value += 1000
+			edits      += 1
+		}
+
+		if !testing.expect_value(test, edits, 1) do return
+		child := graph
+		_, applied := checker.apply_syntax_items(&child, &cached.index, items, &arena)
+		if !testing.expect(test, applied, "Edit a dependency of the deep body") do return
+		expected, clean := check_deep_integer_graph(test, &child, &arena, false)
+		actual, valid   := check_deep_integer_graph(test, &child, &arena, true, &cached.index)
+		if !clean || !valid do return
+		expect_semantic_match(test, &expected, &actual)
+		testing.expect(test, !bytes.equal(actual.image, cached.image), "Emit the changed integer value")
+		testing.expect_value(test, actual.invalidated_by_token, 1)
+		testing.expect_value(test, actual.bodies, 0)
+		testing.expect_value(test, actual.prefixes, 0)
+	}
+}
+
+check_deep_integer_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, arena: ^memory.Arena, track: bool, previous: ^checker.Syntax_Index = nil) -> (replay: Semantic_Replay, ok: bool) {
+	scratch, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve a fresh checker arena") do return
+	defer os.arena_release(scratch)
+	program, created := checker.program_create(&scratch)
+	if !testing.expect(test, created, "Create a fresh checker program") do return
+	defer checker.program_destroy(&program)
+	machine := amd64.machine_make(.X86_64)
+	program.machine           = &machine
+	program.target_os         = "Linux"
+	program.analysis_disabled = true
+	program.thread_count      = 1
+	if !testing.expect(test, checker.load_frozen_syntax(&program, graph), "Load the graph") do return
+	if !testing.expect(test, checker.track_syntax_uses(&program), "Track checked bindings") do return
+	if track && !testing.expect(test, checker.track_semantic_queries(&program, graph, previous, arena), "Track semantic queries") do return
+	replay.checked = checker.check_program(&program, closed_executable = true)
+	diagnostics := checker.program_error_text(&program, false)
+	if !testing.expect(test, replay.checked, diagnostics) || !testing.expect_value(test, diagnostics, "") do return
+	if track {
+		stats := checker.semantic_query_stats(&program)
+		replay.bodies               = stats.bodies
+		replay.prefixes             = stats.prefixes
+		replay.invalidated_by_token = stats.invalidated_by_token
+	}
+	replay.index, ok = checker.syntax_index(graph, &program, arena, previous)
+	if !testing.expect(test, ok, "Index the checked bindings") do return {}, false
+	replay.image, ok = semantic_executable(test, &program, &scratch, arena)
+	return
+}
+
+@(test)
 semantic_queries_replay :: proc(test: ^testing.T) {
 	arena, reserved := os.arena_reserve(1 << 30)
 	if !testing.expect(test, reserved, "Reserve the retained graph arena") do return
@@ -1311,13 +1416,17 @@ check_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, ar
 
 		testing.expect_value(test, limit_uses, 3)
 	}
-	storage: []u8
-	image, compiled := codegen.compile_elf_image(&scratch, &program, false, false, false, true, &storage)
-	if !testing.expect(test, compiled, checker.program_error_text(&program, false)) do return {}, false
-	output := elf.executable_file(image, int(program.symbols[program.entry_symbol].code_offset), memory.arena_allocator(&scratch), owned_file_storage = storage)
-	replay.image, failure = bytes.clone(output, memory.arena_allocator(arena))
-	ok = testing.expect(test, failure == .None && len(replay.image) != 0, "Keep the complete executable")
+	replay.image, ok = semantic_executable(test, &program, &scratch, arena)
 	return
+}
+
+semantic_executable :: proc(test: ^testing.T, program: ^checker.Program, scratch, arena: ^memory.Arena) -> ([]u8, bool) {
+	storage: []u8
+	image, compiled := codegen.compile_elf_image(scratch, program, false, false, false, true, &storage)
+	if !testing.expect(test, compiled, checker.program_error_text(program, false)) do return nil, false
+	output := elf.executable_file(image, int(program.symbols[program.entry_symbol].code_offset), memory.arena_allocator(scratch), owned_file_storage = storage)
+	executable, failure := bytes.clone(output, memory.arena_allocator(arena))
+	return executable, testing.expect(test, failure == .None && len(executable) != 0, "Keep the complete executable")
 }
 
 expect_integer_replay :: proc(test: ^testing.T, base: checker.Frozen_Syntax, initial: checker.Syntax_Index, arena: ^memory.Arena) {

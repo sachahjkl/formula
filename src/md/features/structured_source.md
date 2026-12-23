@@ -241,6 +241,11 @@ A body edit can affect callers through inlining, polymorphic instances, constant
 A type layout change can reach code that never names the type directly. A comment can change a recorded source place.
 Start by checking the whole affected project. Narrow invalidation only against clean rebuilds and the [existing evidence for program properties](../infrastructure/program_properties.md).
 
+Count and record integer expression operations with the same iterative walk.
+Visit the left operand, then the right operand, then the operator. Keep each leaf's immediate sibling for constant validation.
+Keep shallow walks in a fixed local buffer. Grow the pending stack with expression depth, without imposing a separate replay depth limit.
+If the walk cannot obtain scratch space, check the body normally and do not cache a syntax rejection.
+
 ## Storage and recovery
 
 Select the history input by type. An in-memory catalog borrows byte ranges without calling file operations.
