@@ -337,6 +337,35 @@ Each renamed executable also matched across the four runs.
 Six release pairs reused 418 machine procedures each. The mixed fixture reused 13, with seven specialization prefixes and 28 length comparisons.
 Both release images matched their respective baselines. All CLI builds of the fixture returned 42 with identical service reports and bytes.
 
+### Reserved host profile at 99c97a41
+
+On 2026-12-23, `formulatool bench-source` ran on the reserved Linux AMD64 workhorse.
+Twelve distinct renames of the driver alternated the order of the two builds. Neither build used the procedure cache.
+The comparisons of diagnostics, dependencies, procedures, call indexes and executable bytes passed.
+Each incremental build reused 90 complete bodies and 678 prefixes.
+
+| Median time (ms) | Parent index | Full check |
+|---|---:|---:|
+| Resolve declarations | 26.66 | 26.33 |
+| Check procedure bodies | 117.74 | 156.98 |
+| All semantic checks in the build | 171.72 | 209.73 |
+| Build including checks | 368.10 | 410.71 |
+| Apply the graph edit without a display projection | 361.12 | 429.41 |
+
+The incremental semantic check reached 182.25 ms at p95. Procedure bodies alone exceeded the 50 ms target.
+The separate input test replaced a value in `VALUE :: 17`. Over 41 frames, the median time to pixels was 0.532 ms and p95 was 0.547 ms.
+This test measures local feedback before the worker finishes a rename.
+
+In a separate run, pin the release runner to core 4 and record user cycles at 799 Hz with the monotonic clock.
+Select the twelve incremental intervals for each check pass. Weight each instruction sample by its period.
+Of 1,895 samples in procedure bodies, the largest cycle shares were `check_expr_body` (10.4%), `check_stmt` (5.6%),
+`check_selector_reference` (4.5%), `body_find_local_binding` (4.1%) and `check_ident_reference` (4.1%).
+The edit intervals also exposed `syntax_binding_references` (5.8% of edit cycles).
+These shares exclude callees. They cannot establish a wall-time gain.
+
+The next reuse test must avoid revisiting unchanged statements and references together.
+Measure both the semantic check and the complete edit. Invalidate the result when resolution changes in an unchanged body.
+
 ## Storage and recovery
 
 Select the history input by type. An in-memory catalog borrows byte ranges without calling file operations.

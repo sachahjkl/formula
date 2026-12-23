@@ -42,6 +42,19 @@ On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met
 The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.
 Keep the Modus code quality goal: at most 1.5 times LLVM's execution time on the comparison workloads.
 
+## Structured task transfers at 99c97a41
+
+On 2026-12-23, the reserved workhorse built 301,107 lines with 16 threads and no compiler cache.
+After 120 warmups, the median of 80 release builds was 418.750 ms (719,061 lines/s).
+The last 24 had a median of 419.200 ms. No sample beat 301.107 ms.
+The one-thread reference and the measured outputs matched the installed release compiler.
+
+Use the same spelling of the source root for byte comparisons. The executable includes source locations.
+With the same compiler, the relative input `src/driver` reproduced the measured binary
+(`53eff523ca5a6dd7fc03c9af9148fb2db5b7f4e9e55c5205d51acbceaad3bf8c`).
+The subsequent `bench-source` run rebuilt the compiler with an absolute input path.
+Passing that path directly reproduced both release bootstrap stages byte for byte.
+
 ## Scalar double search at 2a47b6dc
 
 Keep the scalar scan before `values_pair`. The trial searched the byte-sized type tags with `strings.index_byte` and skipped removed values.
