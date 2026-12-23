@@ -1,0 +1,112 @@
+#module semantic_caller_invalidation
+
+semantic :: #import "structured_semantics.fm"
+source_edit :: #import "std:lang/source/edit"
+#import "formula:checker"
+#import "std:bytes"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:testing"
+
+DEPENDENCY :: `#module application
+amount :: proc() -> int { return 7 }
+bridge :: proc() -> int { return amount() }
+expanded :: proc() -> int #expand { return amount() }
+stable :: proc(value: $Element) -> Element {
+	#if #defined(BAD_RESULT) do return "wrong"
+	return value
+}
+independent :: proc() -> int { return stable(11) }
+`
+
+CALLERS :: `#module application
+inner :: proc(value: $Element) -> int {
+	#if Element == i32 do return int(value) + bridge()
+	return int(value)
+}
+outer :: proc(value: $Element) -> int { return inner(value) }
+left :: proc(depth: int) -> int {
+	if depth == 0 do return outer(i32(3))
+	return right(depth - 1)
+}
+right :: proc(depth: int) -> int { return left(depth) }
+local_context :: proc() -> int {
+	push_context (allocator = context.allocator) { return bridge() }
+}
+macro_caller :: proc() -> int { return expanded() }
+main :: proc() -> int { return right(2) + independent() + outer(u64(1)) + local_context() + macro_caller() }
+`
+
+@(test)
+rename_through_instances :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	allocator := memory.arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-caller-invalidation-*", allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	defer _ = os.remove_all(folder)
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "dependency.fm"), transmute([]u8) DEPENDENCY), .None) do return
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) CALLERS), .None) do return
+	data, frozen := semantic.freeze_semantic_fixture(test, folder, &arena)
+	if !frozen do return
+	graph, valid := semantic.read_semantic_graph(test, data, allocator)
+	if !valid do return
+	parent, captured := semantic.check_small_semantic_graph(test, &graph, &arena, true)
+	if !captured || !testing.expect(test, parent.checked, parent.diagnostics) do return
+	target := u64(0)
+	for declaration in parent.index.bindings.declarations do if declaration.name == "amount" do target = declaration.id
+	if !testing.expect(test, target != 0) do return
+	for name in string.["a", "longer_amount_name"] {
+		items, edited := source_edit.apply(parent.index.items, {source_edit.replacement(target, name)}, allocator)
+		if !testing.expect(test, edited) do return
+		child := graph
+		renamed, applied := checker.apply_syntax_items(&child, &parent.index, items, &arena)
+		if !testing.expect(test, renamed && applied) do return
+		// A retained template still needs the current conditional branches and shifted token locations.
+		invalid, diagnosed := semantic.check_small_semantic_graph(test, &child, &arena, false, define = "BAD_RESULT")
+		if !diagnosed || !testing.expect(test, !invalid.checked && len(invalid.diagnostics) > 0) do return
+		for threads in u32.[1, 16] {
+			rejected, tested := semantic.check_small_semantic_graph(test, &child, &arena, true, &parent.index,
+				define = "BAD_RESULT", replay_only = true, replay_threads = threads)
+			if !tested do return
+			testing.expect(test, !rejected.checked)
+			testing.expect_value(test, rejected.diagnostics, invalid.diagnostics)
+		}
+		clean, checked := semantic.check_small_semantic_graph(test, &child, &arena, false, warnings = true)
+		if !checked || !testing.expect(test, clean.checked, clean.diagnostics) do return
+		rebuilt, indexed := semantic.check_small_semantic_graph(test, &child, &arena, true, &parent.index, warnings = true)
+		if !indexed || !testing.expect(test, rebuilt.checked, rebuilt.diagnostics) do return
+		testing.expect(test, bytes.equal(rebuilt.image, clean.image))
+		testing.expect(test, checker.syntax_bindings_preserved(&clean.index, clean.index.items, &rebuilt.index))
+		for threads in u32.[1, 16] {
+			replay, ok := semantic.check_small_semantic_graph(test, &child, &arena, true, &parent.index,
+				replay_only = true, replay_threads = threads, warnings = true)
+			if !ok || !testing.expect(test, replay.checked, replay.diagnostics) do return
+			testing.expect_value(test, replay.diagnostics, clean.diagnostics)
+			testing.expect(test, bytes.equal(replay.image, clean.image))
+			if threads == 1 {
+				testing.expect(test, checker.syntax_bindings_preserved(&clean.index, clean.index.items, &replay.index))
+				testing.expect(test, checker.syntax_scopes_preserved(&child, &clean.index, &replay.index, &arena))
+			}
+			// The two instances share a source declaration. Context propagation omits both extra calls.
+			testing.expect_value(test, replay.invalidated_declarations, 3)
+			testing.expect_value(test, replay.invalidated_callers, 7)
+			testing.expect_value(test, replay.retained_declarations, 2)
+			testing.expect_value(test, replay.generic_arguments, 1)
+		}
+		// Reverse the edit against the new index. An older parent cannot prove this delta.
+		restored := child
+		reversed, restored_ok := checker.apply_syntax_items(&restored, &rebuilt.index, parent.index.items, &arena)
+		if !testing.expect(test, reversed && restored_ok) do return
+		for current in bool.[false, true] {
+			previous := &rebuilt.index if current else &parent.index
+			back, checked_back := semantic.check_small_semantic_graph(test, &restored, &arena, true, previous, replay_only = true)
+			if !checked_back || !testing.expect(test, back.checked, back.diagnostics) do return
+			testing.expect(test, bytes.equal(parent.image, back.image))
+			testing.expect_value(test, back.invalidated_callers, 7 if current else 0)
+			testing.expect_value(test, back.retained_declarations, 2 if current else 0)
+		}
+	}
+}

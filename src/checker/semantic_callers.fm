@@ -1,0 +1,167 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:lang/source"
+#import "std:memory"
+#import "std:slice"
+
+@(private)
+Semantic_Caller_Index :: struct {
+	declarations: []u64,
+	starts:       []u32,
+	callers:      []u32,
+}
+
+@(private = "file")
+caller_key :: proc(file: File_Id, node: u32) -> u64 {
+	return u64(file) << 32 | u64(node)
+}
+
+@(private = "file")
+caller_declaration :: proc(p: ^Program, graph: ^Frozen_Syntax, symbol: u32, file: File_Id, node: u32) -> bool {
+	if symbol == 0 || symbol >= p.symbol_count || u32(file) >= p.syntax_file_count ||
+	int(file) >= len(graph.snapshot.graph.files) || node == parser.NO_NODE do return false
+	entry := &p.symbols[symbol]
+	if entry.removed || entry.kind == .None || entry.file_index != file || entry.decl_node != node do return false
+	checked  := p.files[file]
+	original := &graph.snapshot.graph.files[file]
+	if !original.source_input || checked.origin_file != file || node >= original.ast.node_count ||
+	node >= checked.ast.node_count || int(node) >= len(checked.node_symbols) || checked.node_symbols[node] != symbol do return false
+	declaration := original.ast.nodes[node]
+	return parser.is_declaration_kind(declaration.kind) && declaration.span_start < declaration.span_end &&
+	int(declaration.token) < len(original.ast.tokens) &&
+	checked.ast.nodes[node].kind == declaration.kind && checked.ast.nodes[node].token == declaration.token
+}
+
+// This proves eligibility for a syntax plan. Its semantic inputs still need current checks.
+semantic_declaration_unchanged :: proc(p: ^Program, symbol: u32, file: File_Id, node: u32) -> bool {
+	queries  := p.semantic_queries
+	previous := p.previous_queries
+	if queries == nil || previous == nil || int(file) >= len(queries.files) do return false
+	input := &queries.files[file]
+	if !queries.rename_edit do return input.unchanged
+	if len(queries.invalid_declarations) == 0 || (!input.unchanged && len(input.renamed_offsets) == 0) do return false
+	index := &previous.caller_index
+	return int(symbol) < len(index.declarations) && !queries.invalid_declarations[symbol] &&
+		index.declarations[symbol] == caller_key(file, node) && caller_declaration(p, queries.graph, symbol, file, node)
+}
+
+@(private)
+semantic_extra_call :: proc(p: ^Program, caller, target: u32) {
+	queries := p.semantic_queries
+	if queries == nil || queries.replay_only || caller == 0 || target == 0 || p.checking_probe || p.parallel_mode do return
+	if collections.array_append(&queries.extra_calls, {caller_sym = caller, callee_sym = target}) != .None {
+		queries.incomplete_calls = true
+	}
+}
+
+// Use the current program's resolved edges. Only source declarations have keys.
+// Local procedures still relay invalidations between two source declarations.
+@(private)
+index_semantic_callers :: proc(p: ^Program, queries: ^Semantic_Queries) -> (index: Semantic_Caller_Index, ok: bool) {
+	if p.thread_count != 1 || queries.replay_only || queries.incomplete_calls || p.error_count != 0 || p.table_full do return
+	count := int(p.symbol_count)
+	keys := memory.arena_allocate_slice(queries.arena, u64, count) or_return
+	starts := memory.arena_allocate_slice(queries.arena, u32, count + 1) or_return
+	mark := memory.arena_mark(p.arena)
+	defer if p.arena != queries.arena do memory.arena_reset(p.arena, mark)
+	owners := memory.arena_allocate_slice_uninitialized(p.arena, u32, count) or_return
+	for &entry, slot in p.symbols[:count] {
+		symbol := u32(slot)
+		owners[slot] = symbol
+		if entry.kind == .Proc && caller_declaration(p, queries.graph, symbol, entry.file_index, entry.decl_node) {
+			keys[slot] = caller_key(entry.file_index, entry.decl_node)
+		}
+	}
+	for instance in p.poly_instances[:p.poly_instance_count] {
+		if instance.is_proc && instance.result_id < p.symbol_count && instance.template_sym < p.symbol_count {
+			owners[instance.result_id] = instance.template_sym
+		}
+	}
+	for instance in p.bake_instances[:p.bake_instance_count] {
+		if instance.result_sym < p.symbol_count && instance.callee_sym < p.symbol_count {
+			owners[instance.result_sym] = owners[instance.callee_sym]
+		}
+	}
+	edges := [2][]Context_Call_Edge {p.context_calls[:p.context_call_count], collections.array_to_slice(&queries.extra_calls)}
+	if len(edges[0]) + len(edges[1]) > int(NO_INDEX_U32) do return
+	for group in edges {
+		for edge in group {
+			if edge.callee_sym >= p.symbol_count || edge.caller_sym >= p.symbol_count do continue
+			starts[owners[edge.callee_sym] + 1] += 1
+		}
+	}
+	for position in 0..<count do starts[position + 1] += starts[position]
+	callers := memory.arena_allocate_slice_uninitialized(queries.arena, u32, int(starts[count])) or_return
+	// Fill from the end of each range. Shift the resulting starts back by one slot.
+	for group in edges {
+		for edge in group {
+			if edge.callee_sym >= p.symbol_count || edge.caller_sym >= p.symbol_count do continue
+			slot := owners[edge.callee_sym] + 1
+			starts[slot] -= 1
+			callers[starts[slot]] = owners[edge.caller_sym]
+		}
+	}
+	for position in 0..<count do starts[position] = starts[position + 1]
+	starts[count] = u32(len(callers))
+	return {declarations = keys, .starts, .callers}, true
+}
+
+@(private)
+invalidate_semantic_callers :: proc(p: ^Program, queries: ^Semantic_Queries, previous: ^Syntax_Index) {
+	graph := queries.graph
+	if len(source.relocation_entries(graph.relocations)) != 0 ||
+	len(source.relocation_entries(previous.scope.graph.relocations)) != 0 do return
+	index := &previous.queries.caller_index
+	if len(index.declarations) == 0 do return
+	invalid, allocated := memory.arena_allocate_slice(p.arena, bool, len(index.declarations))
+	if !allocated do return
+	mark := memory.arena_mark(p.arena)
+	defer memory.arena_reset(p.arena, mark)
+	pending, reserved := memory.arena_allocate_slice_uninitialized(p.arena, u32, len(invalid))
+	if !reserved do return
+	count, retained := 0, 0
+	for key, position in index.declarations {
+		if key == 0 do continue
+		file := File_Id(key >> 32)
+		node := u32(key)
+		input := &queries.files[file]
+		offsets := input.renamed_offsets
+		if len(offsets) == 0 do continue
+		ast := &graph.snapshot.graph.files[file].ast
+		if node >= ast.node_count do return
+		declaration := &ast.nodes[node]
+		if int(declaration.token) >= len(ast.tokens) do return
+		first, _ := slice.binary_search(offsets, declaration.span_start)
+		touched  := first < len(offsets) && offsets[first] < declaration.span_end
+		name     := ast.tokens[declaration.token].start
+		if !touched && (name < declaration.span_start || name >= declaration.span_end) {
+			_, touched = slice.binary_search(offsets, name)
+		}
+		if !touched {
+			retained += 1
+			continue
+		}
+		invalid[position] = true
+		pending[count] = u32(position)
+		count += 1
+	}
+	direct := count
+	for position := 0; position < count; position += 1 {
+		target := pending[position]
+		for caller in index.callers[index.starts[target]:index.starts[target + 1]] {
+			if invalid[caller] do continue
+			invalid[caller] = true
+			pending[count] = caller
+			count += 1
+			if index.declarations[caller] == 0 do continue
+			file := File_Id(index.declarations[caller] >> 32)
+			if len(queries.files[file].renamed_offsets) != 0 do retained -= 1
+		}
+	}
+	queries.invalid_declarations = invalid
+	queries.stats.invalidated_declarations = direct
+	queries.stats.invalidated_callers = count - direct
+	queries.stats.retained_declarations = retained
+}

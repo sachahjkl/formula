@@ -235,6 +235,22 @@ Only a complete match permits copying the checked parent streams directly into t
 If either stream differs, rebuild both from current declarations and spans. Never keep a slice into the parent index.
 Splices and relocations use the ordinary reconstruction path.
 
+### Declaration plans after a direct rename
+
+The serial semantic index reverses direct calls already recorded for context propagation.
+Record expansion calls, local context calls and concrete service targets separately when context propagation omits them.
+Map specialized procedures to their templates on both sides of an edge. Take the union of their dependencies.
+Keep intermediate symbols for local procedures so invalidation can reach their source callers.
+Keep declaration positions and edges in the index arena. The checked program does not survive in the index.
+Use a symbol slot to locate a candidate in constant time. Check its current file and declaration node before consuming it.
+Rebuild a template's nodes from the child when a preceding edit moves their source spans.
+
+Use the child token offsets to invalidate every touched declaration, including a change to its name.
+Follow reverse edges with a work list. Mark each declaration once, including declarations in files with no edited tokens.
+Count direct edits and additional invalidated callers separately. Count retained parent declarations only in files with edits.
+Keep the previous checks for other edits. If the rename proof or declaration identity is missing, decline reuse.
+This proof permits reuse of syntax plans only. It does not cover all inputs to the checker or establish semantic equivalence.
+
 ### Reuse must account for observations
 
 Separate a source digest, a checked dependency summary and a build cache key.
