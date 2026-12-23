@@ -2,7 +2,7 @@
 
 The carrier holds two words: a state address and a contextless procedure pointer. The dispatcher reads them and makes one indirect call. No proof data reaches the executable.
 
-Mark each private two-field record with `@(scoped_service_carrier)`. Define its private dispatcher in the same module. Use the record's address only as a temporary in a `#provide` initializer:
+Mark each private two-field record with `@(scoped_service_carrier)`. Define its private dispatcher in the same module. To bind a temporary, construct it in the `#provide` initializer:
 
 ```formula
 #provide {
@@ -12,7 +12,18 @@ Mark each private two-field record with `@(scoped_service_carrier)`. Define its 
 }
 ```
 
-The state must be an ordinary local variable. Both branches of a conditional initializer must construct a valid pair. A caller cannot bind the same carrier by name, return it, embed it in another value, or cast an ordinary value into it. A nested `#provide` can construct a fresh pair.
+To reuse the pairing code, define a private factory in the same module:
+
+```formula
+@(private)
+manual_carrier :: proc "contextless" (source: ^Manual_Source) -> Erased_Clock {
+	return Erased_Clock {rawptr(source), #bake_arguments(erase_tick, State = Manual_Source)}
+}
+```
+
+Declare the state in the caller. Initialize a local carrier with `clock := manual_carrier(&manual)`.
+Use `&clock` only in a `#provide` initializer. Several bindings can use the same local carrier.
+Both branches of a conditional initializer must supply a valid pair. See `read_selected` and `read_nested`.
 
 The private dispatcher forwards the paired address and the operation parameters to the paired thunk. The thunk restores the original pointer type and calls a known contextless procedure. The checker reports E6456 if it cannot verify that the typed target keeps the borrow within the call.
 
@@ -22,7 +33,8 @@ Return the call directly from the dispatcher and thunk. If the operation returns
 
 The example selects a fixed or manual clock at runtime. Both targets add the requested offset and two steps to the clock reading. Run with no argument for 21, or with `manual` for 31.
 
-The prototype does not support a reusable carrier factory, state supplied through a pointer parameter, mutable carrier fields, or an arbitrary callback signature. An ordinary string note with the same spelling does not enable the contract.
+Pass the address of an ordinary local variable directly to the factory. The factory must return the pair using its single pointer parameter.
+The caller cannot copy, modify or return the carrier. An ordinary string note with the same spelling does not enable the contract.
 
 The portable database test freezes and rebuilds this example with no text source present. To test rejection of a stale database, build the compiler on revision `a09b74a5` with only the parser attribute changes. Pass its absolute path as `FORMULA_SCOPED_DB_PRODUCER` when running `formula test tests/scoped_dispatch_database.fm`. The test freezes an escaping carrier with that producer and verifies that the new compiler refuses to build it.
 

@@ -203,6 +203,11 @@ expect_scoped_rejection :: proc(test: ^testing.T, source, code, expected: string
 }
 
 check_scoped_fixture :: proc(test: ^testing.T, source: string, code, expected := "") {
+	files := [1]checker.Source_Override {{path = "fixture/main.fm", .source}}
+	check_scoped_sources(test, files[:], code, expected)
+}
+
+check_scoped_sources :: proc(test: ^testing.T, files: []checker.Source_Override, code, expected: string) {
 	arena, reserved := os.arena_reserve(64 << 20)
 	if !testing.expect(test, reserved) do return
 	defer os.arena_release(arena)
@@ -210,16 +215,15 @@ check_scoped_fixture :: proc(test: ^testing.T, source: string, code, expected :=
 	if !testing.expect(test, created) do return
 	defer checker.program_destroy(&program)
 	program.thread_count = 1
-	files := [1]checker.Source_Override {{path = "fixture/main.fm", .source}}
-	table := checker.Source_Table {files = files[:]}
+	table := checker.Source_Table {.files}
 	if !testing.expect(test, checker.source_table_bind(&program, &table)) do return
 	checked := checker.load_program(&program, "fixture") && checker.check_program(&program, closed_executable = true)
 	report := checker.program_error_text(&program, false)
 	if code == "" {
-		testing.expectf(test, checked, "expected successful check\n{}\n{}", report, source)
+		testing.expectf(test, checked, "expected successful check\n{}\n{}", report, files[0].source)
 	} else {
 		testing.expectf(test, !checked && strings.contains(report, code) && strings.contains(report, expected),
-			"expected {}\n{}\n{}", expected, report, source)
+			"expected {}\n{}\n{}", expected, report, files[0].source)
 	}
 }
 
@@ -344,6 +348,185 @@ check_named_scoped_fixture :: proc(test: ^testing.T, body: string, expected := "
 	source, failure := strings.concatenate({PREFIX, "@(scoped_service_carrier)", CARRIER, body}, context.temp_allocator)
 	if !testing.expect(test, failure == .None) do return
 	check_scoped_fixture(test, source, "E6456" if expected != "" else "", expected)
+}
+
+Factory :: `
+@(private)
+make_reader :: proc "contextless" (state: ^Fixed) -> Carrier {
+	return Carrier {rawptr(state), fixed_thunk}
+}
+`
+
+@(test)
+accepts_scoped_factories_across_files :: proc(test: ^testing.T) {
+	binding, failure := strings.concatenate({PREFIX, "@(scoped_service_carrier)", CARRIER, `
+main :: proc() -> int {
+	one := Fixed {11}
+	two := Fixed {22}
+	three := Manual {33}
+	first := make_reader(&one)
+	second: Carrier = make_reader(&two)
+	third := make_other_reader(&two)
+	fourth := make_manual_reader(&three)
+	result := 0
+	#provide {Clock = &first} { result += Clock.tick() }
+	#provide {Clock = &second} { result += Clock.tick() }
+	#provide {Clock = &third} { result += Clock.tick() }
+	#provide {Clock = &fourth} { result += Clock.tick() }
+	return result
+}
+`}, context.temp_allocator)
+	if !testing.expect(test, failure == .None) do return
+	factories, factory_failure := strings.concatenate({"#module fixture\n", Factory, `
+@(private)
+make_other_reader :: proc "contextless" (state: ^Fixed) -> Carrier {
+	return Carrier {rawptr(state), fixed_thunk}
+}
+manual :: proc "contextless" (state: ^Manual) -> int { return state.value }
+manual_thunk :: proc "contextless" (state: rawptr) -> int { return manual((^Manual)(state)) }
+@(private)
+make_manual_reader :: proc "contextless" (state: ^Manual) -> Carrier {
+	return Carrier {rawptr(state), manual_thunk}
+}
+`}, context.temp_allocator)
+	if !testing.expect(test, factory_failure == .None) do return
+	files := [2]checker.Source_Override {
+		{path = "fixture/a.fm", source = binding},
+		{path = "fixture/z.fm", source = factories},
+	}
+	check_scoped_sources(test, files[:], "", "")
+	files[0].source, files[1].source = factories, binding
+	check_scoped_sources(test, files[:], "", "")
+}
+
+@(test)
+rejects_scoped_factory_aliases_and_other_calls :: proc(test: ^testing.T) {
+	Initializer_Error :: "the named scoped carrier needs a single paired initializer"
+	Address_Error :: "the scoped carrier needs a local state address"
+	Factory_Use_Error :: "the scoped carrier factory can only be called as a named carrier initializer"
+	Case :: struct { extra, setup, use, expected: string }
+	cases := Case.[
+		{extra = "Reader_Alias :: make_reader\n", expected = "the scoped carrier factory cannot be aliased"},
+		{extra = `Reader_Signature :: proc "contextless" (^Fixed) -> Carrier` + "\n",
+			expected = "the scoped carrier cannot be stored in an aggregate or used in another procedure signature"},
+		{extra = "Reader_Signature :: typeid_of(make_reader)\n",
+			expected = "the scoped carrier cannot be stored in an aggregate or used in another procedure signature"},
+		{use = "original := make_reader(&owner); carrier := original", expected = Initializer_Error},
+		{setup = "carrier = make_reader(&owner)", expected = "the scoped carrier cannot escape or be formed outside #provide"},
+		{setup = "factory := make_reader; _ = factory", expected = Factory_Use_Error},
+		{use = "factory := make_reader; carrier := factory(&owner)", expected = Initializer_Error},
+		{use = "carrier := make_reader(state = &owner)", expected = Initializer_Error},
+		{use = "pointer := &owner; carrier := make_reader(pointer)", expected = Address_Error},
+		{use = "owners: [1]Fixed; carrier := make_reader(&owners[0])", expected = Address_Error},
+		{use = "carrier := make_reader(nil)", expected = Address_Error},
+		{extra = "global_owner: Fixed\n", use = "carrier := make_reader(&global_owner)", expected = Address_Error},
+		{use = "@(static) static_owner: Fixed; carrier := make_reader(&static_owner)", expected = Address_Error},
+		{use = "defer late_owner: Fixed; carrier := make_reader(&late_owner)",
+			expected = "the named scoped carrier needs an earlier direct local owner"},
+		{setup = "closure := proc [carrier]() {}; closure()", expected = "the scoped carrier cannot be stored in an aggregate"},
+		{setup = "closure := proc [&carrier]() {}; closure()", expected = "the scoped carrier cannot be stored in an aggregate"},
+	]
+	for test_case in cases {
+		initializer := "carrier := make_reader(&owner)" if test_case.use == "" else test_case.use
+		source, failure := strings.concatenate({Factory, test_case.extra, `main :: proc() -> int {
+	owner: Fixed
+	`, initializer, "\n\t", test_case.setup, `
+	#provide {Clock = &carrier} { return Clock.tick() }
+}
+`}, context.temp_allocator)
+		if !testing.expect(test, failure == .None) do return
+		check_named_scoped_fixture(test, source, test_case.expected)
+	}
+}
+
+@(test)
+rejects_scoped_factories_without_a_checked_pair :: proc(test: ^testing.T) {
+	Signature_Error :: "the scoped carrier cannot be stored in an aggregate or used in another procedure signature"
+	Case :: struct { declaration, arguments, extra, expected: string }
+	cases := Case.[
+		{declaration = `make :: proc "contextless" (state: ^Fixed) -> Carrier { return Carrier {rawptr(state), fixed_thunk} }`},
+		{declaration = `@(private) make :: proc (state: ^Fixed) -> Carrier { return Carrier {rawptr(state), fixed_thunk} }`},
+		{declaration = `@(private) make :: proc "contextless" (state: ^Fixed = nil) -> Carrier { return Carrier {rawptr(state), fixed_thunk} }`},
+		{declaration = `@(private) make :: proc "contextless" (state: ^Fixed) -> (carrier: Carrier) { return Carrier {rawptr(state), fixed_thunk} }`},
+		{declaration = `@(private) make :: proc "contextless" (state, other: ^Fixed) -> Carrier { return Carrier {rawptr(other), fixed_thunk} }`,
+			arguments = "&owner, &owner"},
+		{declaration = `@(private) make :: proc "contextless" (state: ^Fixed) -> Carrier { local: Fixed; return Carrier {rawptr(&local), fixed_thunk} }`},
+		{declaration = `@(private) make :: proc "contextless" (state: ^Fixed) -> Carrier { return Carrier {rawptr(&global_owner), fixed_thunk} }`,
+			extra = "global_owner: Fixed\n"},
+		{declaration = `@(private) make :: proc "contextless" (state: ^Fixed) -> Carrier { return Carrier {state = rawptr(state), read = fixed_thunk} }`},
+		{declaration = `@(private) make :: proc "contextless" (state: ^Fixed) -> Carrier { return Carrier {rawptr(state), fake_thunk} }`,
+			extra = `fake_thunk :: proc "contextless" (state: rawptr) -> int { return 0 }` + "\n"},
+		{declaration = `@(private) make :: proc "contextless" (state: ^Fixed) -> Carrier { return Carrier {rawptr(state), wrong_thunk} }`,
+			extra = `read_manual :: proc "contextless" (state: ^Manual) -> int { return state.value }
+wrong_thunk :: proc "contextless" (state: rawptr) -> int { return read_manual((^Manual)(state)) }
+`},
+		{declaration = `@(private) make :: proc "contextless" (state: ^Fixed) -> Carrier { return Carrier {rawptr(state), retain_thunk} }`,
+			extra = Factory + `kept: ^Fixed
+retain :: proc "contextless" (state: ^Fixed) -> int { kept = state; return state.value }
+retain_thunk :: proc "contextless" (state: rawptr) -> int { return retain((^Fixed)(state)) }
+`, expected = "cannot store a borrow of service provider state"},
+		{declaration = `@(private) make :: proc "contextless" (state: ^Fixed) -> Carrier { return Carrier {rawptr(state), fixed_thunk} }`,
+			extra = Factory + `
+@(private)
+impostor :: proc "contextless" (state: ^Fixed) -> Carrier {
+	return Carrier {nil, fixed_thunk}
+}
+`},
+	]
+	for test_case in cases {
+		arguments := "&owner" if test_case.arguments == "" else test_case.arguments
+		expected := Signature_Error if test_case.expected == "" else test_case.expected
+		source, failure := strings.concatenate({test_case.extra, test_case.declaration, `
+main :: proc() -> int {
+	owner: Fixed
+	carrier := make(`, arguments, `)
+	#provide {Clock = &carrier} { return Clock.tick() }
+}
+`}, context.temp_allocator)
+		if !testing.expect(test, failure == .None) do return
+		check_named_scoped_fixture(test, source, expected)
+	}
+}
+
+@(test)
+checks_baked_thunk_targets_for_each_factory :: proc(test: ^testing.T) {
+	Thunk :: `
+read_manual :: proc "contextless" (state: ^Manual) -> int { return state.value }
+read_concrete :: proc {fixed, read_manual}
+erase_read :: proc "contextless" (state: rawptr, $State: typeid) -> int {
+	return read_concrete((^State)(state))
+}
+`
+	Valid :: `
+@(private)
+make_baked :: proc "contextless" (state: ^Fixed) -> Carrier {
+	return Carrier {rawptr(state), #bake_arguments(erase_read, State = Fixed)}
+}
+`
+	Invalid :: `
+@(private)
+make_wrong :: proc "contextless" (state: ^Fixed) -> Carrier {
+	return Carrier {rawptr(state), #bake_arguments(erase_read, State = Manual)}
+}
+`
+	Main :: `
+main :: proc() -> int {
+	owner: Fixed
+	carrier := make_baked(&owner)
+	#provide {Clock = &carrier} { return Clock.tick() }
+}
+`
+	source, failure := strings.concatenate({Thunk, Valid, Main}, context.temp_allocator)
+	if !testing.expect(test, failure == .None) do return
+	check_named_scoped_fixture(test, source)
+
+	for invalid_first in [false, true] {
+		first := Invalid if invalid_first else Valid
+		second := Valid if invalid_first else Invalid
+		wrong, wrong_failure := strings.concatenate({Thunk, first, second, Main}, context.temp_allocator)
+		if !testing.expect(test, wrong_failure == .None) do return
+		check_named_scoped_fixture(test, wrong, "the scoped carrier cannot be stored in an aggregate or used in another procedure signature")
+	}
 }
 
 @(test)

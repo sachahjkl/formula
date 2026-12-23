@@ -181,6 +181,26 @@ All eight runs returned 42 and all service reports matched.
 Activating a callback write or a carrier copy by changing one integer must fail with E6456.
 The diagnostic must match the text location and message. A rejected edit must preserve every byte of the database.
 
+### Factory qualification
+
+The reader now constructs two carriers with one private factory. The caller owns both slice readers.
+The eight Linux runs still returned 42 with identical service reports and identical executable bytes within each build mode.
+After removing the source, activate each invalid operation with a checked database edit:
+write the callback, copy the carrier, return a factory-local address, pass a pointer alias or call a procedure variable.
+Each edit produced the same E6456 location and message as text and left the database unchanged.
+A subsequent edit on the original generation added a third reader. The executable matched the text build and returned 43.
+
+The clock example uses a thunk specialized with `#bake_arguments`. Linux and Wine returned 31 for the manual clock and 21 for the other three modes.
+The multi-module fixture places factories both before and after the caller in file order.
+The stale database test used the checker from `3d0d9bec` with the parser from `194e4274` in a separate archive.
+
+Mode `f` of the dispatch fixture constructs a carrier through a factory before the loop.
+On Linux AMD64, the one-thread and sixteen-thread release images matched
+(SHA-256 `0f3e202255d5aac76795bd13747be232b20128675117747c7b5eaef1fb1fb176`).
+Two passes of `a b c d e f f e d c b a` on core 4 gave 7,000,000 in all 24 runs.
+Modes `c`, `e` and `f` shared one 84-byte specialization. Mode `f` used 33,314,681–33,314,686 user instructions.
+This measures one construction and one million calls. It does not isolate construction time.
+
 ## Lifetime and tasks
 
 Borrow scoped state through synchronous calls. Reject a pointer, closure or task that can outlive the binding.
@@ -193,6 +213,14 @@ Use direct declarations in blocks and switch cases. Do not infer this order acro
 Use checked local identities for both declarations. A shadowing name does not change an existing pair.
 Only the address of the named carrier can appear in a provider binding, including either arm of a ternary.
 No other use of the carrier is allowed. This includes writes, field access, aliases and captures.
+A named carrier can also start with a direct positional call to a module-private factory from the carrier's module.
+The factory takes one ordinary concrete state pointer and has one unnamed carrier value result. It uses the contextless ABI.
+Its only statement returns the positional pair of `rawptr(state)` and a statically known thunk.
+The thunk can be a checked `#bake_arguments` specialization. Its concrete pointer type must match the factory parameter.
+The erased address must come from the factory parameter. The call must pass the address of an earlier direct local owner.
+Check the owner at each call and check the same target borrow as for an inline pair.
+Only a named carrier initializer that passes this proof can call the factory. Reject aliases, procedure values and indirect calls.
+Index factories by checked declaration identity before walking files. A shared procedure type gives no proof for another declaration or expression.
 The thunk restores only the concrete pointer type of the pair. Check its target with the same borrow proof used for a temporary.
 Match the dispatcher, callback and concrete target on every parameter after the receiver. Require ordinary parameters with exact types.
 Prove forwarding from checked parameter identities in source order. Reject named arguments, argument transformations and implicit arguments in the forwarding calls.

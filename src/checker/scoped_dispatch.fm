@@ -29,6 +29,7 @@ Scoped_Dispatch :: struct {
 	dispatcher: u32,
 	bound: bool,
 	allowed: ^collections.Map(u64, bool),
+	factories: ^collections.Map(u32, u32),
 	targets: ^collections.Stack(Service_Borrow_Input),
 }
 
@@ -48,25 +49,34 @@ scoped_dispatch_find :: proc(p: ^Program, carriers: ^collections.Map(Type_Id, ^S
 }
 
 @(private = "file")
-scoped_dispatch_nested_type :: proc(p: ^Program, carriers: ^collections.Map(Type_Id, ^Scoped_Dispatch), type: Type_Id) -> bool {
+scoped_dispatch_restricted_type :: proc(p: ^Program, carriers: ^collections.Map(Type_Id, ^Scoped_Dispatch),
+	factory_signatures: ^collections.Map(Type_Id, bool), type: Type_Id) -> bool {
+	return scoped_dispatch_find(p, carriers, type) != nil || collections.map_has(factory_signatures, type)
+}
+
+@(private = "file")
+scoped_dispatch_nested_type :: proc(p: ^Program, carriers: ^collections.Map(Type_Id, ^Scoped_Dispatch),
+	factory_signatures: ^collections.Map(Type_Id, bool), type: Type_Id) -> bool {
 	info := &p.types[type]
 	#partial switch info.kind {
 	case .Pointer:
 		if collections.map_has(carriers, info.element_type) do return info.is_multi || info.is_volatile
-		return scoped_dispatch_find(p, carriers, info.element_type) != nil
+		return scoped_dispatch_restricted_type(p, carriers, factory_signatures, info.element_type)
 	case .Rel_Pointer, .Slice, .Rel_Slice, .Array, .Simd, .Distinct, .Atomic, .Column:
-		return scoped_dispatch_find(p, carriers, info.element_type) != nil
+		return scoped_dispatch_restricted_type(p, carriers, factory_signatures, info.element_type)
 	case .Struct, .Union, .Tuple, .Proc, .Closure:
 		first := info.first_field
 		if info.kind == .Proc || info.kind == .Closure {
 			if scoped_dispatch_signature(p, carriers, type) != nil do first += 1
 			results := info.kind_data.procedure_returns
-			for index in results.first_field..<results.first_field + results.count {
-				if scoped_dispatch_find(p, carriers, p.fields[index].type_id) != nil do return true
+			if !collections.map_has(factory_signatures, type) {
+				for index in results.first_field..<results.first_field + results.count {
+					if scoped_dispatch_restricted_type(p, carriers, factory_signatures, p.fields[index].type_id) do return true
+				}
 			}
 		}
 		for index in first..<info.first_field + info.field_count {
-			if scoped_dispatch_find(p, carriers, p.fields[index].type_id) != nil do return true
+			if scoped_dispatch_restricted_type(p, carriers, factory_signatures, p.fields[index].type_id) do return true
 		}
 	}
 	return false
@@ -121,7 +131,7 @@ scoped_dispatch_direct_local :: proc(p: ^Program, symbol: u32) -> bool {
 }
 
 @(private = "file")
-scoped_dispatch_returned_call :: proc(p: ^Program, target: u32) -> u32 {
+scoped_dispatch_return_value :: proc(p: ^Program, target: u32) -> u32 {
 	entry := &p.symbols[target]
 	if !entry.checked || entry.is_foreign || entry.is_asm || entry.is_expand || entry.is_polymorphic ||
 	entry.body_check_failed || entry.kind_data.procedure.closure_info_id != 0 do return parser.NO_NODE
@@ -130,10 +140,17 @@ scoped_dispatch_returned_call :: proc(p: ^Program, target: u32) -> u32 {
 	if body.kind != .Stmt_Block do return parser.NO_NODE
 	statement := nodes[body.a]
 	if statement.kind != .Stmt_Return || statement.next != parser.NO_NODE || statement.a == parser.NO_NODE do return parser.NO_NODE
-	call := nodes[statement.a]
-	if call.kind != .Expr_Call || call.next != parser.NO_NODE || call.b == parser.NO_NODE ||
-	call.flags & parser.NODE_FLAG_WITH != 0 do return parser.NO_NODE
+	if nodes[statement.a].next != parser.NO_NODE do return parser.NO_NODE
 	return statement.a
+}
+
+@(private = "file")
+scoped_dispatch_returned_call :: proc(p: ^Program, target: u32) -> u32 {
+	result := scoped_dispatch_return_value(p, target)
+	if result == parser.NO_NODE do return parser.NO_NODE
+	call := p.files[p.symbols[target].file_index].ast.nodes[result]
+	if call.kind != .Expr_Call || call.b == parser.NO_NODE || call.flags & parser.NODE_FLAG_WITH != 0 do return parser.NO_NODE
+	return result
 }
 
 @(private = "file")
@@ -241,6 +258,67 @@ scoped_dispatch_thunk_target :: proc(proof: ^Scoped_Dispatch, thunk: u32, pointe
 }
 
 @(private = "file")
+scoped_dispatch_factory_shape :: proc(proof: ^Scoped_Dispatch, factory: u32) -> (target, literal: u32) {
+	p := proof.program
+	entry := &p.symbols[factory]
+	signature := &p.types[entry.type_id]
+	result := signature.kind_data.procedure_returns.first_field
+	if !entry.is_private || entry.is_private_file || entry.is_export || entry.is_init || entry.is_test ||
+	entry.module_index != p.types[proof.carrier].declaration.module_index ||
+	lookup_module_declaration(p, entry.module_index, entry.name) != factory ||
+	signature.calling_convention != .Contextless || signature.field_count != 1 || signature.is_c_vararg ||
+	signature.is_noreturn || p.fields[result].name != "" ||
+	!scoped_dispatch_ordinary_parameters(p, signature) do return 0, parser.NO_NODE
+	pointer := p.fields[signature.first_field].type_id
+	info := &p.types[pointer]
+	if info.kind != .Pointer || info.is_multi || info.is_volatile do return 0, parser.NO_NODE
+	literal = scoped_dispatch_return_value(p, factory)
+	if literal == parser.NO_NODE do return 0, literal
+	file := p.files[entry.file_index]
+	nodes := file.ast.nodes
+	if nodes[literal].kind != .Expr_Compound || nodes[literal].a == parser.NO_NODE ||
+	file.node_types[literal] != proof.carrier do return 0, literal
+	state := nodes[literal].b
+	if state == parser.NO_NODE do return 0, literal
+	reader := nodes[state].next
+	if reader == parser.NO_NODE || nodes[reader].next != parser.NO_NODE do return 0, literal
+	#partial switch nodes[reader].kind {
+	case .Expr_Ident, .Expr_Selector, .Expr_Bake_Arguments:
+	case:
+		return 0, literal
+	}
+	erase := nodes[state]
+	if erase.kind != .Expr_Call || !node_sym_is_type(file.node_symbols[state]) || file.node_types[state] != TYPE_RAWPTR ||
+	erase.flags & parser.NODE_FLAG_WITH != 0 || erase.b == parser.NO_NODE do return 0, literal
+	parameter := nodes[erase.b]
+	if parameter.kind != .Expr_Ident || parameter.next != parser.NO_NODE ||
+	parameter.flags & parser.NODE_FLAG_VARIADIC != 0 || file.node_types[erase.b] != pointer ||
+	file.node_symbols[erase.b] != LOCAL_SYMBOL_BASE + entry.kind_data.procedure.first_local do return 0, literal
+	thunk := scoped_dispatch_reference(p, file, reader)
+	if thunk == 0 do return 0, literal
+	return scoped_dispatch_thunk_target(proof, thunk, pointer, proof.callback), literal
+}
+
+@(private = "file")
+scoped_dispatch_owner :: proc(proof: ^Scoped_Dispatch, file_index: File_Id, argument, site: u32,
+	locals: ^Scoped_Dispatch_Locals, declaration: u32) {
+	p := proof.program
+	file := p.files[file_index]
+	address := scoped_dispatch_unary_address(file, argument)
+	local := file.node_symbols[address]
+	if address == parser.NO_NODE || file.ast.nodes[address].kind != .Expr_Ident || !scoped_dispatch_direct_local(p, local) {
+		_ = scoped_dispatch_error(proof, file_index, site, "the scoped carrier needs a local state address")
+		return
+	}
+	if locals != nil {
+		owner, _ := collections.map_get(&locals.declarations, local)
+		if !scoped_dispatch_precedes(locals, owner, declaration) {
+			_ = scoped_dispatch_error(proof, file_index, site, "the named scoped carrier needs an earlier direct local owner in an enclosing scope")
+		}
+	}
+}
+
+@(private = "file")
 scoped_dispatch_pair :: proc(proof: ^Scoped_Dispatch, file_index: File_Id, literal: u32,
 	locals: ^Scoped_Dispatch_Locals = nil, declaration: u32 = parser.NO_NODE) -> bool {
 	p := proof.program
@@ -256,17 +334,8 @@ scoped_dispatch_pair :: proc(proof: ^Scoped_Dispatch, file_index: File_Id, liter
 	if erase.kind != .Expr_Call || !node_sym_is_type(file.node_symbols[state]) || file.node_types[state] != TYPE_RAWPTR {
 		return scoped_dispatch_error(proof, file_index, state, "the scoped carrier needs a local state address")
 	}
-	address := scoped_dispatch_unary_address(file, erase.b)
-	local := file.node_symbols[address]
-	if address == parser.NO_NODE || nodes[address].kind != .Expr_Ident || !scoped_dispatch_direct_local(p, local) {
-		return scoped_dispatch_error(proof, file_index, state, "the scoped carrier needs a local state address")
-	}
-	if locals != nil {
-		owner, _ := collections.map_get(&locals.declarations, local)
-		if !scoped_dispatch_precedes(locals, owner, declaration) {
-			return scoped_dispatch_error(proof, file_index, state, "the named scoped carrier needs an earlier direct local owner in an enclosing scope")
-		}
-	}
+	scoped_dispatch_owner(proof, file_index, erase.b, state, locals, declaration)
+	if p.error_count != 0 do return true
 	thunk := scoped_dispatch_reference(p, file, reader)
 	if thunk == 0 {
 		return scoped_dispatch_error(proof, file_index, reader, "the scoped carrier needs a statically known thunk")
@@ -379,6 +448,33 @@ scoped_dispatch_precedes :: proc(locals: ^Scoped_Dispatch_Locals, declaration, u
 }
 
 @(private = "file")
+scoped_dispatch_factory_call :: proc(proof: ^Scoped_Dispatch, file_index: File_Id, locals: ^Scoped_Dispatch_Locals,
+	call_node, declaration: u32) -> bool {
+	p := proof.program
+	file := p.files[file_index]
+	nodes := file.ast.nodes
+	call := nodes[call_node]
+	factory := file.node_symbols[call_node]
+	target, found := collections.map_get(proof.factories, factory)
+	if !found || call.a == parser.NO_NODE || nodes[call.a].kind != .Expr_Ident ||
+	file.node_symbols[call.a] != factory || call.flags & parser.NODE_FLAG_WITH != 0 ||
+	node_tok_text(p, file_index, nodes[call.a].token) != p.symbols[factory].name ||
+	file.module_index != p.symbols[factory].module_index ||
+	call.b == parser.NO_NODE || nodes[call.b].next != parser.NO_NODE ||
+	nodes[call.b].kind == .Field_Init || nodes[call.b].flags & parser.NODE_FLAG_VARIADIC != 0 {
+		return scoped_dispatch_error(proof, file_index, call_node, "the named scoped carrier needs a single paired initializer or a direct positional call to a checked factory")
+	}
+	signature := &p.types[p.symbols[factory].type_id]
+	if file.node_types[call.b] != p.fields[signature.first_field].type_id {
+		return scoped_dispatch_error(proof, file_index, call.b, "the scoped carrier needs a local state address of the factory parameter type")
+	}
+	scoped_dispatch_owner(proof, file_index, call.b, call.b, locals, declaration)
+	if p.error_count != 0 do return true
+	return scoped_dispatch_allow(proof, file_index, call.a) && scoped_dispatch_allow(proof, file_index, call_node) &&
+	collections.stack_push(proof.targets, {procedure = target, site = {file_index, call_node}})
+}
+
+@(private = "file")
 scoped_dispatch_named :: proc(proof: ^Scoped_Dispatch, file_index: File_Id, locals: ^Scoped_Dispatch_Locals,
 	binding, root, reference: u32) -> bool {
 	p := proof.program
@@ -396,12 +492,18 @@ scoped_dispatch_named :: proc(proof: ^Scoped_Dispatch, file_index: File_Id, loca
 	literal := entry.c
 	if file.ast.nodes[entry.a].next != parser.NO_NODE || entry.flags & parser.NODE_FLAG_VARIADIC != 0 ||
 	!scoped_dispatch_direct_local(p, local) || p.locals[local - LOCAL_SYMBOL_BASE].type_id != proof.carrier ||
-	literal == parser.NO_NODE || file.ast.nodes[literal].next != parser.NO_NODE ||
-	file.ast.nodes[literal].kind != .Expr_Compound || file.node_types[literal] != proof.carrier {
+	literal == parser.NO_NODE || file.ast.nodes[literal].next != parser.NO_NODE || file.node_types[literal] != proof.carrier {
 		return scoped_dispatch_error(proof, file_index, reference, "the named scoped carrier needs a single paired initializer")
 	}
 	if !scoped_dispatch_allowed(proof, file_index, entry.a) {
-		if !scoped_dispatch_pair(proof, file_index, literal, locals, declaration) do return false
+		#partial switch file.ast.nodes[literal].kind {
+		case .Expr_Compound:
+			if !scoped_dispatch_pair(proof, file_index, literal, locals, declaration) do return false
+		case .Expr_Call:
+			if !scoped_dispatch_factory_call(proof, file_index, locals, literal, declaration) do return false
+		case:
+			return scoped_dispatch_error(proof, file_index, reference, "the named scoped carrier needs a single paired initializer")
+		}
 		if p.error_count != 0 do return true
 		if !scoped_dispatch_allow(proof, file_index, entry.a) do return false
 	}
@@ -439,11 +541,24 @@ scoped_dispatch_binding :: proc(proof: ^Scoped_Dispatch, file_index: File_Id, lo
 
 @(private = "file")
 scoped_dispatch_symbols :: proc(p: ^Program, carriers: ^collections.Map(Type_Id, ^Scoped_Dispatch),
-	dispatchers: ^collections.Map(u32, bool), diagnostic: ^Scoped_Dispatch) -> bool {
+	dispatchers: ^collections.Map(u32, bool), factory_signatures: ^collections.Map(Type_Id, bool),
+	diagnostic: ^Scoped_Dispatch) -> bool {
 	for symbol in u32(1)..<p.symbol_count {
 		entry := &p.symbols[symbol]
 		if entry.alias_target != 0 || entry.removed || entry.kind != .Proc || !type_id_valid(p, entry.type_id) do continue
 		signature := &p.types[entry.type_id]
+		if signature.kind == .Proc {
+			results := signature.kind_data.procedure_returns
+			if results.count == 1 {
+				carrier, found := collections.map_get(carriers, p.fields[results.first_field].type_id)
+				if found {
+					target, literal := scoped_dispatch_factory_shape(carrier, symbol)
+					if target != 0 && (collections.map_set(diagnostic.factories, symbol, target) != .None ||
+						collections.map_set(factory_signatures, entry.type_id, true) != .None ||
+						!scoped_dispatch_allow(carrier, entry.file_index, literal)) do return false
+				}
+			}
+		}
 		if signature.field_count == 0 do continue
 		proof := scoped_dispatch_find(p, carriers, p.fields[signature.first_field].type_id)
 		if proof == nil do continue
@@ -460,11 +575,20 @@ scoped_dispatch_symbols :: proc(p: ^Program, carriers: ^collections.Map(Type_Id,
 		entry := &p.symbols[symbol]
 		if entry.removed do continue
 		if entry.alias_target != 0 || (entry.kind == .Const && entry.const_is_procedure) {
-			if collections.map_has(dispatchers, effect_reference_symbol(p, symbol)) {
+			target := effect_reference_symbol(p, symbol)
+			if collections.map_has(dispatchers, target) {
 				return scoped_dispatch_error(diagnostic, entry.file_index, entry.decl_node, "the scoped dispatcher cannot be aliased")
+			}
+			if collections.map_has(diagnostic.factories, target) {
+				return scoped_dispatch_error(diagnostic, entry.file_index, entry.decl_node, "the scoped carrier factory cannot be aliased")
 			}
 		}
 		if !type_id_valid(p, entry.type_id) do continue
+		// Sharing a signature cannot authorize another declaration.
+		if collections.map_has(factory_signatures, entry.type_id) && !collections.map_has(diagnostic.factories, symbol) {
+			return scoped_dispatch_error(diagnostic, entry.file_index, entry.decl_node,
+				"the scoped carrier cannot be stored in an aggregate or used in another procedure signature")
+		}
 		proof := scoped_dispatch_find(p, carriers, entry.type_id)
 		if entry.kind == .Type {
 			if scoped_dispatch_signature(p, carriers, entry.type_id) != nil {
@@ -484,7 +608,8 @@ scoped_dispatch_symbols :: proc(p: ^Program, carriers: ^collections.Map(Type_Id,
 
 @(private = "file")
 scoped_dispatch_file :: proc(p: ^Program, carriers: ^collections.Map(Type_Id, ^Scoped_Dispatch),
-	dispatchers: ^collections.Map(u32, bool), diagnostic: ^Scoped_Dispatch, file_index: File_Id) -> bool {
+	dispatchers: ^collections.Map(u32, bool), factory_signatures: ^collections.Map(Type_Id, bool),
+	diagnostic: ^Scoped_Dispatch, file_index: File_Id) -> bool {
 	file := p.files[file_index]
 	locals := Scoped_Dispatch_Locals {declarations = {allocator = context.temp_allocator}}
 	defer memory.free(locals.regions, context.temp_allocator)
@@ -515,8 +640,16 @@ scoped_dispatch_file :: proc(p: ^Program, carriers: ^collections.Map(Type_Id, ^S
 		direct := entry.kind == .Expr_Ident || entry.kind == .Expr_Call || entry.kind == .Expr_Bake_Arguments ||
 			entry.kind == .Expr_Directive || entry.kind == .Expr_Run ||
 			(entry.kind == .Expr_Selector && entry.a != parser.NO_NODE && file.node_types[entry.a] == TYPE_INVALID)
-		if direct && collections.map_has(dispatchers, scoped_dispatch_reference(p, file, node)) {
+		symbol := scoped_dispatch_reference(p, file, node) if direct else u32(0)
+		if collections.map_has(dispatchers, symbol) {
 			return scoped_dispatch_error(diagnostic, file_index, node, "the scoped dispatcher must be called only as a service operation")
+		}
+		type := file.node_types[node]
+		binding := file.node_symbols[node]
+		if node_sym_denotes_type_value(binding, entry.kind, type) do type = node_sym_type_id(binding)
+		if (collections.map_has(diagnostic.factories, symbol) || collections.map_has(factory_signatures, type)) &&
+		!scoped_dispatch_allowed(diagnostic, file_index, node) {
+			return scoped_dispatch_error(diagnostic, file_index, node, "the scoped carrier factory can only be called as a named carrier initializer")
 		}
 		proof := scoped_dispatch_find(p, carriers, file.node_types[node])
 		if proof == nil && entry.kind == .Expr_Ident {
@@ -543,12 +676,14 @@ check_scoped_dispatch :: proc(p: ^Program, targets: ^collections.Stack(Service_B
 	if failure != .None do return false
 	carriers := collections.Map(Type_Id, ^Scoped_Dispatch) {.allocator}
 	allowed := collections.Map(u64, bool) {.allocator}
+	factories := collections.Map(u32, u32) {.allocator}
+	factory_signatures := collections.Map(Type_Id, bool) {.allocator}
 	entry := p.scoped_service_carriers
 	for &proof in proofs {
 		type := entry.type_id
 		carrier := &p.types[type]
 		place := carrier.declaration
-		proof = {program = p, carrier = type, .targets, allowed = &allowed}
+		proof = {program = p, carrier = type, .targets, allowed = &allowed, factories = &factories}
 		if carrier.kind != .Struct || carrier.field_count != 2 {
 			return scoped_dispatch_error(&proof, place.decl_file, place.decl_node, "the scoped carrier must be a two-field record")
 		}
@@ -564,7 +699,7 @@ check_scoped_dispatch :: proc(p: ^Program, targets: ^collections.Stack(Service_B
 	}
 
 	diagnostic := &proofs[0]
-	if !scoped_dispatch_symbols(p, &carriers, dispatchers, diagnostic) do return false
+	if !scoped_dispatch_symbols(p, &carriers, dispatchers, &factory_signatures, diagnostic) do return false
 	if p.error_count != 0 do return true
 	for proof in proofs {
 		if proof.dispatcher != 0 do continue
@@ -573,14 +708,14 @@ check_scoped_dispatch :: proc(p: ^Program, targets: ^collections.Stack(Service_B
 	}
 	for type in TYPE_FIRST_USER..<Type_Id(p.type_count) {
 		// The checker represents captures as fields of a synthesized environment record.
-		if !scoped_dispatch_nested_type(p, &carriers, type) do continue
+		if !scoped_dispatch_nested_type(p, &carriers, &factory_signatures, type) do continue
 		declaration := p.types[type].declaration
 		if declaration == nil do declaration = p.types[diagnostic.carrier].declaration
 		return scoped_dispatch_error(diagnostic, declaration.decl_file, declaration.decl_node,
 			"the scoped carrier cannot be stored in an aggregate or used in another procedure signature")
 	}
 	for ordinal in u32(0)..<p.file_count {
-		if !scoped_dispatch_file(p, &carriers, dispatchers, diagnostic, File_Id(ordinal)) do return false
+		if !scoped_dispatch_file(p, &carriers, dispatchers, &factory_signatures, diagnostic, File_Id(ordinal)) do return false
 		if p.error_count != 0 do return true
 	}
 	for proof in proofs {
