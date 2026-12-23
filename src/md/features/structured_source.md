@@ -416,6 +416,24 @@ Record a bit for the condition only after the ordinary checker agrees on every s
 Reuse the terminal read rules and resolve all comparisons against current bindings before publishing any of them.
 Keep short-circuit operands pure. Leave scope, flow, initializers, branch joins and diagnostics to the statement checker.
 
+### Publish the expression type in the current file
+
+The expression dispatcher already holds the file that owns the node. Pass that file to the final type write.
+Keep the node type lookup after any nested check because the arrays can grow.
+Closure adaptation still records the original procedure type for lowering and returns the expected closure type.
+
+### Compare local names inside a hash bucket
+
+The bucket only selects candidates. Compare all bytes even when two names have the same endpoints and middle byte.
+For lengths from four to sixteen, compare two overlapping words within the identifier. Keep longer names on the ordinary path.
+
+### Index completed enum members
+
+Large enums and records share the checker’s member index storage. Slots contain one plus the absolute member position.
+An enum initializer can read earlier members. Keep declaration order during construction and index the completed range only.
+Keep the first position for repeated names. Verify the full spelling after every hash match.
+The index belongs to the current program. Never persist positions in a syntax answer.
+
 ### Direct selector answers
 
 Resolve the receiver and namespace in the current body before consuming the parent's direct field answer.
