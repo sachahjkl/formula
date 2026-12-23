@@ -429,6 +429,10 @@ The generic record test and the conversion test examine the same identifier in t
 Share the local lookup and any resolved lexical symbol only within that call.
 An unresolved lexical name still needs namespace lookup for generic records. Do not treat that result as a lexical declaration.
 Keep local constants, polymorphic bindings, primitive names and expression probes in their original order.
+For a qualified name with a single identifier as its base, share the local masking check and the import and member lookups in `Call_Lookup`.
+Check visibility on the declaration before following its alias. Keep the import use from the ordinary lookup.
+A visible generic record in an ordinary import uses the selected symbol for its application. Record the callee reference at the same place.
+Use the ordinary lookup for namespace extensions, record scopes and deferred module resolution. Keep intrinsic calls and `#for` note calls on their usual paths.
 The next call starts a new lookup, including in an unchanged body. No symbol number crosses a revision or a scope change.
 
 Read ordinary names from the source file by token index. This avoids passing the token and both buffers through the lexer on each lookup.
