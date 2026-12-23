@@ -350,6 +350,11 @@ Treat a rename as a change to both spellings. A new spelling can capture a local
 Prove that a reused declaration keeps its bindings before trusting its prior result. Otherwise run the complete check.
 Changes to line wrapping can shift rows beyond the edited declaration. Reuse must preserve the order of symbols,
 the rows of references and the positions of names, including callers in other files.
+The symbol index supplies half-open prefix bounds in sorted order. An empty prefix covers the entire sorted table.
+The navigator and `matches` use source order for an empty query.
+Keep only the bounds of a prefix match between frames. Borrow rows from the current symbol index on each draw.
+The sorted table address distinguishes live projections, including direct replacements outside in-place editing.
+Discard the bounds on a query change, a snapshot revision change or a worker reply. A new revision can reuse the same address.
 Compare consecutive renames against a fresh check and projection, including a rejected edit between two successful edits.
 An exact inverse of the last scalar edit can use its checked parent while the index remains resident.
 Require identical ordered scalars apart from the edited value, the original entry point and identical resolved references.
@@ -387,6 +392,12 @@ When a resize hides a field, keep focus and its selection until the field return
 Limit horizontal scrolling to the overflow of visible code after the gutter and right margin.
 Measure the painted monospace runs, including their indentation, and add the continuation offset once.
 Ignore paths and detail rows. Skip measurement at the left edge. During a rename, keep the field and its controls visible.
+Compare the field with its initial spelling on a text change or when restoring it against a projection.
+Keep the modified occurrence and its diagnostic together. Loading the initial spelling clears both.
+A snapshot caller can replace the projection directly. Use the checkpoint number to detect a new spelling at the same occurrence.
+Idle frames use this result even while Apply holds the previous projection.
+Typing during Apply belongs to the field. Check it against the returned projection before updating the draft.
+Local Undo can restore the initial spelling while Apply runs. Clear the diagnostic immediately in that case.
 Start the map transition at the editor offset. Reduce the preview offset continuously to zero at the first map level.
 Keep the editor offset for the return trip while the visible code still needs it.
 If a selected row was visible, keep it visible when fewer rows fit. Preserve an intentional scroll away from that row.
@@ -402,6 +413,11 @@ On conflict or required recovery, invalidate cached history and block further wr
 Keep only the active base in memory. Load the next base from the new trusted pin when the next edit needs it.
 An amendment after restart must find its logical parent through the verified operation chain.
 Save draft records the checked gestures, cursor, description and incomplete field in the same file.
+During Apply or draft navigation, Ctrl+S captures the new input and its selection at the key press.
+Save that snapshot against the accepted projection, or against the retained projection if validation fails.
+Keep later input separate. Drop any queued field for a cancelled edit or a missing occurrence.
+Keep an empty edit as pending input. Omit a field that matches its occurrence in the resolved projection.
+During Apply, Ctrl+S without new input does not save the submitted edit.
 On explicit resume, replay all gestures through the worker and return to the stored cursor.
 Preserve the visible projection during a save. A changed fold can otherwise move the edit field to a different occurrence.
 See [draft recovery](../data/source_database.md#draft-recovery) for the trust boundary and operation chain.
@@ -424,6 +440,10 @@ Check duplicate bindings and field names without scanning every preceding name f
 
 Keep the benchmark opt-in under `formulatool bench-source`. Build a separate release runner to keep the project tool independent of editor imports.
 Report each trial in nanoseconds. Compare the saved graph with a build of its exported text outside the timed interval.
+
+Give the generated sources a temporary project with its own `lexicon.lex`. This keeps portable captures independent of the caller's `TMPDIR`.
+Place the text export below that project to stop lexicon discovery from reaching an enclosing project.
+Capture `src/driver` from the repository root.
 
 Run `./build/formulatool bench-source` without a window. The runner inherits the caller's CPU affinity.
 For the measurements below, use `taskset -c 6 ./build/formulatool bench-source` on the same host. Run two warmups and nine measured trials.
@@ -499,6 +519,11 @@ The session retains one copy of each appended generation and two indexes. It rel
 Measure the worker projection and the visible frame separately. Keep the viewport, track count and visible labels fixed.
 Compare a short history with 8,192 revisions on 32 tracks. Scroll before timing and check the rendered pixels.
 Measure field input separately from the semantic check. Verify the resulting text after each trial.
+Compare two loaded FMDB projections of the same visible code. Vary only the combining-mark count in one comment cell: two or 524,288.
+Check the full grapheme in a visible run. Both cells use the same fallback glyph, with text on each side to expose changes in placement.
+Use the Source canvas gutter, line height, and right margin to locate the cell and check its bounds.
+Keep the source path and viewport fixed. Freeze, load and verify the projection before timing drawing.
+After each frame, check that the projection stays in place and the nonempty image matches the short case.
 Report the median, 95th percentile and maximum for interactive samples. Do not enforce time limits in correctness tests.
 
 Run `taskset -c 6 ./build/formulatool bench-source` on Linux amd64. Use two warm-ups and 41 trials with the software renderer.

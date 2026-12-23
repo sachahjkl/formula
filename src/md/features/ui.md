@@ -60,12 +60,32 @@ Fit menu titles, selected values and visible popup rows to their text bounds.
 On overflow, draw whole graphemes followed by three dots. Keep the original text for selection.
 Measure only what can be painted. Keep the control and row hit bounds independent of the text.
 
+Activate a pointer command only when the pointer releases inside the target it pressed.
+Cancel the press if the target disappears or its bounds or visible hit region changes on any pass.
+Keep the cancellation if a later pass restores the target. Apply this rule to individual tabs,
+table rows and popup options. Drag controls keep their capture when their bounds change.
+
 Keep committed UTF-8 separate from physical keys. The editor owns byte offsets at grapheme
 boundaries. Selection, word movement, deletion and clipboard shortcuts belong to the editor.
 The host transports clipboard data. Drawing and hit testing use the same cell advances.
+Prepare a field's positions when its bytes or font change. Start each byte block at a grapheme
+boundary. Store cumulative advances, line breaks, word transitions and drawable cells at that boundary.
+Within a block, read printable ASCII metrics directly from the face until the next possible
+suffix boundary. Keep the fixed advance of mono. Leave a base before a non-ASCII byte to the
+grapheme iterator because a combining mark can extend it. Both paths update the same totals.
+A grapheme larger than a block occupies one block. The next boundary gives its end. Seek to a block
+before walking visible cells. Skip blocks with no ink. Use the same positions for the caret, selection,
+scrolling and pointer input.
+An edit invalidates positions from before the splice so contextual clusters can join or split.
+Keep the unaffected prefix. Build through the splice and try successive old boundaries after it.
+Reuse the suffix when a grapheme boundary and its word state match again and adjacent blocks
+cannot merge. Rebase its totals without decoding it. If index storage is refused, keep the text
+and walk it with the same grapheme iterator until the index can be prepared again.
 An ellipsized label can span several borrowed strings. Keep the boundaries between graphemes.
 Measure only through the first clipped grapheme and draw a single ellipsis for the whole label.
 Return the painted width so an adjacent label can start without measuring the full input again.
+Fit a tooltip once before painting its box. Keep six pixels on each side of the visible text.
+Skip measurement when the hint lies outside the clip. Borrow each part until painting ends.
 If a caller only needs to know whether a label fits, stop measuring as soon as its width exceeds the limit.
 X11 and Wayland decode different wire events into the same key symbols. Dispatch the key
 before composing text. Consumption, closing a window or opening a modal cancels the accent.
@@ -75,6 +95,9 @@ Unix stream clients supply path fragments. The system layer owns the terminator,
 length, close-on-exec flag and cleanup on failure. Reject truncation before opening a socket.
 For monospaced ASCII lines, use byte offsets as cell positions. Keep the grapheme path
 for combining marks, emoji and CRLF. Appending a character must not decode the entire line.
+For prepared code, borrow the worker's grapheme boundaries with the matching text slice.
+Use offsets relative to the first boundary so a clipped run can borrow a subrange without copying it.
+Draw only the cells within the horizontal clip. Keep the same glyph lookup and rasterization as for general text.
 Choose a typeface per window and inherit it in dialogs. Use the same glyph advances for
 painting, selection and pointer input. Default to Selawik for controls. Use Cascadia Mono
 for fixed columns and code, and Literata for long passages.

@@ -32,6 +32,9 @@ The offscreen tests run 41 trials after two warmups per measurement. They use th
   `layout_ns` measures layout of the prepared rows. `render_ns` measures one frame with the prepared layout. The runner checks pixels on the visible stems.
 - **Replacement field:** Select the original value `17` with F2. `key_to_pixels_ns` measures one `4` text event through software drawing.
   The runner checks the new text and caret after the frame. It never applies the change.
+- **Visible comment grapheme:** Compare a letter with two or 524,288 combining marks in one cell (5 or 1,048,577 bytes).
+  `render_ns` measures drawing after the FMDB projection is ready. Both images include the fallback glyph and surrounding code.
+  The runner checks the visible grapheme, the unchanged projection and pixel equality.
 
 The timed frames do not call the project worker. No timing threshold determines the result.
 

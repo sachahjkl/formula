@@ -1,0 +1,330 @@
+#module ui
+
+#import "std:collections"
+#import "std:sort"
+#import "std:text/unicode"
+#import "std:text/utf8"
+
+@(private)
+EDITOR_BLOCK_BYTES :: 128
+
+// Prefix totals at a grapheme boundary. Odd runs end in a word.
+@(private)
+Editor_Position :: struct {
+	offset, x, run, row, ink: int,
+}
+
+@(private)
+Editor_Index :: struct {
+	blocks: collections.Array(Editor_Position),
+	end:    Editor_Position,
+	buffer: [^]u8,
+	ready:  bool,
+}
+
+@(private)
+editor_word :: proc(cluster: string) -> bool {
+	first := cluster[0]
+	if first < 128 do return first == '_' || first >= 'a' && first <= 'z' || first >= 'A' && first <= 'Z' || first >= '0' && first <= '9'
+	point, _ := utf8.decode_rune(cluster)
+	return unicode.is_letter(point) || unicode.is_digit(point)
+}
+
+@(private)
+editor_advance :: proc(position: ^Editor_Position, cluster: string, advance, width: int) {
+	position.offset += len(cluster)
+	position.x      += advance
+	if width > 0 do position.ink += 1
+	if editor_word(cluster) != (position.run % 2 != 0) do position.run += 1
+	if cluster[len(cluster) - 1] == '\n' do position.row += 1
+}
+
+@(private)
+editor_offset_less :: proc(left, right: Editor_Position) -> bool {
+	return left.offset < right.offset
+}
+
+// The preceding cell can join the insertion. Keep one extra block in the
+// rebuild so that shrinking this cell cannot leave adjacent short blocks.
+@(private)
+editor_restart :: proc(field: ^Text_Field, first: int) -> int {
+	if !field.index.ready do return 0
+	count := sort.lower_bound(collections.array_to_slice(&field.index.blocks), Editor_Position {offset = first}, editor_offset_less)
+	return max(0, count - 1)
+}
+
+@(private)
+editor_rebase :: proc(position: ^Editor_Position, old, updated: Editor_Position) {
+	position.offset += updated.offset - old.offset
+	position.x      += updated.x - old.x
+	position.run    += updated.run - old.run
+	position.row    += updated.row - old.row
+	position.ink    += updated.ink - old.ink
+}
+
+// When a rebuilt block needs the next old slot, make room without losing the
+// candidates ahead. Grow the gap geometrically if the edit adds many blocks.
+@(private)
+editor_block_gap :: proc(blocks: ^collections.Array(Editor_Position), candidate, gap: ^int) -> bool {
+	count := blocks.count
+	extra := min(gap^, count - candidate^)
+	if collections.array_reserve(blocks, count + extra) != .None do return false
+	_ = copy(blocks.data[candidate^ + extra:count + extra], blocks.data[candidate^:count])
+	blocks.count += extra
+	candidate^   += extra
+	gap^         += extra
+	return true
+}
+
+@(private)
+editor_reuse_suffix :: proc(index: ^Editor_Index, candidate, written: int, position, block: Editor_Position) -> bool {
+	blocks := &index.blocks
+	old    := blocks.data[candidate]
+	next   := blocks.data[candidate + 1].offset if candidate + 1 < blocks.count else index.end.offset
+	if position.run % 2 != old.run % 2 || position.offset - block.offset + (next - old.offset) <= EDITOR_BLOCK_BYTES do return false
+	count := written + (blocks.count - candidate)
+	_      = copy(blocks.data[written:count], blocks.data[candidate:blocks.count])
+	blocks.count = count
+
+	for checkpoint in written..<count do editor_rebase(&blocks.data[checkpoint], old, position)
+
+	editor_rebase(&index.end, old, position)
+	return true
+}
+
+@(private)
+editor_prepare :: proc(field: ^Text_Field, allocator: Allocator, keep: int, old_last: int = -1, new_last: int = 0) {
+	index  := &field.index
+	blocks := &index.blocks
+	if blocks.allocator.procedure == nil || blocks.capacity == 0 do blocks.allocator = allocator
+	block: Editor_Position
+	if keep > 0 do block = blocks.data[keep - 1]
+	if !index.ready || old_last < 0 do blocks.count = keep
+	candidate := blocks.count
+	if old_last >= 0 do candidate = sort.upper_bound(collections.array_to_slice(blocks), Editor_Position { offset = old_last }, editor_offset_less)
+	written, gap := keep, 1
+	index.buffer  = raw_data(field.buffer)
+	index.ready   = false
+	defer if !index.ready {
+		blocks.count = 0
+		index.end    = {offset = field.length}
+	}
+
+	position := block
+	text     := value(field)
+	table    := field.view_face if field.view_face != nil else &sans
+	iterator := utf8.decode_grapheme_iterator_make(text)
+	iterator.byte_pos = block.offset
+
+	for position.offset < field.length {
+		// A rejected candidate does not invalidate later boundaries. In
+		// particular, the next boundary can absorb two short blocks.
+		for candidate < blocks.count {
+			target := blocks.data[candidate].offset - old_last + new_last
+			if target > position.offset do break
+			if target == position.offset && editor_reuse_suffix(index, candidate, written, position, block) {
+				index.ready = true
+				return
+			}
+			candidate += 1
+		}
+
+		cluster, _, _ := utf8.decode_grapheme_iterate(&iterator)
+		if iterator.byte_pos - block.offset > EDITOR_BLOCK_BYTES && position.offset != block.offset {
+			if written == candidate && candidate < blocks.count && !editor_block_gap(blocks, &candidate, &gap) {
+				// Give up the suffix before asking for space for new blocks.
+				blocks.count = written
+			}
+			if candidate == blocks.count {
+				blocks.count = written
+				if collections.array_append(blocks, position) != .None do return
+				candidate = blocks.count
+			} else {
+				blocks.data[written] = position
+			}
+			written += 1
+			block    = position
+		}
+		glyph := lookup_glyph(cluster, table, field.view_cache)
+		editor_advance(&position, cluster, glyph.advance, glyph.width)
+
+		limit := min(len(text), block.offset + EDITOR_BLOCK_BYTES)
+		if candidate < blocks.count do limit = min(limit, blocks.data[candidate].offset - old_last + new_last)
+
+		for position.offset < limit {
+			start := position.offset
+			point := text[start]
+			if point < 32 || point >= 127 do break
+			// A combining mark can follow even across a block boundary.
+			if start + 1 < len(text) && text[start + 1] >= 128 do break
+			cell    := &table.glyphs[point]
+			advance := CELL_WIDTH if table == &mono else cell.advance
+			editor_advance(&position, text[start:start + 1], advance, cell.width)
+		}
+
+		iterator.byte_pos = position.offset
+	}
+
+	blocks.count = written
+	index.end    = position
+	index.ready  = true
+}
+@(private)
+Editor_Walk :: struct {
+	field:    ^Text_Field,
+	position: Editor_Position,
+	block:    int,
+}
+
+@(private)
+editor_walk_at_block :: proc(field: ^Text_Field, block: int) -> Editor_Walk {
+	walk := Editor_Walk {field = field, block = block}
+	if block > 0 do walk.position = field.index.blocks.data[block - 1]
+	return walk
+}
+
+@(private)
+editor_walk_next :: proc(walk: ^Editor_Walk) -> Glyph {
+	field := walk.field
+	index := &field.index
+	text  := value(field)
+	start := walk.position.offset
+	stop  := field.length
+	if walk.block < index.blocks.count do stop = index.blocks.data[walk.block].offset
+	cluster: string
+	// A block over the byte budget contains exactly one grapheme.
+	block_start := index.blocks.data[walk.block - 1].offset if walk.block > 0 else 0
+	if index.ready && stop - block_start > EDITOR_BLOCK_BYTES {
+		cluster = text[start:stop]
+	} else {
+		iterator         := utf8.decode_grapheme_iterator_make(text[:stop])
+		iterator.byte_pos = start
+		cluster, _, _     = utf8.decode_grapheme_iterate(&iterator)
+	}
+	glyph := lookup_glyph(cluster, field.view_face, field.view_cache)
+	editor_advance(&walk.position, cluster, glyph.advance, glyph.width)
+	if walk.position.offset == stop && walk.block < index.blocks.count do walk.block += 1
+	return glyph
+}
+
+@(private)
+editor_skip_blank :: proc(walk: ^Editor_Walk, stop: int) {
+	index := &walk.field.index
+	if !index.ready do return
+	ink := walk.position.ink
+	if index.end.ink == ink {
+		walk.position.offset = stop
+		return
+	}
+	blocks := collections.array_to_slice(&index.blocks)[walk.block:]
+	if len(blocks) == 0 || blocks[0].ink != ink do return
+	count        := sort.upper_bound(blocks, Editor_Position { ink = ink }, proc(left, right: Editor_Position) -> bool { return left.ink < right.ink })
+	walk.block   += count
+	walk.position = blocks[count - 1]
+}
+
+// Return the first boundary at or after the requested byte.
+@(private)
+editor_walk_at :: proc(field: ^Text_Field, offset: int) -> Editor_Walk {
+	offset := min(offset, field.length)
+	blocks := collections.array_to_slice(&field.index.blocks)
+	block  := sort.upper_bound(blocks, Editor_Position {offset = offset}, editor_offset_less)
+	walk   := editor_walk_at_block(field, block)
+	if field.index.ready && offset == field.length {
+		walk.position = field.index.end
+		return walk
+	}
+
+	for walk.position.offset < offset do _ = editor_walk_next(&walk)
+
+	return walk
+}
+
+@(private)
+editor_previous :: proc(field: ^Text_Field, offset: int) -> int {
+	blocks   := collections.array_to_slice(&field.index.blocks)
+	block    := sort.lower_bound(blocks, Editor_Position {offset = offset}, editor_offset_less)
+	walk     := editor_walk_at_block(field, block)
+	previous := walk.position.offset
+
+	for walk.position.offset < offset {
+		previous = walk.position.offset
+		_        = editor_walk_next(&walk)
+	}
+
+	return previous
+}
+
+// Return the cell where a word run or line break begins.
+@(private)
+editor_transition :: proc(field: ^Text_Field, ordinal: int, $rows: bool) -> int {
+	if ordinal <= 0 do return 0
+	blocks := collections.array_to_slice(&field.index.blocks)
+	block: int
+	#if rows {
+		block = sort.lower_bound(blocks, Editor_Position { row = ordinal }, proc(left, right: Editor_Position) -> bool { return left.row < right.row })
+	} else {
+		block = sort.lower_bound(blocks, Editor_Position { run = ordinal }, proc(left, right: Editor_Position) -> bool { return left.run < right.run })
+	}
+	walk := editor_walk_at_block(field, block)
+
+	for walk.position.offset < field.length {
+		offset := walk.position.offset
+		_       = editor_walk_next(&walk)
+		if (walk.position.row if rows else walk.position.run) >= ordinal do return offset
+	}
+
+	return field.length
+}
+
+@(private)
+editor_row_start :: proc(field: ^Text_Field, row: int) -> int {
+	if row <= 0 do return 0
+	stop := editor_transition(field, row, true)
+	if stop < field.length do stop += 2 if field.buffer[stop] == '\r' else 1
+	return stop
+}
+
+@(private)
+editor_row_at :: proc(field: ^Text_Field, offset: int) -> int {
+	position := editor_walk_at(field, offset).position
+	// A splice can leave the old viewport offset inside a new CRLF cell.
+	if position.offset > offset && field.buffer[position.offset - 1] == '\n' do return position.row - 1
+	return position.row
+}
+
+@(private)
+editor_step :: proc(field: ^Text_Field, offset: int, forward, words: bool) -> int {
+	if !forward && !words do return editor_previous(field, offset)
+	walk := editor_walk_at(field, offset)
+	run  := walk.position.run
+	if !forward do return editor_transition(field, run - (1 if run % 2 == 0 else 0), false)
+	if offset >= field.length do return field.length
+	_ = editor_walk_next(&walk)
+	if !words do return walk.position.offset
+	run = walk.position.run
+	return editor_transition(field, run + (1 if run % 2 == 0 else 2), false)
+}
+
+@(private)
+Editor_Hit :: enum { Edge, Nearest, Cell }
+
+@(private)
+editor_position :: proc(field: ^Text_Field, start, stop: Editor_Position, target: int, hit: Editor_Hit = .Edge) -> Editor_Position {
+	if target < 0 || target == 0 && hit == .Edge do return start
+	target := target + start.x
+	if target >= stop.x do return stop
+	blocks := collections.array_to_slice(&field.index.blocks)
+	block  := sort.upper_bound(blocks, Editor_Position { x = target }, proc(left, right: Editor_Position) -> bool { return left.x < right.x })
+	walk   := editor_walk_at_block(field, block)
+	if walk.position.offset < start.offset do walk = editor_walk_at(field, start.offset)
+
+	for walk.position.offset < stop.offset {
+		position  := walk.position
+		advance   := editor_walk_next(&walk).advance
+		threshold := (advance + 1) / 2 if hit == .Nearest else advance
+		if position.x + threshold > target do return position
+	}
+
+	return stop
+}

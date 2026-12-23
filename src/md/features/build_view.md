@@ -84,9 +84,11 @@ cannot change the recorded inputs. The inspector imposes no path length limit.
 After a path edit, show the inputs of the last build until the next submission.
 Track that edit as an event. Do not compare the two paths during paint.
 Draw paths, names and coordinates in parts. Joining them at every frame would copy invisible suffixes.
+In the Run details, borrow the callee module and name separately. If there is no callee, show the run site module.
 
-The Linux monotonic clock reads `CLOCK_MONOTONIC` with the `clock_gettime` syscall.
-This keeps the frame's clock read independent of the mutable Linux import table.
+The window publishes requests with a release store. The standalone worker waits at most
+25 ms before checking again, as in Source. This keeps wake calls and clock reads out
+of input and paint. Shutdown wakes the worker. Capture waits for completion with a deadline.
 
 Use the first toolbar as the Windows title bar. Drag from any passive
 area, including the logo, path and build status. Reserve 112 logical
@@ -258,10 +260,11 @@ bounded byte preview and visible rows depend on the selection.
 
 The window owns navigation and selection. A worker compiles and publishes one
 immutable report and prepares the profile counts and procedure ranking.
-During a build, publish only atomic phase boundaries and the completed check
-pass count. Draw elapsed work on the overview timeline. Its right edge is
-the present, not a prediction. Report indexing follows compiler work and
-must not contribute to compiler throughput.
+Acquire the phase once per frame. Read only the durations published before that
+boundary. Scale the timeline to those measurements and omit ticks until time is recorded.
+Show Running for the current phase, including report preparation, and Pending for later phases.
+Show the completed check pass count during checking. Hide retired measurements immediately.
+The final total comes from the report. Report indexing must not contribute to compiler throughput.
 Each procedure carries its module qualifier, even when names repeat.
 Keep one selectable procedure row below the phase bars even at 360 × 240.
 Measure formatted durations before placing the bars. Remove intermediate ticks
@@ -282,6 +285,8 @@ separately so its last byte stays reachable when the detail pane narrows.
 Remember the page position in navigation history. Keep search independent of the page under it.
 Constrain splitter positions only for the current layout. Only user input changes the stored fraction.
 Mark clipped names and paths at a grapheme boundary. A clipped label never changes the copied value.
+Borrow field names, type pairs and binary map names from the report. Only format the numeric
+prefix locally. A byte limit can split an accent even when the complete name fits on screen.
 Code panes scroll by whole source columns. Do not insert ellipses into source or instruction text.
 In a short inspector, keep the properties and the selected value above the status bar.
 Drop repeated headings before a property row or the Copy button. Hide the context column

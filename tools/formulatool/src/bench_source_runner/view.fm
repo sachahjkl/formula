@@ -7,6 +7,9 @@
 #import "std:os"
 #import "std:path"
 #import "std:render"
+#import "std:slice"
+#import "std:strings"
+#import "std:text/utf8"
 #import "std:ui"
 
 VIEW_WIDTH :: 720
@@ -144,17 +147,25 @@ run_history_view :: proc(count: int) -> bool {
 	return print_samples(format.temp("Ctrl+H: {} revisions, {} tracks", count, HISTORY_TRACKS), samples, {{.Layout, "layout_ns"}, {.Render, "render_ns"}})
 }
 
+load_view_fixture :: proc(job: ^source_view.Worker, input, pin: string, allocator: Allocator) -> bool {
+	job.input         = input
+	job.syntax_digest = pin
+	job.request       = {action = .Load}
+	job.session.history.allocator = allocator
+	if !source_view.process(job, allocator) {
+		format.eprintln("bench-source: cannot load {}: {}", input, job.status)
+		return false
+	}
+	return true
+}
+
 measure_typing :: proc(input, pin: string) -> bool {
 	arena := memory.growing_arena_make(os.page_allocator())
 	defer memory.growing_arena_destroy(&arena)
 	allocator := memory.growing_arena_allocator(&arena)
-	job       := source_view.Worker {.input, syntax_digest = pin, request = {action = .Load}}
-	job.session.history.allocator = allocator
+	job: source_view.Worker
 	defer source_view.release_working_copy(&job)
-	if !source_view.process(&job, allocator) {
-		format.eprintln("bench-source: cannot load the typing fixture: {}", job.status)
-		return false
-	}
+	if !load_view_fixture(&job, input, pin, allocator) do return false
 	constant := find_name(job.view, "VALUE") or_return
 	selected := -1
 
@@ -191,20 +202,142 @@ measure_typing :: proc(input, pin: string) -> bool {
 	return print_samples("Replacement field for VALUE :: 17", samples, {{.Typing, "key_to_pixels_ns"}})
 }
 
+freeze_view_fixture :: proc(compiler, folder, name, program: string, allocator: Allocator) -> (input, pin: string, ok: bool) {
+	filename := strings.concatenate({ name, ".fm" }, allocator) or { return }
+	database := strings.concatenate({ name, ".fms" }, allocator) or { return }
+	source   := path.join(folder, filename, allocator = allocator)
+	input     = path.join(folder, database, allocator = allocator)
+	if source == "" || input == "" do return
+	if failure := os.write_entire_file(source, transmute([]u8) program); failure != .None {
+		format.eprintln("bench-source: cannot write {}: {}", source, failure)
+		return
+	}
+	pin = freeze(compiler, folder, filename, input, allocator) or_return
+	return input, pin, true
+}
+
+COMMENT_PREFIX :: "/* left "
+COMMENT_SUFFIX :: " right */"
+
+visible_grapheme :: proc(panel: ^Offscreen_Editor, view: ^source_view.Projection, expected: string) -> (row, run_index, pixel: int, ok: bool) {
+	editor := &panel.editor
+	area   := editor.source_area
+	if area.left >= area.right || area.top >= area.bottom || editor.horizontal != 0 do return
+	gutter      := source_view.code_gutter(editor, view)
+	line_height := source_view.line_height(editor)
+
+	for position in editor.table.first..<min(editor.table.first + editor.table.capacity, source_view.fold_count(view)) {
+		index  := source_view.fold_row(view, position)
+		line   := view.rows[index]
+		column := area.left + gutter + line.continuation * ui.CELL_WIDTH
+
+		for run, candidate in line.runs {
+			before, after, found := strings.cut(run.text, COMMENT_PREFIX)
+			if !found || run.kind != .Comment {
+				column += ui.text_width(run.text, &ui.mono)
+				continue
+			}
+			iterator   := utf8.decode_grapheme_iterator_make(after)
+			cluster, _ := utf8.decode_grapheme_iterate(&iterator) or_return
+			if len(cluster) != len(expected) || cluster != expected || after[iterator.byte_pos:] != COMMENT_SUFFIX do return
+			column += ui.text_width(before, &ui.mono) + len(COMMENT_PREFIX) * ui.CELL_WIDTH
+			top    := area.top + (position - editor.table.first) * line_height
+			if column + (1 + len(COMMENT_SUFFIX)) * ui.CELL_WIDTH > area.right - source_view.CODE_MARGIN || top + line_height > area.bottom do return
+			pixels := panel.renderer.pixels
+
+			// Compare with the adjacent space to find ink in the grapheme's own cell.
+			for y in top..<top + line_height {
+				start := y * VIEW_WIDTH + column
+
+				for offset in 0..<ui.CELL_WIDTH {
+					if pixels[start + offset] != pixels[start + ui.CELL_WIDTH + offset] do return index, candidate, start + offset, true
+				}
+			}
+
+			return
+		}
+	}
+
+	return
+}
+
+measure_grapheme_frames :: proc(input, pin, grapheme: string, reference: []ui.Color, first: bool) -> bool {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator := memory.growing_arena_allocator(&arena)
+	job: source_view.Worker
+	defer source_view.release_working_copy(&job)
+	if !load_view_fixture(&job, input, pin, allocator) do return false
+	panel: Offscreen_Editor
+	if !open_offscreen(&panel, allocator) do return false
+	defer close_offscreen(&panel)
+	checkpoint := job.session.current
+	rows       := job.view.rows
+	if draw_frame(&panel, &job).action != .Idle || panel.state.error != .None do return false
+	row, run_index, probe := visible_grapheme(&panel, &job.view, grapheme) or_return
+	position := source_view.fold_position(&job.view, row)
+	comment  := transmute([]u8) job.view.rows[row].runs[run_index].text
+	pixels   := panel.renderer.pixels
+	if first do _ = copy(reference, pixels)
+	samples: [VIEW_TRIALS]Times
+
+	// The first warmup supplied the reference or checked it against the long cell.
+	if !slice.equal(reference, pixels) do return false
+
+	for iteration in 1..<WARMUPS + VIEW_TRIALS {
+		// Invalidate glyph ink so a frame that does not paint cannot pass.
+		pixels[probe] = {}
+		start        := os.monotonic_nanoseconds()
+		request      := draw_frame(&panel, &job)
+		elapsed      := elapsed_since(start) or_return
+		if request.action != .Idle || panel.state.error != .None || job.dirty || job.session.current != checkpoint ||
+		len(job.view.rows) != len(rows) || &job.view.rows[0] != &rows[0] ||
+		source_view.fold_position(&job.view, row) != position || row < panel.editor.first_row || row > panel.editor.last_row ||
+		!slice.equal(reference, pixels) do return false
+		runs := job.view.rows[row].runs
+		if run_index >= len(runs) do return false
+		text := transmute([]u8) runs[run_index].text
+		if len(text) != len(comment) || &text[0] != &comment[0] do return false
+		if iteration >= WARMUPS do samples[iteration - WARMUPS][.Render] = elapsed
+	}
+
+	return print_samples(format.temp("Visible comment grapheme: {} bytes", len(grapheme)), samples, {{.Render, "render_ns"}})
+}
+
+run_grapheme_view :: proc(compiler, folder: string, allocator: Allocator) -> bool {
+	reference := memory.make_slice_non_zeroed(ui.Color, VIEW_WIDTH * VIEW_HEIGHT, allocator) or { return false }
+	counts    := [2, 524288]
+
+	for count, index in counts {
+		marks    := strings.repeat("\u0301", count, allocator) or { return false }
+		grapheme := strings.concatenate({ "e", marks }, allocator) or { return false }
+		if len(grapheme) != 1 + 2 * count do return false
+		program := strings.concatenate({
+				"#module app\nVALUE :: 17\nmain :: proc() -> int {\n    return ",
+				COMMENT_PREFIX, grapheme, COMMENT_SUFFIX, " VALUE\n}\n",
+			}, allocator) or { return false }
+		input, pin := freeze_view_fixture(compiler, folder, "paint", program, allocator) or_return
+		if !measure_grapheme_frames(input, pin, grapheme, reference, index == 0) {
+			format.eprintln("bench-source: visible grapheme verification failed for {} combining marks.", count)
+			return false
+		}
+		// Both projections use the same source and database paths.
+		if failure := os.remove(input); failure != .None {
+			format.eprintln("bench-source: cannot remove {}: {}", input, failure)
+			return false
+		}
+	}
+
+	return true
+}
+
 run_view_benchmarks :: proc(compiler, folder: string, allocator: Allocator) -> bool {
 	if !run_history_view(SHORT_HISTORY) || !run_history_view(LONG_HISTORY) do return false
-	source := path.join(folder, "typing.fm", allocator = allocator)
-	input  := path.join(folder, "typing.fms", allocator = allocator)
-	if source == "" || input == "" do return false
 	program :: "#module app\nVALUE :: 17\nmain :: proc() -> int { return VALUE }\n"
-	if failure := os.write_entire_file(source, transmute([]u8) program); failure != .None {
-		format.eprintln("bench-source: cannot write the typing fixture: {}", failure)
-		return false
-	}
-	pin := freeze(compiler, folder, "typing.fm", input, allocator) or_return
+	input, pin := freeze_view_fixture(compiler, folder, "typing", program, allocator) or_return
 	if !measure_typing(input, pin) {
 		format.eprintln("bench-source: offscreen replacement field verification failed.")
 		return false
 	}
-	return true
+	return run_grapheme_view(compiler, folder, allocator)
 }

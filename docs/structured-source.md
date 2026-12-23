@@ -247,6 +247,9 @@ If a branch operation fails, correct the fields or press **Escape** to cancel.
 In an in-place session, the editor saves your draft after 500 ms without input.
 During continuous typing, it requests a save every five seconds. A busy worker finishes its current operation first.
 For an immediate save, select **Save draft** (**Ctrl+S**). You can continue typing during the write.
+During Apply, **Ctrl+S** captures the new text, its selection and the description.
+The editor saves that snapshot after validation. If validation fails, it saves against the previous version.
+Later typing stays separate. Without new input, the shortcut does not save the edit under validation.
 Keep the last pin printed by the editor. Each successful save changes the pin and leaves the published revision unchanged.
 When you close the window, the editor requests a final save. If it fails, return to the editor or explicitly exit without saving.
 For a temporary write error, select **Retry**. If another writer changed the file, automatic saves stop.
@@ -870,7 +873,8 @@ Use `--step` separately from `--change`, `--splice`, `--id`, `--set`, `--descrip
 
 Formula opens **Source** in the same window that shows **Build**.
 Use the switch beside the white Formula logo to change views. In narrow windows, look for the code and wrench icons.
-To edit, give the window at least 600 logical pixels of width. Reduce the window zoom if necessary.
+At 360 × 240 logical pixels, the editor shows one pane at a time. Press **Escape** to return from the sidebar to code.
+If the resize notice appears, enlarge the window or reduce the window zoom. The editor keeps your unfinished input.
 
 The editor lists indexed declarations from different files in one view. The header shows the selected file.
 Press **Ctrl K** and type the start of a symbol name. Press **Enter** to jump to the selected match.
@@ -886,9 +890,11 @@ In an in-place session, Formula checks spelling as you type. A name starts with 
 Subsequent characters can also be digits. Keywords, `_` and `int` are unavailable.
 Enter a decimal integer from 0 through 9223372036854775807. The compiler checks the destination type when you apply the edit.
 If it rejects an edit, use **Copy error** to copy the diagnostic. Correcting the field clears the previous message.
+If only the error code fits, the copy icon still copies the full diagnostic.
 In an in-place session, **Details** shows the input path and latest file pin, including saved drafts.
 
 Select **Map** or use **Ctrl + mouse wheel** to zoom out from code to symbols, modules and the project overview.
+In a narrow window, the magnifying glass in the footer opens the map.
 Reverse the wheel to change direction during a transition. Zoom in over a node to follow it.
 The map uses resolved references between indexed declarations in the current view. An unused import adds no link.
 **Used by** lists incoming references. **Uses** lists outgoing references. Scroll either column to see more links.
@@ -929,7 +935,9 @@ Keep its BLAKE3 pin. Closing the window discards the rest of the session history
 
 In an in-place session, press **Ctrl+D** for **Data**. The table shows the published catalog.
 Filter by role or file. Press **Ctrl+F** to enter a BLAKE3 prefix.
-Compare stored and logical sizes, copy the digest or select **Open code** for a linked declaration.
+To compare stored and logical sizes, widen the window to at least 600 logical pixels.
+Select **Copy digest** to copy the full digest or **Open code** to reveal a linked declaration.
+In narrow windows, these commands read **Copy** and **Code**.
 Apply or cancel unfinished input before following a link.
 
 Select **Build** or press **Ctrl+P**. If an edit is incomplete, Formula keeps it in the active field.

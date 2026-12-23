@@ -57,7 +57,8 @@ Keep three kinds of limits separate:
 - Source objects encode 32-bit lengths. Local identities use 31 bits. Reject overflow before converting an input or allocating storage.
   The storage layer checks record and generation sizes independently. A valid object can still be too large for a particular generation.
 - The compact header stores the unit count in one byte and the declaration count in two bytes.
-  A short string has a one-byte length. The compact import budget is separate from those field widths.
+  A short string has a one-byte length. Check positions, tokens and nodes against their 32-bit limits for each file.
+  Include the end token and the reserved node at index zero. Files do not share a byte limit.
   Keep compact checks out of the compiler graph, including queries on its declarations.
 - The checker reserves address ranges for types, fields, symbols and locals. Workers borrow stable addresses in those ranges.
   Growing one table by copying it invalidates pointers in other workers. Any replacement must preserve addresses and deterministic IDs.
@@ -287,8 +288,15 @@ The classifier takes the compiler's primitive-name predicate and does not check 
 Source supplies the graph tokens. Build lexes a procedure on the inspection worker.
 After tab expansion, Source wraps on grapheme boundaries and counts one cell per grapheme, as Build and the monospace painter do.
 Prefer the last standalone space outside the indentation. If none fits, end the row at the cell limit.
+The continuation indent and the visible cells together fit in CODE_ROW_WIDTH (94 cells).
+The name's start column and each row's share of the name therefore fit in u8. Check this bound at compile time.
+Keep byte lengths, line positions and pixel arithmetic in int. Wrapping bounds only the cell counts.
 Keep CRLF as one line break. Bound the number of graphemes scanned per row and keep every grapheme intact, regardless of byte length.
-Build projects each role and depth onto the first byte of each grapheme after tab expansion.
+Both views use the role and depth at the first byte of each grapheme after tab expansion.
+Source records byte boundaries during wrapping and keeps them only when a cell uses more than one byte.
+Keep one index per row, shared by its color runs. Build reuses the index from the inspection worker.
+Measure widths in cells and pass borrowed text and boundaries to the painter.
+Drawing a code cell must not scan the bytes after the glyph lookup.
 The generated IR and assembly keep their printer-specific rules. The CLI maps the shared roles to its existing JSON strings.
 The compiler does not classify text when it builds directly from FMDB. The interface paints the prepared rows.
 
@@ -382,6 +390,11 @@ Keep the current split: `Editor` sends `Request` to `Worker`. `process` and `upd
 `Session` selects a `Checkpoint`. `Projection` owns rows, headings, symbols, folds and dependency indexes.
 A physical row or a slot is local to one projection. Resolve persistent IDs again after edits and history navigation.
 
+The Data filter borrows space for one hexadecimal digest. Count the bytes left after replacing the selection.
+Each digit needs a separate undo record. Let `ui.Text_Field` grow its history with the UI allocator and release it on close.
+If history allocation fails, keep the edit and the field's normal undo boundary.
+Each undo or redo that changes the prefix invalidates earlier worker replies.
+
 - Build incoming `users` and outgoing `uses` from resolved occurrences. Collapse duplicate diagram links, retain occurrences for reference queries.
   Ignore self-links in the diagram. Keep isolated and folded declarations. Distinguish same-name modules by identity.
 - Keep checked occurrences in `std:lang/source/query`. The checker collects them after checking. The persistent model does not store them.
@@ -403,6 +416,38 @@ A physical row or a slot is local to one projection. Resolve persistent IDs agai
 - Keep the Formula logo, syntax colors, symbol icons, scope guides, nested folds, settings, search and context menus.
   Limit frame work to visible items. Do not read files, sort the graph or rebuild indexes on the UI thread.
   Navigation, zoom, folds and Focus create no revision. Preserve saved-copy read-only behavior.
+
+### Small windows
+
+Source, Data, Build and Map share a window. Use the destination Code layout to count complete rows when navigating to Code.
+An explicit navigation reveals its target. If the declaration stays the same, keep the current occurrence.
+If another pane covers all Code rows, close that pane when returning to the target.
+Free scrolling can leave the selection outside the viewport. An idle frame must not bring it back into view.
+Reserve space for one complete row and its controls. In a narrow window, shorten labels and then use the existing icons.
+Give controls disjoint hit areas. Keep the system caption and its drag area clear.
+In Data, shorten the count label to keep the numbers visible beside the system caption.
+If an object has no link to Code, use the full detail line for its path or size.
+Keep the full size labels when they fit. Omit the saved size if it is zero.
+If the sidebar leaves too little room for an editor, show one pane at a time. Return to code after selection.
+Keep the draft, focus, selection and navigation history across a resize. Cancel a press if the target moves before release.
+Place the command bar below the view switch if the description field cannot show a word beside it.
+During a map transition, show a resize notice if either level lacks space for a complete row. Keep the return to Code available.
+
+Size the Code gutter from the unfolded row count. Each numbered line occupies one row.
+Detail rows can overestimate the width, but this bound stays stable during scrolling and local folding.
+Keep the original width when the digits fit. Use the same offset for painting, editing and fold clicks.
+As the gutter shrinks towards Map, omit a number if it no longer fits beside the fold control.
+The link count already identifies an empty column. Leave that column clear instead of adding a clipped message.
+Keep the full value for copying when a label shows only its prefix.
+Use one short resize instruction that fits on one line at 360 logical pixels, including when the close actions are hidden.
+Name the failed operation in the error. Saving a draft and publishing a revision share the database writer, but they are separate actions.
+Keep the specific diagnostics for conflicts, recovery and failures before the database write.
+
+Exercise Code, Symbols, Modules, Overview, Data and both history tabs at 360 by 240 and 480 by 380 logical pixels.
+Check the full resize instruction at 360 by 190 during a failed close.
+Check the transition at 599 and 600 pixels, a wide window and the native Windows caption.
+Check that Code reveals the target after a resize in another view and that each view retains its own Windows drag area.
+If there is too little space to act safely, show the resize notice and keep the pending input.
 
 ## Qualification gates
 
