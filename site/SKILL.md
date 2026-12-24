@@ -703,6 +703,10 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
 
 ### Control Flow
 
+- Conditions and `switch` guards require one boolean value. For integers, write `count != 0`. Both `bool(count)` and `cast(bool) count` give E4133.
+- `disabled: bool = nil` initializes `disabled` to `false`. A condition gives `nil` no type. Both `if nil` and `true || nil` give E4017.
+- `&&` and `||` check both operands. If the left operand decides the result, evaluation skips the right operand.
+  In `#assert(true || (#run tick()))`, the compiler skips `tick`. In `assert(true || (#run tick()))`, the explicit `#run` precedes the runtime assertion.
 - `if cond { ... } else { ... }`, single-statement `if cond do stmt`.
 - Ternary expressions: `a if cond else b` and `cond ? a : b`.
 - `for i in 0..<n`, `for i in 0..=n`, `for val, idx in slice`, `for cond { ... }`, `for { ... }`.
@@ -720,6 +724,8 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
 ### Implicit Context and `#run`
 
 - `#add_context field: T = default` extends `Context`.
+- Put `#add_context` and `#context_default` in the initial source. In a workspace, supply them before `workspace_begin`.
+  A late declaration gives E5112. A field whose layout depends on `size_of(Context)` creates a cycle (E6185).
 - `context` is read-only inside procedures. Change it for a lexical block with `push_context(field = value) { ... }`.
 - The compiler passes `context` in `r15` only through call subgraphs that read it.
 - `#run expr` evaluates Formula code at compile time.
@@ -745,7 +751,7 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
   The default view is `[]u8`. A string or typed slice of the same normalized path shares those bytes.
   Different paths have different addresses, even if the files contain the same bytes or are empty.
   Each `#run` uses its own copy. Writes leave the file and later runs unchanged.
-- `#assert(cond)` checks a compile-time invariant.
+- `#if` and `#assert` require one boolean. A direct call must return that type. To read a mutable global in `#if`, use an explicit `#run`.
 - `#config(NAME, default)` reads `--define NAME=value`.
 - `#config(FORMULA_BUILD_VERSION, "unknown")` gives the version and commit shown by `formula --version`. A define cannot override this string. Older compilers without this built-in key use the default when no define is set.
 - `#location()` is its own `Source_Place`; `#location(name)` or `#location(module.name)` is the place of a declaration (its file, the line and column of its name, the name of a procedure).
@@ -906,6 +912,8 @@ main :: proc() {
 }
 ```
 
+- A `#foreign` alias applies to its file. An active top-level `#if` can supply the alias or a library path before or after the block.
+  If the alias is missing, expect E6060. A path must name a string constant (E6057).
 - All `#c_vararg` parameter forms (`#c_vararg args: ..any`, `args: ..#c_vararg any`, `args: #c_vararg ..any`, and `...` shorthand) produce the same canonical procedure type.
 - The backend automatically promotes `f32` to `f64` in C variadic calls, sets `al = xmm_count` on SysV AMD64, and mirrors XMM arguments into paired integer registers on Win64.
 

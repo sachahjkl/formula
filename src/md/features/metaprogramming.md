@@ -245,7 +245,8 @@ The compiler works in parallel, so the order in which declarations finish their 
 1. **A wave** contains the declarations ready for delivery. Collect their indices in file order and in registration order within a file.
 2. **The build program reads the wave** one declaration at a time. A queued addition cannot change that list.
 3. **`Typechecked_All`** returns control to the build program when no more declarations are ready. All additions pending at this boundary start one more round. The calls run within the interpreter's step budget. A fixed round count rejects finite generators and makes their outcome depend on internal retries in modification mode. Before `workspace_begin`, additions join the initial source. During checking, queue them until the next `Typechecked_All` boundary. From `Generated_All` onward, `code_add` returns false.
-4. **The layout of `Context` is closed** at the first `Typechecked_All` ([context.md](context.md), "Refused forms"). Reject a later `#add_context` at its declaration. A value for an existing field can still wait.
+4. **Declaration preparation closes [the context](context.md)** before directives execute. In modification mode this follows `Parsed_All`. Fields and default declarations added before `workspace_begin` participate. A later `#insert`, a branch selected by `#run` or a later wave cannot add either. Only the value of an existing default can wait.
+   If a field type prevents publication, a started workspace returns `Complete` with the original error. It sends no typechecked declarations or output.
 
 An accepted addition belongs to the build. If the scanner or parser rejects it, finish with the original diagnostic.
 The offset in `<code_add>` refers to the pending text, including the newline between additions in the same round.

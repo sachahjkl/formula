@@ -536,7 +536,8 @@ main :: proc() {
 }
 ```
 
-- `for rows` evaluates the collection once. `it` and `it_index` belong to the innermost implicit loop. A Boolean condition runs on each iteration.
+- `for rows` evaluates the collection once. `it` and `it_index` belong to the innermost implicit loop. A boolean condition runs on each iteration.
+- `for [3]` visits one element. In `for; [3];`, the middle expression must be a boolean. The inferred array gives E4017.
 - `for &rows do it.count += 1` updates each row in place. `for (&rows)` passes a pointer to the array and copies each row.
 - A zip stops at the shortest input. A column view keeps the row stride and aliases the original fields.
 - Decomposition copies a fixed tail. A slice borrows storage. Bulk assignment requires equal lengths and permits exact aliases. Partial overlap traps before any write.
@@ -544,6 +545,18 @@ main :: proc() {
 - `next` assignments read one old state. Destinations must be disjoint. For shifted reads, use `commit using scratch` with one element per row per slice destination.
 
 ### Control flow
+
+A condition or a `switch` guard requires one boolean value. To test an integer, write `if count != 0`.
+Both `bool(count)` and `cast(bool) count` give E4133 for an integer, including in `#if` and `#assert`.
+
+The expressions `if nil`, `!nil` and `true || nil` give E4017.
+In `disabled: bool = nil`, the declaration gives `nil` its type and initializes `disabled` to `false`.
+You can then use `if disabled`.
+
+The compiler checks both operands of `&&` and `||`. In `true || missing`, it still reports an undeclared name.
+If the left operand decides the result, evaluation skips the right operand.
+In `#assert(true || (#run tick()))`, this skips `tick` during compilation.
+In `assert(true || (#run tick()))`, the explicit `#run` runs during compilation, before the runtime assertion.
 
 ```formula
 #module ranges
@@ -914,6 +927,17 @@ main :: proc() {
 
 `push_context` changes what `inner` reads during the block. The previous value applies again on exit. Procedures can read `context` but cannot assign to it. Procedures marked `"c"` or `"contextless"` receive no context.
 
+Declare fields with `#add_context` and separate defaults with `#context_default` in the initial source.
+In a workspace, add this source before `workspace_begin`.
+A branch selected during declaration preparation can contain either declaration. Inactive branches have no effect.
+Each field type must be known during preparation. A default value can refer to a constant supplied later.
+The compiler fixes the offsets and the list of defaults before `#run` can read them.
+A condition that reads the layout of `Context` waits for that layout, even through an alias or an enclosing record.
+Such a condition can select ordinary declarations. It cannot add fields or defaults.
+If a field's type depends on the size or a member of `Context`, the compiler reports a circular layout dependency (E6185).
+A pointer to `Context` has a known size during preparation.
+A declaration introduced by `#if #run`, `#insert` or a later workspace round causes E5112.
+
 ### Reflection and specialization
 
 Use the same `type_info(T)` query at runtime and in `#run`. Check for `nil` before inspecting an unknown `typeid`.
@@ -949,9 +973,14 @@ If the copies need too much memory, use an ordinary `for` loop when all elements
 For a subset, return `[]Field_Info` from a filter and use `#for field in #run saved_fields(Player)`.
 The loop index follows the filtered order. `field.index` identifies the original declaration.
 
+`#if` and `#assert` require one boolean. The compiler checks a direct call's return type before it runs the call.
+A mutable variable alone cannot select a `#if` branch. Use a constant or an explicit `#run` expression.
+
 `#if` discards unselected branches before checking them. An unconditional declaration is in scope regardless of source order.
 A declaration inside a branch enters scope when the compiler selects that branch.
 A declaration condition can use an alias of a name in scope, even through an intermediate constant.
+Blocks and statements can nest up to 256 levels (E3311). Each declaration `#if`, `else #if` and `#foreign` block adds one level.
+Ordinary `else if` clauses in a statement share one level.
 
 `compiles(expr)` checks an expression without running it. It checks all required operands and omitted arguments.
 It can use a procedure signature without checking its body. It can also use a typed constant alias declared later.
@@ -1065,6 +1094,15 @@ Later evaluations see the retained value, including explicit zeros. A failed eva
 
 ### Typed compile-time notes (`@(...)`)
 
+The prelude provides `type_info` and `field_note` as procedures. A module constant can alias either procedure. To compute a constant with a call, use `#run`:
+
+```formula
+#module layout
+QUERY :: type_info
+SIZE :: #run QUERY(int).size
+#assert(SIZE == size_of(int))
+```
+
 Use `@(...)` to attach a constant to a declaration, struct field, enum variant or procedure parameter. Read a field note with `field_note` during compilation.
 
 ```formula
@@ -1173,6 +1211,8 @@ main :: proc() {
 
 Use `...` for extra C arguments. An explicit convention on a procedure overrides the block convention.
 If several blocks share a library, declare `libc :: #foreign "libc.so.6"` once. Then write `#foreign libc "c" { ... }`.
+The alias applies only to its file. An active top-level `#if` branch can declare it before or after any block that uses it.
+The branch can also declare a string constant that supplies a path in a library list.
 
 `string(value)` converts a `cstring` into a view of the same bytes. It reads the length up to the first zero byte.
 For example, `len(string(cstring("a\x00b")))` is 1. A nil `cstring` gives an empty string.

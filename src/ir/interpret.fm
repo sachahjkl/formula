@@ -263,9 +263,14 @@ interpret_procedure_symbol :: proc(interpreter: ^Interpreter, address: u64) -> (
 
 // The checker supplies an expression when the call needs its surrounding bindings.
 // A direct call can pass already evaluated arguments instead.
-interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, node: u32, callee: u32, arguments: []checker.Comptime_Value, result_type: checker.Type_Id) -> (value: checker.Comptime_Value, outcome: checker.Run_On_Ir_Outcome) {
+interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, node: u32, callee: u32, arguments: []checker.Comptime_Value, checked_type: checker.Type_Id) -> (value: checker.Comptime_Value, outcome: checker.Run_On_Ir_Outcome) {
 	program := ev.program
 	if checker.constant_dependency_blocked(program) do return {}, .Blocked
+	// Only the temporary procedure needs a concrete representation. Keep both words of an untyped integer.
+	result_type := checked_type
+	if callee == 0 && checker.type_is_untyped(program, checked_type) {
+		result_type = checker.TYPE_I128 if checked_type == checker.TYPE_UNTYPED_INT else checker.type_default_concrete(program, checked_type)
+	}
 	profile := program.native_profile
 	observation: checker.Profile_Run = ---
 	sample: ^checker.Profile_Run
@@ -419,6 +424,7 @@ interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, n
 		}
 	}
 	if !converted_ok || !commit_finish(&commit) do return {}, interpret_failure(ev, interpreter.active.failed)
+	if result_type != checked_type do converted.type_id = checked_type
 	if commit.publish_retained {
 		ev.retained         = commit.retained_globals
 		ev.retained_objects = commit.retained_updates
@@ -503,14 +509,24 @@ interpret_run_modify :: proc(program: ^checker.Program, file_index: checker.File
 	msg_val, msg_loaded := interpret_read_value(&commit, return_buffer + 8, checker.TYPE_STRING)
 	if !msg_loaded do return false, "", false
 
+	// A later parameter can fail to commit. Keep all input values intact until then.
+	updates, ready := memory.arena_allocate_slice_uninitialized(&interpreter.active.expression, checker.Comptime_Value, int(param_count))
+	if !ready {
+		commit_fail(&commit, "the compiler cannot allocate temporary storage for the `#modify` parameters", "E5004")
+		return false, "", false
+	}
+
 	for i in u32(0)..<param_count {
 		lt := program.locals[first_local + i].type_id
 		updated, uok := interpret_read_value(&commit, param_ptrs[i], lt)
 		if !uok do return false, "", false
-		values[i] = updated
+		updates[i] = updated
 	}
 
 	if !commit_finish(&commit) do return false, "", false
+
+	for updated, index in updates do values[index] = updated
+
 	return ok_bits != 0, msg_val.str_val, true
 }
 
@@ -2727,7 +2743,8 @@ Commit_State :: struct {
 	interpreter:         ^Interpreter,
 	ev:       ^checker.Comptime_Eval,
 	backings: collections.Map(u64, Commit_Backing),
-	patches:  collections.Array(Commit_Patch),
+	literal_copies: collections.Map(u64, string),
+	patches:        collections.Array(Commit_Patch),
 	retained_globals: ^checker.Retained_Global,
 	retained_updates: ^checker.Retained_Object_Update,
 	visits: collections.Map(Commit_Visit_Key, u32),
@@ -2740,7 +2757,7 @@ commit_state :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime_Eval) -> C
 	allocator := os.heap_allocator()
 	if interpreter.program.scratch_limit > 0 do allocator = memory.arena_allocator(&interpreter.active.expression)
 	return {
-		.interpreter, .ev, backings = {.allocator},
+		.interpreter, .ev, backings = {.allocator}, literal_copies = {.allocator},
 		patches = {.allocator}, visits = {.allocator}, work = {.allocator},
 		expression_mark = memory.arena_mark(&interpreter.active.expression),
 	}
@@ -2752,6 +2769,7 @@ commit_destroy :: proc(state: ^Commit_State) {
 	defer memory.arena_reset(&interpreter.active.expression, state.expression_mark)
 	if interpreter.program.scratch_limit > 0 do return
 	collections.map_destroy(&state.backings)
+	collections.map_destroy(&state.literal_copies)
 	collections.array_destroy(&state.patches)
 	collections.map_destroy(&state.visits)
 	collections.queue_destroy(&state.work)
@@ -3318,6 +3336,17 @@ interpret_read_scalar_result :: proc(state: ^Commit_State, type_id: checker.Type
 	return {}, false
 }
 
+@(private = "file")
+commit_text_copy :: proc(state: ^Commit_State, source: string) -> (text: string, ok: bool) {
+	program := state.interpreter.program
+	text, ok = memory.arena_clone_string(program.arena, source)
+	if !ok {
+		checker.constant_object_storage_error(program)
+		_ = checker.comptime_object_failure(state.ev, state.ev.run_file, state.ev.run_token)
+	}
+	return text, ok
+}
+
 // Immediate scalars and string values unpack directly. Other values keep their relocations.
 interpret_read_value :: proc(state: ^Commit_State, address: u64, type_id: checker.Type_Id, preserve_string_storage := false) -> (value: checker.Comptime_Value, ok: bool) {
 	interpreter := state.interpreter
@@ -3356,7 +3385,13 @@ interpret_read_value :: proc(state: ^Commit_State, address: u64, type_id: checke
 					return checker.constant_text_value({visible = bytes[offset:offset + int(length)], backing = bytes, .offset, has_backing = true}, type_id), true
 				}
 				if allocation.is_text && offset + int(length) <= len(allocation.text) && commit_literal_unchanged(interpreter, allocation) {
-					text := allocation.text
+					// The next run can reuse the literal's IR arena. Even an empty view needs its full backing.
+					text, found_copy := collections.map_get(&state.literal_copies, allocation.start)
+					if !found_copy {
+						text = commit_text_copy(state, allocation.text) or_return
+						// Only host arguments and #modify can read several strings in one commit.
+						if !preserve_string_storage && !commit_storage_ok(state, collections.map_set(&state.literal_copies, allocation.start, text)) do return {}, false
+					}
 					return checker.constant_text_value({visible = text[offset:offset + int(length)], backing = text, .offset, has_backing = true}, type_id), true
 				}
 			}
@@ -3364,9 +3399,8 @@ interpret_read_value :: proc(state: ^Commit_State, address: u64, type_id: checke
 		if preserve_string_storage do return interpret_commit_object(state, address, type_id)
 		// Host calls consume text and cannot use a target address.
 		place := interpret_host(interpreter, data, u32(length)) or_return
-		copy  := memory.arena_allocate_bytes_uninitialized(program.arena, int(length), 1) or_return
-		_      = memory.bytes_copy(copy, ([^]u8)(place)[:length])
-		return checker.Comptime_Value {kind = .String, .type_id, str_val = string(copy)}, true
+		text  := commit_text_copy(state, transmute(string)([^]u8)(place)[:length]) or_return
+		return checker.Comptime_Value {kind = .String, .type_id, str_val = text}, true
 	case .Slice, .Union, .Array, .Simd, .Struct, .Tuple, .Any, .Closure:
 		return interpret_commit_object(state, address, type_id)
 	}

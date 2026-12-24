@@ -875,7 +875,7 @@ proc_group_member_room :: proc(p: ^Program, file_index: File_Id, token: u32, mem
 	return false
 }
 
-@(private = "file")
+@(private)
 Foreign_Library_List :: struct {
 	declaration: u32,
 	paths:       []string,
@@ -883,23 +883,46 @@ Foreign_Library_List :: struct {
 }
 
 @(private = "file")
-resolve_foreign_library_list :: proc(p: ^Program, fi: File_Id, declaration: u32, lists: ^^Foreign_Library_List) -> []string {
-	for list := lists^; list != nil; list = list.next {
-		if list.declaration == declaration do return list.paths
+resolve_foreign_library_list :: proc(p: ^Program, fi: File_Id, declaration: u32) -> ([]string, Foreign_Library_State) {
+	f := p.files[fi]
+
+	for list := f.foreign_library_lists; list != nil; list = list.next {
+		if list.declaration == declaration do return list.paths, .Bound if len(list.paths) != 0 else .Invalid
 	}
 
-	f := p.files[fi]
-	import_node     := f.ast.nodes[declaration]
+	import_node := f.ast.nodes[declaration]
+
+	// Request each value before alias compression so the constant graph sees every cycle member.
+	// Only the constant checker interprets the initializer and publishes its dependencies.
+	for token := import_node.token; token <= import_node.b; token += 2 {
+		if f.ast.tokens[token].kind != .Identifier do continue
+		symbol := lookup_module_symbol_in_file(p, f.module_index, fi, node_tok_text(p, fi, token))
+		if symbol == 0 {
+			if p.waiting_mode do return nil, .Pending
+			continue
+		}
+		entry := &p.symbols[symbol]
+		if entry.kind != .Const || entry.const_evaluated || .Failed in entry.delivery do continue
+		// Leave effects to the normal declaration order, even when a list reads a later constant.
+		previous := p.probing_declaration_condition
+		p.probing_declaration_condition = p.waiting_mode
+		defer p.probing_declaration_condition = previous
+		before := check_attempt_begin(p)
+		_       = eval_const_symbol(p, symbol)
+		if check_attempt_waited(p, before) do return nil, .Pending
+		if p.waiting_mode && !entry.const_evaluated && .Failed not_in entry.delivery do return nil, .Pending
+	}
+
 	list, allocated := memory.arena_allocate(p.arena, Foreign_Library_List)
 	count := int((import_node.b - import_node.token) / 2) + 1
 	paths, paths_allocated := memory.arena_allocate_slice_uninitialized(p.arena, string, count)
 	if !allocated || !paths_allocated {
 		storage_error(p, fi, import_node.token, "the checker cannot allocate the foreign library list", "E5004")
-		return nil
+		return nil, .Invalid
 	}
 	list.declaration = declaration
-	list.next        = lists^
-	lists^ = list
+	list.next        = f.foreign_library_lists
+	f.foreign_library_lists = list
 	valid := true
 
 	for index in 0..<count {
@@ -908,11 +931,13 @@ resolve_foreign_library_list :: proc(p: ^Program, fi: File_Id, declaration: u32,
 		library := ""
 		if f.ast.tokens[token].kind == .Identifier {
 			symbol := lookup_module_symbol_in_file(p, f.module_index, fi, text)
-			if symbol != 0 && p.symbols[symbol].kind == .Const {
-				_ = eval_const_symbol(p, symbol)
+			if symbol != 0 && (p.symbols[symbol].cycle_reported || p.symbols[symbol].const_reference_cycle || .Failed in p.symbols[symbol].delivery ||
+				(p.symbols[symbol].const_evaluated && p.symbols[symbol].type_id == TYPE_INVALID)) {
+				valid = false
+				continue
 			}
 			if symbol == 0 || p.symbols[symbol].kind != .Const || !p.symbols[symbol].const_evaluated || !p.symbols[symbol].const_is_string {
-				program_error(p, fi, token, "a foreign library identifier must name a compile-time string constant", "E6057")
+				program_error_named(p, fi, token, "the library path ", text, " must name a string constant", "E6057")
 				valid = false
 				continue
 			}
@@ -936,55 +961,97 @@ resolve_foreign_library_list :: proc(p: ^Program, fi: File_Id, declaration: u32,
 	}
 
 	if valid do list.paths = paths
-	return list.paths
+	return list.paths, .Bound if valid else .Invalid
 }
 
 @(private = "file")
-find_foreign_library_import :: proc(p: ^Program, fi: File_Id, head: u32, alias: string) -> u32 {
-	f := p.files[fi]
-
-	for declaration := head; declaration != parser.NO_NODE; declaration = f.ast.nodes[declaration].next {
-		n := f.ast.nodes[declaration]
-		if n.kind == .Decl_Foreign_Import && n.a != 0 {
-			if node_tok_text(p, fi, n.a - 1) == alias do return declaration
-		}
-		if n.kind == .Decl_When {
-			branch := parser.NO_NODE
-			if f.node_symbols[declaration] == 1 do branch = n.b
-			if f.node_symbols[declaration] == 2 do branch = n.c
-			found := find_foreign_library_import(p, fi, branch, alias)
-			if found != parser.NO_NODE do return found
-		}
-	}
-
+selected_declaration_branch :: proc(file: ^Source_File, declaration: u32) -> u32 {
+	choice := file.node_symbols[declaration]
+	if choice == 1 do return file.ast.nodes[declaration].b
+	if choice == 2 do return file.ast.nodes[declaration].c
 	return parser.NO_NODE
 }
 
 @(private = "file")
-foreign_block_libraries :: proc(p: ^Program, fi: File_Id, token: u32, lists: ^^Foreign_Library_List) -> (primary: string, paths: []string, ok: bool) {
+Foreign_Source :: struct {
+	file: File_Id,
+	node: u32,
+}
+
+// An earlier undecided branch can still take priority. Only the declaration wave selects it.
+@(private = "file")
+find_foreign_source :: proc(p: ^Program, fi: File_Id, head: u32, name: string, inserts := false) -> Foreign_Source {
 	f := p.files[fi]
-	if int(token) >= len(f.ast.tokens) do return "", nil, true
+
+	for declaration := head; declaration != parser.NO_NODE; declaration = f.ast.nodes[declaration].next {
+		n := f.ast.nodes[declaration]
+		if n.kind == .Decl_Foreign_Import && n.a != 0 && node_tok_text(p, fi, n.a - 1) == name do return { fi, declaration }
+		if inserts && n.kind == .Decl_Insert {
+			held := f.node_symbols[declaration]
+			if held == 0 do return { fi, declaration }
+			if held > p.file_count do continue
+			inserted := p.files[held - 1]
+			if inserted.insert_scope_file == 0 || inserted.insert_file != fi || inserted.insert_token != n.token do continue
+			found := find_foreign_source(p, File_Id(held - 1), inserted.ast.nodes[inserted.ast.root].a, name, true)
+			if found.node != parser.NO_NODE do return found
+		}
+		if n.kind == .Decl_When {
+			if f.node_symbols[declaration] == 0 || f.node_symbols[declaration] == 3 {
+				if find_foreign_source(p, fi, n.b, name, inserts).node != parser.NO_NODE ||
+				find_foreign_source(p, fi, n.c, name, inserts).node != parser.NO_NODE do return {fi, declaration}
+				continue
+			}
+			branch := selected_declaration_branch(f, declaration)
+			found  := find_foreign_source(p, fi, branch, name, inserts)
+			if found.node != parser.NO_NODE do return found
+		}
+	}
+
+	return {fi, parser.NO_NODE}
+}
+
+Foreign_Library_State :: enum u8 { Pending, Bound, Invalid }
+
+@(private = "file")
+foreign_block_libraries :: proc(p: ^Program, fi: File_Id, token: u32) -> (primary: string, paths: []string, state: Foreign_Library_State) {
+	f := p.files[fi]
+	if int(token) >= len(f.ast.tokens) do return "", nil, .Bound
 	text := node_tok_text(p, fi, token)
 	if f.ast.tokens[token].kind != .String_Literal {
-		if text == "_" do return "", nil, true
-		root        := f.ast.nodes[f.ast.root].a
-		declaration := find_foreign_library_import(p, fi, root, text)
-		if declaration == parser.NO_NODE {
-			program_error(p, fi, token, "no `<name> :: #foreign \"<library>\"` at the top of this file names the library of this block", "E6060")
-			return "", nil, false
+		if text == "_" do return "", nil, .Bound
+		origin := fi
+		scope  := f
+		source := find_foreign_source(p, origin, scope.ast.nodes[scope.ast.root].a, text)
+
+		for source.node == parser.NO_NODE && scope.insert_scope_file != 0 {
+			origin = scope.insert_file
+			scope  = p.files[origin]
+			source = find_foreign_source(p, origin, scope.ast.nodes[scope.ast.root].a, text)
 		}
-		import_node := f.ast.nodes[declaration]
+
+		if source.node == parser.NO_NODE && (scope.has_decl_insert || scope.has_decl_when) {
+			source = find_foreign_source(p, origin, scope.ast.nodes[scope.ast.root].a, text, inserts = true)
+		}
+		if source.node == parser.NO_NODE {
+			program_error_named(p, fi, token, "no active `#foreign` declaration in this file defines ", text, "", "E6060")
+			return "", nil, .Invalid
+		}
+		import_node := p.files[source.file].ast.nodes[source.node]
+		if import_node.kind == .Decl_When || import_node.kind == .Decl_Insert {
+			if p.files[source.file].node_symbols[source.node] == 0 do return "", nil, .Pending
+			return "", nil, .Invalid
+		}
 		if import_node.b != 0 {
-			paths = resolve_foreign_library_list(p, fi, declaration, lists)
-			if len(paths) == 0 do return "", nil, false
-			return paths[0], paths, true
+			paths, state = resolve_foreign_library_list(p, source.file, source.node)
+			if state != .Bound do return "", nil, state
+			return paths[0], paths, .Bound
 		}
-		text = node_tok_text(p, fi, import_node.token)
+		text = node_tok_text(p, source.file, import_node.token)
 	}
 	if decoded, decoded_ok := lexer.unescape_string(text, memory.arena_allocator(p.arena)); decoded_ok {
-		return decoded, nil, true
+		return decoded, nil, .Bound
 	}
-	return "", nil, true
+	return "", nil, .Bound
 }
 
 @(private = "file")
@@ -1007,39 +1074,64 @@ select_windows_foreign_library :: proc(primary: string, paths: []string, link_na
 	return primary, !primary_missing
 }
 
+// Only a completed binding can wake a reader of windows.available.
+bind_foreign_libraries :: proc(p: ^Program) -> (changed: bool) {
+	for file in u32(0)..<p.file_count {
+		f := p.files[file]
+		if !f.foreign_libraries_pending do continue
+		f.foreign_libraries_pending = false
+		if bind_foreign_blocks(p, File_Id(file), f.ast.nodes[f.ast.root].a) do changed = true
+	}
+
+	return changed
+}
+
 @(private = "file")
-bind_foreign_libraries :: proc(p: ^Program, fi: File_Id, head: u32) {
+bind_foreign_blocks :: proc(p: ^Program, fi: File_Id, head: u32) -> (changed: bool) {
 	f := p.files[fi]
 	is_windows := p.target_os == "Windows"
-	lists: ^Foreign_Library_List
 
 	for declaration := head; declaration != parser.NO_NODE; declaration = f.ast.nodes[declaration].next {
 		n := f.ast.nodes[declaration]
-		if n.kind == .Decl_Foreign_Import && n.b != 0 {
-			_ = resolve_foreign_library_list(p, fi, declaration, &lists)
+		if n.kind == .Decl_When {
+			branch := selected_declaration_branch(f, declaration)
+			if bind_foreign_blocks(p, fi, branch) do changed = true
 		}
-		if n.kind != .Decl_Foreign do continue
+		if n.kind == .Decl_Foreign_Import && n.b != 0 {
+			_, state := resolve_foreign_library_list(p, fi, declaration)
+			if state == .Pending do f.foreign_libraries_pending = true
+		}
+		if n.kind != .Decl_Foreign || f.node_symbols[declaration] != 0 do continue
 		library := ""
 		paths: []string
 		library_specified := false
+		state := Foreign_Library_State.Bound
 		if n.b != 0 {
-			library_specified = node_tok_text(p, fi, n.b - 1) != "_"
-			found := false
-			library, paths, found = foreign_block_libraries(p, fi, n.b - 1, &lists)
-			if !found do continue
+			library_specified     = node_tok_text(p, fi, n.b - 1) != "_"
+			library, paths, state = foreign_block_libraries(p, fi, n.b - 1)
+			if state == .Pending {
+				f.foreign_libraries_pending = true
+				continue
+			}
 		}
+		// A later wave must not repeat diagnostics or count a weak import twice.
+		changed = true
+		f.node_symbols[declaration] = 1
 
 		for child := n.a; child != parser.NO_NODE; child = f.ast.nodes[child].next {
 			sid := f.node_symbols[child]
 			if sid == 0 do continue
 			symbol := &p.symbols[sid]
 			if symbol.link == nil do continue
+			symbol.link.library_state = state
+			if state == .Invalid do continue
 			symbol.link.library = library
 			symbol.link.library_specified = library_specified
 			if !is_windows do continue
 			link_name    := symbol_link_name(symbol)
 			selected, ok := select_windows_foreign_library(library, paths, link_name)
 			if !ok {
+				symbol.link.library_state = .Invalid
 				program_error_named(p, fi, f.ast.nodes[child].token, "runtimeobject.lib has no import for ", link_name, "", "E6061")
 				continue
 			}
@@ -1053,6 +1145,8 @@ bind_foreign_libraries :: proc(p: ^Program, fi: File_Id, head: u32) {
 			}
 		}
 	}
+
+	return changed
 }
 
 @(private = "file")
@@ -1185,8 +1279,7 @@ register_prepared_procedures :: proc(p: ^Program, mi: Module_Id, fi: File_Id, re
 
 // Registers a linked list of top-level declarations in `fi` into module `mi`.
 register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, prepared_chunks: [][]Procedure_Record = nil, registration: ^Module_Registration = nil, owner: u32 = 0) #no_bounds_check {
-	f := p.files[fi]
-	has_foreign_libraries := false
+	f        := p.files[fi]
 	decl     := head
 	prepared := prepared_chunks
 
@@ -1238,10 +1331,11 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 			decl = n.next
 			continue
 		} else if nk == .Decl_Add_Context {
-			if p.workspace_context_closed {
-				program_error(p, fi, n.token, "cannot add a context field after the first Typechecked_All phase", "E5112")
+			if p.types[p.context_type].layout_done {
+				program_error(p, fi, n.token, "cannot declare a context field or default after the context layout is fixed", "E5112")
+			} else {
+				f.has_decl_add_context = true
 			}
-			f.has_decl_add_context = true
 			decl = n.next
 			continue
 		} else if nk == .Decl_Insert {
@@ -1257,7 +1351,7 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 			decl = n.next
 			continue
 		} else if nk == .Decl_Foreign_Import {
-			if n.b != 0 do has_foreign_libraries = true
+			if n.b != 0 do f.foreign_libraries_pending = true
 			decl = n.next
 			continue
 		}
@@ -1452,9 +1546,9 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 			s.span_end        = n.span_end
 			f.node_symbols[decl] = sid
 		} else if nk == .Decl_Foreign {
-			has_foreign_libraries = true
-			block_link_prefix    := ""
-			link_prefix_token    := parser.attribute_tokens(f.ast.nodes, n.attribute_metadata).link_prefix
+			f.foreign_libraries_pending = true
+			block_link_prefix := ""
+			link_prefix_token := parser.attribute_tokens(f.ast.nodes, n.attribute_metadata).link_prefix
 			if link_prefix_token != 0 {
 				if decoded, ok := lexer.unescape_string(node_tok_text(p, fi, link_prefix_token), memory.arena_allocator(p.arena)); ok {
 					block_link_prefix = decoded
@@ -1523,9 +1617,6 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 		}
 		decl = n.next
 	}
-
-	// A list can name a string constant declared later in this declaration list.
-	if has_foreign_libraries do bind_foreign_libraries(p, fi, head)
 }
 
 // Registers all non-insert top-level declarations in `fi` into module `mi`.
@@ -1578,17 +1669,9 @@ expand_decl_when_node :: proc(p: ^Program, mi: Module_Id, fi: File_Id, node: u32
 	f := p.files[fi]
 	n := f.ast.nodes[node]
 	if n.kind != .Decl_When do return false
-	if f.node_symbols[node] == 1 {
-		return expand_decl_when_list(p, mi, fi, n.b, allow_defer)
+	if f.node_symbols[node] != 0 {
+		return expand_decl_when_list(p, mi, fi, selected_declaration_branch(f, node), allow_defer)
 	}
-	if f.node_symbols[node] == 2 {
-		if n.c == parser.NO_NODE do return false
-		if f.ast.nodes[n.c].kind == .Decl_When {
-			return expand_decl_when_node(p, mi, fi, n.c, allow_defer)
-		}
-		return expand_decl_when_list(p, mi, fi, n.c, allow_defer)
-	}
-	if f.node_symbols[node] != 0 do return false
 
 	cv  := i64(0)
 	cok := false
@@ -1609,8 +1692,7 @@ expand_decl_when_node :: proc(p: ^Program, mi: Module_Id, fi: File_Id, node: u32
 		errors_before := p.error_count
 		cv, cok        = evaluate_declaration_condition(p, fi, n.a)
 		if p.waiting_mode && p.waiting_hit do return false
-		// In a workspace, an unknown name must wait before the interpreter reads it.
-		if !cok && p.error_count == errors_before && (!p.waiting_mode || check_run_operand(p, fi, n.a, TYPE_BOOL, nil)) {
+		if !cok && p.error_count == errors_before && check_directive_condition(p, fi, n.a, .Static_If, nil) {
 			cid, _, ran := eval_comptime_run(p, fi, n.a, TYPE_BOOL)
 			if ran {
 				cv  = p.comptime_values[cid].int_val
@@ -1622,28 +1704,16 @@ expand_decl_when_node :: proc(p: ^Program, mi: Module_Id, fi: File_Id, node: u32
 			// The condition owns its failure, even when its parent is already active.
 			f.node_symbols[node] = 3
 			if p.error_count == errors_before {
-				program_error(p, fi, n.token, "top-level when condition must be a compile-time constant boolean", "E6065")
+				program_error(p, fi, n.token, "the top-level `#if` condition must be a constant boolean", "E6065")
 			}
 			return false
 		}
 	}
-	// The workspace wave visits nested directives with a separate wait state for each.
-	visit_nested := allow_defer || !p.waiting_mode
-	if cv != 0 {
-		f.node_symbols[node] = 1
-		register_decl_list(p, mi, fi, n.b)
-		if visit_nested do _ = expand_decl_when_list(p, mi, fi, n.b, allow_defer)
-	} else {
-		f.node_symbols[node] = 2
-		if n.c != parser.NO_NODE {
-			if f.ast.nodes[n.c].kind == .Decl_When {
-				if visit_nested do _ = expand_decl_when_node(p, mi, fi, n.c, allow_defer)
-			} else {
-				register_decl_list(p, mi, fi, n.c)
-				if visit_nested do _ = expand_decl_when_list(p, mi, fi, n.c, allow_defer)
-			}
-		}
-	}
+	f.node_symbols[node] = 1 if cv != 0 else 2
+	branch := selected_declaration_branch(f, node)
+	if branch == parser.NO_NODE do return true
+	register_decl_list(p, mi, fi, branch)
+	if allow_defer || !p.waiting_mode do _ = expand_decl_when_list(p, mi, fi, branch, allow_defer)
 	return true
 }
 
@@ -1830,14 +1900,15 @@ check_static_assertion :: proc(p: ^Program, file: File_Id, node: u32, body: ^Bod
 			p.parallel_abort = true
 			return false
 		}
-		operand_checked := check_run_operand(p, file, assertion.a, TYPE_BOOL, body)
-		if p.error_count != errors_before do return false
+		operand_checked := check_directive_condition(p, file, assertion.a, .Static_Assert, body)
+		if p.error_count != errors_before || (p.waiting_mode && p.waiting_hit) do return false
+		// A failed constant supplies no boolean value for the assertion.
+		if !operand_checked && errors_before != 0 {
+			symbol := p.files[file].node_symbols[assertion.a]
+			if symbol != 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Const && p.symbols[symbol].type_id == TYPE_INVALID do return false
+		}
 		constant, evaluated := u32(0), false
 		if operand_checked {
-			if p.no_project_execution {
-				type := p.files[file].node_types[assertion.a]
-				if !const_operand_holds(p, file, .Static_Assert, assertion.a, type) do return false
-			}
 			constant, _, evaluated = eval_comptime_run(p, file, assertion.a, TYPE_BOOL, body)
 		}
 		if evaluated {
@@ -3259,7 +3330,10 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32, first_type := u32(TYPE
 			if sym.removed || sym.is_polymorphic || sym.alias_target != 0 || sym.is_foreign do continue
 			if sym.kind == .Const && !sym.const_evaluated {
 				p.waiting_hit = false
+				errors       := p.error_count
 				_ = eval_const_symbol(p, sid)
+				// A terminal failure belongs to the initializer, as in workspace_retry_constants.
+				if p.waiting_mode && !p.waiting_hit && p.error_count > errors do p.symbols[sid].delivery += { .Failed }
 			}
 		}
 	}

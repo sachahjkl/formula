@@ -1646,11 +1646,44 @@ const_logical_left :: proc(p: ^Program, file_index: File_Id, node: u32, left: Co
 	f  := p.files[file_index]
 	n  := &f.ast.nodes[node]
 	tk := f.ast.tokens[n.token].kind
-	if left.type_id != TYPE_INVALID && !const_operand_holds(p, file_index, .And if tk == .Logical_And else .Or, n.a, left.type_id) do return {}, true
+	check: Operand_Check = .And if tk == .Logical_And else .Or
+	if left.type_id != TYPE_INVALID && !const_operand_holds(p, file_index, check, n.a, left.type_id) do return {}, true
 	if !left.ok do return Constant_Int { type_id = TYPE_UNTYPED_BOOL }, true
-	if tk == .Logical_And && left.value == 0 do return Constant_Int { value = 0, ok = true, type_id = TYPE_UNTYPED_BOOL }, true
-	if tk == .Logical_Or && left.value != 0 do return Constant_Int { value = 1, ok = true, type_id = TYPE_UNTYPED_BOOL }, true
-	return {}, false
+	if tk == .Logical_And && left.value != 0 || tk == .Logical_Or && left.value == 0 do return {}, false
+
+	// A directive can fold before the expression checker has visited either operand.
+	if p.codegen_mode == .None && f.node_types[node] == TYPE_INVALID {
+		right := skipped_operand_type(p, file_index, n.b)
+		if right == TYPE_INVALID || !const_operand_holds(p, file_index, check, n.b, right) do return {}, true
+	}
+	return Constant_Int { value = 1 if left.value != 0 else 0, ok = true, type_id = TYPE_UNTYPED_BOOL }, true
+}
+
+// A where clause shares syntax across instances with different type arguments.
+@(private = "file")
+skipped_operand_type :: proc(p: ^Program, file: File_Id, node: u32) -> Type_Id {
+	source := p.files[file]
+	buffer: [16]Probe_Annotation = ---
+	annotations := walk_stack_make(buffer)
+	defer restore_probe_annotations(source, &annotations)
+	if !probe_annotations_ready(p, file, node, source.ast.nodes[node].token, &annotations) do return TYPE_INVALID
+
+	// A nested #if can request a value while resolving its selected type.
+	previous := p.probing_declaration_condition
+	p.probing_declaration_condition = true
+	defer p.probing_declaration_condition = previous
+	errors := p.error_count
+	// A scalar module initializer forbids calls even on a skipped path. No variable is read here.
+	if evaluation := p.constant_evaluation; evaluation != nil && evaluation.request_node.request.kind == .Value &&
+	p.active_bc == nil && p.constant_operand_failure != nil && comptime_can_publish(p) {
+		check_const_initializer(p, 0, file, node)
+		if p.error_count != errors || (p.waiting_mode && p.waiting_hit) do return TYPE_INVALID
+	}
+	result := resolve_type_of_value(p, file, node, p.active_bc)
+	if p.error_count != errors || (p.waiting_mode && p.waiting_hit) do return TYPE_INVALID
+	// A type query defaults nil to rawptr. A condition checks the source before that default.
+	if result == TYPE_RAWPTR && source.node_types[node] == TYPE_NIL do return TYPE_NIL
+	return result
 }
 
 // The part of `&&` and `||` after their right operand `right`, a condition.
@@ -1962,34 +1995,10 @@ eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type:
 				break
 			}
 		}
-		// A conversion to a 128-bit integer (`u128(x)`, `i128(x)`, `cast(u128)x`) keeps both 64-bit halves.
-		if n.a != parser.NO_NODE && (n.kind == .Expr_Cast || (n.kind == .Expr_Call && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE)) {
-			conv_type := TYPE_INVALID
-			if n.kind == .Expr_Cast {
-				conv_type = f.node_types[node] if p.codegen_mode != .None else resolve_type_node(p, file_index, n.a)
-			} else if p.codegen_mode == .Static_Data {
-				if node_sym_is_type(f.node_symbols[node]) do conv_type = node_sym_type_id(f.node_symbols[node])
-			} else if callee := f.ast.nodes[n.a]; callee.kind == .Expr_Ident {
-				tok := f.ast.tokens[callee.token]
-				if tok.length == 4 || tok.aligned {
-					cname := lexer.token_value(f.ast.source, tok, f.ast.names)
-					if cname == "u128" || cname == "i128" {
-						if !(p.declares_builtin_type_name && call_names_declaration(p, f.module_index, file_index, cname)) {
-							conv_type = TYPE_U128 if cname[0] == 'u' else TYPE_I128
-						}
-					}
-				}
-			}
-			if constant_is_wide_int(p, conv_type) {
-				arg := constant_conversion_operand(p, file_index, n.b)
-				if arg.ok {
-					result = Constant_Int {value = arg.value, high = constant_wide_high(p, arg), wide = true, ok = true, type_id = conv_type}
-					break
-				}
-			}
-		}
 		value, ok := eval_const_int(p, file_index, node, &result)
 		if result.ok do return result
+		// A built-in can determine its type before one of several paths supplies its value.
+		if ok && p.codegen_mode == .None && result.type_id != TYPE_INVALID do return Constant_Int { .value, .ok, type_id = result.type_id }
 		result = Constant_Int {.value, .ok}
 		if !want_type do break
 		#partial switch n.kind {
@@ -2231,6 +2240,11 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32, index_enum:
 		member := constant_enum_member(p, index_enum, name)
 		if member.ok do return member
 	}
+	// An absent name disproves a declaration probe even when another dependency prevents folding.
+	if sym == 0 && p.checking_probe && p.probing_declaration_condition && p.suppress_errors &&
+	p.computed_binding == nil && !const_value_name_declared(p, 0, file_index, name) {
+		program_error_named(p, file_index, n.token, "", name, " is not declared", "E6008")
+	}
 	if p.waiting_mode && p.constant_evaluation != nil && sym == 0 && !p.checking_probe && !p.suppress_errors &&
 	p.computed_binding == nil && !const_value_name_declared(p, p.constant_evaluation.symbol, file_index, name) {
 		p.waiting_hit = true
@@ -2273,34 +2287,31 @@ constant_conversion_operand :: proc(p: ^Program, file: File_Id, node: u32) -> Co
 	return value
 }
 
-// The value of `argument` converted to the type `target` (no `distinct`): `int(x)`, `cast(u8)x`. A float argument of an
+// The value of `argument` converted to the requested type: `int(x)`, `cast(u8)x`. A float argument of an
 // integer target is truncated toward zero, as a body and `#run` convert it. Until 2026-12-11 the evaluator read only an
 // integer argument, so a constant of the file `SEVEN :: int(7.0)` had no value, and the lowering stopped with an
 // internal error at its use (`tests/constant_conversions.fm`).
-eval_const_int_converted :: proc(p: ^Program, file_index: File_Id, argument: u32, target: Type_Id) -> (value: i64, ok: bool) {
+eval_const_int_converted :: proc(p: ^Program, file_index: File_Id, argument: u32, requested: Type_Id, exact: ^Constant_Int = nil) -> (value: i64, ok: bool) {
+	if p.files[file_index].ast.nodes[argument].next != parser.NO_NODE do return 0, false
+	target := type_unwrap_distinct(p, requested)
 	if p.types[target].kind == .String || type_is_float(p, target) do return 0, false
 	operand := constant_conversion_operand(p, file_index, argument)
-	if operand.ok do return truncate_const(p, target, operand.value), true
+	if operand.ok {
+		// A directive can fold before binding. Leave invalid conversions to the expression checker for diagnostics.
+		if p.codegen_mode == .None && (operand.type_id == TYPE_INVALID || !conversion_shape_allowed(p, operand.type_id, target)) do return 0, false
+		if exact != nil && p.types[target].size == 16 && (p.types[target].kind == .Int || p.types[target].kind == .Enum) {
+			exact^ = Constant_Int {value = operand.value, high = constant_wide_high(p, operand), wide = true, ok = true, type_id = requested}
+			return operand.value, true
+		}
+		return truncate_const(p, target, operand.value), true
+	}
 	if type_is_pointer_like(p, operand.type_id) || p.types[type_unwrap_distinct(p, operand.type_id)].kind == .Cstring do return 0, false
 	kind := p.types[target].kind
 	if !type_is_integer(p, target) && kind != .Rawptr && kind != .Pointer && kind != .Cstring do return 0, false
-	// A checked argument of a type that is no float is no float: the guesses of the lowering, `int(count)`, try no float.
 	if argument_type := p.files[file_index].node_types[argument]; argument_type != TYPE_INVALID && !type_is_float(p, argument_type) do return 0, false
-	f, float_ok := eval_const_float(p, file_index, argument)
+	f, float_ok := eval_const_float(p, file_index, argument, integer_result = &operand)
 	if !float_ok do return 0, false
 	return truncate_const(p, target, i64(f)), true
-}
-
-eval_named_integer_conversion :: proc(p: ^Program, file: File_Id, argument: u32, target: Type_Id, exact: ^Constant_Int) -> (i64, bool) {
-	base := type_unwrap_distinct(p, target)
-	if exact != nil && p.types[base].size == 16 && (p.types[base].kind == .Int || p.types[base].kind == .Enum) {
-		source := constant_conversion_operand(p, file, argument)
-		if source.ok {
-			exact^ = Constant_Int {value = source.value, high = constant_wide_high(p, source), wide = true, ok = true, type_id = target}
-			return source.value, true
-		}
-	}
-	return eval_const_int_converted(p, file, argument, base)
 }
 
 // The last argument can supply the type that orders all earlier arguments.
@@ -2390,6 +2401,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 	if n.kind == .Expr_Directive {
 		dname := node_tok_text(p, file_index, n.token)
 		if dname == "#line" {
+			if exact != nil do exact.type_id = TYPE_INT
 			loc := file_location_of(p, file_index, f.ast.tokens[n.token].start)
 			return i64(loc.line), true
 		}
@@ -2404,6 +2416,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 		if dname == "#config" {
 			kind := config_kind(p, file_index, node)
 			if kind != .Boolean && kind != .Integer do return 0, false
+			if exact != nil do exact.type_id = TYPE_UNTYPED_BOOL if kind == .Boolean else TYPE_INT
 			configured, _, _, found := config_define(p, file_index, node, kind)
 			if found do return configured, true
 			return eval_const_int(p, file_index, n.b)
@@ -2708,7 +2721,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 			if node_sym_is_type(binding) && n.b != parser.NO_NODE {
 				target := node_sym_type_id(binding)
 				if type_is_float(p, target) do return 0, false
-				return eval_named_integer_conversion(p, file_index, n.b, target, exact)
+				return eval_const_int_converted(p, file_index, n.b, target, exact)
 			}
 			if binding != 0 && (binding < BUILTIN_SYMBOL_BASE || binding >= LOCAL_SYMBOL_BASE) do return 0, false
 			if p.codegen_mode == .Static_Data && binding == 0 do return 0, false
@@ -2719,19 +2732,23 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 			if is_imp && p.modules[tmod].is_intrinsics {
 				iname := node_tok_text(p, file_index, callee.token)
 				if (strings.has_prefix(iname, "type_is_") || iname == "type_struct_has_implicit_padding") && n.b != parser.NO_NODE {
+					if exact != nil do exact.type_id = TYPE_BOOL
 					tid := f.node_types[n.b] if p.codegen_mode != .None else resolve_type_node(p, file_index, n.b)
 					if tid == TYPE_INVALID && p.codegen_mode != .None do return 0, false
 					return 1 if eval_type_is(p, iname, tid) else 0, true
 				}
 				if iname == "type_proc_parameter_count" && n.b != parser.NO_NODE {
+					if exact != nil do exact.type_id = TYPE_UNTYPED_INT
 					tid := f.node_types[n.b] if p.codegen_mode != .None else resolve_type_node(p, file_index, n.b)
 					return eval_type_proc_parameter_count(p, tid), tid != TYPE_INVALID
 				}
 				if iname == "type_proc_return_count" && n.b != parser.NO_NODE {
+					if exact != nil do exact.type_id = TYPE_UNTYPED_INT
 					tid := f.node_types[n.b] if p.codegen_mode != .None else resolve_type_node(p, file_index, n.b)
 					return eval_type_proc_return_count(p, tid), tid != TYPE_INVALID
 				}
 				if iname == "type_proc_parameter_type" && n.b != parser.NO_NODE {
+					if exact != nil do exact.type_id = TYPE_TYPEID
 					if p.codegen_mode != .None {
 						tid := f.node_types[n.b]
 						return i64(tid), tid != TYPE_INVALID
@@ -2740,6 +2757,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 					return i64(type), type != TYPE_INVALID
 				}
 				if iname == "type_elem_type" && n.b != parser.NO_NODE {
+					if exact != nil do exact.type_id = TYPE_TYPEID
 					if p.codegen_mode != .None {
 						tid := f.node_types[n.b]
 						return i64(tid), tid != TYPE_INVALID
@@ -2755,6 +2773,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 			if is_imp && p.modules[tmod].is_intrinsics {
 				iname := node_tok_text(p, file_index, callee.token)
 				if iname == "has_target_feature" && n.b != parser.NO_NODE {
+					if exact != nil do exact.type_id = TYPE_BOOL
 					scratch := constant_string_scratch()
 					defer memory.growing_arena_destroy(&scratch)
 					spec, sok := eval_string_bytes(memory.growing_arena_allocator(&scratch), p, file_index, n.b)
@@ -2779,6 +2798,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 				return result.value, result.ok
 			}
 			if cname == "size_of" || cname == "align_of" {
+				if exact != nil do exact.type_id = TYPE_UNTYPED_INT
 				tid := f.node_types[n.b] if p.codegen_mode != .None else resolve_sizeof_target_type(p, file_index, n.b, p.active_bc)
 				if !require_type_layout(p, tid) do return 0, false
 				if cname == "size_of" do return i64(p.types[tid].size), true
@@ -2792,6 +2812,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 				return i64(tid), tid != TYPE_INVALID
 			}
 			if cname == "offset_of" && n.b != parser.NO_NODE {
+				if exact != nil do exact.type_id = TYPE_UNTYPED_INT
 				field_arg := f.ast.nodes[n.b].next
 				if field_arg != parser.NO_NODE {
 					tid := f.node_types[n.b]
@@ -2830,6 +2851,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 				return 0, false
 			}
 			if cname == "len" && n.b != parser.NO_NODE {
+				if exact != nil do exact.type_id = TYPE_UNTYPED_INT
 				if p.codegen_mode != .None {
 					binding      := f.node_symbols[n.b]
 					names\ _type := f.node_types[n.b] == TYPE_TYPEID && node_sym_is_type(binding)
@@ -2874,6 +2896,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 				return 0, false
 			}
 			if cname == "card" && n.b != parser.NO_NODE {
+				if exact != nil do exact.type_id = TYPE_INT
 				// A set of 16 bytes counts the elements of both of its words.
 				set := eval_const_typed(p, file_index, n.b)
 				if !set.ok do return 0, false
@@ -2891,13 +2914,13 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 			// that takes the name of a builtin type is no conversion (`call_names_declaration`).
 			prim := primitive_type_lookup(cname)
 			if prim != TYPE_INVALID && p.declares_builtin_type_name && call_names_declaration(p, f.module_index, file_index, cname) do prim = TYPE_INVALID
-			if prim != TYPE_INVALID && n.b != parser.NO_NODE do return eval_const_int_converted(p, file_index, n.b, prim)
+			if prim != TYPE_INVALID && n.b != parser.NO_NODE do return eval_const_int_converted(p, file_index, n.b, prim, exact)
 			tsym := lexical_symbol(p, file_index, callee.token, cname)
 			if tsym != 0 && p.symbols[tsym].kind == .Type && n.b != parser.NO_NODE {
 				record_type_reference(p, file_index, n.a, tsym)
 				tid := resolve_type_symbol(p, tsym)
 				ensure_type_layout(p, tid)
-				return eval_named_integer_conversion(p, file_index, n.b, tid, exact)
+				return eval_const_int_converted(p, file_index, n.b, tid, exact)
 			}
 		} else if p.codegen_mode != .Static_Data && callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.ast.nodes[callee.a].kind == .Expr_Ident && n.b != parser.NO_NODE {
 			tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[callee.a].token))
@@ -2907,7 +2930,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 					record_type_reference(p, file_index, n.a, tsym)
 					tid := resolve_type_symbol(p, tsym)
 					ensure_type_layout(p, tid)
-					return eval_named_integer_conversion(p, file_index, n.b, tid, exact)
+					return eval_const_int_converted(p, file_index, n.b, tid, exact)
 				}
 			}
 		}
@@ -2938,7 +2961,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 		tid := f.node_types[node] if p.codegen_mode != .None else resolve_type_node(p, file_index, n.a)
 		if tid == TYPE_INVALID do return 0, false
 		ensure_type_layout(p, tid)
-		return eval_named_integer_conversion(p, file_index, n.b, tid, exact)
+		return eval_const_int_converted(p, file_index, n.b, tid, exact)
 	}
 	if n.kind == .Expr_Transmute && p.codegen_mode == .None {
 		// The operand can read a busy constant even when this conversion cannot fold.
@@ -3504,8 +3527,8 @@ eval_const_int_binary_value :: proc(p: ^Program, file_index: File_Id, node: u32,
 		// Support constant float comparisons inside #assert.
 		if binary_is_comparison(tk) {
 			left_type, right_type := TYPE_INVALID, TYPE_INVALID
-			lf, lfok := eval_const_float(p, file_index, n.a, result_type = &left_type)
-			rf, rfok := eval_const_float(p, file_index, n.b, result_type = &right_type)
+			lf, lfok := eval_const_float(p, file_index, n.a, result_type = &left_type, integer_result = &left)
+			rf, rfok := eval_const_float(p, file_index, n.b, result_type = &right_type, integer_result = &right)
 			if lfok && rfok {
 				if type_unwrap_distinct(p, left_type) == TYPE_F32 || type_unwrap_distinct(p, right_type) == TYPE_F32 do lf, rf = f64(f32(lf)), f64(f32(rf))
 				if tk == .Equal_Equal do return 1 if lf == rf else 0, true
@@ -4408,7 +4431,7 @@ const_value_callee :: proc(p: ^Program, fi: File_Id, callee: u32) -> string {
 		name := node_tok_text(p, fi, c.token)
 		// A conversion to a primitive type, the most common call of a constant, needs no lookup.
 		if primitive_type_lookup(name) != TYPE_INVALID && !(p.declares_builtin_type_name && call_names_declaration(p, f.module_index, fi, name)) do return ""
-		symbol = lookup_module_symbol_in_file(p, f.module_index, fi, name)
+		symbol = lexical_symbol(p, fi, c.token, name)
 	} else if c.kind == .Expr_Selector && c.a != parser.NO_NODE && f.ast.nodes[c.a].kind == .Expr_Ident {
 		module, is_import := lookup_import(p, fi, node_tok_text(p, fi, f.ast.nodes[c.a].token))
 		if !is_import || p.modules[module].is_intrinsics do return ""
@@ -4680,7 +4703,7 @@ check_const_initializer :: proc(p: ^Program, owner: u32, fi: File_Id, node: u32,
 				}
 				// A module that this file does not import: the constant evaluator finds no value and the uses would read 0.
 				base_name := node_tok_text(p, fi, base_ast.token)
-				if lookup_module_symbol_in_file(p, f.module_index, fi, base_name) == 0 && primitive_type_lookup(base_name) == TYPE_INVALID && prelude_type_lookup(p, base_name) == TYPE_INVALID {
+				if lexical_symbol(p, fi, base_ast.token, base_name) == 0 && primitive_type_lookup(base_name) == TYPE_INVALID && prelude_type_lookup(p, base_name) == TYPE_INVALID {
 					if p.waiting_mode {
 						p.waiting_hit = true
 						break
@@ -4882,7 +4905,25 @@ constant_float_operand :: proc(p: ^Program, type: Type_Id, value: f64, result_ty
 	return value, true
 }
 
-eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_candidate := true, explicit_conversion := false, result_type: ^Type_Id = nil) -> (value: f64, ok: bool) {
+// Only a float destination can read through the conversion. Otherwise the conversion must succeed first.
+@(private = "file")
+eval_float_conversion :: proc(p: ^Program, file: File_Id, node: u32, target: Type_Id, result_type: ^Type_Id, integer_result: ^Constant_Int) -> (f64, bool) {
+	if target == TYPE_INVALID do return 0, false
+	argument := p.files[file].ast.nodes[node].b
+	if argument == parser.NO_NODE || p.files[file].ast.nodes[argument].next != parser.NO_NODE do return 0, false
+	ensure_type_layout(p, target)
+	if !type_is_float(p, target) {
+		// Retrying at every enclosing cast repeats diagnostics and the entire operand walk.
+		if integer_result == nil do return eval_integer_float(p, file, node)
+		if !integer_result.ok do return 0, false
+		number, _ := integer_float(p, integer_result^)
+		return number, true
+	}
+	operand := eval_const_float(p, file, argument, explicit_conversion = true) or_return
+	return constant_float_operand(p, target, operand, result_type)
+}
+
+eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_candidate := true, explicit_conversion := false, result_type: ^Type_Id = nil, integer_result: ^Constant_Int = nil) -> (value: f64, ok: bool) {
 	if node == parser.NO_NODE || constant_dependency_blocked(p) do return f64(0), false
 	f := p.files[file_index]
 	n := f.ast.nodes[node]
@@ -5002,12 +5043,7 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_ca
 	}
 	if n.kind == .Expr_Cast {
 		tid := f.node_types[node] if p.codegen_mode != .None else resolve_type_node(p, file_index, n.a)
-		if tid == TYPE_INVALID do return f64(0), false
-		ensure_type_layout(p, tid)
-		if type_is_integer(p, tid) || p.types[type_unwrap_distinct(p, tid)].kind == .Enum do return eval_integer_float(p, file_index, node)
-		v, fok := eval_const_float(p, file_index, n.b, explicit_conversion = type_is_float(p, tid))
-		if !fok do return f64(0), false
-		return constant_float_operand(p, tid, v, result_type)
+		return eval_float_conversion(p, file_index, node, tid, result_type, integer_result)
 	}
 	if n.kind == .Expr_Transmute && p.codegen_mode == .None {
 		_, _ = eval_const_float(p, file_index, n.b)
@@ -5054,18 +5090,10 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_ca
 	if n.kind == .Expr_Call {
 		callee := f.ast.nodes[n.a]
 		if callee.kind == .Expr_Ident {
-			cname := node_tok_text(p, file_index, callee.token)
-			if constant_is_wide_int(p, primitive_type_lookup(cname)) && !(p.declares_builtin_type_name && call_names_declaration(p, f.module_index, file_index, cname)) {
-				return eval_integer_float(p, file_index, node)
-			}
-			if cname == "f64" && n.b != parser.NO_NODE {
-				operand := eval_const_float(p, file_index, n.b, explicit_conversion = true) or_return
-				return constant_float_operand(p, TYPE_F64, operand, result_type)
-			}
-			if cname == "f32" && n.b != parser.NO_NODE {
-				v, fok := eval_const_float(p, file_index, n.b, explicit_conversion = true)
-				if !fok do return f64(0), false
-				return constant_float_operand(p, TYPE_F32, v, result_type)
+			cname     := node_tok_text(p, file_index, callee.token)
+			primitive := primitive_type_lookup(cname)
+			if primitive != TYPE_INVALID && !(p.declares_builtin_type_name && call_names_declaration(p, f.module_index, file_index, cname)) {
+				return eval_float_conversion(p, file_index, node, primitive, result_type, integer_result)
 			}
 			if (cname == "min" || cname == "max") && n.b != parser.NO_NODE {
 				a2 := f.ast.nodes[n.b].next
@@ -5112,12 +5140,7 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_ca
 			tsym := lookup_module_symbol_in_file(p, f.module_index, file_index, cname)
 			if tsym != 0 && p.symbols[tsym].kind == .Type && n.b != parser.NO_NODE {
 				record_type_reference(p, file_index, n.a, tsym)
-				tid := resolve_type_symbol(p, tsym)
-				ensure_type_layout(p, tid)
-				if type_is_integer(p, tid) || p.types[type_unwrap_distinct(p, tid)].kind == .Enum do return eval_integer_float(p, file_index, node)
-				v, fok := eval_const_float(p, file_index, n.b, explicit_conversion = type_is_float(p, tid))
-				if !fok do return f64(0), false
-				return constant_float_operand(p, tid, v, result_type)
+				return eval_float_conversion(p, file_index, node, resolve_type_symbol(p, tsym), result_type, integer_result)
 			}
 		} else if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.ast.nodes[callee.a].kind == .Expr_Ident && n.b != parser.NO_NODE {
 			tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[callee.a].token))
@@ -5125,12 +5148,7 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_ca
 				tsym := lookup_module_symbol(p, tmod, node_tok_text(p, file_index, callee.token))
 				if tsym != 0 && p.symbols[tsym].kind == .Type {
 					record_type_reference(p, file_index, n.a, tsym)
-					tid := resolve_type_symbol(p, tsym)
-					ensure_type_layout(p, tid)
-					if type_is_integer(p, tid) || p.types[type_unwrap_distinct(p, tid)].kind == .Enum do return eval_integer_float(p, file_index, node)
-					v, fok := eval_const_float(p, file_index, n.b, explicit_conversion = type_is_float(p, tid))
-					if !fok do return f64(0), false
-					return constant_float_operand(p, tid, v, result_type)
+					return eval_float_conversion(p, file_index, node, resolve_type_symbol(p, tsym), result_type, integer_result)
 				}
 			}
 		}
@@ -6292,7 +6310,7 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 				return {}, false
 			}
 		}
-		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
+		sym := lexical_symbol(p, file_index, n.token, name)
 		return constant_symbol_fold(ev, file_index, node, sym, expected, next_depth)
 	}
 
@@ -6684,8 +6702,13 @@ constant_evaluation_finish :: proc(p: ^Program, resolved_id: u32, saved: Check_A
 	}
 	sym := &p.symbols[resolved_id]
 	if !ok && !sym.const_evaluated && p.cycle_count == cycles_before {
-		reported := p.error_count > saved.errors && !p.suppress_errors && !p.parallel_mode && !p.waiting_mode
+		reported := p.error_count > saved.errors && comptime_can_publish(p)
 		dependency_failed := p.constant_evaluation.failed_dependency && sym.alias_target == 0 && comptime_can_publish(p)
+		// A reader can still roll back its own attempt after this initializer has failed.
+		if reported && p.waiting_mode {
+			if !retain_check_errors(p, saved.diagnostics) do return false
+			sym.delivery += {.Failed}
+		}
 		if reported || dependency_failed {
 			sym.const_evaluated = true
 			sym.type_id         = TYPE_INVALID
@@ -7543,7 +7566,7 @@ constant_value_procedure :: proc(p: ^Program, owner: u32, file_index: File_Id, n
 		if f.node_symbols[node] == 0 do check_const_initializer(p, owner, file_index, node)
 		symbol = p.files[file_index].node_symbols[node]
 	case .Expr_Ident:
-		symbol = lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, n.token))
+		symbol = lexical_symbol(p, file_index, n.token, node_tok_text(p, file_index, n.token))
 	case .Expr_Selector:
 		if n.a == parser.NO_NODE || f.ast.nodes[n.a].kind != .Expr_Ident do return 0
 		module, imported := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[n.a].token))
@@ -7620,6 +7643,18 @@ operand_check_text :: proc(check: Operand_Check) -> string {
 	case .Static_Assert: return "#assert"
 	}
 	return ""
+}
+
+// The interpreter coerces its result to the requested type. Check the source before that conversion.
+// A checked expression can still read a mutable global outside an explicit run.
+@(private)
+check_directive_condition :: proc(p: ^Program, file: File_Id, node: u32, check: Operand_Check, body: ^Body_Checker) -> bool {
+	if p.waiting_mode && p.waiting_hit do return false
+	input: Frame_Input
+	if !check_run_operand(p, file, node, TYPE_INVALID, body, condition = &input) do return false
+	actual := p.files[file].node_types[node]
+	if actual == TYPE_INVALID || !const_operand_holds(p, file, check, node, actual) do return false
+	return input.file == NO_FILE && (check != .Static_If || !input.nonconstant)
 }
 
 // The value of the constant condition `node` of `check`: the condition of `#if` and of `#assert`. A condition takes a

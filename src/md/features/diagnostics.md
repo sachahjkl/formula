@@ -22,6 +22,13 @@ Each entry names the constraint and gives a corrective action.
 Infer each group size from its entries. A separate count can leave empty records after a diagnostic is retired.
 Check the compiled groups against the reporting sites so an empty record cannot reach the CLI or the site.
 
+Use the spelling from the source language. A declaration condition is a `#if`.
+When no more declarations can arrive, report each missing name at its use in the condition.
+Keep independent operand errors. Use E6065 only if no operand explains why the condition is unavailable.
+For `#foreign`, name the missing library alias at its block and the invalid path constant at its list entry.
+An unresolved binding gives no information about the Windows version that exports a procedure.
+Explain how to resolve the binding separately from the runtime check for a weak import.
+
 If a procedure body fails its check, keep the error at the declaration.
 Its `#run` callers depend on that check. A second error at each call hides the cause.
 Retire `E7066` with the redundant call-site diagnostic.

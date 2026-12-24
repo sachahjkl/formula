@@ -38,6 +38,35 @@ A reachable allocator field, a copy of `context` or a call to `context_default()
 
 **A program adds fields** with `#add_context name: T = default`, at file scope. The compiler builds `Context` from the base fields and the added fields, in the order of their source modules and of their place in the source. Example: the binding of modus adds the system record.
 
+The context builder owns the layout from type creation until publication. Keep the layout active throughout preparation.
+Otherwise the generic record walk sees no declaration and publishes an empty record.
+A condition that needs a size or member must retry after publication, including through an alias, constant or enclosing record.
+A pointer needs only its own size. Independent conditions can still contribute fields.
+An empty literal needs only the record identity. A nonempty literal needs the field list before it can check its initializers.
+If a field's layout needs the context layout or one of its members, the dependency is circular (E6185).
+Only a completed layout closes registration. A condition resumed after that point can select ordinary declarations.
+
+An expression probe cannot decide whether a member exists while the builder owns the layout.
+Carry a request for the active `Context` through nested probes to the enclosing check.
+Count the blocked read with other layout cycles during that evaluation.
+This lets a dimension distinguish an unavailable value from an invalid bound, even through a constant.
+An independent operand starts with the new count and can still disprove the probe.
+Restore the count when leaving the probe. Pass a pending layout request to its parent once.
+During declaration preparation, leave the condition for the existing declaration wave.
+During field construction, the same request makes the field depend on its own layout (E6185).
+After publication, a missing member gives false and a newly selected field or default gets E5112.
+This dependency gives probes no permission to run code or wait for future names.
+If the same operand also reports an unknown name, it already fails in the current scope.
+Report a missing name to the probe even when constant folding has no value for another part of the same dimension.
+Keep that decision local to the probe. An inner probe can return false to a valid outer expression.
+
+Freeze field offsets and the list of defaults together when declaration preparation publishes `Context`.
+A `#run` can read both while deciding which declarations exist. Rebuilding the record afterwards can invalidate an earlier read.
+A branch selected during preparation contributes its declarations. Ignore inactive branches.
+Reject a field or default first registered after publication with E5112, even if nobody reads it.
+A default expression already in the list can still wait for a constant.
+If a field type has no layout, stop before checking code that reads the incomplete record.
+
 Collect only the active declarations, including separate defaults. Resolving their types can create other fields.
 Reserve the context fields together after that step. Keep the defaults in program storage sized from the declarations.
 A field name identifies one slot. Reject a second field of the same name, including a base field.
@@ -145,11 +174,11 @@ Decided by the owner on 2026-12-11. Before, a program with no `#context_default 
 - **The modus record as the context of formula.** Property 19 of modus forbids it: a contract of the system does not depend on a feature of one language.
 - **A writable context field** (`context.x = y` in Jai and Odin). Each write is a copy of the whole record or a change that a callee leaks to its caller. `push_context(x = y)` names the field and its block. modus writes no field.
 - **`context = value` that lasts to the end of the procedure.** A reader then cannot see where the change ends. The end of the enclosing block is the scope of Odin, and the code of modus depends on it.
-- **Fields added by the build program during the compile.** The layout of `Context` is fixed before the first procedure is generated ([metaprogramming.md](metaprogramming.md), "The phases and the waves"). An added field after that point changes code that exists.
+- **Fields or defaults added after declaration preparation.** A directive can already have read the published context. A later addition changes the meaning of that read. See [the workspace phases](metaprogramming.md).
 
 ## The state of the compiler
 
-- **The base fields have the types of the compiler until the base library exists.** `Allocator` and `Logger` are records of two `rawptr` (`procedure`, `data`), and `assertion_failed` is a `proc "contextless" (message: string)`. The base library will give them their types, and the compiler will then read `Context` from it.
+- **The compiler supplies the base field types.** `Allocator` and `Logger` each hold two `rawptr` fields, `procedure` and `data`. The `assertion_failed` handler takes the message and its `Source_Place` without a caller context.
 - **The first call that exposes context determines the diagnostic.** Visit calls in their recorded order. When a caller gains a flag, revisit only its incoming calls. Earlier calls wait until the next round. The pending bit array preserves the order of a full scan, including cycles. Each flag changes at most once per procedure.
 - **A `push_context` restores `r15` as a defer does.** The lowering keeps the old `r15` as an SSA value, and each exit of the block (its end, `break`, `continue`, `return`) sets `r15` to that value again. A procedure with a `push_context` keeps `r15` out of the allocation even when it reads no context at its entry. It changes `r15` and gives it back, as a callee-saved register needs.
 - **assert and panic read the context** where a context is in force: they call `assertion_failed` when it is not nil, then trap. Where none is, they read the default context (section "A check with no context"). A failed bounds check does the same through `bounds_failed` of the prelude, written in formula: it builds `index 8 is out of the bounds 0..<8` (or `slice bound 9 is out of the bounds 0..=4`) on its stack and calls the handler with the place of the index. The other checks of the language (a division, `u.(T)`, `m.?`, `unreachable()`) do the same through `trap_failed` of the prelude, with a fixed message ("division by zero", "the union does not hold int") that the IR keeps with the place on the `Trap` ([../infrastructure/one_ir.md](../infrastructure/one_ir.md), "Decisions"). An index that the code checks marks the reading of the context, as an assert does. An index under `#no_bounds_check` (on its statement or its procedure) has no check, so it marks nothing: a procedure whose indexes all go unchecked keeps `r15` for its values. Before, the check marked each index, and the loops of `#no_bounds_check` lost a register.

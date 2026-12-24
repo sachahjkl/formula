@@ -258,6 +258,23 @@ The boot program of modus is an EFI application: a PE32+ file that the firmware 
     API set before recording the symbol, using the import records of mingw-w64 14.0.0. Match exact
     names: even two procedures starting with `Ro` can belong to different API sets. An explicit DLL
     name still names that DLL.
+  - **Publish a foreign block only when its library is known.** The declaration waves own
+    condition evaluation and insertion. Library lookup never schedules a directive or interprets
+    a path expression. The constant checker resolves that expression, including calls and cycles.
+    Library binding follows the [declaration waves](compiler_architecture.md#the-pipeline).
+    A body that reads `windows.available` waits before execution. Otherwise an unresolved
+    import looks eager, or a retry repeats effects before the read. After progress stops, a closed
+    build reports the remaining dependencies. A workspace can still receive declarations.
+    Prefer explicit aliases in source order over inserted aliases. The first pending `#insert`
+    can supply the first matching alias. It cannot depend on that alias from a later insertion:
+    choosing the later alias before the first insertion finishes can reverse their priority.
+    Report a blocked availability query separately from a known weak import. An alias in a selected top-level
+    branch serves every active block in that file, regardless of order or nesting. Use the recorded
+    branch choices because evaluating a condition again can repeat a compile-time effect. Share list
+    validation across branches so an invalid entry has one diagnostic even with several users.
+    Request path constants before alias compression so the constant graph retains every cycle
+    member. This first read cannot execute project code. Leave effects in declaration order.
+    A pending list has no cached result. Cache success or failure only after its inputs are ready.
   - **A foreign library list belongs to its file-local alias.** For Windows, select the first declared library
     whose export list contains the final link name, including a prefix or explicit rename. Do this before
     checking the minimum Windows version so the checker and the PE writer use the same DLL. If no list

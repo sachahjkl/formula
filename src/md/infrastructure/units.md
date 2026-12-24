@@ -96,6 +96,12 @@ Before a retry, mark the waiting constants ready together. A forward reference c
 The delivery record keeps the pending initializer check until its turn, even if an earlier read supplies its value.
 This avoids a second list of symbols and a separate allocation during recovery.
 
+Type operands follow the same rule. A failed fold of an enum member, record value argument, bit field width or set bound
+needs an operand check to distinguish a missing dependency from a nonconstant expression.
+Stop at the first blocked operand. Keep completed effects and dependencies, including those inside compound expressions.
+An enum exposes its backing type and earlier members only during evaluation. Restore its previous layout if evaluation stops.
+An unrelated pending directive cannot turn an invalid value into a wait.
+
 After registration, retry waiting types before constants, other initializers and bodies.
 A constant can unlock a signature, a branch or an insert in the same round.
 Retry while a declaration arrives, a directive expands, or a waiting unit completes.

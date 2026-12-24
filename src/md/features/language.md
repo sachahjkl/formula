@@ -452,6 +452,13 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   A local procedure constant can select a procedure or `nil`. Check the selected value before treating it as a direct call.
   Both operands of a comparison can have the same contextual type. Identify the literal by syntax and evaluate the other operand once.
   A slice compares to `nil` by length. The length follows the columns of a `#soa` slice or the offset of a relative slice.
+- **An explicit conversion checks the source before folding its bits.** A directive or array length can fold before the expression checker visits the conversion.
+  Both spellings use the same conversion rules as an ordinary expression. Only a boolean source can produce a boolean by conversion.
+  Keep the source type through this check, including for a selected aggregate element. Leave an unresolved operand to the normal checker.
+  A folded built-in supplies its result type even without an explicit annotation. A layout query or constant length gives an untyped integer.
+  An untyped integer can take a contextual integer type. An unknown type cannot justify a conversion.
+  A floating comparison can retry an operand after integer folding fails. Only a conversion to a float can read its operand as a float.
+  For other destinations, use the result of the complete conversion. Reading through a rejected cast can turn its source into a valid number.
 - **An explicit conversion of `nil` makes the zero of the destination.** After checking the conversion, use the same zero as executable code.
   A record conversion ignores field defaults. A nil procedure contains no procedure address. A nil closure has zero in both words.
 - **A numeric constant needs a known address value.** Both conversion forms map `nil` to zero and keep explicit numeric addresses.
@@ -488,9 +495,29 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **A call that gives no value is a statement**: as an operand, an argument, a conversion or the value of an assignment it is an error at the callee: `` `nothing` gives no value: call it as a statement ``. A statement, a `defer` and a `#run` statement call it. Decided on 2026-12-10: the check passed it, so `value & nothing()` computed with whatever the call left in a register, and `value & atomic_store_explicit(...)` crashed the build after 7 to 41 s; `formulatool fuzz` found it in a mutant.
 - **`!` takes a boolean**: `bool`, `b8` to `b64`, a named boolean such as `distinct bool`, or an untyped boolean constant. **It gives the type of its operand**, as in Odin: `!flag` of a `Flag :: distinct bool` is a `Flag`, and `!b` of a `b32` is a `b32` that holds 0 or 1 in its 4 bytes; an untyped constant takes the boolean type that its place expects (`f: Flag = !true`), else `bool`. Decided on 2026-12-10, at the request of the owner: `!` gave `bool`, so `f: Flag = !flag` was refused. An integer, a float, a string, a pointer, a record, a vector and a call that gives more than one value are refused, at the operand, with the name of its type: compare an integer or a pointer, and name the field of a record. The rule holds in a body and in each constant expression (a declaration, `#assert`, `#if`, the length of an array, the value of an enumeration member); the checker of bodies, the evaluator of constants and the interpreter of local constants each check it. Decided on 2026-12-10: the checker accepted any operand, so `!backend.legalize(...)` compiled in silence when `legalize` gave a record, `!7` was 0, and `!` on a vector of booleans stopped the lowering with an internal error.
 - **`~` on a boolean is its negation**: `~true` is false, for a `bool`, a `b8` to `b64`, each element of an array of booleans and each lane of a vector of booleans. The result holds 0 or 1 in its bytes, as a comparison gives it; a value with other bits is true, so its negation is false. On a vector of booleans, `~` is the negation of each lane, as `!` takes one boolean. Decided on 2026-12-10: `~` flipped each bit of the bytes, so `~true` was 254, which is true, and `~` of a vector of booleans gave a vector of true lanes, in each mode, in constants and in `#run`.
-- **A condition takes a boolean**: the condition of `if`, `for` and `a if c else b`, each operand of `&&` and `||`, and the condition of `#if` and `#assert`. An integer, a float, a string, a pointer or a record is refused at the condition, with the name of its type: compare it (`count != 0`, `pointer != nil`, `len(name) > 0`). The rule holds in a body and in each constant expression. Decided on 2026-12-10: the checker read any type there; a number or a pointer was true when it was not zero, and a string or a record stopped the build with an internal error.
-  The first argument of `assert`, `ensure`, `assert_contextless` and `ensure_contextless` must also be a boolean.
-  Check it before lowering. A qualification mutant passed a record constant to `assert` and stopped lowering with an internal error.
+- **A condition takes a boolean.** The same rule applies in a body and in a constant expression.
+  Check `if`, `for`, `a if c else b`, `#if`, `#assert`, both logical operands and [switch guards](match.md#the-order-of-the-tests).
+  Check the first argument of `assert`, `ensure`, `assert_contextless` and `ensure_contextless` before lowering.
+  A qualification mutant passed a record constant to `assert` and stopped lowering with an internal error.
+  Earlier checks also treated nonzero numbers and pointers as true. Require an explicit comparison such as `count != 0` or `pointer != nil`.
+- **A condition supplies no storage type.** Check the source type of a condition or the operand of `!` before any conversion for storage.
+  Both `if nil` and `yes() || EMPTY` with `EMPTY :: nil` give E4017.
+  If an operand has no valid type, each enclosing `!` keeps it invalid.
+  Giving `!!nil` the type `bool` adds a false conversion error for a `b8` destination or a record field.
+  In `if id(nil)`, a parameter of type `bool` supplies the destination. The condition checks the result of `id`.
+- **A skipped operand still needs a type.** If the left operand decides the result, check names and arguments on the right without executing it.
+  Keep the evaluation phase explicit. In `#assert(true || (#run tick()))`, the constant evaluator skips `tick`.
+  In ordinary code, `assert(true || (#run tick()))` contains a separate compile-time request.
+  The checker evaluates that request before the runtime assertion can skip its right operand.
+  [The regression](../../../tests/constant_short_circuit.fm) counts both the selected call and the separate request.
+  A nested `#if` must select its branch without starting another `#run`. The unselected branch can contain undeclared names.
+  Calls forbidden in module initializers still give E7018.
+- **Check the source type before executing a directive condition.** A direct call in `#if` or `#assert` must produce one boolean.
+  The interpreter can convert a result to a requested type. This conversion cannot establish that the source is boolean.
+  Check the same operand when project execution is disabled. A checked type alone cannot make a mutable read constant.
+  A pending name delays the choice. Keep completed `#run` results and visit only the selected branch.
+  A body retry keeps each completed directive decision on its statement. Recheck the selected branch with the new bindings,
+  without calling its predicate again. Each concrete body and unrolled iteration owns its syntax.
 - **A declaration condition sees aliases of declarations already in scope.** Follow the ordinary name and visibility rules, even when the probe is in a constant read by the condition.
   Classify aliases without evaluating initializers or making a branch's declarations visible before it is selected.
   Resolve each known path on demand and share it across conditions. A new file-private declaration can shadow a previous target.
@@ -516,7 +543,11 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   If a projection requests a direct aggregate literal and the initializer fails, keep the invalid type.
   The declaration pass does not check the rejected initializer again.
   Once an operand reports an error, stop folding that expression. Trying a second representation can repeat the diagnostic.
-  A workspace wait leaves the initializer open for retry. A later wait in the reader keeps a completed initializer's diagnostic.
+  Only an actual wait leaves an initializer open for retry during declaration waves.
+  A field default that waits for a name suspends the enclosing record before inference or constant folding.
+  A partial field list cannot define a layout. Retry the record when the name arrives.
+  On closure, report the missing name at its use. A resolved `nil` still needs an explicit field type.
+  A completed initializer keeps its failure and diagnostic even if its reader waits later.
   If the static writer can represent the literal, the initializer check does not allocate its result.
 - **`+` of strings joins constants, at compile time**: no operator allocates, so a string made at run time comes from std:strings, and `name + "!"` on a variable is an error of the check. A slice of a constant string at constant bounds is a constant, as an element of a constant at a constant index is: `"abcdefghic"[:8] + " c"` is the constant `"abcdefgh c"` (`eval_const_string_in`). Before 2026-12-09 the checker accepted both joins and the lowering stopped with an internal error; refused: a join at run time, which would allocate in an operator.
 - **A constant string slice in a module constant must satisfy `0 <= low <= high <= len(text)`.** The evaluator reports the offending bound, even if no code uses the constant. An invalid bound leaves the constant with no type and cannot reach lowering. Speculative string folding still returns no value for an invalid bound. Slices evaluated at run time keep their bounds checks. Seed 131549 found that `WORD[22:5]` left a module constant without a type or a diagnostic.

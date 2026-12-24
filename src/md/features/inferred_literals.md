@@ -24,8 +24,10 @@ use the same rule, including for `#expand`. If a bracket literal cannot
 infer a type, a later argument can supply a missing binding through its
 parameter pattern. If no argument supplies the type, the call fails.
 
-A bracket literal after a bare `for` supplies a collection. The condition
-of a three-part `for` still expects `bool`.
+A bracket literal after a bare `for` supplies a collection. In a three-part
+`for`, check the condition after inference. This gives `for; [3];` the
+same error as a condition that names a `[1]int` variable. Neither form
+provides a storage type for the literal.
 
 Use the compound literal checker's existing walk for inference. Distinguish
 the absence of type evidence from a check failure. Propagate this result
