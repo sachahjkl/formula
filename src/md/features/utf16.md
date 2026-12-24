@@ -76,6 +76,13 @@ caller's allocator and source location. After conversion, scratch owns only the 
 A failed conversion releases both buffers. The watcher releases the name after opening the directory.
 Events contain the relative names from Windows.
 
+The compiler must open every name that its source walkers return. Its Windows host adapter
+(`src/checker/host_fs_windows.fm`) uses `os.windows_path_encode` with the compiler arena for
+reads, writes, directory attributes, search patterns and the application name of CreateProcessW.
+Encode each complete pattern separately: the wildcard can take a short folder over the limit.
+Keep the command line mutable and separate from the application name. Its arguments retain their
+original spelling, including forward slashes.
+
 Process arguments, environment strings and relative symbolic link targets carry data.
 Resolving them against the caller's working directory changes their meaning.
 
