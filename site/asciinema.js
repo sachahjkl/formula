@@ -904,18 +904,6 @@
 			else play(true);
 		}
 
-		function fitFontSize() {
-			if (!cast) return;
-			const cs = window.getComputedStyle(screenWrap);
-			const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-			const avail = Math.max(180, screenWrap.clientWidth - padX);
-			// Paper Mono character advance is ~0.602em; keep a tiny safety margin.
-			const computed = avail / (cast.cols * 0.612);
-			// Below 10 px the text is hard to read: the screen scrolls sideways instead (.cast-screen).
-			const px = Math.max(10, Math.min(13.4, computed));
-			screenEl.style.fontSize = `${px.toFixed(2)}px`;
-		}
-
 		function buildSnapshots() {
 			snapshots = [];
 			const temp = new Terminal(cast.cols, cast.rows);
@@ -994,13 +982,6 @@
 				});
 			}
 
-			if (typeof ResizeObserver !== "undefined") {
-				const ro = new ResizeObserver(fitFontSize);
-				ro.observe(screenWrap);
-			} else {
-				window.addEventListener("resize", fitFontSize, { passive: true });
-			}
-
 			if (typeof IntersectionObserver !== "undefined") {
 				const io = new IntersectionObserver(
 					(entries) => {
@@ -1046,6 +1027,7 @@
 					rowEls[r] = div;
 					frag.appendChild(div);
 				}
+				screenEl.removeAttribute("data-loading");
 				screenEl.replaceChildren(frag);
 				screenEl.style.minHeight = `calc(${cast.rows}em * var(--cast-row))`;
 				if (dimsEl) {
@@ -1056,7 +1038,6 @@
 					trackEl.setAttribute("aria-valuemax", String(Math.round(cast.duration)));
 				}
 				buildSnapshots();
-				fitFontSize();
 				if (Number.isFinite(startAt)) {
 					userPaused = true;
 					seekTo(startAt);
@@ -1067,6 +1048,7 @@
 				bindControls();
 			})
 			.catch(() => {
+				screenEl.removeAttribute("data-loading");
 				screenEl.textContent = "Demo recording unavailable.";
 				root.dataset.state = "error";
 			});
