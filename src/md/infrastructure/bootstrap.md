@@ -75,6 +75,13 @@ hex0.hex -> hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap -> debug-
 
 Read [bootstrap_seed.md](bootstrap_seed.md) for stage-by-stage technical details and W^X binary invariants.
 
+## WebAssembly checks on the host
+
+The test suite validates and executes WebAssembly output with WABT on both hosts.
+This catches differences in the address layout that the host compiler uses for `#run`.
+Keep WABT outside the bootstrap. The Linux development shell supplies it.
+For Windows CI, verify the release archive against a pinned digest before adding its tools to the search path.
+
 ## The pin of modus
 
 The pinned revision predates error enums. Apply the status declarations in

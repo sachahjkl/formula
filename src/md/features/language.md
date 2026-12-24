@@ -604,6 +604,10 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   Keep the values, diagnostics and effects of completed dependencies. A workspace wait leaves the initializer unfinished.
   Ordinary constant arithmetic visits the right operand first. A computed array element visits the left operand first.
   A conditional does not change this order inside the selected operand. An inactive `#if` arm contributes no effects.
+  The result type of a conditional guides its arms. In its condition, an implicit enum member takes its type from the other comparison operand.
+  For example, `target.OS == .Windows` compares two values of `target.Os` even when the arms return `compiler.Workspace_System`.
+  This rule also applies inside an enum initializer. A missing member of the comparison enum cannot refer to a member of the enclosing enum.
+  Without an enum operand, `.First` and `First` can still read an earlier member as an integer of the backing type.
   A suspended chain keeps each operand's status and evaluation order.
   Once a run can have effects, never restart it. A suspended projection resumes at the interrupted instruction.
   If the run cannot keep its state, resolve the dependency synchronously.

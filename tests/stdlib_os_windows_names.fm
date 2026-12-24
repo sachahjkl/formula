@@ -82,6 +82,129 @@ round_trip_listed :: proc(t: ^testing.T, folder: string, expected: string) {
 	testing.expect_value(t, len(after), 0)
 }
 
+// Wine accepts ordinary paths past MAX_PATH. Check the actual API argument before testing I/O.
+encoded_path :: proc(path_name: string) -> string {
+	scratch: utf16.Scratch
+	name, problem := os.windows_path_encode(&scratch, path_name)
+	assert(problem == .None)
+	defer utf16.scratch_release(&scratch)
+	units := ([^]u16)(name)
+	text, decode_error := utf16.decode_alloc(units[:utf16.terminated_length(units)], .Keep)
+	assert(decode_error == .None)
+	return text
+}
+
+@(test)
+test_windows_path_namespace :: proc(test: ^testing.T) {
+	padding, problem := strings.repeat("a", 245)
+	assert(problem == .None)
+	buffer: [512]u8
+	drive, _ := format.to_buffer(buffer[:], "C:\\{}", padding)
+	testing.expect_value(test, encoded_path(drive[:247]), drive[:247])
+	long_drive := encoded_path(drive)
+	testing.expect_value(test, long_drive[:4], "\\\\?\\")
+	testing.expect_value(test, long_drive[4:], drive)
+	testing.expect_value(test, encoded_path(long_drive), long_drive)
+	// Even a drive root adds three units to this relative name.
+	testing.expect(test, strings.has_prefix(encoded_path(padding), "\\\\?\\"))
+	unicode, _ := format.to_buffer(buffer[:], "C:\\{}é", padding[:243])
+	testing.expect_value(test, encoded_path(unicode), unicode)
+	testing.expect_value(test, encoded_path("//./pipe/a b"), "\\\\.\\pipe\\a b")
+	testing.expect_value(test, encoded_path("C:/a/../b"), "C:\\a\\..\\b")
+	drive_relative, _ := format.to_buffer(buffer[:], "C:./{}/*", padding)
+	drive_search      := encoded_path(drive_relative)
+	testing.expect(test, strings.has_prefix(drive_search, "\\\\?\\C:\\"))
+	testing.expect(test, strings.has_suffix(drive_search, "a\\*"))
+	unc, _ := format.to_buffer(buffer[:], "//server/share/./skip/../{}/*", padding)
+	search := encoded_path(unc)
+	testing.expect(test, strings.has_prefix(search, "\\\\?\\UNC\\server\\share\\a"))
+	testing.expect(test, strings.has_suffix(search, "a\\*"))
+	relative, _ := format.to_buffer(buffer[:], "./{}/../{}/\xED\xA0\x80", padding, padding)
+	resolved    := encoded_path(relative)
+	testing.expect(test, strings.has_prefix(resolved, "\\\\?\\"))
+	testing.expect(test, strings.has_suffix(resolved, "a\\\xED\xA0\x80"))
+	scratch: utf16.Scratch
+	_, invalid := os.windows_path_encode(&scratch, "x\x00y")
+	testing.expect_value(test, invalid, os.Error.Invalid_Argument)
+}
+
+@(test)
+test_long_directory_with_two_components :: proc(test: ^testing.T) {
+	folder_buffer: [128]u8
+	folder := test_folder(folder_buffer[:])
+	defer _ = os.remove_all(folder)
+	component, problem := strings.repeat("abc ", 32)
+	assert(problem == .None)
+	buffer: [512]u8
+	directory, _ := format.to_buffer(buffer[:], "{}/{}1/{}2", folder, component, component)
+	if !testing.expect_value(test, os.make_directory_all(directory), os.Error.None) do return
+	file := path.join(directory, "a #&%.txt")
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) "content"), os.Error.None) do return
+	renamed := path.join(directory, "renamed.txt")
+	if !testing.expect_value(test, os.rename(file, renamed), os.Error.None) do return
+	round_trip_listed(test, directory, "renamed.txt")
+	prefixed := encoded_path(directory)
+	child    := path.join(prefixed, "child")
+	testing.expect_value(test, os.make_directory_all(child), os.Error.None)
+	testing.expect(test, os.is_dir(path.join(directory, "child")))
+	testing.expect_value(test, os.remove_all(folder), os.Error.None)
+}
+
+// The absent directory distinguishes an allocation failure from a later CreateFileW failure.
+check_path_budget :: proc(test: ^testing.T, path_name: string, capacity, expected: int, through_watcher: bool, success := false) {
+	storage: [1536]u8
+	arena   := memory.arena_make(storage[:capacity])
+	tracker := memory.tracking_allocator_make(memory.fixed_arena_allocator(&arena), os.heap_allocator())
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+	location  := #location()
+	if through_watcher {
+		watcher, problem := watch.watcher_create(path_name, allocator, location)
+		if problem == .None do watch.watcher_destroy(&watcher, location)
+		testing.expect_value(test, problem, watch.Watch_Error.Out_Of_Memory)
+	} else {
+		scratch: utf16.Scratch
+		name, problem := os.windows_path_encode(&scratch, path_name, allocator, location)
+		if !success {
+			testing.expect_value(test, problem, os.Error.Out_Of_Memory)
+			testing.expect(test, name == nil && scratch.heap == nil)
+		} else {
+			testing.expect_value(test, problem, os.Error.None)
+			testing.expect_value(test, tracker.live_count, 1)
+			testing.expect(test, raw_data(scratch.heap) != nil)
+
+			for slot in tracker.slots {
+				if slot.memory == nil do continue
+				testing.expect_value(test, slot.memory, rawptr(raw_data(scratch.heap)))
+				testing.expect_value(test, slot.location.line, location.line)
+				testing.expect_value(test, slot.location.file, location.file)
+			}
+		}
+		utf16.scratch_release(&scratch, location)
+		testing.expect(test, scratch.heap == nil)
+	}
+	testing.expect_value(test, tracker.allocation_count, expected)
+	testing.expect_value(test, tracker.free_count, expected)
+	testing.expect_value(test, tracker.live_count, 0)
+	testing.expect_value(test, tracker.bad_free_count, 0)
+}
+
+@(test)
+test_windows_path_allocation_budget :: proc(test: ^testing.T) {
+	component, problem := strings.repeat("a", 140)
+	assert(problem == .None)
+	buffer: [320]u8
+	directory, _ := format.to_buffer(buffer[:], "C:/missing/{}/{}", component, component)
+	// The encoded name needs 586 bytes. The absolute name needs a separate buffer.
+	check_path_budget(test, directory, 0, 0, false)
+	check_path_budget(test, directory, 640, 1, false)
+	check_path_budget(test, directory, 1536, 2, false, true)
+	// An explicit prefix keeps the first allocation live so we can inspect its source location.
+	check_path_budget(test, encoded_path(directory), 640, 1, false, true)
+	check_path_budget(test, directory, 0, 0, true)
+	check_path_budget(test, directory, 640, 1, true)
+}
+
 @(test)
 test_directory_allocation_error_returns_no_entries :: proc(test: ^testing.T) {
 	folder, status := os.make_directory_temp("", "formula-directory-allocation-*")
@@ -169,18 +292,21 @@ test_a_listed_name_with_a_pair_opens_again :: proc(t: ^testing.T) {
 // The watcher of a folder names a created file by the same UTF-8 as the listing: an accent and a pair.
 @(test)
 test_a_watched_name_with_a_pair :: proc(t: ^testing.T) {
-	folder_buf: [128]u8
-	folder := test_folder(folder_buf[:])
-	_       = os.remove_all(folder)
+	folder_buffer: [128]u8
+	root := test_folder(folder_buffer[:])
+	_     = os.remove_all(root)
+	defer _ = os.remove_all(root)
+	component, problem := strings.repeat("a", 130)
+	assert(problem == .None)
+	folder := path.join(path.join(root, component), component)
 	if !testing.expect_value(t, os.make_directory_all(folder), os.Error.None) do return
-	defer _ = os.remove_all(folder)
 	allocator := os.heap_allocator()
 	watcher, create_error := watch.watcher_create(folder, allocator)
 	if !testing.expect_value(t, create_error, watch.Watch_Error.None) do return
 	defer watch.watcher_destroy(&watcher)
 
 	name := "e\xC3\xA9\xF0\x9F\x9A\x80.txt"
-	file_path_buf: [192]u8
+	file_path_buf: [512]u8
 	file_path, file_path_err := format.to_buffer(file_path_buf[:], "{}/{}", folder, name)
 	if !testing.expect(t, file_path_err == .None, "the file path fits") do return
 	testing.expect_value(t, os.write_entire_file(file_path, transmute([]u8) string("content")), os.Error.None)

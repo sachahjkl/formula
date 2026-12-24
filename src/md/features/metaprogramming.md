@@ -382,6 +382,8 @@ Pure `#run` is the default. What pure compile-time code can read:
 - **Its own memory.** Each run has an arena of the interpreter. A pointer of compile-time code is an offset in that memory: it never shows an address of the host.
   A folded pointer argument can also carry an explicit number for a conversion. Keep its target bits only outside the reserved ranges for frames, data, the allocator and procedures.
   A number in those ranges can alias an unrelated allocation or procedure. Require a relocation there, even before the run allocates its first frame.
+  The target layout fixes the data range. Host page commitment and scratch limits affect allocation only.
+  Windows initially commits no pages, so the length of the host buffer cannot define the end of that range.
   Passing a number grants no storage. Loads, stores and pointer results still need their usual checks.
 
 What pure compile-time code cannot read: a clock, the environment, a path of the host that is not an input, the network, a foreign procedure, a raw system call, a random source (a seed in the options gives a generator of the base library), the count of threads, the order of the work. Attempting a foreign call or raw `syscall` without `--impure` stops the compile with a diagnostic stating `--impure` is required.

@@ -61,6 +61,24 @@ WTF-8 forbids a high surrogate followed by a low one: the two must be the four b
 - **`SCRATCH_UNITS` is 260, the `MAX_PATH` of Windows.** Measure of 2026-12-10: the 1,621 files of the repository under the root of the CI checkout (`D:\a\formula\formula\`, 21 units) have a median of 50 units, 79 at the 99th percentile, and 104 at most. A root of a user (`C:\Users\<name>\Projects\formula\`, about 33 units) adds 12. The temporary folder of Windows (`C:\Users\<name>\AppData\Local\Temp\`, about 35) holds the files of the tests. Thread names are at most 64 bytes, a host of `std:net/http` 255. 260 units hold all of them with room, in 520 bytes; the 512 units of before held no measured text more.
 - `std:os` passes `context.temp_allocator`, or its heap allocator where the context has no temporary allocator, as before.
 
+### Windows file names at the API boundary
+
+A short relative name can exceed the directory limit once Windows adds the current directory.
+Count UTF-16 units and reserve the 12 units that CreateDirectoryW needs below MAX_PATH.
+Use GetFullPathNameW to resolve drive-relative names, separators and dot components before adding
+`\\?\` or `\\?\UNC\`. This operation needs no existing leaf and follows no junction.
+Keep short names and explicit device paths in their original namespace. Only the API sees the prefix.
+Directory searches include the wildcard in the length. A test checks the actual units because Wine
+can create the same directory without a prefix.
+
+The encoded input must stay live while Windows writes the absolute name. Both buffers use the
+caller's allocator and source location. After conversion, scratch owns only the result.
+A failed conversion releases both buffers. The watcher releases the name after opening the directory.
+Events contain the relative names from Windows.
+
+Process arguments, environment strings and relative symbolic link targets carry data.
+Resolving them against the caller's working directory changes their meaning.
+
 ### The constant form
 
 - **`literal` gives a fixed text and its NUL as a constant `[N]u16`, computed at compile time, with the form of Zig (`utf8ToUtf16LeStringLiteral`):**
