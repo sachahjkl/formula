@@ -22,6 +22,10 @@ Stop on the first failure. Keep the error and path available until destruction s
 consumer can distinguish exhaustion from a partial tree. Source conversion checks both
 trees before writing. LPF discards a partial index.
 
+On Windows, yield a directory junction as a leaf. Recursive removal deletes the
+junction entry and leaves its target intact. Strip a trailing separator before
+inspecting the root so Windows does not follow a junction there.
+
 On Linux, use the same metadata as `lstat` for each entry. A directory can grant
 permission to read names and deny permission to inspect them. Zero metadata then
 looks like a valid empty file. Fail the listing and release all its entries instead.
