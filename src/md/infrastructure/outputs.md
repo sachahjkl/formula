@@ -23,6 +23,10 @@ Select the startup procedure once per native image. Layout, lowering and the mer
 
 Without a startup procedure, fold checked initializers to values and constant objects without resolving names or executing code again. Materialize slice backing in the initialized part of writable data. Use the same relocation records for initializer values and constant objects. Reject an initializer that needs execution. Substituting zero changes the first read.
 
+A reachable deferred aggregate folds with the same checked bindings as a static global initializer. Use the named constant's checked type to realize a byte slice from an untyped string. Read the stored value and retain its backing and offset. A loaded file has one writable allocation, even when it is empty or a view starts inside it. Aggregates that the image does not reach stay deferred.
+
+Emit string and slice addresses from the text descriptor, even when the visible length is zero. Only a `cstring` needs a NUL after its visible bytes. It can borrow a file's terminator at the end of the file. An earlier range uses a separate terminated copy.
+
 Fold a fixed `len` from the checked type. For a type operand, read the type in its binding because the operand itself has type `typeid`. Count declared enum members and use the element or lane count of a fixed array or SIMD type. A fixed length never needs the operand's value.
 
 If no IR entry initializes the global storage, the image stores static initializers for globals and `@(static)` locals in its initialized data prefix. Use the checked aggregate defaults for omitted fields and elements. An explicit field or element replaces both the default bytes and their relocations. For a structure-of-arrays layout, place each field of an explicit element in its column. Read saved `#run` values during emission. An IR entry keeps responsibility for initialization when present.

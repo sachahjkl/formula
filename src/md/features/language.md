@@ -119,6 +119,10 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
 An unresolved scalar constant can still have a valid expression type. A variable read in its initializer must fail at the declaration, before lowering needs the missing value. This applies even when the variable has a literal initializer or the constant has no uses.
 
+An unannotated global uses the default value type of a named constant, including through an alias or a module qualifier.
+For a default `#load`, this type is `[]u8`. An explicit `string` or `[]u32` load keeps its declared type.
+Infer this type before the first use. Apply the same constant reference rule when checking the initializer, without changing when its dependencies evaluate.
+
 ## Procedures
 
 - **Qualified types and layout queries.** In type syntax, a file import owns its qualifier even if a record or value has the same name. Without an import, a record type or instance can qualify a nested type. A layout query checks a local or imported qualifier before a global of the same name. Resolve each prefix of a selector as a layout operand before checking its type for a record parameter or nested type.
