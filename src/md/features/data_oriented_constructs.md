@@ -122,6 +122,7 @@ inspect_struct :: proc(ctx: ^ui.Context, v: ^$T) -> (changed: bool) {
 
 - **Compile-time field descriptors (`type_info(T).fields`):** Each iteration binds a compile-time field descriptor `f` with `f.name` (`string`), `f.type` (`typeid`), `f.offset` (`int`), `f.has_note(Note_Type)` (`bool`), and `f.note(Note_Type)` (`Note_Type`), plus typed lvalue access `v.(f)` (and `&v.(f)`).
 - **Compile-time variant descriptors (`type_info(E).variants`):** Analogous compile-time unrolling over enum members (`v.name`, `v.value`, `v.has_note`, `v.note`) and tagged-union variants.
+- **Collection diagnostics:** Resolve `type_info` by its binding. The builtin supports reflection without `#run`. A local procedure that shadows it follows the same constant rule as a module procedure. An ordinary call gives E7018 with advice to write `#run` before the call. A variable read gives E7062. Use E5074 when the collection is not constant and the checker has no more specific diagnostic, as for a pointer dereference.
 - **Lowering:** Unrolls completely during Pass 4 / monomorphization before IR lowering. Dead `#if` branches are discarded; the backend emits straight-line direct field accesses with zero RTTI tables, zero `any` boxing, and zero runtime loops.
 - **Primary consumers:**
   - **Trame `designer` & `gui_toolkit`:** One generic inspector panel, preset serializer, and undo-diff engine driven by `@(ui.Slider{...})`, `@(ui.Color_Picker)`, `@(ui.Section{...})`, and `@(ui.Hidden)` notes on widget and document structs.
