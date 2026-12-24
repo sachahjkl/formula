@@ -636,6 +636,10 @@ On 2026-12-11, `check src/driver` (the frozen corpus of `cg.sh`) costs 2,305 mil
   Reuse a loaded file only if all its bytes and its trailing NUL still match.
   Otherwise copy the changed text into program storage before the run ends. Keep the offset and visible length, including zero.
   The first NUL limits a conversion from `cstring`. Bytes after it still belong to the same storage.
+  A path through nested literals can reach a named record stored by `#run`. Continue from its committed value for all remaining fields and indices.
+  Resolve initializer names in declaration scope and each reader index in reader scope. A local name can hide a module name only in the reader.
+  Restarting at the root can repeat an index effect.
+  The enclosing literals stay deferred. A local copy keeps the original relocation for a slice, a string or a `cstring`, even at length zero.
 - **A result stores bytes and relocations.** A relocation names a program symbol or a constant object and a byte offset. The writer emits the target once. Reachability keeps the targets that the result names.
 - **Constant objects store integers in the byte order of the field or element type.** The checker encodes an integer when writing an object and decodes it before normalizing a scalar projection. IR registers carry the storage bits of a big-endian integer. A scalar `#run` result decodes those bits before it becomes a checker value. A `bit_field` checker value already holds storage bits, including when a literal, a projection or a `#run` produces it. The interpreter and writers copy these bits and aggregate bytes as they are.
 - **A bit-field member occupies a range in the numeric backing word.** Insert the member's numeric value into that range, then encode the backing word. On a read, encode the extracted value if the member itself has an explicit byte order.

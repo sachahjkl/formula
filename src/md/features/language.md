@@ -359,6 +359,12 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **An index and a bound of a slice are integers or members of an enumeration**, which the lowering converts to `int` (`check_index_type`): `items[records:1]` of a `#soa` array, `items[1.5]`, `items["x"]` and `items[flag]` of a boolean are errors at the index, `` `bool` is no index: an index is an integer or a member of an enumeration ``. A boolean is refused, as in Odin. A bound of 128 bits is an index as one of 128 bits: a value with a high word is past every bound, so its check traps (`lower_index_int`). Before 2026-12-11 the check read no type of an index or a bound: a record, a float or a string stopped the lowering with an internal error, a boolean indexed by 0 and 1, and a bound of 128 bits stopped the lowering (`formulatool fuzz`, seed 475000305; `tests/error_index_types.fm`, `tests/array_wide_elements.fm`). No code of the repository or of the 186 modules of modus indexed with a boolean.
   Check the index before testing the array bound. If the check fails or waits, do not evaluate the index again for the bound.
   A failed constant projection also stops type inference from requesting the same index. After a wait, check the index again with the new bindings.
+  Both literal and stored projections check the type of each position before using its numeric representation.
+  An untyped `nil` (including a named constant) is not a position. An explicit integer conversion can supply a typed zero.
+  A constant initializer cannot read a mutable position. Resolve the name in the scope of the projection.
+  When folding a view access, check its index against the known length before reading storage.
+  Keep both words of a wide index for the check and its diagnostic. An unknown length or index gives no bounds error.
+  A type-only probe does not read view storage. An ordinary dynamic access still checks its bounds at run time.
   An index, a literal key or a slice bound can give an untyped operand a type.
   This context does not convert an already typed result of `#run`. Check the result like a value of its own type.
   A typed slice still requires an index of its key type. The same rules apply at module scope and inside a procedure.
@@ -401,6 +407,10 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **A conversion to a string, a slice, an array, a record or a union has a shape that the code makes**: the same type below `distinct`, `nil`, a variant to its union, a slice to a slice of the same element, a string and a slice of bytes, a `cstring` or an untyped string to a string, an array from one scalar, and a vector by its lanes (`conversion_shape_allowed`). Each other one is an error at the conversion: `` a value of the type `cstring` does not convert to `[]u8` ``. Before 2026-12-11 the check passed it, and the lowering stopped with an internal error (`formulatool fuzz` found `([]u8)(text)` of a `cstring` in a mutant; `tests/error_conversion_shapes.fm`).
 - **A constant `raw_data` keeps the storage of its operand.** An array supplies its address. A slice or string supplies the first word of its descriptor.
   Preserve the target and byte offset even for an empty view. Only a missing address gives zero.
+  For a constant slice or string, `&view[i]` borrows the same storage as `raw_data(view[i:])`.
+  An element address requires an existing element. Check the index against the descriptor length before adding the byte offset.
+  A slice can start at the end. An element address there fails with E7083, even if the backing allocation continues.
+  Nested fields and indices add their offsets to the same relocation. They never copy the backing bytes.
   Keep byte slice literals as objects so a second reference cannot allocate a copy.
   Converting between a string and a byte slice changes the descriptor type. Reuse the storage and its offset in both directions.
   A content query can read the visible bytes. Emitting a descriptor needs its relocation, even if another allocation has identical bytes.
@@ -413,6 +423,18 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   A checked variable binding takes precedence over any constant with the same name, even during a nested `#run`.
   Lower executable view queries as reads of the live descriptor and its storage. This preserves dynamic indices, bounds and element effects.
   Equality compares the target and offset. A numeric conversion of a relocation needs execution.
+  A direct pointer conversion and a named pointer use the same checked relocation in module and local constants.
+  Taking an address does not read the element. Check the index once and stop on a diagnostic.
+  Compare procedure targets by identity. Equal bytes do not merge private allocations.
+  A procedure selected from a table keeps its target, even when both operands come from the table.
+  A computed array compares references in the current element's scope. Reuse its checked bindings and saved effects.
+  Only the selected branch supplies operands. A retry of one element must not reuse offsets from another element.
+  A zero pointer compares as nil. Comparing a relocation with a nonzero numeric address needs execution.
+  Record that requirement as an initializer failure only when folding evaluates the comparison.
+  An unfinished operand suspends the reader. A failed operand read takes precedence over an unknown address.
+  Read projected pointers from the selected element. A pointer comparison never needs the rest of a deferred array.
+  A `cstring` comparison reads text up to the first NUL. Explicit pointer conversions compare the addresses instead.
+  A completed comparison keeps its boolean result when a later run changes the backing storage.
   A probe cannot publish a value or force an inactive branch.
 - **A bare `nil` takes its zero value from the destination.** A constant and an executed initializer use the same layout.
   A constant such as `EMPTY :: nil` retains that choice until use. A name in a module and a local name follow the same rule.
@@ -457,6 +479,8 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   Resolve a bare key in its lexical scope, just like a parenthesized name. A variable hides an outer constant.
   Only an unbound bare key can name a member of the index enumeration. A declared name keeps its binding even while its value is pending.
   The explicit form `.Member` always selects the member. Resolve keys before saving positions for an inferred length.
+  At module scope and in a procedure, a nonconstant key or range bound reports `E4039`.
+  A division by zero in a key keeps its own diagnostic. An ordinary call in a constant element value reports `E7018`.
 - **A call that gives no value is a statement**: as an operand, an argument, a conversion or the value of an assignment it is an error at the callee: `` `nothing` gives no value: call it as a statement ``. A statement, a `defer` and a `#run` statement call it. Decided on 2026-12-10: the check passed it, so `value & nothing()` computed with whatever the call left in a register, and `value & atomic_store_explicit(...)` crashed the build after 7 to 41 s; `formulatool fuzz` found it in a mutant.
 - **`!` takes a boolean**: `bool`, `b8` to `b64`, a named boolean such as `distinct bool`, or an untyped boolean constant. **It gives the type of its operand**, as in Odin: `!flag` of a `Flag :: distinct bool` is a `Flag`, and `!b` of a `b32` is a `b32` that holds 0 or 1 in its 4 bytes; an untyped constant takes the boolean type that its place expects (`f: Flag = !true`), else `bool`. Decided on 2026-12-10, at the request of the owner: `!` gave `bool`, so `f: Flag = !flag` was refused. An integer, a float, a string, a pointer, a record, a vector and a call that gives more than one value are refused, at the operand, with the name of its type: compare an integer or a pointer, and name the field of a record. The rule holds in a body and in each constant expression (a declaration, `#assert`, `#if`, the length of an array, the value of an enumeration member); the checker of bodies, the evaluator of constants and the interpreter of local constants each check it. Decided on 2026-12-10: the checker accepted any operand, so `!backend.legalize(...)` compiled in silence when `legalize` gave a record, `!7` was 0, and `!` on a vector of booleans stopped the lowering with an internal error.
 - **`~` on a boolean is its negation**: `~true` is false, for a `bool`, a `b8` to `b64`, each element of an array of booleans and each lane of a vector of booleans. The result holds 0 or 1 in its bytes, as a comparison gives it; a value with other bits is true, so its negation is false. On a vector of booleans, `~` is the negation of each lane, as `!` takes one boolean. Decided on 2026-12-10: `~` flipped each bit of the bytes, so `~true` was 254, which is true, and `~` of a vector of booleans gave a vector of true lanes, in each mode, in constants and in `#run`.
@@ -526,6 +550,10 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   A local constant checks its expression before evaluation. See `tests/error_untyped_constant_values.fm` and `tests/error_module_scalar_conversion.fm`.
 - **A constant of a body takes a type as one of a file does**: `COUNT : u64 : 4`, `A, B : int : 3, 4`. Its value is checked against the type as an initializer is (`body_typed_constant`), the interpreter gives it as a value of that type, and a type of a procedure takes a procedure, a literal or a name. Until 2026-12-10 the parser refused it in a body (`tests/local_typed_constants.fm`, `tests/error_local_typed_constants.fm`).
 - **A constant has one rule, in a module and in a body**: its value is known at compile time, so it reads no variable, and a call in it needs `#run`: `SIZE :: #run table_size()`. Reason: `#run` marks each place where the compiler runs the code of the program, so a reader sees it; a constant that called a procedure with no mark ran code, perhaps with effects, where the text looks like a value. Each is an error at its place (`tests/error_local_constant_rule.fm`), and a use of a refused constant gives no second error. Before 2026-12-09 a local constant ran a call with no `#run` and read the first value of a variable of the file; no site of the repository, nor of modus, did either (a check of each tree with the rule, and a scan of the text for the bodies that no check reaches).
+  Each initializer evaluation owns one pending failure: a variable read, a procedure call, or an unknown address comparison.
+  A dependency owns a separate evaluation and its errors take precedence. Discard causes from speculation, successful folds, and retries.
+  Report the read or call once. Bind the failed declaration so its uses do not report an undeclared name.
+  An unselected branch, an address, and a type-only query need no read of the value.
   - A local constant with no `#run` folds as a constant of the module does (`constant_value_fold`, 2026-12-11), with the same type: before, the interpreter of the AST evaluated it, and gave `len("abc")` the type `int` in a body, where the module gives an untyped integer (`tests/local_constant_fold.fm`).
 - **A computed array constant checks its `yield` expression even when the array is empty.** Each `#if` selects its branch once. Each element evaluates the `#run` expressions that it reaches in operand order. See [Collection yield](collection_yield.md).
 - **A constant can read a different field of the same literal.** For example, `P :: Pair {a = 1, b = P.a}` has no cycle.
@@ -578,6 +606,10 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **A probe owns its provisional answers.** It borrows declaration state and annotations. It publishes no execution result or cycle.
   A suspended probe has no boolean result. A failed nested probe returns false without rejecting its caller.
   - `is_constant` reports errors in its operand, including the index of a projection.
+    It uses the checked relocations of known addresses and compares procedure targets by identity.
+    An address that depends on a mutable index or unavailable execution gives false.
+    A fixed array has an address before its elements are ready. A slice needs its stored descriptor.
+    A probe can use that descriptor after initialization. It cannot start initialization to obtain the descriptor.
     A probe borrows the selected initializer of a named aggregate. The declaration owns errors in that initializer.
     Return a suppressed initializer diagnostic to the requesting read. The probe returns false without folding the whole aggregate again.
     A missing execution result alone is provisional. Let the declaration walk resume or try the aggregate fold.

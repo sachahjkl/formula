@@ -206,9 +206,10 @@ const_wide_does_not_fit :: proc(p: ^Program, file_index: File_Id, node: u32, lo:
 }
 
 @(cold)
-program_error_array_index :: proc(p: ^Program, file: File_Id, token: u32, index: Constant_Int, array: Type_Id) {
+program_error_index_bounds :: proc(p: ^Program, file: File_Id, token: u32, index: Constant_Int, container: Type_Id, view_length: ^u64 = nil) {
+	id := "E4112" if view_length == nil else "E7083"
 	if !program_error_shown(p) {
-		program_error(p, file, token, "an error that no reader sees", "E4112")
+		program_error(p, file, token, "an error that no reader sees", id)
 		return
 	}
 	low      := u64(index.value)
@@ -217,9 +218,15 @@ program_error_array_index :: proc(p: ^Program, file: File_Id, token: u32, index:
 	message  := strings.builder_make(0, context.temp_allocator)
 	_, _      = strings.builder_write_string(&message, "the index `")
 	append_i128_decimal(&message, low, high, negative)
-	_, _ = strings.builder_write_string(&message, "` is past the end of ")
-	type_name_marked(p, &message, array)
-	program_error(p, file, token, strings.to_string(&message), "E4112")
+	if view_length != nil {
+		_, _ = strings.builder_write_string(&message, "` is outside a length of `")
+		_, _ = strings.builder_write_u64(&message, view_length^)
+		_    = strings.builder_write_byte(&message, '`')
+	} else {
+		_, _ = strings.builder_write_string(&message, "` is past the end of ")
+		type_name_marked(p, &message, container)
+	}
+	program_error(p, file, token, strings.to_string(&message), id)
 	strings.destroy(&message)
 }
 
@@ -379,6 +386,10 @@ Infer_Level :: struct {
 // "The job system").
 infer_const_explicit_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
 	if node == parser.NO_NODE do return TYPE_INVALID
+	// A type query can inspect an operand whose value the initializer does not read.
+	outer_failure := p.constant_operand_failure
+	if outer_failure != nil do p.constant_operand_failure = nil
+	defer if outer_failure != nil do p.constant_operand_failure = outer_failure
 	f := p.files[file_index]
 	n := &f.ast.nodes[node]
 	if p.codegen_mode == .Static_Data do return f.node_types[node]
@@ -583,11 +594,14 @@ infer_const_leaf_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Ty
 				return p.symbols[evaluated_constant_target(p, symbol)].type_id
 			}
 		}
-		if stored, found := stored_projection(p, file_index, node, settle = false); found do return stored.type_id
+		errors := p.error_count
 		cycles := p.cycle_count
+		if stored, found := stored_projection(p, file_index, node, settle = false); found do return stored.type_id
+		if projection_interrupted(p, errors, cycles) do return TYPE_INVALID
 		if _, _, part, _, found := resolve_const_aggregate_node(p, file_index, node, order_index = true); found do return part
-		if constant_dependency_blocked(p) || p.cycle_count != cycles do return TYPE_INVALID
+		if projection_interrupted(p, errors, cycles) do return TYPE_INVALID
 		if stored, found := stored_projection(p, file_index, node); found do return stored.type_id
+		if projection_interrupted(p, errors, cycles) do return TYPE_INVALID
 	}
 	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
 		base_node := f.ast.nodes[n.a]
@@ -826,10 +840,13 @@ stored_string :: proc(p: ^Program, file_index: File_Id, node: u32, evaluation: S
 		}
 	}
 	if node != parser.NO_NODE && (file.ast.nodes[node].kind == .Expr_Selector || file.ast.nodes[node].kind == .Expr_Index) {
+		errors := p.error_count
+		cycles := p.cycle_count
 		if value, known := stored_projection(p, file_index, node); known {
 			text, valid = read_constant_text(p, value, evaluation)
 			return text, true, valid
 		}
+		if projection_interrupted(p, errors, cycles) do return "", true, false
 	}
 	return "", false, false
 }
@@ -886,6 +903,7 @@ eval_string_bytes :: proc(destination: Allocator, p: ^Program, file_index: File_
 eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: File_Id, node: u32, evaluation: String_Evaluation) -> (value: string, ok: bool) {
 	f := p.files[file_index]
 	n := f.ast.nodes[node]
+	if p.constant_operand_failure != nil do remember_constant_operand_failure(p, file_index, node)
 	if n.kind == .Expr_Block {
 		if f.ast.nodes[n.a].a != parser.NO_NODE do return "", false
 		return eval_string_bytes(destination, p, file_index, n.b, evaluation)
@@ -946,26 +964,36 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 	if n.kind == .Expr_Slice && n.a != parser.NO_NODE {
 		text, text_ok := eval_string_bytes(destination, p, file_index, n.a, evaluation)
 		if !text_ok do return "", false
-		length := i64(len(text))
-		low    := i64(0)
-		high   := length
+		length      := i64(len(text))
+		low         := i64(0)
+		high        := length
+		low\  _fits := true
+		high\ _fits := true
 		if n.b != parser.NO_NODE {
-			lower_bound, bound_ok := eval_const_int(p, file_index, n.b)
-			if !bound_ok do return "", false
-			low = lower_bound
+			bound := constant_position_operand(p, file_index, n.b, slice_bound = true)
+			if !bound.ok do return "", false
+			low      = bound.value
+			low_fits = type_dimension_fits_int(p, bound)
 		}
 		if n.c != parser.NO_NODE {
-			upper_bound, bound_ok := eval_const_int(p, file_index, n.c)
-			if !bound_ok do return "", false
-			high = upper_bound
+			bound := constant_position_operand(p, file_index, n.c, slice_bound = true)
+			if !bound.ok do return "", false
+			high      = bound.value
+			high_fits = type_dimension_fits_int(p, bound)
 		}
-		if low < 0 || low > length || high < 0 || high > length {
+		if !low_fits || !high_fits || low < 0 || low > length || high < 0 || high > length {
 			if evaluation.diagnose_slice_bounds {
-				lower_invalid := low < 0 || low > length
+				lower_invalid := !low_fits || low < 0 || low > length
 				bound_node    := n.b if lower_invalid else n.c
 				bound         := low if lower_invalid else high
 				prefix        := "the lower slice bound " if lower_invalid else "the upper slice bound "
-				program_error_message(p, file_index, error_place_node(bound_node), message_two(prefix, subject_value(bound), " is outside 0 through ", subject_value(length), ""), "E7082")
+				fits := low_fits if lower_invalid else high_fits
+				if fits {
+					program_error_message(p, file_index, error_place_node(bound_node), message_two(prefix, subject_value(bound), " is outside 0 through ", subject_value(length), ""), "E7082")
+				} else {
+					message := "the lower slice bound is outside the integer range" if lower_invalid else "the upper slice bound is outside the integer range"
+					program_error(p, file_index, error_place_node(bound_node), message, "E7082")
+				}
 			}
 			return "", false
 		}
@@ -1736,15 +1764,26 @@ constant_value_integer :: proc(p: ^Program, value: Comptime_Value) -> Constant_I
 eval_const_int_known :: proc(p: ^Program, file_index: File_Id, node: u32) -> (known: Constant_Int, found: bool) #no_bounds_check {
 	f := p.files[file_index]
 	if int(node) >= len(f.node_symbols) do return {}, false
+	// Only the address fold needs the index. The integer fold must not read the element.
+	if f.ast.nodes[node].kind == .Expr_Unary && f.ast.tokens[f.ast.nodes[node].token].kind == .Ampersand do return { type_id = f.node_types[node] }, true
 	if p.computed_binding != nil {
 		if bound, in_scope := computed_binding_value(p, file_index, node); in_scope {
 			return constant_value_integer(p, bound), true
+		}
+		expression := f.ast.nodes[node]
+		if expression.kind == .Expr_Binary && constant_pointer_check(p) && !p.checking_probe {
+			operator := f.ast.tokens[expression.token].kind
+			if (operator == .Equal_Equal || operator == .Bang_Equal) && type_is_pointer_like(p, f.node_types[expression.a]) &&
+			type_is_pointer_like(p, f.node_types[expression.b]) && computed_element_scope(p, file_index, node) != nil {
+				equal, ok := constant_pointer_equal(p, file_index, node, {}, {}, computed = true)
+				return { value = 1 if equal == (operator == .Equal_Equal) else 0, .ok, type_id = TYPE_UNTYPED_BOOL }, true
+			}
 		}
 	}
 	nsym := f.node_symbols[node]
 	if node_sym_is_comptime(nsym) {
 		cv := p.comptime_values[nsym - COMPTIME_SYMBOL_BASE]
-		if cv.kind == .Int do return constant_value_integer(p, cv), true
+		if cv.kind == .Int || f.ast.nodes[node].kind == .Expr_Run do return constant_value_integer(p, cv), true
 	} else if node_sym_denotes_type_value(nsym, f.ast.nodes[node].kind, f.node_types[node]) {
 		return Constant_Int {value = i64(u32(node_sym_type_id(nsym))), ok = true, type_id = TYPE_TYPEID}, true
 	}
@@ -1772,9 +1811,16 @@ constant_namespace_symbol :: proc(p: ^Program, file: File_Id, node: u32) -> u32 
 // The value and the type of a constant integer expression. A unary or binary operator other than `in` reads its
 // operands by recursion until `CHECK_RECURSION_DEPTH`, then with `eval_const_int_chain`, in the same order. Each operator
 // needs the operand types even for a comparison: an intermediate result must wrap before its consumer reads it.
-eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type: bool = true, expected := TYPE_INVALID) -> Constant_Int {
+eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type: bool = true, expected := TYPE_INVALID) -> (answer: Constant_Int) {
 	if node == parser.NO_NODE || constant_dependency_blocked(p) do return {}
 	if known, found := eval_const_int_known(p, file_index, node); found do return known
+	failure := p.constant_operand_failure
+	previous: Constant_Operand_Failure
+	if failure != nil {
+		previous = failure^
+		remember_constant_operand_failure(p, file_index, node)
+	}
+	defer if failure != nil && answer.ok do failure^ = previous
 	f := p.files[file_index]
 	n := &f.ast.nodes[node]
 	if p.codegen_mode == .None && n.kind == .Expr_Call && call_names_generic_record(p, file_index, n.a, p.active_bc) {
@@ -1838,7 +1884,7 @@ eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type:
 	case .Expr_Run, .Type_Named:
 		if p.codegen_mode == .None && n.kind == .Type_Named && n.a == 0 && n.b == parser.NO_NODE do return eval_const_name(p, file_index, node)
 		value, ok := eval_const_int(p, file_index, node, &result)
-		if result.ok do return result
+		if result.ok || result.type_id != TYPE_INVALID do return result
 		result = Constant_Int {.value, .ok}
 		if want_type && ok do result.type_id = infer_const_explicit_type(p, file_index, node)
 	case .Expr_Selector, .Expr_Index:
@@ -1862,12 +1908,15 @@ eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type:
 				}
 			}
 		}
+		errors        := p.error_count
+		cycles        := p.cycle_count
 		unknown_index := false
 		if stored, found := stored_projection(p, file_index, node, false, &unknown_index); found do return constant_value_integer(p, stored)
-		if unknown_index do return {}
+		if unknown_index || projection_interrupted(p, errors, cycles) do return {}
 		if element_file, element_node, element_type, zero, found := resolve_const_aggregate_node(p, file_index, node, order_index = true); found {
 			return eval_const_projection_integer(p, file_index, node, element_file, element_node, element_type, zero)
 		}
+		if projection_interrupted(p, errors, cycles) do return {}
 		value, ok := eval_const_int(p, file_index, node, &result)
 		if result.ok do return result
 		result = Constant_Int {.value, .ok}
@@ -2291,34 +2340,28 @@ eval_integer_builtin :: proc(p: ^Program, file: File_Id, node: u32, name: string
 
 eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Constant_Int = nil) -> (value: i64, ok: bool) {
 	if node == parser.NO_NODE do return 0, false
-	if p.computed_binding != nil {
-		if known, found := eval_const_int_known(p, file_index, node); found do return known.value, known.ok
-	}
+	if known, found := eval_const_int_known(p, file_index, node); found do return known.value, known.ok
 	f := p.files[file_index]
-	if int(node) < len(f.node_symbols) {
-		nsym := f.node_symbols[node]
-		if node_sym_is_comptime(nsym) {
-			cv := p.comptime_values[nsym - COMPTIME_SYMBOL_BASE]
-			if cv.kind == .Int do return cv.int_val, true
-			// A comparison can try several scalar kinds. A saved non-integer already rules this fold out.
-			if f.ast.nodes[node].kind == .Expr_Run do return 0, false
-		} else if node_sym_denotes_type_value(nsym, f.ast.nodes[node].kind, f.node_types[node]) {
-			return i64(u32(node_sym_type_id(nsym))), true
-		}
-	}
 	n := &f.ast.nodes[node]
+	if p.constant_operand_failure != nil do remember_constant_operand_failure(p, file_index, node)
 	// An operator goes to `eval_const_typed`, except `in` and `not_in`, which are read below as leaves: `eval_const_typed`
 	// sends them back here. An operator over a local, most of those that a body evaluates, has no value: a unary one on
 	// its operand, a binary one other than a comparison on its right operand, as `eval_const_typed` reads them.
 	if n.kind == .Expr_Unary {
-		if p.computed_binding == nil && const_node_is_local(f, n.a) do return 0, false
+		if p.computed_binding == nil && const_node_is_local(f, n.a) {
+			if p.constant_operand_failure != nil do remember_constant_operand_failure(p, file_index, n.a)
+			return 0, false
+		}
 		result := eval_const_typed(p, file_index, node, false)
 		return result.value, result.ok
 	}
 	if n.kind == .Expr_Binary {
 		tk := f.ast.tokens[n.token].kind
 		if tk != .Keyword_In && tk != .Keyword_Not_In {
-			if p.computed_binding == nil && const_node_is_local(f, n.b) && tk != .Equal_Equal && tk != .Bang_Equal && tk != .Less && tk != .Less_Equal && tk != .Greater && tk != .Greater_Equal && tk != .Logical_And && tk != .Logical_Or do return 0, false
+			if p.computed_binding == nil && const_node_is_local(f, n.b) && tk != .Equal_Equal && tk != .Bang_Equal && tk != .Less && tk != .Less_Equal && tk != .Greater && tk != .Greater_Equal && tk != .Logical_And && tk != .Logical_Or {
+				if p.constant_operand_failure != nil do remember_constant_operand_failure(p, file_index, n.b)
+				return 0, false
+			}
 			result := eval_const_typed(p, file_index, node, false)
 			return result.value, result.ok
 		}
@@ -2460,6 +2503,8 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 	}
 	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
 		generating := p.codegen_mode != .None
+		errors     := p.error_count
+		cycles     := p.cycle_count
 		if generating || p.record_scope_count != 0 || p.namespace_extensions != nil {
 			symbol := constant_namespace_symbol(p, file_index, node)
 			if symbol != 0 && p.symbols[symbol].kind == .Const {
@@ -2476,7 +2521,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 			if exact != nil do exact^ = constant_value_integer(p, stored)
 			return stored.int_val, stored.kind == .Int
 		}
-		if unknown_index do return 0, false
+		if unknown_index || projection_interrupted(p, errors, cycles) do return 0, false
 		base_node := f.ast.nodes[n.a]
 		member    := node_tok_text(p, file_index, n.token)
 		if generating {
@@ -2575,11 +2620,12 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 			folded := eval_const_projection_integer(p, file_index, node, efi, enode, element, ezero)
 			return folded.value, folded.ok
 		}
+		if projection_interrupted(p, errors, cycles) do return 0, false
 		if stored, found := stored_projection(p, file_index, node); found {
 			if exact != nil do exact^ = constant_value_integer(p, stored)
 			return stored.int_val, stored.kind == .Int
 		}
-		if generating do return 0, false
+		if generating || projection_interrupted(p, errors, cycles) do return 0, false
 		if base_node.kind == .Expr_Selector && (p.record_scope_count != 0 || p.namespace_extensions != nil) {
 			symbol := namespace_reference(p, file_index, n.a)
 			if symbol != 0 && p.symbols[symbol].kind == .Type {
@@ -2612,21 +2658,25 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 		return 0, false
 	}
 	if n.kind == .Expr_Index {
+		errors        := p.error_count
+		cycles        := p.cycle_count
 		unknown_index := false
 		if stored, found := stored_projection(p, file_index, node, false, &unknown_index); found {
 			if exact != nil do exact^ = constant_value_integer(p, stored)
 			return stored.int_val, stored.kind == .Int
 		}
-		if unknown_index do return 0, false
+		if unknown_index || projection_interrupted(p, errors, cycles) do return 0, false
 		if efi, enode, element, ezero, eok := resolve_const_aggregate_node(p, file_index, node, order_index = true); eok {
 			folded := eval_const_projection_integer(p, file_index, node, efi, enode, element, ezero)
 			if exact != nil do exact^ = folded
 			return folded.value, folded.ok
 		}
+		if projection_interrupted(p, errors, cycles) do return 0, false
 		if stored, found := stored_projection(p, file_index, node); found {
 			if exact != nil do exact^ = constant_value_integer(p, stored)
 			return stored.int_val, stored.kind == .Int
 		}
+		if projection_interrupted(p, errors, cycles) do return 0, false
 		// Executable code must read the live storage, even if a constant supplies its descriptor.
 		if p.codegen_mode == .None || p.codegen_mode == .Static_Data {
 			if base, known := query_constant_view(p, file_index, n.a); known {
@@ -2809,6 +2859,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 					}
 					return i64(len(cs)), true
 				}
+				if projection_interrupted(p, errors, cycles) do return 0, false
 				an := f.ast.nodes[n.b]
 				if an.kind == .Expr_Ident || an.kind == .Expr_Selector || an.kind == .Expr_Index {
 					if length, known := stored_length(p, file_index, n.b); known do return i64(length), true
@@ -3239,13 +3290,40 @@ const_binary_type :: proc(p: ^Program, operator: lexer.Token_Kind, left: Type_Id
 	return left
 }
 
+@(private = "file")
+constant_pointer_operand :: proc(p: ^Program, file: File_Id, node: u32, type: Type_Id) -> bool {
+	source := p.files[file]
+	if type_is_pointer_like(p, type) || type_is_pointer_like(p, source.node_types[node]) do return true
+	expression := source.ast.nodes[node]
+	if expression.kind == .Expr_Ident && type == TYPE_INVALID && source.node_types[node] == TYPE_INVALID {
+		symbol := lexical_symbol(p, file, expression.token, node_tok_text(p, file, expression.token))
+		return symbol != 0 && p.symbols[symbol].kind == .Proc
+	}
+	if expression.kind == .Expr_Unary do return source.ast.tokens[expression.token].kind == .Ampersand
+	if expression.kind != .Expr_Call do return false
+	return constant_data_call(p, file, node) || type_is_pointer_like(p, infer_const_leaf_type(p, file, node))
+}
+
 // Compare storage identities without assigning numeric addresses to linked objects.
 @(private = "file")
-constant_pointer_link :: proc(p: ^Program, file: File_Id, node: u32) -> (Constant_Reloc, bool) {
+constant_pointer_link :: proc(p: ^Program, file: File_Id, node: u32, numeric: Constant_Int = {}) -> (Constant_Reloc, bool) {
 	source := p.files[file]
 	if expression_is_nil_value(p, source, node) do return {}, true
+	target := source.node_types[node]
+	kind   := p.types[type_unwrap_distinct(p, target)].kind
+	if kind == .Proc {
+		if procedure, found := checked_procedure_value(p, file, node, target); found {
+			if procedure.int_val == 0 do return {}, true
+			symbol := value_procedure(p, procedure)
+			return {kind = .Procedure, target = symbol}, symbol != 0
+		}
+	}
+	if numeric.ok && kind != .Proc {
+		return {}, (kind == .Pointer || kind == .Rawptr) && numeric.value == 0
+	}
 	if constant_data_call(p, file, node) {
 		if source.node_types[node] == TYPE_INVALID {
+			if p.checking_probe do return {}, false
 			if check_module_constant_expression(p, file, node, TYPE_INVALID) == TYPE_INVALID || constant_dependency_blocked(p) do return {}, false
 		}
 		if source.node_symbols[node] != BUILTIN_SYMBOL_BASE + BUILTIN_RAW_DATA do return {}, false
@@ -3253,9 +3331,34 @@ constant_pointer_link :: proc(p: ^Program, file: File_Id, node: u32) -> (Constan
 		link, _, known := constant_data_view(&evaluation, file, source.ast.nodes[node].b, 0, address_only = true)
 		return link, known
 	}
-	value, known := stored_root(p, file, node, settle = false)
-	if !known do value = stored_projection(p, file, node, settle = false) or_return
-	kind := p.types[type_unwrap_distinct(p, value.type_id)].kind
+	value: Comptime_Value
+	known := false
+	if p.computed_binding != nil do value, known = computed_binding_value(p, file, node)
+	if !known do value, known = stored_root(p, file, node, settle = false)
+	if !known {
+		expression := source.ast.nodes[node]
+		if expression.kind == .Expr_Index || expression.kind == .Expr_Selector {
+			value, known = stored_projection(p, file, node, settle = false)
+			if !known {
+				if p.checking_probe || constant_dependency_blocked(p) do return {}, false
+				origin, element, type, zero, found := resolve_const_aggregate_node(p, file, node, order_index = true)
+				if !found do return {}, false
+				if zero do return {}, true
+				value = constant_projection_value(p, file, node, origin, element, type) or_return
+			}
+		} else {
+			if kind != .Pointer && kind != .Rawptr && kind != .Proc do return {}, false
+			evaluation  := Comptime_Eval {program = p, constant_value = true}
+			value, known = constant_aggregate_fold(&evaluation, file, node, target)
+			if !known do return {}, false
+		}
+	}
+	kind = p.types[type_unwrap_distinct(p, value.type_id)].kind
+	if kind == .Proc && value.kind == .Int {
+		if value.int_val == 0 do return {}, true
+		symbol := value_procedure(p, value)
+		return {kind = .Procedure, target = symbol}, symbol != 0
+	}
 	if kind != .Pointer && kind != .Rawptr && kind != .Nil do return {}, false
 	if value.kind == .Int do return {}, value.int_val == 0
 	if value.kind != .Object do return {}, false
@@ -3263,18 +3366,49 @@ constant_pointer_link :: proc(p: ^Program, file: File_Id, node: u32) -> (Constan
 }
 
 @(private = "file")
-constant_pointer_equal :: proc(p: ^Program, file: File_Id, left, right: u32) -> (bool, bool) {
-	first  := constant_pointer_link(p, file, left) or_return
-	second := constant_pointer_link(p, file, right) or_return
+constant_pointer_check :: proc(p: ^Program) -> bool #expand {
+	return p.codegen_mode == .None && !p.parallel_mode
+}
+
+// A computed element must finish the left address before a projection on the right can run its index.
+@(private = "file")
+constant_comparison_operand :: proc(p: ^Program, file: File_Id, node: u32, scalar: Constant_Int, computed: bool) -> (Constant_Reloc, Constant_Int, bool) {
+	numeric := scalar
+	if computed {
+		kind := p.types[type_unwrap_distinct(p, p.files[file].node_types[node])].kind
+		if kind == .Pointer || kind == .Rawptr {
+			errors := p.error_count
+			cycles := p.cycle_count
+			numeric = eval_const_typed(p, file, node)
+			if projection_interrupted(p, errors, cycles) do return {}, {}, false
+			if numeric.ok do return {}, numeric, true
+		}
+	}
+	link := constant_pointer_link(p, file, node, numeric) or_return
+	return link, {}, true
+}
+
+@(private = "file")
+constant_pointer_equal :: proc(p: ^Program, file: File_Id, node: u32, left, right: Constant_Int, computed := false) -> (bool, bool) {
+	expression := p.files[file].ast.nodes[node]
+	errors     := p.error_count
+	cycles     := p.cycle_count
+	first, first_number := constant_comparison_operand(p, file, expression.a, left, computed) or_return
+	if projection_interrupted(p, errors, cycles) do return false, false
+	second, second_number := constant_comparison_operand(p, file, expression.b, right, computed) or_return
+	if projection_interrupted(p, errors, cycles) do return false, false
+	// Only two explicit numeric pointers compare as numbers. Zero also represents nil.
+	if first_number.ok && second_number.ok do return first_number.value == second_number.value, true
+	if first_number.value != 0 || second_number.value != 0 do return false, false
 	// Only the checker compares relocations before linking.
-	p.constant_evaluation.read_storage = true
+	if !p.checking_probe && p.constant_evaluation != nil do p.constant_evaluation.read_storage = true
 	if first.target == 0 || second.target == 0 do return first.target == second.target, true
 	if first.kind != second.kind || first.addend != second.addend do return false, true
 	if first.target == second.target do return true, true
 	if first.kind != .Object do return false, true
 	a := &p.constant_objects[first.target]
 	b := &p.constant_objects[second.target]
-	if a.loaded_file != 0 do return a.loaded_file == b.loaded_file, true
+	if a.loaded_file != 0 || b.loaded_file != 0 do return a.loaded_file == b.loaded_file, true
 	if a.string_storage && b.string_storage do return string(constant_object_text_bytes(a)) == string(constant_object_text_bytes(b)), true
 	return false, true
 }
@@ -3301,13 +3435,33 @@ eval_const_int_binary_value :: proc(p: ^Program, file_index: File_Id, node: u32,
 			rv, rok = lookup_enum_member(p, et, node_tok_text(p, file_index, f.ast.nodes[n.b].token))
 		}
 	}
-	if !lok || !rok {
+	// A stored procedure carries a symbol, even when both operands came from a table.
+	equality := tk == .Equal_Equal || tk == .Bang_Equal
+	if !lok || !rok || equality && (p.types[type_unwrap_distinct(p, left.type_id)].kind == .Proc || p.types[type_unwrap_distinct(p, right.type_id)].kind == .Proc) {
 		// A string includes bytes after NUL. A cstring uses only the prefix for comparison.
-		if tk == .Equal_Equal || tk == .Bang_Equal {
+		if equality {
 			if left.type_id == TYPE_NIL && right.type_id == TYPE_NIL do return 1 if tk == .Equal_Equal else 0, true
-			if p.codegen_mode == .None && !p.parallel_mode && !p.checking_probe && p.constant_evaluation != nil && p.computed_binding == nil &&
-			(type_is_pointer_like(p, left.type_id) || type_is_pointer_like(p, right.type_id) || constant_data_call(p, file_index, n.a)) {
-				if equal, known := constant_pointer_equal(p, file_index, n.a, n.b); known do return 1 if equal == (tk == .Equal_Equal) else 0, true
+			local   := p.active_bc != nil && p.active_bc.file_index == file_index && p.active_bc.constant_check == .Initializer && f.node_types[node] != TYPE_INVALID
+			checked := f.node_types[node] != TYPE_INVALID && f.node_types[n.a] != TYPE_INVALID && f.node_types[n.b] != TYPE_INVALID
+			probe   := checked && checked_address_probe(p, file_index)
+			if constant_pointer_check(p) && p.computed_binding == nil &&
+			(probe || (!p.checking_probe && (p.constant_evaluation != nil || local))) &&
+			(constant_pointer_operand(p, file_index, n.a, left.type_id) || constant_pointer_operand(p, file_index, n.b, right.type_id)) {
+				if constant_dependency_blocked(p) do return 0, false
+				// A suspended check can have the boolean result before it has both operand types.
+				if !checked {
+					if check_module_constant_expression(p, file_index, node, TYPE_INVALID) == TYPE_INVALID || constant_dependency_blocked(p) do return 0, false
+				}
+				errors       := p.error_count
+				cycles       := p.cycle_count
+				equal, known := constant_pointer_equal(p, file_index, node, left, right)
+				if projection_interrupted(p, errors, cycles) do return 0, false
+				if known do return 1 if equal == (tk == .Equal_Equal) else 0, true
+				if pending := p.constant_operand_failure; pending != nil && pending.kind == .None && !p.probing_declaration_condition && comptime_can_publish(p) {
+					if type_is_pointer_like(p, f.node_types[n.a]) || type_is_pointer_like(p, f.node_types[n.b]) {
+						pending^ = {file = file_index, .node, kind = .Address_Comparison}
+					}
+				}
 			}
 			scratch := constant_string_scratch()
 			defer memory.growing_arena_destroy(&scratch)
@@ -3451,7 +3605,8 @@ is_ok_assert_expr :: proc(f: ^Source_File, node: u32) -> bool {
 
 // Resolves a compile-time aggregate constant expression (including nested `.field`, `.x`/`.y`/`.z`/`.w`, and `[index]` projections)
 // to the underlying AST initializer node (or `is_zero = true` when omitted in a compound literal).
-resolve_const_aggregate_node :: proc(p: ^Program, file_index: File_Id, node: u32, indices: ^[]u64 = nil, order_index := false) -> (elem_fi: File_Id, elem_node: u32, elem_type: Type_Id, is_zero: bool, ok: bool) {
+// A caller that accepts storage passes an empty value. A stored result has a type but no initializer node.
+resolve_const_aggregate_node :: proc(p: ^Program, file_index: File_Id, node: u32, indices: ^[]u64 = nil, order_index := false, stored: ^Comptime_Value = nil) -> (elem_fi: File_Id, elem_node: u32, elem_type: Type_Id, is_zero: bool, ok: bool) {
 	if node == parser.NO_NODE do return 0, parser.NO_NODE, TYPE_INVALID, false, false
 	f := p.files[file_index]
 	n := f.ast.nodes[node]
@@ -3480,8 +3635,9 @@ resolve_const_aggregate_node :: proc(p: ^Program, file_index: File_Id, node: u32
 		if literal_type == TYPE_INVALID do return 0, parser.NO_NODE, TYPE_INVALID, false, false
 		return file_index, node, literal_type, false, true
 	}
+	member: string
 	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
-		member   := node_tok_text(p, file_index, n.token)
+		member    = node_tok_text(p, file_index, n.token)
 		base_ast := f.ast.nodes[n.a]
 		if p.codegen_mode != .None {
 			if symbol := constant_namespace_symbol(p, file_index, node); symbol != 0 && p.symbols[symbol].kind == .Const {
@@ -3498,11 +3654,27 @@ resolve_const_aggregate_node :: proc(p: ^Program, file_index: File_Id, node: u32
 				return 0, parser.NO_NODE, TYPE_INVALID, false, false
 			}
 		}
-		bfi, bnode, btid, bzero, bok := resolve_const_aggregate_literal(p, file_index, n.a, indices, order_index)
-		if !bok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
-		ut := type_unwrap_distinct(p, btid)
-		ensure_type_layout(p, ut)
-		bt := p.types[ut]
+	} else if n.kind != .Expr_Index || n.a == parser.NO_NODE || n.b == parser.NO_NODE {
+		return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	}
+	bfi, bnode, btid, bzero, bok := resolve_const_aggregate_literal(p, file_index, n.a, indices, order_index, stored)
+	if !bok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	// The initializer scope has closed. Each remaining index belongs to the reader.
+	if stored != nil && stored.kind != .Invalid {
+		errors      := p.error_count
+		cycles      := p.cycle_count
+		part, known := constant_projection_step(p, file_index, node, stored^)
+		if !known || projection_interrupted(p, errors, cycles) {
+			stored^ = {}
+			return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		}
+		stored^ = part
+		return file_index, parser.NO_NODE, part.type_id, false, true
+	}
+	ut := type_unwrap_distinct(p, btid)
+	ensure_type_layout(p, ut)
+	bt := p.types[ut]
+	if n.kind == .Expr_Selector {
 		if bt.kind == .Struct || bt.kind == .Any {
 			fid, ffound := lookup_struct_field(p, ut, member)
 			if !ffound do return 0, parser.NO_NODE, TYPE_INVALID, false, false
@@ -3555,28 +3727,18 @@ resolve_const_aggregate_node :: proc(p: ^Program, file_index: File_Id, node: u32
 		}
 		return 0, parser.NO_NODE, TYPE_INVALID, false, false
 	}
-	if n.kind == .Expr_Index && n.a != parser.NO_NODE && n.b != parser.NO_NODE {
-		bfi, bnode, btid, bzero, bok := resolve_const_aggregate_literal(p, file_index, n.a, indices, order_index)
-		if !bok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
-		ut := type_unwrap_distinct(p, btid)
-		ensure_type_layout(p, ut)
-		bt := p.types[ut]
-		if bt.kind != .Array && bt.kind != .Simd do return 0, parser.NO_NODE, TYPE_INVALID, false, false
-		adj, known := u64(0), false
-		owner      := const_projection_root(p, file_index, n.a)
-		if indices == nil {
-			if order_index && !prepare_scalar_projection(p, owner) {
-				return 0, parser.NO_NODE, TYPE_INVALID, false, false
-			}
-			adj, known = constant_array_position(p, file_index, n.b, &bt)
-		} else if len(indices^) != 0 {
-			adj, known = (indices^)[0], true
-			indices^   = (indices^)[1:]
-		}
-		if !known || adj >= u64(bt.array_length) do return 0, parser.NO_NODE, TYPE_INVALID, false, false
-		return array_literal_projection(p, bfi, bnode, ut, bzero, u32(adj), owner)
+	if bt.kind != .Array && bt.kind != .Simd do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	adj, known := u64(0), false
+	owner      := const_projection_root(p, file_index, n.a)
+	if indices == nil {
+		if order_index && !prepare_scalar_projection(p, owner) do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		adj, known = constant_array_position(p, file_index, n.b, &bt)
+	} else if len(indices^) != 0 {
+		adj, known = (indices^)[0], true
+		indices^   = (indices^)[1:]
 	}
-	return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	if !known || adj >= u64(bt.array_length) do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	return array_literal_projection(p, bfi, bnode, ut, bzero, u32(adj), owner)
 }
 
 CONSTANT_DEPENDS_ON_ITSELF :: "this declaration depends on itself"
@@ -3753,8 +3915,8 @@ const_symbol_initializer :: proc(p: ^Program, sym: u32) -> (elem_fi: File_Id, el
 // `resolve_const_aggregate_node`, then the node that its value names, until a compound literal: an element of a constant
 // can be the name, a field or an element of another constant (`COLORS :: [2]Color{PINK, THEME.accent.foreground}`).
 // A chain that comes back to a node is a constant that holds itself: it resolves to nothing.
-resolve_const_aggregate_literal :: proc(p: ^Program, file_index: File_Id, node: u32, indices: ^[]u64 = nil, order_index := false) -> (elem_fi: File_Id, elem_node: u32, elem_type: Type_Id, is_zero: bool, ok: bool) {
-	efi, enode, etype, ezero, eok := resolve_const_aggregate_node(p, file_index, node, indices, order_index)
+resolve_const_aggregate_literal :: proc(p: ^Program, file_index: File_Id, node: u32, indices: ^[]u64 = nil, order_index := false, stored: ^Comptime_Value = nil) -> (elem_fi: File_Id, elem_node: u32, elem_type: Type_Id, is_zero: bool, ok: bool) {
+	efi, enode, etype, ezero, eok := resolve_const_aggregate_node(p, file_index, node, indices, order_index, stored)
 	steps      := 0
 	node_total := -1
 	// The reader's index was resolved above. Further indices can belong to a named constant's initializer.
@@ -3765,7 +3927,18 @@ resolve_const_aggregate_literal :: proc(p: ^Program, file_index: File_Id, node: 
 	defer if named do leave_constant_declaration_scope(p, &scope)
 
 	for eok && !ezero && enode != parser.NO_NODE && p.files[efi].ast.nodes[enode].kind != .Expr_Compound {
-		next_fi, next_node, _, next_zero, next_ok := resolve_const_aggregate_node(p, efi, enode, order_index = order_index)
+		// A named element can own bytes even when its enclosing literal stays deferred.
+		if stored != nil && named {
+			errors       := p.error_count
+			cycles       := p.cycle_count
+			value, known := stored_root(p, efi, enode, settle = false)
+			if projection_interrupted(p, errors, cycles) do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+			if known && value.type_id == etype {
+				stored^ = value
+				return efi, parser.NO_NODE, etype, false, true
+			}
+		}
+		next_fi, next_node, _, next_zero, next_ok := resolve_const_aggregate_node(p, efi, enode, order_index = order_index, stored = stored)
 		if !next_ok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
 		// Each step reaches another node, so a chain longer than the nodes of the program is a cycle.
 		steps += 1
@@ -3981,26 +4154,50 @@ checked_static_symbol :: proc(p: ^Program, file: File_Id, node: u32) -> u32 {
 
 // A relocation describes the checked address, not the current contents of its storage.
 @(private = "file")
-checked_static_address :: proc(p: ^Program, file: File_Id, node: u32, depth: u32 = 0) -> (symbol, addend: u32) {
-	if depth >= parser.EXPRESSION_NEST_LIMIT do return 0, 0
-	source     := p.files[file]
+checked_static_address :: proc(ev: ^Comptime_Eval, file: File_Id, node: u32, depth: u32 = 0) -> (Constant_Reloc, bool) {
+	if depth >= parser.EXPRESSION_NEST_LIMIT do return {}, false
+	p      := ev.program
+	source := p.files[file]
 	expression := source.ast.nodes[node]
-	if direct := constant_address_symbol(p, file, node); direct != 0 do return direct, 0
-	if expression.kind != .Expr_Index && expression.kind != .Expr_Selector do return 0, 0
-	if expression.a == parser.NO_NODE do return 0, 0
-	base := &p.types[type_unwrap_distinct(p, source.node_types[expression.a])]
+	if direct := constant_address_symbol(p, file, node); direct != 0 do return { kind = .Global, target = direct }, true
+	if expression.kind != .Expr_Index && expression.kind != .Expr_Selector do return {}, false
+	if expression.a == parser.NO_NODE do return {}, false
+	type := source.node_types[expression.a]
+	base := &p.types[type_unwrap_distinct(p, type)]
 	if expression.kind == .Expr_Index {
-		if base.kind != .Array || base.is_soa || expression.b == parser.NO_NODE do return 0, 0
-		index, known := constant_array_position(p, file, expression.b, base)
-		if !known || index >= u64(base.array_length) do return 0, 0
-		addend = u32(index) * p.types[base.element_type].size
-	} else {
-		field := source.node_symbols[node]
-		if base.kind != .Struct || field >= p.field_count || len(field_derefs(&p.fields[field])) != 0 do return 0, 0
-		addend = p.fields[field].offset
+		if base.is_soa || expression.b == parser.NO_NODE do return {}, false
+		if base.kind == .Slice || base.kind == .String || base.kind == .Untyped_String {
+			link, length := constant_data_view(ev, file, expression.a, depth + 1, address_only = true) or_return
+			index        := constant_position_operand(p, file, expression.b)
+			if !index.ok do return {}, false
+			position := array_index_position(p, index)
+			if position >= length {
+				if ev.constant_value && p.codegen_mode == .None && !p.checking_probe do program_error_index_bounds(p, file, error_place_node(expression.b), index, type, &length)
+				return {}, false
+			}
+			return constant_element_address(p, link, base, position)
+		}
+		if base.kind != .Array do return {}, false
+		index := constant_array_position(p, file, expression.b, base) or_return
+		if index >= u64(base.array_length) do return {}, false
+		link := checked_static_address(ev, file, expression.a, depth + 1) or_return
+		return constant_element_address(p, link, base, index)
 	}
-	target, parent := checked_static_address(p, file, expression.a, depth + 1)
-	return target, parent + addend
+	field := source.node_symbols[node]
+	if base.kind != .Struct || field >= p.field_count || len(field_derefs(&p.fields[field])) != 0 do return {}, false
+	link := checked_static_address(ev, file, expression.a, depth + 1) or_return
+	if p.fields[field].offset > U32_MAX - link.addend do return {}, false
+	link.addend += p.fields[field].offset
+	return link, true
+}
+
+@(private = "file")
+constant_element_address :: proc(p: ^Program, link: Constant_Reloc, info: ^Type_Info, position: u64) -> (Constant_Reloc, bool) {
+	stride := u32(1) if info.kind == .String || info.kind == .Untyped_String else p.types[info.element_type].size
+	if stride != 0 && position > u64((U32_MAX - link.addend) / stride) do return {}, false
+	result        := link
+	result.addend += u32(position) * stride
+	return result, true
 }
 
 Static_Initializer_State :: enum u8 { Value, Needs_Execution }
@@ -4034,6 +4231,7 @@ constant_address_symbol :: proc(p: ^Program, file: File_Id, node: u32) -> u32 {
 	if info.kind == .Global do return symbol
 	if info.kind != .Const do return 0
 	if p.codegen_mode == .None && !info.const_evaluated && !info.const_busy {
+		if checked_address_probe(p, file) do return 0
 		symbol = evaluated_constant_target(p, symbol)
 		info   = &p.symbols[symbol]
 	}
@@ -4212,6 +4410,63 @@ const_value_callee :: proc(p: ^Program, fi: File_Id, callee: u32) -> string {
 	if c.kind == .Expr_Ident do return node_tok_text(p, fi, c.token)
 	text, joined := strings.concatenate([]string {node_tok_text(p, fi, f.ast.nodes[c.a].token), ".", node_tok_text(p, fi, c.token)}, memory.arena_allocator(p.arena))
 	return text if joined == .None else node_tok_text(p, fi, c.token)
+}
+
+Constant_Operand_Failure_Kind :: enum u8 { None, Variable, Call, Address_Comparison }
+
+Constant_Operand_Failure :: struct {
+	file: File_Id,
+	node: u32,
+	kind: Constant_Operand_Failure_Kind,
+}
+
+// Scalar folders also try alternate representations. Keep the cause until the required fold succeeds or fails.
+@(private)
+remember_constant_operand_failure :: proc(p: ^Program, file: File_Id, node: u32) {
+	failure := p.constant_operand_failure
+	if (failure.kind != .None && failure.kind != .Address_Comparison) || p.checking_probe || p.probing_declaration_condition || p.codegen_mode != .None ||
+	(p.active_bc != nil && p.active_bc.unevaluated_operand) do return
+	source     := p.files[file]
+	expression := &source.ast.nodes[node]
+	kind: Constant_Operand_Failure_Kind
+	#partial switch expression.kind {
+	case .Expr_Ident, .Expr_Selector:
+		if expression.kind == .Expr_Selector && (expression.a == parser.NO_NODE || source.node_types[expression.a] != TYPE_INVALID) do return
+		symbol := source.node_symbols[node]
+		if symbol == 0 && p.active_bc == nil do symbol = const_initializer_named_symbol(p, file, node)
+		if !const_node_is_local(source, node) && (symbol == 0 || symbol >= p.symbol_count || p.symbols[symbol].kind != .Global) do return
+		kind = .Variable
+	case .Expr_Call:
+		target := source.node_symbols[node]
+		callee := source.node_symbols[expression.a]
+		if node_sym_is_type(target) || node_sym_is_comptime(target) || has_expression_flag(source, node, .Unevaluated) ||
+		(callee >= BUILTIN_SYMBOL_BASE && callee < LOCAL_SYMBOL_BASE) do return
+		if target == 0 || target >= p.symbol_count || p.symbols[target].kind != .Proc {
+			callee_kind := p.types[type_unwrap_distinct(p, source.node_types[expression.a])].kind
+			if callee_kind != .Proc && callee_kind != .Closure &&
+			(p.active_bc != nil || len(const_value_callee(p, file, expression.a)) == 0) do return
+		}
+		kind = .Call
+	case:
+		return
+	}
+	failure^ = {.file, .node, .kind}
+}
+
+@(private)
+report_constant_operand_failure :: proc(ev: ^Comptime_Eval, failure: ^Constant_Operand_Failure) {
+	p := ev.program
+	if failure.kind == .None || !comptime_can_publish(p) || p.no_project_execution ||
+	(p.constant_evaluation != nil && p.constant_evaluation.failed_dependency) do return
+	source     := p.files[failure.file]
+	expression := &source.ast.nodes[failure.node]
+	if failure.kind == .Variable {
+		comptime_fail_variable_read(ev, failure.file, expression.token)
+	} else if failure.kind == .Call {
+		comptime_fail_constant_call(ev, failure.file, expression.token, call_name(p, failure.file, failure.node))
+	} else {
+		comptime_fail(ev, failure.file, error_place_node(failure.node), "the pointer comparison needs an address that is unknown until execution", "E7022")
+	}
 }
 
 @(cold)
@@ -4642,6 +4897,7 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_ca
 			return 0, false
 		}
 	}
+	if p.constant_operand_failure != nil do remember_constant_operand_failure(p, file_index, node)
 	if int(node) < len(f.node_symbols) {
 		nsym := f.node_symbols[node]
 		if node_sym_is_comptime(nsym) {
@@ -4748,12 +5004,14 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_ca
 		return f64(0), false
 	}
 	if n.kind == .Expr_Selector || n.kind == .Expr_Index {
+		errors        := p.error_count
+		cycles        := p.cycle_count
 		unknown_index := false
 		if stored, found := stored_projection(p, file_index, node, false, &unknown_index); found {
 			if stored.kind == .Float do return constant_float_operand(p, stored.type_id, stored.float_val, result_type)
 			return comptime_integer_float(p, stored), stored.kind == .Int
 		}
-		if unknown_index do return f64(0), false
+		if unknown_index || projection_interrupted(p, errors, cycles) do return 0, false
 	}
 	if n.kind == .Expr_Selector {
 		symbol := constant_namespace_symbol(p, file_index, node)
@@ -4767,6 +5025,8 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_ca
 		}
 	}
 	if n.kind == .Expr_Selector || n.kind == .Expr_Index {
+		errors := p.error_count
+		cycles := p.cycle_count
 		if efi, enode, element, ezero, eok := resolve_const_aggregate_node(p, file_index, node, order_index = true); eok {
 			if ezero do return constant_float_operand(p, element, 0, result_type)
 			projected, known := constant_projection_value(p, file_index, node, efi, enode, element)
@@ -4774,6 +5034,7 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_ca
 			if projected.kind == .Float do return constant_float_operand(p, element, projected.float_val, result_type)
 			return comptime_integer_float(p, projected), projected.kind == .Int
 		}
+		if projection_interrupted(p, errors, cycles) do return 0, false
 		if stored, found := stored_projection(p, file_index, node); found {
 			if stored.kind == .Float do return constant_float_operand(p, stored.type_id, stored.float_val, result_type)
 			return comptime_integer_float(p, stored), stored.kind == .Int
@@ -5227,6 +5488,11 @@ has_nil_operand :: proc(p: ^Program, f: ^Source_File, expression: parser.Ast_Nod
 constant_value_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, expected: Type_Id, depth: u32 = 0) -> (value: Comptime_Value, ok: bool) {
 	p := ev.program
 	if node == parser.NO_NODE || depth >= parser.EXPRESSION_NEST_LIMIT || (p.waiting_mode && p.waiting_hit) do return {}, false
+	failure := p.constant_operand_failure
+	// A successful operand must not supply the reason for another operand's failure.
+	previous: Constant_Operand_Failure
+	if failure != nil do previous = failure^
+	defer if ok && failure != nil do failure^ = previous
 	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	if p.codegen_mode == .Static_Data && n.kind == .Expr_Undef && expected != TYPE_INVALID {
@@ -5298,13 +5564,14 @@ constant_value_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, 
 	}
 	cycles_before := p.cycle_count
 	if n.kind == .Expr_Index || n.kind == .Expr_Selector {
+		errors := p.error_count
 		projection_type := expected if expected != TYPE_INVALID else f.node_types[node]
 		kind   := p.types[type_unwrap_distinct(p, projection_type)].kind
 		scalar := type_is_integer(p, projection_type) || type_is_float(p, projection_type) || kind == .Bool || kind == .Untyped_Bool || kind == .Enum
-		if stored, found := stored_projection(p, file_index, node, settle = !scalar); found {
+		if stored, found := stored_projection(p, file_index, node, settle = !scalar, constant_read = ev.constant_value); found {
 			return constant_wrap_union(ev, file_index, n.token, stored, expected)
 		}
-		if constant_dependency_blocked(p) || p.cycle_count != cycles_before do return {}, false
+		if projection_interrupted(p, errors, cycles_before) do return {}, false
 	}
 	// Fast path for non-scalar shapes (compound literals, nil, unions, aggregate selects/indexes) so `eval_const_typed`
 	// does not do wasted work on `u8.[...]` or `Struct{...}`.
@@ -5545,8 +5812,9 @@ query_constant_view_type :: proc(p: ^Program, file: File_Id, node: u32, layout_t
 	if type != TYPE_INVALID || p.codegen_mode != .None || p.parallel_mode do return type
 	if p.parent_program != nil || p.checking_probe do return layout_type
 	expression := source.ast.nodes[node]
-	type        = layout_type if layout_type != TYPE_INVALID else infer_const_explicit_type(p, file, node)
-	kind       := p.types[type_unwrap_distinct(p, type)].kind
+	if expression.kind == .Expr_String do return TYPE_UNTYPED_STRING
+	type  = layout_type if layout_type != TYPE_INVALID else infer_const_explicit_type(p, file, node)
+	kind := p.types[type_unwrap_distinct(p, type)].kind
 	if expression.kind == .Expr_Slice || (kind == .Slice || kind == .String) &&
 	(expression.kind == .Expr_Compound || expression.kind == .Expr_Call || expression.kind == .Expr_Cast) {
 		return check_module_constant_expression(p, file, node, type)
@@ -5652,8 +5920,8 @@ query_constant_view_length :: proc(p: ^Program, file: File_Id, node: u32, operan
 		if base == .Slice || base == .String {
 			count      := query_constant_view_length(p, file, expression.a) or_return
 			first, end := i64(0), i64(count)
-			if expression.b != parser.NO_NODE do first = eval_const_int(p, file, expression.b) or_return
-			if expression.c != parser.NO_NODE do end = eval_const_int(p, file, expression.c) or_return
+			if expression.b != parser.NO_NODE do first = constant_slice_endpoint(p, file, expression.b) or_return
+			if expression.c != parser.NO_NODE do end = constant_slice_endpoint(p, file, expression.c) or_return
 			if first < 0 || first > end || u64(end) > count do return 0, false
 			return u64(end - first), true
 		}
@@ -5670,6 +5938,13 @@ query_constant_view_length :: proc(p: ^Program, file: File_Id, node: u32, operan
 	return constant_object_length(p, value)
 }
 
+// A position outside the range of int is outside every view.
+@(private = "file")
+constant_slice_endpoint :: proc(p: ^Program, file: File_Id, node: u32) -> (i64, bool) {
+	bound := constant_position_operand(p, file, node, slice_bound = true)
+	return bound.value if type_dimension_fits_int(p, bound) else -1, bound.ok
+}
+
 // The descriptor owns the relocation. A slice changes only its addend and visible length.
 @(private = "file")
 constant_data_view :: proc(ev: ^Comptime_Eval, file: File_Id, node, depth: u32, address_only := false) -> (link: Constant_Reloc, length: u64, ok: bool) {
@@ -5684,24 +5959,25 @@ constant_data_view :: proc(ev: ^Comptime_Eval, file: File_Id, node, depth: u32, 
 		base, count := constant_data_view(ev, file, expression.a, depth + 1, address_only) or_return
 		first       := i64(0)
 		end         := i64(count)
-		if expression.b != parser.NO_NODE do first = eval_const_int(p, file, expression.b) or_return
-		if expression.c != parser.NO_NODE do end = eval_const_int(p, file, expression.c) or_return
+		if expression.b != parser.NO_NODE do first = constant_slice_endpoint(p, file, expression.b) or_return
+		if expression.c != parser.NO_NODE do end = constant_slice_endpoint(p, file, expression.c) or_return
 		if first < 0 || first > end || u64(end) > count {
 			if ev.constant_value && p.codegen_mode == .None && !p.checking_probe {
 				comptime_fail(ev, file, expression.token, "the slice bounds are outside the constant data", "E7082")
 			}
 			return {}, 0, false
 		}
-		stride := u32(1) if info.kind == .String || info.kind == .Untyped_String else p.types[info.element_type].size
-		if stride != 0 && u64(first) > u64((U32_MAX - base.addend) / stride) do return {}, 0, false
-		base.addend += u32(first) * stride
-		return base, u64(end - first), true
+		start := constant_element_address(p, base, info, u64(first)) or_return
+		return start, u64(end - first), true
 	}
 	if info.kind == .Array {
-		symbol, addend := checked_static_address(p, file, node)
+		errors         := p.error_count
+		cycles         := p.cycle_count
+		address, known := checked_static_address(ev, file, node, depth + 1)
+		if ev.had_error || projection_interrupted(p, errors, cycles) do return {}, 0, false
 		// Taking an address needs only the layout. A constant view must also have a constant source.
-		if symbol != 0 && (address_only || p.codegen_mode == .Static_Data || p.symbols[symbol].kind == .Const) {
-			return {kind = .Global, target = symbol, .addend}, u64(info.array_length), true
+		if known && (address_only || p.codegen_mode == .Static_Data || address.kind != .Global || p.symbols[address.target].kind == .Const) {
+			return address, u64(info.array_length), true
 		}
 	}
 	if info.kind == .Cstring {
@@ -5758,6 +6034,11 @@ constant_data_pointer :: proc(ev: ^Comptime_Eval, file: File_Id, node, depth: u3
 	source  := p.files[file]
 	target  := source.node_types[node]
 	link, _ := constant_data_view(ev, file, source.ast.nodes[node].b, depth, address_only = true) or_return
+	return constant_pointer_value(p, target, link)
+}
+
+@(private = "file")
+constant_pointer_value :: proc(p: ^Program, target: Type_Id, link: Constant_Reloc) -> (Comptime_Value, bool) {
 	if link.target == 0 do return { kind = .Int, type_id = target }, true
 	object := constant_object_new(p, p.types[target].size, p.types[target].align) or_return
 	if !constant_object_reloc_add(p, object, link) do return {}, false
@@ -5826,13 +6107,20 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 	expected_is_union := expected_kind == .Union
 
 	// A projected field can precede the check of its initializer. Its source owns the descriptor layout.
-	expected_view := expected_kind == .Slice || expected_kind == .String
+	expected_view    := expected_kind == .Slice || expected_kind == .String
+	expected_pointer := expected_kind == .Pointer || expected_kind == .Rawptr
 	if f.node_types[node] == TYPE_INVALID && ev.constant_value && p.codegen_mode == .None && !p.parallel_mode &&
 	!p.checking_probe && p.computed_binding == nil &&
-	((expected_view && (n.kind == .Expr_Call || n.kind == .Expr_Cast || n.kind == .Expr_Slice)) || constant_data_call(p, file_index, node)) {
+	(((expected_view || expected_pointer) && (n.kind == .Expr_Call || n.kind == .Expr_Cast)) ||
+		(expected_view && n.kind == .Expr_Slice) || constant_data_call(p, file_index, node)) {
 		if check_module_constant_expression(p, file_index, node, expected) == TYPE_INVALID || constant_dependency_blocked(p) do return {}, false
 	}
-	if n.kind == .Expr_Slice && expected_view do return constant_view_value(ev, file_index, node, expected, next_depth)
+	if n.kind == .Expr_Slice {
+		// An inferred local view still needs its descriptor to address a later element.
+		target := f.node_types[node] if expected == TYPE_INVALID else expected
+		kind   := p.types[type_unwrap_distinct(p, target)].kind
+		if kind == .Slice || kind == .String do return constant_view_value(ev, file_index, node, target, next_depth)
+	}
 	if n.kind == .Expr_Call && f.node_symbols[node] == BUILTIN_SYMBOL_BASE + BUILTIN_RAW_DATA {
 		pointer := constant_data_pointer(ev, file_index, node, next_depth) or_return
 		return constant_wrap_union(ev, file_index, n.token, pointer, expected)
@@ -5865,19 +6153,18 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 		return {}, false
 	}
 
-	if n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Ampersand && n.a != parser.NO_NODE && expected != TYPE_INVALID {
-		pointer := &p.types[type_unwrap_distinct(p, expected)]
+	if n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Ampersand && n.a != parser.NO_NODE {
+		target  := f.node_types[node] if expected == TYPE_INVALID else expected
+		pointer := &p.types[type_unwrap_distinct(p, target)]
 		if pointer.kind != .Pointer && pointer.kind != .Rawptr do return {}, false
-		symbol, addend: u32
-		if p.codegen_mode == .Static_Data || ev.constant_value {
-			symbol, addend = checked_static_address(p, file_index, n.a)
+		link: Constant_Reloc
+		if p.codegen_mode == .Static_Data || ev.constant_value || checked_address_probe(p, file_index) {
+			link = checked_static_address(ev, file_index, n.a, depth) or_return
 		} else {
-			symbol = constant_address_symbol(p, file_index, n.a)
+			link = {kind = .Global, target = constant_address_symbol(p, file_index, n.a)}
 		}
-		if symbol == 0 do return {}, false
-		object := constant_object_new(p, pointer.size, pointer.align) or_return
-		if !constant_object_reloc_add(p, object, Constant_Reloc { kind = .Global, target = symbol, .addend }) do return {}, false
-		return Comptime_Value {kind = .Object, type_id = expected, object_id = object}, true
+		if link.target == 0 do return {}, false
+		return constant_pointer_value(p, target, link)
 	}
 
 	if n.b != parser.NO_NODE && (n.kind == .Expr_Cast || n.kind == .Expr_Call) {
@@ -6009,7 +6296,19 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 
 	if n.a != parser.NO_NODE && (n.kind == .Expr_Selector || (n.kind == .Expr_Index && n.b != parser.NO_NODE)) {
 		base := constant_value_fold(ev, file_index, n.a, TYPE_INVALID, next_depth) or_return
-		part := constant_projection_step(p, file_index, node, base) or_return
+		if n.kind == .Expr_Index && ev.constant_value {
+			// A type check can see this position in a branch whose value is never read.
+			position := f.ast.nodes[n.b]
+			symbol   := const_initializer_named_symbol(p, file_index, n.b)
+			// A yield binding shares the local symbol space but has a value for this element.
+			bound := false
+			if p.computed_binding != nil && position.kind == .Expr_Ident do _, bound = computed_binding_value(p, file_index, n.b)
+			if !bound && (const_node_is_local(f, n.b) || (symbol != 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Global)) {
+				comptime_fail_variable_read(ev, file_index, position.token)
+				return {}, false
+			}
+		}
+		part := constant_projection_step(p, file_index, node, base, constant_read = ev.constant_value) or_return
 		return constant_wrap_union(ev, file_index, n.token, part, expected)
 	}
 
@@ -6442,6 +6741,9 @@ publish_constant_value :: proc(p: ^Program, sym: ^Symbol_Info, cid: u32, type: T
 
 @(private = "file")
 check_module_constant_expression :: proc(p: ^Program, file: File_Id, value: u32, declared: Type_Id) -> Type_Id {
+	outer_failure := p.constant_operand_failure
+	p.constant_operand_failure = nil
+	defer p.constant_operand_failure = outer_failure
 	errors := p.error_count
 	cycles := p.cycle_count
 	actual := check_module_operand(p, file, value, unevaluated = false, expected = declared, constant_initializer = true)
@@ -6541,13 +6843,28 @@ projection_interrupted :: proc(p: ^Program, errors, cycles: u32) -> bool #expand
 
 @(private = "file")
 const_symbol_evaluate_value :: proc(p: ^Program, resolved_id: u32, declared_type: Type_Id) -> (value: i64, ok: bool) {
+	previous := p.constant_operand_failure
+	failure: Constant_Operand_Failure
+	if !p.checking_probe do p.constant_operand_failure = &failure
+	initial_errors := p.error_count
+	initial_cycles := p.cycle_count
+	defer {
+		p.constant_operand_failure = previous
+		if !ok && failure.kind != .None && !p.symbols[resolved_id].const_evaluated && !p.table_full && !p.parallel_abort &&
+		!projection_interrupted(p, initial_errors, initial_cycles) {
+			evaluation := Comptime_Eval {program = p, constant_value = true}
+			report_constant_operand_failure(&evaluation, &failure)
+			if evaluation.had_error do comptime_error_report(p, &evaluation)
+		}
+	}
 	sym      := &p.symbols[resolved_id]
 	fi       := sym.file_index
 	f        := p.files[fi]
 	n        := f.ast.nodes[sym.decl_node]
 	val_node := n.b
 	vn       := f.ast.nodes[val_node]
-	if vn.kind == .Expr_Nil {
+	if vn.kind == .Expr_Nil || (vn.kind == .Expr_Unary && f.ast.tokens[vn.token].kind == .Ampersand && vn.a != parser.NO_NODE &&
+		(f.ast.nodes[vn.a].kind == .Expr_Index || f.ast.nodes[vn.a].kind == .Expr_Selector)) {
 		return evaluate_checked_constant(p, resolved_id, fi, val_node, declared_type)
 	}
 	if (vn.kind == .Expr_Call || vn.kind == .Expr_Cast) && vn.b != parser.NO_NODE && f.ast.nodes[vn.b].next == parser.NO_NODE {
@@ -6699,9 +7016,11 @@ const_symbol_evaluate_value :: proc(p: ^Program, resolved_id: u32, declared_type
 				part  := TYPE_INVALID
 				found := false
 				if !found_stored {
-					_, _, part, _, found = resolve_const_aggregate_node(p, fi, val_node, order_index = true)
+					_, _, part, _, found = resolve_const_aggregate_node(p, fi, val_node, order_index = true, stored = &stored)
 					if projection_interrupted(p, errors, cycles) do return 0, false
-					if !found {
+					found_stored = found && stored.kind != .Invalid
+					// Only settlement or newly published storage can add a result after the literal walk.
+					if !found && (!p.symbols[root].const_settled || p.symbols[root].kind_data.constant.comptime_id != 0) {
 						stored, found_stored = stored_projection(p, fi, val_node)
 						if projection_interrupted(p, errors, cycles) do return 0, false
 					}
@@ -6712,7 +7031,7 @@ const_symbol_evaluate_value :: proc(p: ^Program, resolved_id: u32, declared_type
 					if id == 0 do return 0, false
 					return publish_constant_value(p, sym, id, stored.type_id)
 				}
-				if found && part != TYPE_INVALID {
+				if found && !found_stored && part != TYPE_INVALID {
 					info := &p.types[type_unwrap_distinct(p, part)]
 					kind := info.kind
 					if (kind == .Bit_Field && info.size == 16) || kind == .Pointer || kind == .Rawptr {

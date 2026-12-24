@@ -21,6 +21,15 @@ Keep only higher example counts in `tools/formulatool/src/commands/docs_coverage
 Each source block has one owner. A module comment cannot also document the first declaration
 or supply a second copy of its example. Keep the chosen file and source position to distinguish
 this case from two authors using the same words at different positions.
+Check ownership on each target. A platform file can become the first source with a comment
+when build tags remove other files. Keep the shared `std:os` overview in `doc.fm` so it
+takes precedence over the first operation. The Direct3D 12 drivers share one example
+in `doc.fm` so selecting the Windows driver cannot hide the example.
+
+In `std:sys/allocators`, `defaults.fm` shows the initial context on Linux and Windows.
+When the target omits those defaults, `memory.fm` supplies a separate overview and example.
+The example accepts allocation failure and releases the whole returned slice on success.
+Modus rounds allocations up to pages. Targets without a memory service always fail the request.
 Check references and examples in documented fields, enum members and union variants too.
 Match a checked struct field to its written field by file and name token. A field created by
 `#insert` cannot take a comment from a written field. Aliases do not repeat field comments.
@@ -53,7 +62,15 @@ Check these modules in the full suite with Modus staged. The Windows docs check 
 
 The docs check extracts every Formula block from the guide HTML and decodes it with the site highlighter's decoder. It runs standalone programs, checks their exit status, and runs the test examples with `formula test`. It supplies local files for the build and module examples and selects the foreign library check for the host. A failed check gives the source location of the block.
 
-## Compiler commands (`src/driver/docs.fm`)
+## Compiler commands (`src/commands/docs.fm`)
+
+Every public `base:` declaration needs a signature and a comment. The checker adds
+`base:compiler.HAS_SIMD` without a syntax node. Emit the synthetic constant at its
+position in the symbol list, using its checked value. It reports compiler support
+for SIMD. It cannot certify which instructions the running CPU supports.
+
+For conditional declarations such as `std:sys/c.wchar_t`, put the comment inside
+each branch. Only the selected declaration owns the comment.
 
 - **`formula docs [--private] <folder_or_file|base:builtin|base:intrinsics|base:compiler>`** runs the real front end (`Source`, `Program`, `Types`, with `check_only = true`) and writes deterministic JSON to stdout:
   - `module`: module name, source path, module doc comment, and ordered list of files.

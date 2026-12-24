@@ -354,6 +354,7 @@ The flag identifies a generic declaration. The checker still decides which argum
 - **Read binary operands only when the expected type needs them.** Most destinations cannot require a check of the integer constant before checking the operands.
 
 - **The checker converts array keys to positions.** Keep name lookup, range bounds and inferred counts together in `checker/array_keys.fm`.
+  Evaluate each key in its own constant operand failure scope, so E4039 keeps priority in module and body scopes.
   Subtract the lowest enum index before narrowing the position. A positional element after a range follows its last index.
   A key can read an earlier element of the same literal. That read ends at the active key.
   Other reads see the last write. Without an earlier write, the request graph must still detect a cycle.

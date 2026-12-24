@@ -52,8 +52,16 @@ constant_projection_value :: proc(p: ^Program, file: File_Id, node: u32, element
 
 @(private)
 fold_projection_value :: proc(p: ^Program, file: File_Id, node: u32, element: Type_Id) -> (Comptime_Value, bool) {
-	ev := Comptime_Eval {program = p, constant_value = true}
+	outer_failure := p.constant_operand_failure
+	failure: Constant_Operand_Failure
+	p.constant_operand_failure = &failure if !p.checking_probe && p.codegen_mode == .None else nil
+	defer p.constant_operand_failure = outer_failure
+	errors := p.error_count
+	cycles := p.cycle_count
+	ev     := Comptime_Eval {program = p, constant_value = true}
 	value, known := constant_value_fold(&ev, file, node, element)
+	if !known && failure.kind != .None && !ev.had_error && !p.table_full && !p.parallel_abort &&
+	!projection_interrupted(p, errors, cycles) do report_constant_operand_failure(&ev, &failure)
 	if known && !ev.had_error do value = comptime_coerce(&ev, value, element, file, p.files[file].ast.nodes[node].token)
 	if ev.had_error && !ev.error_reported && p.codegen_mode == .None && !constant_dependency_blocked(p) && !(p.waiting_mode && p.waiting_hit) {
 		comptime_error_report(p, &ev)
@@ -83,7 +91,7 @@ fold_literal_element :: proc(ev: ^Comptime_Eval, file: File_Id, node: u32, eleme
 }
 
 @(private)
-stored_root :: proc(p: ^Program, file: File_Id, node: u32, settle := true) -> (value: Comptime_Value, ok: bool) {
+stored_root :: proc(p: ^Program, file: File_Id, node: u32, settle := true, deferred: ^bool = nil) -> (value: Comptime_Value, ok: bool) {
 	source := p.files[file]
 	n      := source.ast.nodes[node]
 	if n.kind == .Expr_Ident && p.codegen_mode != .Static_Data {
@@ -116,10 +124,15 @@ stored_root :: proc(p: ^Program, file: File_Id, node: u32, settle := true) -> (v
 	}
 	if info.const_busy || !info.const_evaluated do return {}, false
 	id := info.kind_data.constant.comptime_id
+	if id == 0 && info.const_is_string {
+		kind := p.types[type_unwrap_distinct(p, info.type_id)].kind
+		if kind == .String || kind == .Untyped_String do return constant_text_value(constant_symbol_text(p, info), info.type_id), true
+	}
 	if info.const_is_code && id == 0 {
 		return {kind = .Code, type_id = TYPE_CODE, str_val = info.kind_data.constant.extra.text,
 			object_id = u32(info.file_index), byte_offset = u32(info.kind_data.constant.value)}, true
 	}
+	if id == 0 && deferred != nil do deferred^ = info.const_is_array && info.const_settled
 	if id == 0 || id >= p.comptime_value_count do return {}, false
 	return p.comptime_values[id], true
 }
@@ -197,14 +210,14 @@ code_arguments :: proc(p: ^Program, value: Comptime_Value) -> (Comptime_Value, b
 	return {kind = .Object, type_id = array, object_id = object}, true
 }
 
-constant_projection_step :: proc(p: ^Program, file: File_Id, node: u32, base: Comptime_Value, unknown_index: ^bool = nil) -> (value: Comptime_Value, ok: bool) {
+constant_projection_step :: proc(p: ^Program, file: File_Id, node: u32, base: Comptime_Value, unknown_index: ^bool = nil, constant_read := false) -> (value: Comptime_Value, ok: bool) {
 	if base.kind == .Code_Arguments && p.files[file].ast.nodes[node].kind == .Expr_Index {
-		index := eval_const_typed(p, file, p.files[file].ast.nodes[node].b)
-		if !index.ok {
+		position, known := constant_array_position(p, file, p.files[file].ast.nodes[node].b)
+		if !known {
 			if unknown_index != nil do unknown_index^ = true
 			return {}, false
 		}
-		return constant_object_index(p, base, array_index_position(p, index))
+		return constant_object_index(p, base, position)
 	}
 	if base.type_id == TYPE_INVALID do return {}, false
 	source   := p.files[file]
@@ -212,10 +225,21 @@ constant_projection_step :: proc(p: ^Program, file: File_Id, node: u32, base: Co
 	concrete := type_unwrap_distinct(p, base.type_id)
 	info     := &p.types[concrete]
 	if n.kind == .Expr_Index {
-		position, known := constant_array_position(p, file, n.b, info)
-		if !known {
+		if info.kind == .Struct do return {}, false
+		key   := info.index_enum if info.kind == .Array else TYPE_INVALID
+		index := constant_position_operand(p, file, n.b, key)
+		if !index.ok {
 			if unknown_index != nil do unknown_index^ = true
 			return {}, false
+		}
+		position := array_index_position(p, index, info)
+		// Type queries and ordinary code must leave the bounds check to the executed read.
+		if p.codegen_mode == .None && !p.checking_probe && (constant_read || p.constant_evaluation != nil) &&
+		(info.kind == .Slice || info.kind == .String || info.kind == .Untyped_String) {
+			if length, known := constant_object_length(p, base); known && position >= length {
+				program_error_index_bounds(p, file, error_place_node(n.b), index, base.type_id, &length)
+				return {}, false
+			}
 		}
 		return constant_object_index(p, base, position)
 	}
@@ -266,7 +290,7 @@ constant_projection_step :: proc(p: ^Program, file: File_Id, node: u32, base: Co
 
 // A committed object can have no literal syntax. Resolve its path from the binding outwards.
 // A scalar reader can try the selected initializer before it asks for the backing object.
-stored_projection :: proc(p: ^Program, file: File_Id, node: u32, settle := true, unknown_index: ^bool = nil) -> (value: Comptime_Value, ok: bool) {
+stored_projection :: proc(p: ^Program, file: File_Id, node: u32, settle := true, unknown_index: ^bool = nil, constant_read := false) -> (value: Comptime_Value, ok: bool) {
 	if node == parser.NO_NODE do return {}, false
 	source  := p.files[file]
 	current := node
@@ -305,12 +329,21 @@ stored_projection :: proc(p: ^Program, file: File_Id, node: u32, settle := true,
 
 	if value.kind == .Invalid {
 		if path.count == 0 do return {}, false
-		value = stored_root(p, file, current, settle) or_return
+		if p.constant_operand_failure != nil do remember_constant_operand_failure(p, file, current)
+		deferred := false
+		known: bool
+		value, known = stored_root(p, file, current, settle, &deferred)
+		if !known {
+			if !settle || !deferred || path.count < 2 || constant_dependency_blocked(p) do return {}, false
+			if p.codegen_mode != .None || p.parallel_mode || p.parent_program != nil do return {}, false
+			_, _, _, _, found := resolve_const_aggregate_node(p, file, node, stored = &value)
+			return value, found && value.kind != .Invalid
+		}
 	}
 
 	for path.count > 0 {
 		path.count -= 1
-		value       = constant_projection_step(p, file, path.items[path.count], value, unknown_index) or_return
+		value       = constant_projection_step(p, file, path.items[path.count], value, unknown_index, constant_read) or_return
 	}
 
 	return value, true
