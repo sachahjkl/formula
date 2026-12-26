@@ -532,6 +532,12 @@ Keep relative paths and module boundaries. A check-only mode reports drift witho
 Do not silently stage files or read a moving branch during export. A hook for a partial commit must export the staged snapshot.
 Compilation from the structured source never depends on the presence or freshness of this target.
 
+The [guide](../../../site/guide/index.html#structured-source) reuses the first text program for its first database.
+This keeps the source, target and mode fixed while the input changes. Verify the exit status and the executable bytes.
+Keep the pin outside the file. The pin identifies one complete generation, including any saved draft.
+A hook must name the previous export and the current generation separately.
+Keep the previous pin with the export so the hook can check the tracked files against their original input.
+
 ## Editing a program through views
 
 The editor belongs in the Formula distribution, alongside the build inspector. The graph and operations must also work in a headless client.

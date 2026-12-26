@@ -73,6 +73,7 @@ Subcommands:
 | `formula check <root>` | Parse and typecheck a `.fm` file or module directory without emitting output. |
 | `formula run <file> [proc] [args...]` | Compile and execute `proc` (`main` by default). |
 | `formula build <root> [-o <path>] [--target ...]` | Compile an executable or Modus `.module`, or run a `build.fm` build program with top-level `#run`. |
+| `formula source <action> <input>` | Capture, inspect, edit or export [structured source](#structured-source). |
 | `formula test <file\|dir> [--mode both\|debug\|release] [--write-ir]` | Run one `.fm` test file or every `.fm` test file in a directory, in debug and in release (`--mode` picks one): `@(test)` procedures, `// expected-error:` annotations, `// ir:` patterns (`--write-ir` writes the current IR into them). |
 | `formula docs <target> [--private]` | Emit JSON API documentation for a module directory or `base:` package. |
 | `formula ir <file> [proc]` | Print SSA IR per procedure. Use `--release --cost` for local operand paths, live values and loop dependencies instead. |
@@ -86,6 +87,24 @@ Subcommands:
 | `formula --version` | Print the compiler version and build identity. |
 
 The commands `tokens` (token spans as JSON), `code` (machine code in hexadecimal), `pins` and `lpf` (the language provider) serve the project tool, the site and the editors; the help does not list them.
+
+### Structured source
+
+Use the [guide](https://formula.modus.systems/guide/#structured-source) for the first capture.
+The `.fms` extension covers three profiles. Choose the command for the source you have:
+
+- `formula source import` creates a compact FMS snapshot for a subset of the language.
+- `formula source freeze` captures an immutable FMPK graph.
+- `formula source freeze --portable --database` creates an FMDB database with branches, named changes and drafts.
+
+Use only trusted captures. Compile-time code can run during checking.
+Keep the `blake3` value from `--format json` outside the file. Pass it as `--syntax-digest` to build, inspect or export.
+For a direct build, match the captured target and build mode. The compiler reads the graph without parsing the text again.
+
+For `source edit`, obtain `--base` from the `snapshot` field of `source show --format json`.
+After each append, save the new file pin. Refresh the snapshot before the next edit.
+Build and export use the published program. Resume a draft only with `source open --in-place --resume-draft`.
+Use `source export --check` to detect text drift without writing. See `docs/structured-source.md` for the hook and recovery procedure.
 
 ### Format source files
 

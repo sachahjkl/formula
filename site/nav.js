@@ -306,22 +306,28 @@
 	const scriptEl = document.currentScript || document.querySelector("script[data-root]");
 	const root = (scriptEl && scriptEl.dataset.root) || "./";
 	if (!input || !panel || !list) return;
+	const drawer = input.closest(".bar-menu-content");
 
-	let index = null;
+	let worker = null;
+	let request = 0;
+	let pending = 0;
 	let selected = -1;
 	let shown = [];
 
-	const loadIndex = async () => {
-		if (index) return index;
-		const res = await fetch(root + "search-index.json");
-		index = res.ok ? await res.json() : [];
-		return index;
-	};
-
 	const closePanel = () => {
+		pending = 0;
 		panel.hidden = true;
+		list.textContent = "";
 		selected = -1;
 		shown = [];
+	};
+
+	const revealInDrawer = (first, last = first) => {
+		const top = drawer.getBoundingClientRect().top + drawer.clientTop;
+		const start = first.getBoundingClientRect().top - top;
+		const end = last.getBoundingClientRect().bottom - top - drawer.clientHeight;
+		// If the range is taller than the drawer, keep its start visible.
+		drawer.scrollTop += Math.min(start, Math.max(0, end));
 	};
 
 	const updateSelection = (next) => {
@@ -330,14 +336,15 @@
 		selected = next;
 		if (selected >= 0 && selected < items.length) {
 			items[selected].setAttribute("aria-selected", "true");
-			items[selected].scrollIntoView({ block: "nearest" });
+			if (!panel.hidden) {
+				if (drawer && barUsesDrawer()) revealInDrawer(items[selected]);
+				else items[selected].scrollIntoView({ block: "nearest" });
+			}
 		}
 	};
 
 	const renderResults = (matches) => {
-		list.textContent = "";
-		shown = matches.slice(0, 20);
-		selected = -1;
+		shown = matches;
 		if (shown.length === 0) {
 			const p = document.createElement("p");
 			p.className = "search-empty";
@@ -370,26 +377,31 @@
 			updateSelection(0);
 		}
 		panel.hidden = false;
+		if (drawer && barMenu?.open && barUsesDrawer()) {
+			revealInDrawer(input, list.firstElementChild);
+		}
 	};
 
-	input.addEventListener("input", async () => {
+	input.addEventListener("input", () => {
+		closePanel();
 		const q = input.value.trim().toLowerCase();
-		if (!q) { closePanel(); return; }
-		const all = await loadIndex();
-		const scored = [];
-		for (const item of all) {
-			const name = (item.name || "").toLowerCase();
-			const label = (item.label || "").toLowerCase();
-			const sig = (item.signature || "").toLowerCase();
-			const doc = (item.doc || "").toLowerCase();
-			if (name === q) scored.push([0, name.length, item]);
-			else if (name.startsWith(q)) scored.push([1, name.length, item]);
-			else if (name.includes(q)) scored.push([2, name.length, item]);
-			else if (label.includes(q)) scored.push([3, label.length, item]);
-			else if (sig.includes(q) || doc.includes(q)) scored.push([4, label.length, item]);
+		if (!q) return;
+		if (!worker) {
+			worker = new Worker(new URL("search.js", scriptEl.src));
+			worker.addEventListener("message", ({ data }) => {
+				if (data.request !== pending) return;
+				pending = 0;
+				if (data.matches) renderResults(data.matches);
+				else closePanel();
+			});
+			worker.addEventListener("error", () => {
+				worker.terminate();
+				worker = null;
+				closePanel();
+			});
 		}
-		scored.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-		renderResults(scored.map((x) => x[2]));
+		pending = ++request;
+		worker.postMessage({ request, q });
 	});
 
 	input.addEventListener("keydown", (e) => {
@@ -414,13 +426,18 @@
 			!/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "")) {
 			e.preventDefault();
 			if (barMenu && !barMenu.open) barMenu.open = true;
-			input.focus();
+			if (drawer && barUsesDrawer()) {
+				input.focus({ preventScroll: true });
+				revealInDrawer(input, panel.hidden ? input : list.firstElementChild);
+			} else {
+				input.focus();
+			}
 			input.select();
 		}
 	});
 
 	document.addEventListener("click", (e) => {
 		const result = e.target.closest("#site-search-list a");
-		if (!panel.hidden && (result || (!panel.contains(e.target) && e.target !== input))) closePanel();
+		if ((pending || !panel.hidden) && (result || (!panel.contains(e.target) && e.target !== input))) closePanel();
 	});
 })();

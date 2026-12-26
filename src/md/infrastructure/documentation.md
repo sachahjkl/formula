@@ -51,7 +51,15 @@ Check these modules in the full suite with Modus staged. The Windows docs check 
 - **Backticked symbol references.** Inside doc comments, `` `Name` `` or `` `mod.Name` `` resolves against the symbols of the current module and all documented modules. Resolved references render as clickable links with hover tooltips showing the target signature and first doc sentence.
 - **Runnable example blocks.** A fenced ```` ```formula ```` block inside a doc comment is a runnable example. Each example must compile and run under `formula` (returning `0` or passing `#assert` / `assert` checks). The project tool extracts and runs every example during verification so examples cannot drift from the language or libraries.
 
-The docs check extracts every Formula block from the guide HTML and decodes it with the site highlighter's decoder. It runs standalone programs, checks their exit status, and runs the test examples with `formula test`. It supplies local files for the build and module examples and selects the foreign library check for the host. A failed check gives the source location of the block.
+The docs check extracts each `<pre class="formula"><code>` program from the guide HTML with the site highlighter's decoder. It runs standalone programs, checks their exit status, and runs the test examples with `formula test`. It supplies local files for the build and module examples and selects the foreign library check for the host. A failed check gives the source location of the block.
+
+The site generator also colors explicitly marked code in hand-written pages.
+Use `<pre><code class="language-formula">` for Formula excerpts that the docs check does not run.
+Both Formula forms use the same lexer. Use `<pre><code class="language-sh">` for shell examples.
+The shell lexer marks command words, options, variables, strings, operators, and comments without executing code.
+It preserves the text, including line continuations and a literal `#` inside a word.
+The generator decodes and escapes the code once and leaves unmarked blocks and blocks with inline markup alone.
+If highlighting fails, generation reports the page. The docs check also looks for shell tokens in the generated guide.
 
 ## Compiler commands (`src/driver/docs.fm`)
 
@@ -73,14 +81,24 @@ The docs check extracts every Formula block from the guide HTML and decodes it w
   - **Presentation layout (`.layout-presentation`):** single-column `.page` for the home page (`index.html`), with the sticky top bar (`.bar`), site-wide search, and consistent footer (`.foot`). Its download section also shows what the newest version changed ("The changelog page"), and its player plays `site/demo.cast`, a recording of the real compiler ("The recording of the home page").
   - **Three-column documentation layout (`.layout-documentation`):** shared by Guide, Reference (`/ref/`), and Notes (`/notes/`):
     - **Top bar (`.bar`):** sticky header with logo, `Formula`, direct links to Overview, Benchmarks and GitHub, native Documentation and Project disclosures, site-wide `/` search input, and a native `<details class="bar-menu">` mobile drawer under `720px`. The bar keeps one row: when its links do not fit on one row, whatever the width, `site/nav.js` sets `.bar-compact` and the bar shows the drawer menu of narrow screens. The test reads the bar itself (an item of the row whose middle is off the middle of the first item), at load, when the fonts are ready, and at each change of the width of the bar (a `ResizeObserver`), so a new link needs no new breakpoint. The class needs `::details-content`, which keeps the left tree visible while the menu is closed; with no script, or without that selector, the bar wraps. `--bar-offset` is the real height of the bar, which `nav.js` sets (`--bar-height`, `45px`, with no script); every anchor target has `scroll-margin-top: calc(var(--bar-offset) + 16px)`, the sticky outline sits under the bar, and the scroll-spy reads that margin.
-    - **Left sidebar (`.tree`, `256px` fixed at `>= 720px`):** hierarchical navigation tree with CSS tree lines (`ul.tree-lines`), listing Guide sections, Reference modules grouped under `base:` and `library/` with clickable parent-module group roots (`is_group_root` linking `std:crypto`, `std:compress`, `std:media/image` directly with their submodules), and Notes articles.
+    - **Left sidebar (`.tree`, `256px` fixed at `>= 720px`):** hierarchical navigation tree with CSS tree lines (`ul.tree-lines`). It links to the Guide page, groups Reference modules under `base:` and `library/`, and lists Notes articles. The Reference group roots link to parent modules such as `std:crypto` with their submodules below.
+    - **Guide contents:** the Guide body has a hand-written table of contents with selected links grouped by task. It helps readers browse without JavaScript and does not specify which sections search indexes.
     - **Center column (`.text`):** `80ch` prose measure with full-width tables, code blocks, and SVG figures, breadcrumbs (`.crumbs`), and previous/next footer links (`.neighbours`).
     - **Right sidebar (`.outline`, `240px` sticky at `>= 1100px`):** native `<details class="outline">` ("On this page") showing grouped monospace symbols on Reference pages and the versions on the changelog page, with scroll-spy (`aria-current="location"`) in `site/nav.js`. Guide and Notes pages have no outline.
 - **Presentation rules:** No colored left borders. Hierarchy and active state use spacing, neutral hairlines, text weight and full-row backgrounds. Delete copy that repeats a heading or another control. Badges appear only for exceptions; declaration kinds and overload counts are plain text. A row with one destination is one link across the full row. Media and the terminal player reserve their final size so loading causes no layout shift. The terminal player shows one row skeleton that matches the recording grid.
 - **Reference pages (`build/site/ref/`):**
   - `ref/index.html`: module directory grouped by `base:` and `library/`, with one linked row per module and its summary. A second module tree is refused because it repeated the same list and text.
   - `ref/<module>.html`: module overview, highlighted declarations with clickable cross-references and hover tooltips, struct field layout tables (name, type, offset, size, doc), reverse references ("Taken by", "Returned by", "Used in"), GitHub source links (`file#Lline`), and rendered examples.
-- **Unified search (`build/site/search-index.json` + `site/nav.js`):** indexes Guide sections, Notes pages, every Reference module and symbol, and each version of the changelog, so `/` search works from every page on the site.
+- **Unified search:** `build/site/search-index.json` covers the Guide, Notes pages, every Reference module and symbol, and each changelog version.
+  The generator uses the Guide body it already read. It adds one entry per distinct `h2` or `h3` anchor.
+  It strips markup from each heading before decoding HTML entities. If the Guide is absent, only the Guide page entry remains for it.
+  The first query starts `site/search.js` as a worker. Pending queries share one request for the index.
+  After success, the worker keeps the parsed index. If loading fails, the next query can retry.
+  The worker ranks matches by class, then by length. The original index order resolves ties.
+  It returns at most 20 results. `site/nav.js` accepts only the current request.
+  When the query changes, the panel clears the selection and removes all links before the next response.
+  Clearing the field, pressing Escape or clicking outside cancels the request even before the panel opens.
+  The compact drawer keeps one scrollable column without overlap and scrolls to show the search field and first result.
 - **Addresses for search engines:** each page names one canonical address under `SITE_ADDRESS`, the form that the links of the site use (`guide/`, `ref/std/strings/`, `changelog`). GitHub Pages answers for the same page at `x.html`, `x` and `x/index.html`; without a canonical link, a search engine splits one page into several. `sitemap.xml` lists the same addresses, from the list that writes the pages, so a page cannot be written and left out of it. `robots.txt` names the sitemap. The home page carries `WebSite` structured data, which gives the name that a search engine shows for the site.
 
 Desktop sidebars scroll independently to reveal the current link. Moving the document
