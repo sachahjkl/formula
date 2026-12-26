@@ -63,6 +63,11 @@ Keep this rule in `std:archive/zip` so that callers never have to edit writer me
 Use the platform extractor as an independent check of the archive before running the extracted compiler.
 Clear `FORMULA_ROOT` and `FORMULA_ANALYZER_BUILD_PROJECT` in each child on both platforms.
 An inherited installation can hide a missing library in the archive. Only a build from a staged source tree selects its local library explicitly.
+Stop EditorConfig and project discovery at the private staging directory. Both the bundle and the extraction tests run below that directory.
+A rule in the output directory once turned A1004 into an error in the standard library test.
+It can also change the settings recorded in `compiler.fms`. Use the default settings for this staged release tree.
+A parent `lexicon.lex` once selected an unrelated analyzer for the extracted compiler.
+Keep both boundary files outside the bundle. Test both variants with conflicting settings and an unresolved analyzer in the parent directory.
 
 After download, check each SHA-256 file against the expected name and bytes. Compare each stable archive with its versioned copy.
 Stage only those files for publication. A manual run stops after verification, even when it targets a tag.
