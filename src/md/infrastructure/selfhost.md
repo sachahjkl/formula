@@ -27,7 +27,12 @@ This dispatch skips the Linux job and both fuzz jobs so it consumes no campaign 
 1. **Zero-C Seed -> Bootstrap**: `bootstrap/` (`hex0 -> hex2 -> m0 -> proto -> bridge -> seed`) compiles `src/bootstrap` into `build/bootstrap/stages/bootstrap[.exe]` with zero C compiler, assembler, or linker.
 2. **Debug Fixed Point**: `bootstrap --threads 1` compiles `src/driver` into `debug-1`, and `debug-1` compiles `src/driver` into `debug-2`. `debug-1` and `debug-2` MUST be identical byte for byte, then copied to `build/formula-debug[.exe]`.
 3. **Release Fixed Point**: `debug-1 build --release` compiles `src/driver` into `release-1`, and `release-1 build --release` compiles `src/driver` into `release-2`. `release-1` and `release-2` MUST be identical byte for byte, then copied to `build/formula[.exe]`. Their size is no check: debug selects the IR with no pass, and release inlines, unrolls and vectorises, so its code can be larger than the debug code.
-4. **Full suite & target battery**: `selfhost_test` runs the 22 positive + 23 negative `tests/compiler/` battery, verifies `--release --no-simd` emits zero implicit SSE2 `movdqu` bytes, verifies deterministic Windows PE32+ (`--target windows`) and Modus v9 `.module` (`--target modus`, live W^X execution), verifies `--emit obj` ELF64 `ET_REL` linking and live execution, builds and runs `tools/formulatool` in debug and `--release`, and executes all 291 `tests/*.fm` files and 9 `tests/language/*.fm` files in debug, `--release`, and `--release --cpu=x86-64-v3` modes.
+4. **Target checks and test discovery.** On Linux, `formulatool selfhost-test` runs the positive and negative compiler cases.
+   It checks `--release --no-simd` for implicit SSE2 `movdqu` instructions and compares Windows PE32+ images.
+   It executes exports of a Modus v9 module and links and runs ELF64 objects.
+   It also builds and runs `formulatool` in debug and release modes.
+   The release compiler runs `test tests` and `test tests/language`. Both commands discover the files and run both modes.
+   When the full suite calls the same checks, its own steps run those two directories. Count the files once.
 - **Windows PE32+ stack probes & project tool invariants**: `codegen/pe.fm` sets `PE_STACK_RESERVE_DEFAULT :: u64(0x800000)` (`8 MiB`) and `PE_STACK_COMMIT_DEFAULT :: u64(0x1000)` (`4 KiB` initial commit) with prologue guard-page probes so multi-page stack frames grow safely on Windows. `tools/formulatool/` and `tools/module_run/` use `os.heap_allocator()`-backed `memory.Growing_Arena` working memory, and `formulatool check` enforces `stdlib_check` (forbidding fixed `^memory.Arena` outside `library/memory/`) and `repo_hygiene_check`.
 
 ## A compiler of build/ records its sources
@@ -67,3 +72,26 @@ Check the debug and release results for `tests/` and `tests/language/` separatel
 Record skipped steps with their prerequisites. A successful fixed point alone says nothing about a skipped target.
 
 `packages.default` in `flake.nix`, `formulatool package`, and GitHub Releases bootstrap from `bootstrap/` with zero C compilers, verify the pure-Formula debug (`build/formula-debug`) and `--release` (`build/formula`) fixed points, and ship the pure-Formula self-hosted binary as `formula` / `formula.exe`.
+
+### Compatibility across published releases
+
+Freeze the consumer history before selecting revisions. For each release, use its GitHub publication time in UTC.
+Follow the first parents of each consumer. Select the last commit at or before that time and keep its dependency pins.
+This tests the source a user had when the compiler shipped. A later migration can hide a break.
+
+The reconstruction on `workhorse` used 15 consumers and two builds per consumer: the tool and the application entry point.
+For Modus, the second build used `tools/modustool/build.fm`.
+An object build checks compilation only. Test linking and execution separately.
+
+| Compiler | Revision | Published (UTC) | Passed | Failed | Blocked before build | Both builds passed |
+|---|---|---|---:|---:|---:|---|
+| 0.21.0 | `9c619568` | 2026-12-14 10:22:46 | 30 | 0 | 0 | All 15 |
+| 0.22.0 | `749b764b` | 2026-12-17 09:22:16 | 2 | 28 | 0 | Trame |
+| 0.23.0 | `f7f5bb66` | 2026-12-17 21:00:07 | 4 | 24 | 2 | Modus and Trame |
+
+For 0.23.0, Wren's JavaScript engine failed to build with E3168 at `src/wasm/wasi.fm:98:13`.
+Both extra builds with a prepared engine also failed. Keep those runs separate from the two blocked builds.
+Only 0.21.0 passed all 30 builds. These releases do not meet the three-release requirement.
+
+Record a build of adapted sources separately, even if it keeps the original Git revision.
+Include the source diff and any change to a dependency pin. Repeated build modes and thread counts count as one release.
