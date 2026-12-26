@@ -109,8 +109,9 @@ each branch. Only the selected declaration owns the comment.
     - **Right sidebar (`.outline`, `240px` sticky at `>= 1100px`):** native `<details class="outline">` ("On this page") showing grouped monospace symbols on Reference pages and the versions on the changelog page, with scroll-spy (`aria-current="location"`) in `site/nav.js`. Guide and Notes pages have no outline.
 - **Presentation rules:** No colored left borders. Hierarchy and active state use spacing, neutral hairlines, text weight and full-row backgrounds. Delete copy that repeats a heading or another control. Badges appear only for exceptions; declaration kinds and overload counts are plain text. A row with one destination is one link across the full row. Media and the terminal player reserve their final size so loading causes no layout shift. The terminal player shows one row skeleton that matches the recording grid.
 - **Reference pages (`build/site/ref/`):**
-  - `ref/index.html`: module directory grouped by `base:` and `library/`, with one linked row per module and its summary. A second module tree is refused because it repeated the same list and text.
-  - `ref/<module>.html`: module overview, highlighted declarations with clickable cross-references and hover tooltips, struct field layout tables (name, type, offset, size, doc), reverse references ("Taken by", "Returned by", "Used in"), GitHub source links (`file#Lline`), and rendered examples.
+  - `ref/index.html` groups modules by collection: `base:`, `std:` and `formula:`. Show each module and its summary once.
+  - `ref/<collection>/<module>/index.html` holds the overview, declarations, layout tables, references, GitHub source links and examples.
+    For example, the checker page is `ref/formula/checker/index.html`. Its overview comes from the module comment in `src/checker/doc.fm`.
 - **Unified search:** `build/site/search-index.json` covers the Guide, Notes pages, every Reference module and symbol, and each changelog version.
   The generator uses the Guide body it already read. It adds one entry per distinct `h2` or `h3` anchor.
   It strips markup from each heading before decoding HTML entities. If the Guide is absent, only the Guide page entry remains for it.

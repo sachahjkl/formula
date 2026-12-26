@@ -4,9 +4,20 @@
 
 This file says what the compiler gives, what the build program writes, and how a module runs on a Linux host.
 
-## The rule: the compiler writes no format
+## Native images and WebAssembly
 
-The compiler gives facts: the image of the program (its bytes, rebases, references, procedures, globals, exports and line rows, `image.Image` of `std:binary/image`). It writes no file format: each output calls the writer of its format in `std:binary`, the writer that build programs call too. Since step 5 of [backends.md](backends.md) this holds with no exception: `formula build` writes the Linux executable with `elf.executable_file`, the Windows executable with `pe.windows_file`, the objects with `elf.object_file` and `pe.object_file`, and the module of modus with `std:binary/modus`. The WebAssembly target `freestanding-wasm64p32` selects instructions from the shared SSA IR. Its start section runs global initializers and `@(init)` procedures at instantiation.
+A native workspace and a direct build can use the same writers because they supply the same `image.Image` from `std:binary/image`.
+It records bytes, rebases, references, procedures, globals, exports and line information.
+Keep target and library selection in the compiler. Keep native file layout in `std:binary`.
+
+On Linux amd64, `commands.emit_linux_executable` selects `elf.executable_file` for a standalone program.
+For system imports, `commands.link_linux_executable` resolves the libraries and calls `elf.dynamic_executable_file`.
+Windows uses `pe.windows_file`. Relocatable objects use `elf.object_file` or `pe.object_file`.
+Modus modules use `std:binary/modus`.
+
+WebAssembly needs structured control flow and function indices.
+The `freestanding-wasm64p32` target uses `formula:backend/wasm` to encode the checked IR directly.
+If the module needs initialization, its start function runs global initializers and `@(init)` procedures at instantiation.
 
 | Output | Who writes it | User |
 |---|---|---|
@@ -14,8 +25,11 @@ The compiler gives facts: the image of the program (its bytes, rebases, referenc
 | The debug object of a module | The writer of modus, `modus:contract/debug_object`, translated, run by the build program | The stop reports and the debugger of modus |
 | The ELF wrapper of a module | A source module of formula, run by the build program | A Linux host: the tests of the compiler, the host tools |
 | An EFI application (PE32+) | `library/binary/pe` (`std:binary/pe`), run by the build program | The firmware: the boot program of modus |
-| A Windows executable (PE32+ `.exe`) | `library/binary/pe` (`std:binary/pe`) with `library/sys/windows` (`std:sys/windows`), run by the build program | Native Windows x86-64 programs (`SUBSYSTEM_WINDOWS_CUI` / `SUBSYSTEM_WINDOWS_GUI`), cross-compiled with no external linker |
-| A dynamic Linux executable (ELF64) | `library/binary/elf` (`elf.file_dynamic`, `elf.write_dynamic`), run by the build program | Linux x86-64 programs dynamically linking C `.so` shared libraries (`PT_INTERP`, `PT_DYNAMIC`, `.dynsym`, `.dynstr`, `.hash`, `.rela.dyn`, `.got`) with no external linker |
+| A Windows executable (PE32+ `.exe`) | `std:binary/pe` with `std:sys/windows` for a direct build or a build program | Windows amd64 console and GUI programs |
+| A standalone Linux executable (ELF64) | `std:binary/elf` | Linux amd64 programs without a dynamic loader |
+| A dynamic Linux executable (ELF64) | `std:binary/elf` writes the image for the compiler or a build program | Linux amd64 programs with shared libraries and a dynamic loader |
+| A relocatable object (ELF64 or COFF) | `std:binary/elf` or `std:binary/pe` | Linkers and tools that read object files |
+| A WebAssembly module | `formula:backend/wasm` | WebAssembly runtimes |
 
 An object without `main` uses each concrete procedure and global of the root module as a reachability root. A top-level `#run` does not change those roots or suppress the object writer.
 

@@ -52,30 +52,41 @@ the checker's arena would outlive the evaluation.
 
 ## The two modes
 
-- **One pipeline and one IR.** Both modes lower each procedure to the SSA IR (`ir.lower_procedure`), allocate its registers (`register_allocate`, `src/backend/register_allocate.fm`) and select its instructions (`ssa_emit_procedure`, `src/backend/amd64/select.fm`). Every other phase is the same code in both modes.
-- **Debug runs no pass.** The lowering folds constants as it builds each instruction; nothing else changes the IR before the allocation. The lowering does not read the mode: it gives the same IR to each mode.
-- **Release runs `ir.optimize_release`** (`src/ir/opt_pipeline.fm`) between the lowering and the allocation ("The optimisations").
-- **The allocator and the selector are the same in both modes.** Debug code gets the weights, the hints and the block order of release. If the debug build misses its floor, [one_ir.md](one_ir.md) ("Refused forms") gives the answer.
-- **One code generator, no fallback.** `emit_procedure` (`src/codegen/parallel.fm`) is the one seam: an `#asm` procedure is written as it is (`src/backend/amd64/asm_procedure.fm`, with the assembler of `std:arch/amd64`), and every other procedure goes through the IR. A procedure that the lowering, the check of its calling convention or the allocator refuses is an internal compiler error: `procedure_refusal_report` names the procedure, the construct and the line of the compiler that refused it, in symbol order, and the build fails. `--no-simd` is a flag of the passes and of the selection, not of a path ([one_ir.md](one_ir.md), "Step 2, conventions, the startup and `--no-simd`").
-- **The semantics are the same.** The bounds checks, the integer rules and the float results do not change with the mode ([../features/language.md](../features/language.md), "Semantics"). A test that passes in one mode and fails in the other is a fault of the compiler. `selfhost_test` runs each test in debug, `--release` and `--release --cpu=x86-64-v3`.
-- **Debug adds checks of the program.** `lower_debug_check` checks overlapping `#no_alias` slice parameters, and relative pointers that do not fit their width. Each one reports its message and its place through the handler of the context, as the checks of each mode do. The lowering marks them, and the first pass of release removes them (`opt_debug_checks_remove`).
-- **Each mode is deterministic.** The two modes give different bytes; each one gives the same bytes at each build.
+Both modes lower checked procedures with `ir.lower_procedure`.
+For native targets, `backend.legalize` expands operations that the target cannot select directly.
+Debug uses the legalized IR. Release runs `ir.optimize_release` before register allocation.
+Both modes use the same register allocator and target selector.
+
+`emit_procedure` in `src/backend/parallel.fm` sends explicit `#asm` bodies to the amd64 assembler.
+For other native procedures, a refusal during lowering, legalization or allocation stops the build.
+Report the procedure and the reason in symbol order. A second implementation of a rejected construct can hide disagreements between modes.
+See [one IR](one_ir.md).
+
+The modes share the [language rules](../features/language.md), including bounds checks and arithmetic.
+Debug also checks some programmer promises, such as disjoint slice arguments to `#no_alias`.
+Lowering marks these checks so `opt_debug_checks_remove` can remove them in release.
+Compare results on programs that meet their promises. Compare executable bytes within each mode across thread counts and schedules.
 
 ## The pipeline
 
 | Phase | Code | Unit of work | Parallel | Output |
 |---|---|---|---|---|
-| Load: read, lex, parse | `checker/loader.fm`, `std:lang/lexer`, `std:lang/parser` | File, or chunk of a large file | Yes | The `Ast` of each file, in `Program.files` |
+| Load text | `checker/loader.fm`, `std:lang/lexer`, `std:lang/parser` | File or file chunk | Yes | Syntax in `Program.files` |
+| Load a verified graph | `checker/frozen.fm`, `checker/syntax_snapshot.fm` | Captured file | Parallel decoding | Syntax in `Program.files` |
 | Declarations (passes 1 to 3) | `checker/decls.fm`, `checker/types.fm` | Module, declaration | Procedure signatures only | Symbols, types, layouts, constants, signatures |
 | Bodies (pass 4) | `checker/pass4.fm`, `expr.fm`, `stmt.fm`, `poly.fm` | Procedure body | Yes, in waves | `node_types`, `node_symbols`, locals, instances |
 | Context closure (pass 5) | `checker/stmt.fm` | Program | No | `uses_context` of each procedure |
-| Top-level `#run` (pass 6) | `checker/comptime.fm`, `checker/workspace.fm` | Directive | No | Constants, generated code, the work of build programs |
-| Reachability | `codegen/reachability.fm` | Output | No | The procedures, globals and constant arrays that the roots of the output reach |
-| Generate | `backend/parallel.fm`, `src/ir`, `src/backend`, `backend/amd64/select.fm` | Procedure | Yes | Bytes, patches and deferred read-only data of each procedure |
-| Merge | `backend/parallel.fm` | Program | No | One code buffer in symbol order, read-only data, patches |
-| Write | `codegen/outputs.fm`, `pe.fm`, `workspace_img.fm`, `wasm_*.fm`, and the writers of `std:binary` | Output | No | The file |
+| Top-level `#run` (pass 6) | `checker/decls.fm`, `checker/comptime.fm`, `ir/interpret.fm` | Directive | No | Compile-time effects and workspace operations |
+| Reachability | `codegen/reachability.fm`, `codegen/reachability_batch.fm` | Symbol | Workers can scan batches | Procedures, globals and constant arrays reachable from the roots |
+| Generate native code | `backend/parallel.fm`, `ir/lower.fm`, `backend/amd64/select.fm` | Procedure | Yes | Bytes, patches and deferred read-only data |
+| Merge native code | `backend/parallel.fm` | Program | No | Code in symbol order, read-only data and patches |
+| Write a native output | `codegen/workspace_img.fm`, `codegen/outputs.fm`, `codegen/pe.fm`, `commands/build.fm`, `std:binary` | Output | No | Image or file |
+| Emit WebAssembly | `backend/wasm/emit.fm` | Module | No | WebAssembly module |
 
-- **The data between the stages**: `Ast` (`library/lang/parser/parser.fm`), `Program` (`src/checker/program.fm`), `Ir_Function` (`src/ir/ir.fm`), `Register_Allocation` (`src/backend/register_allocate.fm`) and `Codegen` with its `Byte_Buffer` of `std:arch/amd64` (`src/codegen/state.fm`). [one_ir.md](one_ir.md) gives the contract of each stage.
+- **The data between stages.** Both inputs supply syntax for a `Program`. Lowering produces an `Ir_Function` for each checked procedure.
+  Native selection uses `Register_Allocation` and records output in `Codegen` (`src/backend/state.fm`). See [one IR](one_ir.md).
+- **Reachability.** Workers can collect references in parallel. The coordinator applies their marks in queue order.
+  Keep the queue order independent of the worker count. It determines which references the compiler follows next.
 - **Declaration waves.** A pending top-level condition or insertion can supply a name to an earlier declaration.
   Choose the wait policy before resolving symbols. Changing it during a wave makes unrelated declarations depend on source order.
   A closed build uses the same waits as a workspace until no declaration advances. Then it reports unresolved dependencies.
@@ -875,9 +886,10 @@ The fold reuses each binary operand's opcode for replacement and constant checks
   After layout, the size of the initialized prefix determines which slots the serializer can write.
   A workspace with a checked entry must produce the same bytes as a direct build.
   A workspace without one keeps static initializers because a build program selects its entry after compilation.
-- **The compiler writes**: static ELF64 executables and relocatable `ET_REL` objects through `std:binary/elf` (`outputs.fm`, `--emit obj`), PE32+ executables and COFF objects through `std:binary/pe` (`pe.fm`, `outputs.fm`, `--target windows`), Modus `.module` files through `std:binary/modus` (`outputs.fm`, `--target modus`), the images of a workspace for build programs (`workspace_img.fm`) and WASM modules (`--target freestanding-wasm64p32`).
-- **A build program writes the other formats** from the image of a workspace, with a writer of the library: `examples/efi_hello` writes its EFI application with `std:binary/pe` ([outputs.md](outputs.md)).
-- **WASM is a second AST backend today** (`src/codegen/wasm_*.fm`). Step 6 of [one_ir.md](one_ir.md) makes it a second selector of the IR.
+- **Native formats share library writers.** The compiler supplies images for ELF64, PE32+, COFF and Modus.
+  Linux executables can be standalone or use system libraries. A build program can use a workspace image for other formats.
+  For example, `examples/efi_hello` writes an EFI application with `std:binary/pe`. See [outputs](outputs.md).
+- **WebAssembly shares the lowering.** `src/backend/wasm` selects from SSA IR and encodes the module, including its startup. See [one IR](one_ir.md).
 - **The code of a procedure reaches other symbols only through patches.** The merge copies its bytes and moves its patches, so its bytes do not depend on the worker or on the code before it.
 - **Debug information never changes the code.** The rows of lines are collected from the symbols after the code of every procedure exists (`cg_collect_proc_debug_lines`), then written as DWARF v4 in ELF objects and as CodeView in COFF objects. No pass reads them.
 - **Debug information names a file by a relative path that a debugger can map** ("Determinism", rule 7). A file of the program has its output path, relative to `comp_dir` `.`, the folder of the build. A file of a collection has its output path with `/` for the `:`, `std/os/file.fm`, so one rule for each collection maps it to the folder of the library: `set substitute-path std <library>` in gdb, `settings set target.source-map std <library>` in lldb, a source path in Visual Studio and WinDbg. This is the form of `-fdebug-prefix-map=<folder>=.` of GCC and Clang and of `-trimpath` of Go: the binary names no folder of the machine that built it, and the user names the folder of the machine that debugs it. Refused: the absolute path, which ties the bytes to the place of the library and is wrong on any other machine; and `std:os/file.fm` in the debug information, as a debugger maps a prefix of whole folders and `std:os` would need one rule for each module.
