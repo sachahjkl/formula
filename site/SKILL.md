@@ -142,6 +142,11 @@ Defaults are tabs, four columns, LF, trimmed line ends and a final newline.
 Protected lines and multiline literals keep their original bytes.
 A nearer file or later matching section overrides individual properties. Use `unset` to restore a default.
 
+If Formula cannot read `.editorconfig` or finish matching a pattern, `fmt -w` leaves the affected file unchanged.
+For diagnostic settings, the compiler reports `E3223` and refuses to reuse a cached executable.
+Check the `.editorconfig` files from the source directory up to the nearest `root = true`.
+Keep each pattern within 4,096 bytes. If matching requires more than 4,096 brace expansions, split the pattern into sections.
+
 ### Look up compiler errors
 
 A diagnostic starts with its severity and ID, for example `error[E6008]:` or `warning[A0001]:`.

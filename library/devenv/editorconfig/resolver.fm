@@ -15,7 +15,7 @@ Directory_Configuration :: struct {
 
 // Start with a zero value. Use one cache on the calling thread for the whole run.
 // Keep the cache at the same address until `destroy`.
-// The cache captures the working directory on first use. It retains found and missing configurations without refreshing them.
+// The cache captures the working directory on first use. It retains complete observations of found and missing files.
 Cache :: struct {
 	arena:       memory.Growing_Arena,
 	scratch:     memory.Growing_Arena,
@@ -26,7 +26,6 @@ Cache :: struct {
 
 // Releases the cache, resets it to zero, and invalidates strings returned by `resolve`.
 destroy :: proc(cache: ^Cache) {
-	if !cache.initialized do return
 	collections.destroy(&cache.directories)
 	memory.growing_arena_destroy(&cache.scratch)
 	memory.growing_arena_destroy(&cache.arena)
@@ -39,24 +38,39 @@ compare_directories :: proc "contextless" (left, right: Directory_Configuration)
 }
 
 @(private = "file")
-configuration_at :: proc(cache: ^Cache, directory: string, scratch: Allocator) -> Configuration {
+configuration_at :: proc(cache: ^Cache, directory: string, scratch: Allocator) -> (Configuration, Error) {
 	entries      := collections.to_slice(&cache.directories)
 	index, found := sort.binary_search(entries, Directory_Configuration {directory = directory}, compare_directories)
-	if found do return entries[index].configuration
+	if found do return entries[index].configuration, .None
 	allocator := memory.growing_arena_allocator(&cache.arena)
-	// Pass an explicit slice because the seed does not pack variadic arguments.
-	filename, join_error := strings.join({strings.trim_suffix(directory, "/"), ".editorconfig"}, "/", scratch)
-	if join_error != .None do return {}
+	filename, join_error := strings.concatenate({strings.trim_suffix(directory, "/"), "/.editorconfig"}, scratch)
+	if join_error != .None do return {}, .Out_Of_Memory
+
+	mark     := memory.growing_arena_mark(&cache.arena)
+	complete := false
+	defer if !complete do memory.growing_arena_reset(&cache.arena, mark)
 
 	configuration: Configuration
-	if data, read_error := os.read_entire_file(filename, allocator); read_error == .None {
-		configuration = parse(transmute(string) data, allocator)
+	data, resolved, read_error := os.read_regular_file(filename, allocator)
+	if read_error == .None {
+		memory.free_string(resolved, allocator)
+		parsed, parse_error := parse(transmute(string) data, allocator)
+		if parse_error != .None do return {}, parse_error
+		configuration = parsed
+	} else {
+		if read_error == .Out_Of_Memory do return {}, .Out_Of_Memory
+		if read_error != .Not_Found do return {}, .Read
+		// A dangling link is an unreadable entry, not an absent entry.
+		_, entry_error := os.lstat(filename, Allocator {})
+		if entry_error == .Out_Of_Memory do return {}, .Out_Of_Memory
+		if entry_error != .Not_Found do return {}, .Read
 	}
 	saved, clone_error := strings.clone(directory, allocator)
-	if clone_error != .None do return configuration
+	if clone_error != .None do return {}, .Out_Of_Memory
 	entry := Directory_Configuration {directory = saved, configuration = configuration}
-	_      = collections.insert(&cache.directories, index, entry)
-	return configuration
+	if collections.insert(&cache.directories, index, entry) != .None do return {}, .Out_Of_Memory
+	complete = true
+	return configuration, .None
 }
 
 // Returns the effective properties for `file_path`. Relative paths use the working directory from `cache`.
@@ -64,54 +78,56 @@ configuration_at :: proc(cache: ^Cache, directory: string, scratch: Allocator) -
 // It stops after processing a configuration with `root = true`.
 // Visits matching properties in reverse source order within each file. The first occurrence of each key wins.
 // Returns the winning properties in that order. A winning `unset` value suppresses its key, ignoring ASCII case.
-// The slice uses `allocator`. Its keys and values belong to `cache` and remain valid until `destroy`.
-// Skips missing or unreadable files without reporting errors. Matching failures can also omit properties.
-// Returns nil if nothing remains, if the path cannot be resolved, or if allocation of the result or key tracking fails.
-resolve :: proc(cache: ^Cache, file_path: string, allocator: Allocator = context.allocator) -> []Property {
-	if file_path == "" do return nil
+// Free the result slice with `allocator`. Its keys and values belong to `cache` and remain valid until `destroy`.
+// Missing files are normal. Returns `.Read` for an unreadable entry or an unresolved path.
+// Returns no properties on error. An empty result with `.None` means no properties remain.
+resolve :: proc(cache: ^Cache, file_path: string, allocator: Allocator = context.allocator) -> ([]Property, Error) {
+	if file_path == "" || strings.index_byte(file_path, 0) >= 0 do return nil, .Read
 	if !cache.initialized {
-		cache.arena       = memory.growing_arena_make(os.page_allocator())
-		cache.scratch     = memory.growing_arena_make(os.page_allocator())
-		cache_allocator  := memory.growing_arena_allocator(&cache.arena)
-		cache.directories = collections.array_make(Directory_Configuration, 0, cache_allocator)
-		cache.working_directory, _ = os.working_directory(cache_allocator)
-		cache.initialized = true
+		if cache.arena.backing.procedure == nil do cache.arena = memory.growing_arena_make(os.page_allocator())
+		if cache.scratch.backing.procedure == nil do cache.scratch = memory.growing_arena_make(os.page_allocator())
+		cache_allocator := memory.growing_arena_allocator(&cache.arena)
+		working_directory, directory_error := os.working_directory(cache_allocator)
+		if directory_error == .Out_Of_Memory do return nil, .Out_Of_Memory
+		if directory_error != .None || working_directory == "" do return nil, .Read
+		cache.working_directory = working_directory
+		cache.directories       = collections.array_make(Directory_Configuration, 0, cache_allocator)
+		cache.initialized       = true
 	}
 
 	scratch := memory.growing_arena_allocator(&cache.scratch)
 	defer memory.growing_arena_clear(&cache.scratch)
 	input := file_path
 	if !path.is_absolute(input) {
-		if cache.working_directory == "" do return nil
-		input = strings.join({cache.working_directory, input}, "/", scratch) or_else ""
-		if input == "" do return nil
+		joined, join_error := strings.concatenate({strings.trim_suffix(cache.working_directory, "/"), "/", input}, scratch)
+		if join_error != .None do return nil, .Out_Of_Memory
+		input = joined
 	}
-	absolute, absolute_error := os.absolute_path(input, scratch)
-	if absolute_error != .None do return nil
+	absolute := path.normalize(input, scratch)
+	if absolute == "" do return nil, .Out_Of_Memory
+	if !path.is_absolute(absolute) do return nil, .Read
 	directory  := path.parent(absolute)
 	seen       := collections.array_make(string, 0, scratch)
 	properties := collections.array_make(Property, 0, allocator)
+	complete   := false
+	defer if !complete do collections.destroy(&properties)
 
 	// Walk toward the root so a nested root declaration can stop discovery immediately.
 	for len(directory) < len(absolute) {
-		configuration := configuration_at(cache, directory, scratch)
-		relative_path := strings.trim_prefix(absolute[len(directory):], "/")
-		matching      := matching_properties(configuration, relative_path, scratch)
+		configuration, configuration_error := configuration_at(cache, directory, scratch)
+		if configuration_error != .None do return nil, configuration_error
+		relative_path         := strings.trim_prefix(absolute[len(directory):], "/")
+		matching, match_error := matching_properties(configuration, relative_path, scratch)
+		if match_error != .None do return nil, match_error
 
 		for index := len(matching) - 1; index >= 0; index -= 1 {
 			property := matching[index]
 			keys     := collections.to_slice(&seen)
 			position, found := sort.binary_search(keys, property.key, strings.compare)
 			if found do continue
-			if collections.insert(&seen, position, property.key) != .None {
-				collections.destroy(&properties)
-				return nil
-			}
+			if collections.insert(&seen, position, property.key) != .None do return nil, .Out_Of_Memory
 			if strings.ascii_equal_fold(property.value, "unset") do continue
-			if collections.append(&properties, property) != .None {
-				collections.destroy(&properties)
-				return nil
-			}
+			if collections.append(&properties, property) != .None do return nil, .Out_Of_Memory
 		}
 
 		parent := path.parent(directory)
@@ -119,5 +135,7 @@ resolve :: proc(cache: ^Cache, file_path: string, allocator: Allocator = context
 		directory = parent
 	}
 
-	return collections.to_slice(&properties)
+	if collections.shrink(&properties) != .None do return nil, .Out_Of_Memory
+	complete = true
+	return collections.to_slice(&properties), .None
 }

@@ -53,6 +53,12 @@ rule names. Use `-Wall` for standard warnings, `-Wextra` for additional quality 
 out of promotion. Hash effective severities on both cache paths. Keep mandatory errors
 outside this policy. The existing `--warnings error` controls exit status.
 
+An incomplete policy has no cache key. Discard a manifest lookup if any file fails.
+Build a content key only from complete policies. Use a checked file's policy when available.
+Remember a failed policy lookup on the program. A new lookup after a repair belongs to a new check.
+Never consult the host for closed inputs. A cache miss can retry the check, but a failed check
+cannot publish an executable or a cache entry. Keep allocation failure distinct from an empty override list.
+
 Compilation checks every procedure in modules that receive diagnostics. Otherwise a private
 procedure in a project import can disappear from build diagnostics but remain in check.
 Dependency bodies still follow reachability. Emission only needs reachable procedures.

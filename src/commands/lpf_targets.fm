@@ -94,8 +94,12 @@ lpf_discover_targets :: proc(server: ^Lpf_Server, request: wire.Msg_Header, payl
 	action := query.action
 	if list.request.doc_id != request.doc_id || list.request.rev != request.rev ||
 	list.rename_handle == 0 || action.handle != list.rename_handle || action.owner != "formula" ||
-	action.id != LPF_RENAME_ID || lpf_action_superseded(server, list.request) ||
-	!lpf_ensure_checked(server, active, .Action_Rebind) || server.action_snapshot != list.snapshot {
+	action.id != LPF_RENAME_ID || lpf_action_superseded(server, list.request) {
+		lpf_action_error(server, request, .Stale, "List actions again for this selection")
+		return
+	}
+	if !lpf_ensure_checked(server, active, .Action_Rebind) || server.action_snapshot != list.snapshot {
+		lpf_forget_action_snapshot(server)
 		lpf_action_error(server, request, .Stale, "List actions again for this selection")
 		return
 	}
@@ -160,6 +164,8 @@ lpf_resolve_targeted :: proc(server: ^Lpf_Server, request: wire.Msg_Header, payl
 
 @(private)
 lpf_run_rename :: proc(server: ^Lpf_Server, request: wire.Msg_Header, active: ^transport.Document) {
+	server.action_snapshot  = {}
+	server.action_workspace = nil
 	pending  := &server.discovery
 	discover := request.kind == .Discover_Action_Targets
 	refusal  := wire.Status_Code.Unsupported if discover else wire.Status_Code.Stale
@@ -178,8 +184,7 @@ lpf_run_rename :: proc(server: ^Lpf_Server, request: wire.Msg_Header, active: ^t
 		lpf_action_error(server, request, .Stale, "The analysis root changed")
 		return
 	}
-	previous := server.action_workspace
-	defer server.action_workspace = previous
+	defer server.action_workspace = nil
 	overlays, available := lpf_workspace_overlays(server, entry, true)
 	if !available || !vendor.analyzer_inside(entry.path, root) || !strings.has_suffix(entry.path, ".fm") {
 		lpf_action_error(server, request, refusal, "Cannot establish the compilation entry and synchronized sources")
@@ -195,13 +200,14 @@ lpf_run_rename :: proc(server: ^Lpf_Server, request: wire.Msg_Header, active: ^t
 	configuration: editorconfig.Cache
 	defer editorconfig.destroy(&configuration)
 	program.analysis_configuration = &configuration
-	entry_file := lpf_load_checked(server, &program, entry.path, string(transport.store_text(entry)), .Action_Rebind, overlays)
+	hash := buildcache.cache_hash_init()
+	entry_file, complete := lpf_load_checked(server, &program, entry.path, string(transport.store_text(entry)), .Action_Rebind, overlays, &hash)
 	if lpf_action_superseded(server, request) do return
-	if entry_file == checker.NO_FILE || program.error_count != 0 || program.table_full {
+	if !complete do lpf_forget_action_snapshot(server)
+	if !complete || entry_file == checker.NO_FILE || program.error_count != 0 || program.table_full {
 		lpf_action_error(server, request, refusal, "Cannot check the complete entry graph")
 		return
 	}
-	hash := buildcache.cache_hash_init()
 	file := checker.NO_FILE
 
 	for index in u32(0)..<program.file_count {
@@ -216,6 +222,15 @@ lpf_run_rename :: proc(server: ^Lpf_Server, request: wire.Msg_Header, active: ^t
 	if file == checker.NO_FILE || program.files[file].ast.source != string(transport.store_text(active)) {
 		lpf_action_error(server, request, refusal, "The entry graph does not include the active source")
 		return
+	}
+	if file != entry_file && !program.analysis_disabled && !program.modules[program.files[file].module_index].warnings {
+		policy, failure := checker.file_analysis_policy(&program, file, &configuration, allocator)
+		if failure != .None {
+			lpf_forget_action_snapshot(server)
+			lpf_action_error(server, request, refusal, "Cannot check the active source policy")
+			return
+		}
+		cache_hash_policy_severities(&hash, policy)
 	}
 	// Newly synchronized targets change the store, not the graph key.
 	bindings := buildcache.cache_hash_init()
@@ -317,12 +332,19 @@ lpf_run_rename :: proc(server: ^Lpf_Server, request: wire.Msg_Header, active: ^t
 	}
 
 	key := compute_program_content_key(server.check_arena, hash, &program)
+	if len(key) != buildcache.CACHE_HEX_LEN do lpf_forget_action_snapshot(server)
 	if len(key) != buildcache.CACHE_HEX_LEN || !discover && (pending.count != count || string(pending.graph[:]) != key) {
 		lpf_action_error(server, request, .Stale, "The checked graph or reference sites changed")
 		return
 	}
 	if lpf_action_superseded(server, request) do return
-	if !lpf_verify_rename(server, &program, file, offset, plans, allocator) {
+	verified, complete_verification := lpf_verify_rename(server, &program, file, offset, plans, allocator)
+	if !complete_verification {
+		lpf_forget_action_snapshot(server)
+		lpf_action_error(server, request, refusal, "Cannot check the renamed graph")
+		return
+	}
+	if !verified {
 		if discover {
 			lpf_action_resolution_failed(server, request, {id = "name", code = .Invalid_Value})
 		} else {
@@ -349,9 +371,9 @@ lpf_run_rename :: proc(server: ^Lpf_Server, request: wire.Msg_Header, active: ^t
 
 @(private)
 lpf_verify_rename :: proc(server: ^Lpf_Server, original: ^checker.Program, file: checker.File_Id, offset: u32,
-	plans: []checker.Document_Plan, allocator: Allocator) -> bool {
+	plans: []checker.Document_Plan, allocator: Allocator) -> (verified, policy_complete: bool) {
 	proposed, fault := memory.make_slice(checker.Source_Override, len(original.overrides) + len(plans), allocator)
-	if fault != .None do return false
+	if fault != .None do return false, false
 	count := copy(proposed, original.overrides)
 
 	for plan in plans {
@@ -366,7 +388,8 @@ lpf_verify_rename :: proc(server: ^Lpf_Server, original: ^checker.Program, file:
 
 	program := checker.program_create(server.check_arena) or_return
 	defer checker.program_destroy(&program)
-	entry := lpf_load_checked(server, &program, proposed[0].path, proposed[0].source, .Action_Verify, proposed[1:count])
+	program.analysis_configuration = original.analysis_configuration
+	entry, complete := lpf_load_checked(server, &program, proposed[0].path, proposed[0].source, .Action_Verify, proposed[1:count])
 	return entry != checker.NO_FILE && program.error_count == 0 && !program.table_full &&
-	checker.rename_verify(original, &program, file, offset, plans)
+	checker.rename_verify(original, &program, file, offset, plans), complete
 }

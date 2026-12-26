@@ -27,6 +27,8 @@ For a command-line build, specify the captured target and mode.
 For example, on Windows use `--target linux-amd64 --release` for a Linux amd64 release database.
 
 `source freeze` saves the effective `formula_diagnostic.*.severity` settings for each project file in FMDB and FMPK.
+If Formula cannot read these settings or finish matching a pattern, capture fails with `E3223`.
+Fix the `.editorconfig` files that apply to the reported source file. Then repeat the capture.
 When you build the graph, Formula ignores `.editorconfig` in the build directory.
 The usual command-line options still apply. For example, `-Werror=A0001` enables the rule and treats it as an error.
 If you move code to another file, the destination file controls its diagnostics.

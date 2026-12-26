@@ -58,7 +58,10 @@ Decided by the owner on 2026-12-11.
 In `tests/compiler/metaprog_insert_code.fm`, both generators must keep the generated text alive until `#insert` reads it.
 Copy the text before the local builder goes out of scope. The dangling pointer tests must still report E7087.
 
-The `self_tool` step builds the command module as one test program in debug and release. A file-by-file test cannot resolve the shared command helpers. Run the statistics and archive checks on fixtures so the suite needs neither a quiet host nor a campaign archive.
+The `self_tool` step builds each command module as a test program in debug and release.
+A file-by-file test cannot resolve the shared command helpers.
+Test the compiler's cache keys and LPF snapshots inside `src/commands`. The CLI cannot expose a discarded key.
+Run the tool's statistics and archive checks on fixtures so the suite needs neither a quiet host nor a campaign archive.
 
 Decided on 2026-12-10: the suite took 7 min 14 s with 11 min of CPU on 16 threads, one step after another.
 

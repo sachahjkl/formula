@@ -33,6 +33,12 @@ A document mutation or save invalidates the snapshot. Queue diagnostics again fo
 A dependency can change the result without a revision change in its importer, and the provider keeps no reverse import index.
 If the host publishes a revision before the edit arrives, keep diagnostics pending until the mirror catches up or the document closes.
 A save also invalidates the disk AST cache. Reset the cache after its worker and checked program release it.
+Invalidate the previous action snapshot before resolving settings for another request.
+If the provider cannot obtain a complete policy for the document or any project input,
+it cannot establish that the action still applies. Refuse the action and discard its key.
+Keep the diagnostic from a failed policy lookup. An editor needs the path and the reason to repair the settings.
+Publish that diagnostic for the current revision, even when no checked target is available.
+Treat the checker's failure state as authoritative. A repair on disk cannot validate a previous check.
 If the overlay set is ambiguous, incomplete or over its budget, omit cross-file locations and blocking evidence.
 In the default provider, one worker loads and checks copies of the document sources.
 The provider continues to receive editor messages while the worker runs.

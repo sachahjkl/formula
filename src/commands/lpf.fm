@@ -178,44 +178,90 @@ lpf_resolve_collections :: proc(s: ^Lpf_Server, doc_path: string) -> []Cli_Pair 
 Lpf_Check_Mode :: enum { Document, Completion_Probe, Action_Snapshot, Action_Rebind, Action_Verify }
 
 @(private)
-lpf_load_checked :: proc(s: ^Lpf_Server, p: ^checker.Program, norm_path, src: string, mode: Lpf_Check_Mode = .Document, workspace: []checker.Source_Override = nil) -> checker.File_Id {
+lpf_load_checked :: proc(s: ^Lpf_Server, p: ^checker.Program, norm_path, src: string, mode: Lpf_Check_Mode = .Document, workspace: []checker.Source_Override = nil, policy_hash: ^buildcache.Cache_Hash = nil) -> (checker.File_Id, bool) {
 	canonical_path, _ := os.canonical_path(norm_path, memory.arena_allocator(p.arena))
-	return lpf_check_sources(p, &s.settings, norm_path, src, mode, workspace, canonical_path)
+	return lpf_check_sources(p, &s.settings, norm_path, src, mode, workspace, canonical_path, policy_hash)
 }
 
 @(private)
-lpf_check_sources :: proc(p: ^checker.Program, settings: ^Compile_Settings, norm_path, src: string, mode: Lpf_Check_Mode, workspace: []checker.Source_Override, canonical_path: string) -> checker.File_Id {
+lpf_check_sources :: proc(p: ^checker.Program, settings: ^Compile_Settings, norm_path, src: string, mode: Lpf_Check_Mode, workspace: []checker.Source_Override, canonical_path: string, policy_hash: ^buildcache.Cache_Hash = nil) -> (file: checker.File_Id, ready: bool) {
 	apply_cli_options(p, settings)
 	p.no_project_execution = true
 	p.thread_count         = 1
 	p.retain_actions       = mode == .Action_Snapshot
-	p.analysis_disabled    = p.analysis_disabled || mode == .Completion_Probe || mode == .Action_Verify || mode == .Action_Rebind
+	analysis_disabled     := p.analysis_disabled || mode == .Completion_Probe
+	p.analysis_disabled    = analysis_disabled || mode == .Action_Verify || mode == .Action_Rebind
 	overrides, overrides_error := memory.make_slice(checker.Source_Override, len(workspace) + 1, memory.arena_allocator(p.arena))
-	if overrides_error != .None do return checker.NO_FILE
+	if overrides_error != .None do return checker.NO_FILE, false
 	overrides[0] = checker.Source_Override {path = norm_path, source = src, .canonical_path}
 	copy(overrides[1:], workspace)
 	p.overrides = overrides
 
+	configuration: editorconfig.Cache
+	defer editorconfig.destroy(&configuration)
+	previous := p.analysis_configuration
+	defer p.analysis_configuration = previous
+	if previous == nil do p.analysis_configuration = &configuration
 	_ = checker.load_program(p, norm_path, editor_source = &overrides[0])
-	if checker.check_cancelled(p) do return checker.NO_FILE
+	if checker.check_cancelled(p) do return checker.NO_FILE, false
+	file = checker.NO_FILE
 	if p.file_count > 0 {
-		_ = checker.check_program(p)
-		if checker.check_cancelled(p) do return checker.NO_FILE
-		if mode == .Action_Rebind {
-			// Include the list's policy inputs in the key without running its analyzers.
+		checked := checker.check_program(p)
+		if checker.check_cancelled(p) do return checker.NO_FILE, false
+		// A document check can publish the policy diagnostic without a checked target.
+		if p.analysis_error != .None do return checker.NO_FILE, mode == .Document
+		if p.table_full && !analysis_disabled do return checker.NO_FILE, false
+		if !analysis_disabled && mode != .Document {
+			// The key and verification need project policies even when the check skipped analysis.
+			mark_warnings      := !checked || p.analysis_disabled
 			p.analysis_disabled = false
-			checker.modules_mark_warnings(p)
+			if mark_warnings do checker.modules_mark_warnings(p)
 		}
 
 		for fi in u32(0)..<p.file_count {
-			if p.files[fi].path == norm_path do return checker.File_Id(fi)
+			if p.files[fi].path != norm_path do continue
+			file = checker.File_Id(fi)
+			break
 		}
 	}
-	return checker.NO_FILE
+	if analysis_disabled || mode == .Document do return file, true
+
+	allocator := memory.arena_allocator(p.arena)
+	cache     := p.analysis_configuration
+	if file == checker.NO_FILE {
+		mark := memory.arena_mark(p.arena)
+		defer memory.arena_reset(p.arena, mark)
+		policy, failure := checker.analysis_policy(cache, norm_path, allocator, p.analysis_pack, p.warning_options)
+		if failure != .None do return checker.NO_FILE, false
+		if policy_hash != nil do cache_hash_policy_severities(policy_hash, policy)
+	}
+
+	for source, index in p.files[:p.file_count] {
+		id := checker.File_Id(index)
+		content_input := source.origin_file == id && source.source_input && p.modules[source.module_index].warnings
+		// The content key hashes the policies of all project inputs that get warnings.
+		if (content_input && policy_hash != nil) || (!content_input && id != file) do continue
+		if source.analysis != nil {
+			if policy_hash != nil do cache_hash_policy_severities(policy_hash, source.analysis^)
+			continue
+		}
+		file_mark := memory.arena_mark(p.arena)
+		defer memory.arena_reset(p.arena, file_mark)
+		policy, failure := checker.file_analysis_policy(p, id, cache, allocator)
+		if failure != .None do return checker.NO_FILE, false
+		if policy_hash != nil do cache_hash_policy_severities(policy_hash, policy)
+	}
+
+	return file, true
 }
 
 @(private)
 lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document, mode: Lpf_Check_Mode) -> bool {
+	s.action_snapshot  = {}
+	s.action_workspace = nil
+	s.checked_valid    = false
+	s.diag_count       = 0
+	s.checked_target   = checker.NO_FILE
 	if !provider_document_allowed(s, doc.path) do return false
 
 	eff_path := doc.path
@@ -228,10 +274,6 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document, mode: Lpf_C
 	// The last checked program lives in this arena, but its tables do not.
 	checker.program_destroy(&s.checked_program)
 	memory.arena_reset(s.check_arena, s.check_mark)
-	s.checked_valid    = false
-	s.diag_count       = 0
-	s.checked_target   = checker.NO_FILE
-	s.action_workspace = nil
 
 	program := checker.program_create(s.check_arena) or_return
 	s.checked_program = program
@@ -241,22 +283,23 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document, mode: Lpf_C
 	s.document_path        = checker.path_normalize(s.check_arena, eff_path)
 	p.analysis_configuration = &configuration
 	defer p.analysis_configuration = nil
+	defer if s.action_snapshot[0] == 0 do s.action_workspace = nil
 	overlays: []checker.Source_Override
 	policy_hash := buildcache.cache_hash_init()
-	cache_hash_analysis_policy(s.check_arena, &policy_hash, &configuration, s.document_path, s.settings.analysis_pack.rules)
 	if s.action_caps & wire.CAP_ACTION_WORKSPACE != 0 {
 		ok: bool
 		overlays, ok = lpf_workspace_overlays(s, doc)
 		if !ok do return false
 	}
-	s.checked_target = lpf_load_checked(s, p, s.document_path, src, mode, overlays)
+	file := lpf_load_checked(s, p, s.document_path, src, mode, overlays, &policy_hash) or_return
 	lpf_workspace_bind(s, p, &policy_hash)
 	mark := memory.arena_mark(s.check_arena)
 	key  := compute_program_content_key(s.check_arena, policy_hash, p)
-	s.action_snapshot = {}
-	if len(key) == buildcache.CACHE_HEX_LEN do copy(s.action_snapshot[:], transmute([]u8) key)
+	if len(key) == buildcache.CACHE_HEX_LEN {
+		copy(s.action_snapshot[:], transmute([]u8) key)
+		s.checked_target = file
+	}
 	memory.arena_reset(s.check_arena, mark)
-	p.analysis_configuration = nil
 	return s.action_snapshot[0] != 0
 }
 
@@ -1268,7 +1311,7 @@ lpf_complete :: proc(server: ^Lpf_Server, source, prefix, alias: string, start, 
 		query.program = &recovered
 		settings     := server.settings
 		settings.collections = lpf_resolve_collections(server, server.document_path)
-		query.file = lpf_check_sources(&recovered, &settings, server.document_path, probe, .Completion_Probe, overrides[1:], overrides[0].canonical_path)
+		query.file, _        = lpf_check_sources(&recovered, &settings, server.document_path, probe, .Completion_Probe, overrides[1:], overrides[0].canonical_path)
 	}
 	defer checker.program_destroy(&recovered)
 	if query.file == checker.NO_FILE do return 0

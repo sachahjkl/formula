@@ -69,6 +69,13 @@ Read each directory once per run. Pass values to workers, not mutable configurat
 All modes use the same settings. A nearer file or later matching section overrides
 individual properties. Stop at `root = true`. An unset property uses the formatter default.
 
+Distinguish an empty result from a failed lookup. A missing file allows the search to continue.
+An unreadable file, a failed allocation or an exhausted pattern budget leaves the result unknown.
+Report the failure before formatting that file. A partial set can change its indentation or line endings.
+Cache only complete directory entries. A retry must be able to read an entry that failed.
+Keep the limits on pattern size and brace expansion explicit. The matcher cannot prove a negative
+result by examining a prefix of the alternatives.
+
 Set `formula_align_identifier_suffixes = false` to prevent automatic
 identifier breaks. Keep explicit breaks and measure their written widths
 when aligning assignments and field types. Keep all other formatting rules.
