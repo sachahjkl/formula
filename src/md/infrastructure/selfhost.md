@@ -2,7 +2,15 @@
 
 ## Purpose
 
-`src/` is the primary Formula compiler, written in pure Formula using the `std:*` standard library (`std:memory`, `std:hash`, `std:strings`, `std:os`, `std:sys/linux`, `std:sys/windows`, `std:lang/lexer`, `std:lang/parser`). It compiles multi-module Formula programs directly into standalone static x86-64 Linux ELF64 executables, Windows x86-64 PE32+ executables (`--target windows`), and position-independent Modus v9 `.module` binaries (`--target modus`) with zero C library and zero external linker, passes 100% (`291/291`) of `tests/*.fm` and `9/9` `tests/language/*.fm` in debug, `--release`, and `--release --cpu=x86-64-v3` modes, and compiles its own entire source tree to cryptographic byte-for-byte fixed points in debug (`debug-1 == debug-2` -> `build/formula-debug`) and `--release` (`release-1 == release-2` -> `build/formula`) modes. The cold-start bootstrap chain in `bootstrap/` builds `build/bootstrap/stages/bootstrap[.exe]` directly from plain-text hexadecimal (`hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap`) with zero C compiler. All test suites, examples, documentation, static site builds, benchmarks, and release archives (`formulatool package`, `flake.nix`, GitHub Releases) run exclusively on self-hosted `build/formula[.exe]`.
+The compiler in `src/` uses Formula and its standard library. The [bootstrap chain](bootstrap_seed.md) starts from hexadecimal text.
+It needs no C compiler, assembler or external linker.
+
+Build the compiler twice in each mode. Compare the executable bytes within each pair.
+The debug and release fixed points establish that each compiler can reproduce itself with the same inputs.
+Run each stage from the target repository with `src/driver` and `std=library`, even when the compiler comes from another checkout.
+Source locations can enter the executable, so the spelling of `--root` must never reach the driver input.
+Use the self-hosted compiler for the test suite, examples, documentation, benchmarks and release archives.
+Report test counts per revision. The suite changes independently of the bootstrap chain.
 
 ## Pipeline and module layout
 

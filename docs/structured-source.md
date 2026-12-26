@@ -332,7 +332,8 @@ Use `std:lang/source/codec` to encode one resource independently. A resource alo
 3. Call `codec.decode_resource(bytes, expected_digest)` with the trusted address.
    Keep the input buffer alive and unchanged while using the decoded path or data.
 
-See the [resource fixtures](../tests/source_codec.fm) and [round trip with captured inputs](../tests/structured_snapshot.fm).
+See the [resource fixtures](https://github.com/sachahjkl/formula/blob/master/tests/source_codec.fm)
+and [round trip with captured inputs](https://github.com/sachahjkl/formula/blob/master/tests/structured_snapshot.fm).
 
 ## Try a complete edit
 

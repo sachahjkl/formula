@@ -38,8 +38,32 @@ The release workflow verifies two builds with the same commit input. It passes t
 of these builds. Asking it for a fresh compiler would replace the binary with an unmarked build.
 The extracted archive must report the requested commit before publication.
 Package both archives from that binary. Use a fresh release directory for each platform.
-Build the ordinary archive first because that command removes the output directory.
 Keep the ordinary names for `formula upgrade`. Use `formula-structured` for the archive that includes FMDB.
+Both variants require the license, README, wordmark, icon, guide, compiler sources, library and all listed examples.
+Check the common files again after extraction. The README needs `docs/wordmark.svg` even when the reader is offline.
+Keep links to bundled files relative. Link to the repository for files that only a checkout contains.
+Each listed example needs its build file. An incomplete checkout once produced a valid checksum for an archive without a license.
+Always run the extracted `stdlib_os` example. Its absence used to disable its own check.
+Require `src/driver/main.fm` and check the extracted `src/driver` with its bundled compiler and library.
+An ordinary archive without the main file once passed the installed compiler tests.
+Share the version line parser with [the installer](../features/upgrade.md#verification-order). An expected commit must match the complete build metadata.
+Both variants share a directory. Each invocation owns a private staging directory and four output files.
+Never remove the caller's directory. Keep unrelated files and the other variant intact, in either build order.
+Build and test the archive in staging before replacing any output. Replace each file by rename on the same filesystem.
+The four renames do not form a transaction. Publish only after both commands and the checksum checks succeed.
+
+The same input files for one target must give identical archive bytes across hosts.
+The system archiver preserved the build account, file times, permissions and directory enumeration order.
+Use the standard library to write both variants in a fixed order with relative paths and fixed metadata.
+Use the UTF-8 order of `os.read_directory`. Set Linux directories and the compiler to mode 0755 and all other files to 0644.
+The ZIP writer identifies Unix as the originating system. Zero external attributes make Info-ZIP create directories with mode 000.
+Set the Unix file type and permissions in the central directory for every entry, independent of the build host.
+Use 0644 for regular files and 0755 for names ending in `/`. Set the DOS directory bit on those names.
+Keep this rule in `std:archive/zip` so that callers never have to edit writer metadata.
+Use the platform extractor as an independent check of the archive before running the extracted compiler.
+Clear `FORMULA_ROOT` and `FORMULA_ANALYZER_BUILD_PROJECT` in each child on both platforms.
+An inherited installation can hide a missing library in the archive. Only a build from a staged source tree selects its local library explicitly.
+
 After download, check each SHA-256 file against the expected name and bytes. Compare each stable archive with its versioned copy.
 Stage only those files for publication. A manual run stops after verification, even when it targets a tag.
 Only a push of the matching version tag can publish the archives.

@@ -4,13 +4,8 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **Qualify the editor and CLI together.** Verify [the same packaged graph](src/md/features/source_architecture.md#release-criteria) on two hosts. Test recovery, concurrent publication and a direct build without the original source tree.
-- **Check allocation failures.** Verify that [source operations](src/md/features/source_architecture.md) report allocation failures without changing the parent revision. Cover large inputs and interrupted writes.
-- **Check editing under load.** Measure input to visible feedback separately from [worker operations](src/md/features/structured_source.md#worker-measurements). Report the median, the 95th percentile, the maximum and the number of frames at or above 16 ms.
-
 - **0.24: freeze the language.** Document ownership, lifetimes, aliasing and concurrency in the [language reference](site/guide/index.html). Classify each disputed case as defined, target-specific, rejected or undefined and test each guarantee.
 - **0.24: make compiler failures reproducible.** Run [differential fuzzing](src/md/infrastructure/fuzzing.md) continuously and retain minimized regressions for every compiler fix. Require two million distinct completed seeds, stress tests for malformed and deeply nested inputs, and no open wrong-code or internal compiler errors.
-- **0.24: reproduce the compiler.** Compare debug and release [fixed points](src/md/infrastructure/selfhost.md) on two independent hosts for the same target and inputs. Compare program bytes and diagnostics across thread counts.
 - **Verify the release self-build.** Measure the [median throughput](src/md/infrastructure/speed_budget.md#release-self-build-gate) on an idle host. Require more than one million lines per second.
 - **Share the native library with Modus.** Move the native compiler and its pinned toolkit to the same [type descriptors](src/md/features/type_data.md) as the host compiler.
 

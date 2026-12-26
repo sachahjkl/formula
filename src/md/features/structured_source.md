@@ -414,6 +414,10 @@ Prepare every required allocation before publication. Leave the draft usable aft
 Finish recording on a separate path from accepting a gesture. Validate the applied prefix before linking a checkpoint or writing the database.
 Only success installs the revision, pin and prepared display. No fallible history edit follows publication.
 On conflict or required recovery, invalidate cached history and block further writes. Keep the displayed rows, cursor and Redo path.
+Disable Save draft and ignore Ctrl+S for the rest of that session. Keep local edits, copying, the description, Undo and Redo available.
+If a save fails without blocking publication, allow an immediate retry with the same input.
+Before Apply or navigation, retain the publication error and input number in the editor snapshot.
+Use that snapshot to decide whether Ctrl+S can capture input while the worker runs.
 Keep only the active base in memory. Load the next base from the new trusted pin when the next edit needs it.
 An amendment after restart must find its logical parent through the verified operation chain.
 Save draft records the checked gestures, cursor, description and incomplete field in the same file.
@@ -523,6 +527,32 @@ The session retains one copy of each appended generation and two indexes. It rel
 Measure the worker projection and the visible frame separately. Keep the viewport, track count and visible labels fixed.
 Compare a short history with 8,192 revisions on 32 tracks. Scroll before timing and check the rendered pixels.
 Measure field input separately from the semantic check. Verify the resulting text after each trial.
+
+For in-place rename, freeze and load an FMDB with an 8-byte name, then one with a 1 MiB name.
+Prepare the replacement and expected strings before timing. Start each trial with a fresh editor and an empty field.
+Send F2 on the first frame so it includes initial field loading and selection. Paste a different name of equal length,
+type one ASCII letter at the end, then undo that letter with Ctrl+Z.
+Time each event from `ui.begin` through `source_view.frame` and `ui.end`, including software drawing.
+Exclude setup, verification, worker processing and native presentation. After each frame, check the text, selection,
+pending draft, original name, row storage and checkpoint. Keep the loaded projection for all trials of one size.
+Print all 41 observations in nanoseconds and count frames of at least 16 ms per operation after two warm-ups.
+Under load, verify that a concurrent release build overlaps every timed trial. Report this series separately.
+
+On `workhorse`, the editor ran on CPU 6 while the compiler rebuilt itself on CPUs 0–15 with 16 threads.
+Each build reproduced its release compiler. Four runs alternated the original and revised [field index](ui.md) in order A, B, B, A.
+Each version supplied 82 samples per operation and size. The table shows the 1 MiB case in milliseconds.
+
+| Operation | Original median | Original p95 | Original max | Original ≥16 ms | Revised median | Revised p95 | Revised max | Revised ≥16 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Open with F2 | 8.356 | 17.925 | 18.063 | 15 | 2.571 | 4.514 | 4.692 | 0 |
+| Paste | 11.053 | 23.384 | 23.953 | 23 | 3.428 | 6.364 | 6.546 | 0 |
+| Type | 4.099 | 7.655 | 7.794 | 0 | 2.624 | 4.290 | 5.163 | 0 |
+| Undo | 2.472 | 5.433 | 5.632 | 0 | 1.071 | 2.075 | 2.257 | 0 |
+
+The original field measured every letter separately. The lexer also scanned the entire name again with a separate byte loop.
+The revised field counts fixed-width word runs within each block. It shares the word reader with the lexer.
+It keeps one index for drawing, hit testing and movement across grapheme boundaries.
+
 Compare two loaded FMDB projections of the same visible code. Vary only the combining-mark count in one comment cell: two or 524,288.
 Check the full grapheme in a visible run. Both cells use the same fallback glyph, with text on each side to expose changes in placement.
 Use the Source canvas gutter, line height, and right margin to locate the cell and check its bounds.

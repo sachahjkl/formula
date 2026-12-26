@@ -81,34 +81,26 @@ check_allocations :: proc(test: ^testing.T, rewritten: bool) {
 	arena := memory.arena_make(storage[:])
 	input, encoded := fixture(test, rewritten, memory.arena_allocator(&arena))
 	if !encoded do return
-	pin     := blake3.digest_hex(blake3.hash_bytes(input))
-	heap    := os.heap_allocator()
-	tracker := memory.tracking_allocator_make(heap, heap)
-	defer memory.tracking_allocator_destroy(&tracker)
-	state     := tracking.Allocation_Limit {tracker = &tracker, counted_resizes = {.Resize, .Resize_Non_Zeroed}}
-	allocator := tracking.limited_allocator(&state)
-
-	for limit in 0..<256 {
-		state.remaining   = limit
-		output, view, ok := workspace.compact(input, string(pin[:]), allocator)
-		if ok {
-			check_result(test, input, output, &view, rewritten)
-			expected := size_of(database.Entry) * len(view.entries) + len(view.catalog)
-			if rewritten do expected += len(output)
-			testing.expect_value(test, tracker.live_bytes, expected)
-			testing.expect_value(test, tracker.live_count, 2 + int(rewritten))
-			database.destroy_indexed(&view, allocator)
-			if raw_data(output) != raw_data(input) do memory.free_slice(output, allocator)
-		} else {
-			testing.expect(test, output == nil && view.entries == nil && view.catalog == nil && view.length == 0)
-		}
-		if !testing.expectf(test, tracker.live_count == 0 && tracker.bad_free_count == 0 && state.wrong_sizes == 0,
-			"Allocation limit {}: {} live allocations, {} bad frees, {} wrong sizes",
-			limit, tracker.live_count, tracker.bad_free_count, state.wrong_sizes) do return
-		if ok do return
-	}
-
-	testing.expect(test, false, "Compaction did not finish within the allocation limit")
+	digest    := blake3.hash_bytes(input)
+	pin_bytes := blake3.digest_hex(digest)
+	pin       := string(pin_bytes[:])
+	tracking.sweep_allocations(test, "workspace.compact", proc [test, input, digest, pin, rewritten](limit: ^tracking.Allocation_Limit) -> bool {
+			allocator        := tracking.limited_allocator(limit)
+			output, view, ok := workspace.compact(input, pin, allocator)
+			testing.expect_value(test, blake3.hash_bytes(input), digest)
+			if ok {
+				check_result(test, input, output, &view, rewritten)
+				expected := size_of(database.Entry) * len(view.entries) + len(view.catalog)
+				if rewritten do expected += len(output)
+				testing.expect_value(test, limit.tracker.live_bytes, expected)
+				testing.expect_value(test, limit.tracker.live_count, 2 + int(rewritten))
+				database.destroy_indexed(&view, allocator)
+				if raw_data(output) != raw_data(input) do memory.free_slice(output, allocator)
+			} else {
+				testing.expect(test, output == nil && view.entries == nil && view.catalog == nil && view.payloads == nil && view.length == 0)
+			}
+			return ok
+		})
 }
 
 @(test)
@@ -123,44 +115,81 @@ compact_owns_rewritten_output :: proc(test: ^testing.T) {
 
 @(test)
 catalog_allocations :: proc(test: ^testing.T) {
-	heap    := os.heap_allocator()
-	tracker := memory.tracking_allocator_make(heap, heap)
-	defer memory.tracking_allocator_destroy(&tracker)
-	state     := tracking.Allocation_Limit {tracker = &tracker, counted_resizes = {.Resize, .Resize_Non_Zeroed}}
-	allocator := tracking.limited_allocator(&state)
+	heap := os.heap_allocator()
 	data, key, failure := codec.encode_metadata(.Program, transmute([]u8) "base", heap)
 	if !testing.expect_value(test, failure, .None) do return
 	defer memory.free_slice(data, heap)
-	base := database.Entry.[{key, data}]
-	_, head, opened := workspace.open_catalog(base[:])
+	base_entries := database.Entry.[{key, data}]
+	base         := base_entries[:]
+	_, head, opened := workspace.open_catalog(base)
 	if !testing.expect(test, opened) do return
-	publication := workspace.Publication {change = {id = {1}, description = "Publish"}, parent = head.address}
-	draft       := codec.Draft {description = "Pending"}
+	draft   := codec.Draft {description = "Pending"}
+	address := head.address
 
-	for limit in 0..<5 {
-		state.remaining = limit
-		saved, staged  := workspace.draft_entries(base[:], &draft, allocator)
-		if staged {
-			state.remaining  = 4
+	tracking.sweep_allocations(test, "workspace.draft_entries", proc [test, base, draft, address](limit: ^tracking.Allocation_Limit) -> bool {
+			allocator     := tracking.limited_allocator(limit)
+			saved, staged := workspace.draft_entries(base, &draft, allocator)
+			if staged {
+				defer workspace.destroy_staged(saved, base, allocator)
+				_, current, valid := workspace.open_catalog(saved)
+				testing.expect(test, valid && current.address == address && current.draft.description == draft.description)
+			} else {
+				testing.expect(test, saved == nil)
+			}
+			_, original, valid := workspace.open_catalog(base)
+			testing.expect(test, valid && original.address == address)
+			return staged
+		})
+
+	saved, staged := workspace.draft_entries(base, &draft, heap)
+	if !testing.expect(test, staged) do return
+	defer workspace.destroy_staged(saved, base, heap)
+	_, pending, valid := workspace.open_catalog(saved)
+	if !testing.expect(test, valid) do return
+	draft_record := pending.draft_record
+	operation    := pending.operation
+	program_data, revision_data := raw_data(saved[0].data), raw_data(saved[1].data)
+	tracking.sweep_allocations(test, "workspace.branch_entries", proc [test, saved, address, draft_record, operation, program_data, revision_data](limit: ^tracking.Allocation_Limit) -> bool {
+			allocator       := tracking.limited_allocator(limit)
 			branch, created := workspace.branch_entries(saved, {}, "topic", .Create, allocator)
-			if testing.expect(test, created) do workspace.destroy_staged(branch, saved, allocator)
-			workspace.destroy_staged(saved, base[:], allocator)
-		}
-		if !testing.expect(test, staged == (limit == 4) && tracker.live_count == 0) do return
+			if created {
+				_, current, opened := workspace.open_catalog(branch)
+				testing.expect(test, opened && current.address == address && current.branch == "topic" &&
+					current.branch_event == .Create && current.draft_record.data == nil)
+				testing.expect(test, len(branch) == 3 && raw_data(branch[0].data) == program_data &&
+					raw_data(branch[1].data) == revision_data, "Borrow the program and revision")
+				workspace.destroy_staged(branch, saved, allocator)
+			} else {
+				testing.expect(test, branch == nil)
+			}
+			_, original, opened := workspace.open_catalog(saved)
+			testing.expect(test, opened && original.address == address && original.operation == operation &&
+				original.draft.description == "Pending" && original.draft_record.key == draft_record.key &&
+				raw_data(original.draft_record.data) == raw_data(draft_record.data), "Keep the original draft and catalog")
+			testing.expect(test, raw_data(saved[0].data) == program_data && raw_data(saved[1].data) == revision_data,
+				"Keep the original program and revision payloads")
+			return created
+		})
 
-		state.remaining = 1
-		buffer, error  := memory.make_slice(database.Entry, 1, allocator)
-		if !testing.expect_value(test, error, .None) do return
-		buffer[0]       = base[0]
-		records        := collections.Array(database.Entry) {data = raw_data(buffer), count = 1, capacity = 1, .allocator}
-		state.remaining = limit
-		// Force array growth to fail after encoding all three payloads.
-		published := workspace.append_head(&records, publication, allocator)
-		if !testing.expect(test, published == (limit == 4) && records.data[0].key == key) do return
-		if published {
-			for item in records.data[1:records.count] do memory.free_slice(item.data, allocator)
-		} else do testing.expect_value(test, records.count, 1)
-		collections.array_destroy(&records)
-		testing.expect(test, tracker.live_count == 0 && tracker.bad_free_count == 0 && state.wrong_sizes == 0)
-	}
+	publication := workspace.Publication {change = {id = {1}, description = "Publish"}, parent = address}
+	tracking.sweep_allocations(test, "workspace.append_head", proc [test, base, publication](limit: ^tracking.Allocation_Limit) -> bool {
+			allocator := tracking.limited_allocator(limit)
+			// Track the original array without counting its allocation against publication.
+			buffer, error := memory.make_slice(database.Entry, 1, memory.tracking_allocator(limit.tracker))
+			if !testing.expect_value(test, error, .None) do return false
+			buffer[0] = base[0]
+			records  := collections.Array(database.Entry) {data = raw_data(buffer), count = 1, capacity = 1, .allocator}
+			defer collections.array_destroy(&records)
+			// Force array growth to fail after encoding all three payloads.
+			published := workspace.append_head(&records, publication, allocator)
+			testing.expect(test, records.data[0].key == base[0].key && raw_data(records.data[0].data) == raw_data(base[0].data))
+			if published {
+				for item in records.data[1:records.count] do memory.free_slice(item.data, allocator)
+			} else {
+				testing.expect(test, records.count == 1 && records.capacity == 1 && records.data == raw_data(buffer))
+				testing.expect_value(test, limit.tracker.live_count, 1)
+				testing.expect_value(test, limit.tracker.live_bytes, size_of(database.Entry))
+			}
+			return published
+		})
 }

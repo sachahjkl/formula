@@ -70,9 +70,13 @@ boundaries. Selection, word movement, deletion and clipboard shortcuts belong to
 The host transports clipboard data. Drawing and hit testing use the same cell advances.
 Prepare a field's positions when its bytes or font change. Start each byte block at a grapheme
 boundary. Store cumulative advances, line breaks, word transitions and drawable cells at that boundary.
-Within a block, read printable ASCII metrics directly from the face until the next possible
-suffix boundary. Keep the fixed advance of mono. Leave a base before a non-ASCII byte to the
-grapheme iterator because a combining mark can extend it. Both paths update the same totals.
+Within a block, stop at the next possible suffix boundary. For the built-in mono face, count
+ASCII letters, digits and underscores as a run of visible cells with the same advance.
+Use the same byte reader as the lexer. Read other printable ASCII metrics directly from the face.
+Leave the last base before a non-ASCII byte to the grapheme iterator, even across a block
+boundary. A combining mark can extend it. All paths update the same totals.
+Validate the printable ASCII prefix of text input by scanning bytes. Decode the rest only
+once so the same pass can reject malformed UTF-8, controls and line breaks.
 A grapheme larger than a block occupies one block. The next boundary gives its end. Seek to a block
 before walking visible cells. Skip blocks with no ink. Use the same positions for the caret, selection,
 scrolling and pointer input.

@@ -8,6 +8,11 @@ module discovery and published measurements as the reference and the site.
 The check compares bytes without running a benchmark or reading the host clock.
 This keeps a release snapshot reproducible even when the checkout has moved on.
 
+The same README and structured source guide ship in both [release archives](bootstrap.md).
+Check local links from an extracted archive. A checkout can hide missing images, tests and examples.
+Keep compiler installation separate from source migration in the guide.
+An interrupted upgrade can leave a reservation. Tell the reader how to protect the saved files before retrying.
+
 The documentation system turns compiler facts and plain `//` comments into a static HTML reference site and verifies that every documented example and symbol link stays true. The compiler is the single source of truth: no second parser reads `.fm` files.
 
 ## Doc comments

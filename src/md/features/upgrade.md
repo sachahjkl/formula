@@ -1,6 +1,7 @@
 # Signed self-updater and Minisign 2 (`formula upgrade`)
 
-The compiler updates itself and its bundled `library/` directory from a signed release archive with `formula upgrade`. Cryptographic verification uses post-quantum Minisign 2 (`SLH-DSA-SHA2-128s`, FIPS 205) implemented directly in `std:crypto/minisign2` and `std:crypto/slh_dsa`, with zero external C libraries.
+`formula upgrade` installs the compiler, its standard library and its `formula:` sources from one signed release archive.
+The compiler verifies the signature with `std:crypto/minisign2` and `std:crypto/slh_dsa`.
 
 ## Why Minisign 2 (`SLH-DSA-SHA2-128s`)
 
@@ -11,7 +12,7 @@ The compiler updates itself and its bundled `library/` directory from a signed r
 
 ## Verification order
 
-`formula upgrade` enforces every check before extracting any archive entry or touching the installed files:
+Verify the archive before extraction. Verify the staged files before replacing the installed files.
 
 1. Reject read-only Nix store installations (`/nix/store/...`) with a direct message to update via Nix.
 2. Require a valid embedded public key (`FORMULA_UPDATE_PUBKEY`, or explicit `--public-key` for offline/custom tests).
@@ -21,10 +22,37 @@ The compiler updates itself and its bundled `library/` directory from a signed r
    - `file:` equals the exact expected archive filename for the target version and host platform;
    - `platform:` equals the host platform (`linux-amd64` or `windows-amd64`, matching the values of `--target`);
    - `version:` equals the target release version and is strictly newer than the running compiler version (or equal when `--force` is passed; downgrades are refused).
-6. Extract the verified archive with `std:compress/gzip` + `std:archive/tar` (Linux) or `std:archive/zip` (Windows) into a sibling staging folder, rejecting `..`, absolute paths, and symlinks.
-7. Confirm the staged bundle contains both the `formula` binary and `library/`, and run the staged binary with `--version` to confirm it executes and reports the expected version.
-8. Atomically swap `library/` and the executable (`rename` on Linux; move running `formula.exe` to `formula.exe.old`, move staged `formula.exe` into place, and remove `formula.exe.old` on next startup on Windows), rolling back on error.
+6. Reserve the installation and extract into a private folder on the same filesystem. Reject `..`, absolute paths and symlinks.
+   Use `std:compress/gzip` and `std:archive/tar` on Linux, and `std:archive/zip` on Windows.
+7. Require the compiler, `library/` and `src/driver/main.fm`. Run the staged compiler with `--version`.
+   Match its entire release number with the same version line parser as the package command. Build metadata identifies a build of that release.
+8. Replace `library/`, `src/` and the executable in that order. On failure, restore the previous installation in reverse order.
 9. Print an empty line, then one last line, `What changed: https://formula.modus.systems/changelog#<version>`: the section of the installed version on the changelog page ([../infrastructure/documentation.md](../infrastructure/documentation.md), "The changelog page"; scene 8 of [recordings.md](recordings.md)).
+
+## Installation ownership
+
+The installer once removed existing `library.old`, `src.old` and `.formula-upgrade-stage` directories.
+On Windows, even `formula --version` removed a file named after the executable with an `.old` suffix.
+Names alone cannot establish ownership. No compiler startup command cleans up a previous upgrade.
+
+Create the empty directory `.formula-upgrade-lock` in the installation with one exclusive directory creation.
+If that name exists, stop before extraction. It can belong to another writer or an interrupted operation.
+Use a unique `.formula-upgrade-*` directory for this invocation. Keep the extracted tree and the previous files in separate subdirectories.
+Resolve all paths and check the types of the three targets before moving any file.
+
+Each rename is atomic. The set of renames is not atomic. Keep other readers and writers out of the installation during replacement.
+On Linux, replace the executable with one rename. On Windows, move the executable aside first because it can still be running.
+On failure, move installed entries back to staging before restoring their predecessors. Never overwrite an unexpected entry during restoration.
+If restoration fails, keep the work directory and the reservation. Report the path for manual recovery.
+If the process stops, inspect the current installation and the saved files before removing a stale reservation.
+
+After success or complete restoration, remove only this invocation's work directory and release its reservation.
+If Windows keeps an executable open, report the remaining directory for removal after the process exits.
+Cleanup failure after installation must not trigger rollback of a working release.
+
+An invalid archive only tests the checks before installation. To test rollback, the version probe in the test fixture
+can move its own staged source tree aside. Publication then fails after the new library replaces the old one.
+The previous library, source tree, executable and unrelated files must remain byte-identical after this failure.
 
 ## Transport
 
@@ -34,14 +62,16 @@ The compiler updates itself and its bundled `library/` directory from a signed r
 
 ## Key and release tooling
 
-- The production release signing keypair is stored SOPS-encrypted (age) in `secrets/release-signing.yaml` (configured by `.sops.yaml`). Its Minisign 2 public key (`U0yMkw0l60VjsSNqH+93oiqYcrKOwcxSUVD+9pkhLnDKRaMeHCXSf4iE`) is embedded as the default `FORMULA_UPDATE_PUBKEY` in `src/driver/upgrade.fm`, and its secret key is provisioned to GitHub Actions as `FORMULA_SIGNING_KEY`.
+- The compiler reads its default `FORMULA_UPDATE_PUBKEY` from `src/commands/upgrade.fm`.
+  The release workflow reads the signing key from `FORMULA_SIGNING_KEY` only for a matching version tag.
 - `formulatool keygen` generates an OS-random `SLH-DSA-SHA2-128s` Minisign 2 keypair (`minisign2.pub` and a `0600` hex secret key for `FORMULA_SIGNING_KEY`).
 - `formulatool sign` signs a release archive with the bound trusted comment and self-verifies the result.
 - `formulatool verify` verifies any file and `.minisig2` signature against a Minisign 2 public key.
-- `.github/workflows/release.yml` signs both Linux and Windows archives when `FORMULA_SIGNING_KEY` is configured and uploads `*.minisig2` alongside the release archives.
+- A manual run of `.github/workflows/release.yml` verifies the archives without signing or publishing them.
+  A matching release tag publishes each archive with its own signature when the signing key is available.
 
 ## Refused alternatives
 
 - **Unsigned SHA-256 checksums alone.** A compromised mirror, CDN, or GitHub token can replace both archive and `.sha256` together.
 - **Spawning external `minisign` to verify.** Users install the portable `formula` archive without `minisign` installed; verification belongs inside `std:crypto/minisign2` and the compiler binary.
-- **Updating only the binary without `library/`.** The compiler and standard library evolve together (`std:*` intrinsics and modules match compiler semantics); both swap together in one staged transaction.
+- **Updating only the executable.** The compiler, `std:` modules and `formula:` sources must come from the same release.

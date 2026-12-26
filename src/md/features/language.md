@@ -500,6 +500,8 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   Check the first argument of `assert`, `ensure`, `assert_contextless` and `ensure_contextless` before lowering.
   A qualification mutant passed a record constant to `assert` and stopped lowering with an internal error.
   Earlier checks also treated nonzero numbers and pointers as true. Require an explicit comparison such as `count != 0` or `pointer != nil`.
+  A procedure reference or address in `#assert` gives E4017 at the operand, even when the address is constant.
+  E6058 describes an assertion failure after the operand passes the type check.
 - **A condition supplies no storage type.** Check the source type of a condition or the operand of `!` before any conversion for storage.
   Both `if nil` and `yes() || EMPTY` with `EMPTY :: nil` give E4017.
   If an operand has no valid type, each enclosing `!` keeps it invalid.

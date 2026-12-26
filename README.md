@@ -12,7 +12,7 @@
 </p>
 
 Formula is a data-oriented language with a self-hosted compiler. The compiler writes native executables directly.
-You can build it from a [plain-text hexadecimal seed](bootstrap/) without a C compiler, assembler or linker.
+You can build it from a [plain-text hexadecimal seed](https://github.com/sachahjkl/formula/tree/master/bootstrap) without a C compiler, assembler or linker.
 
 ## Run your first program
 
@@ -52,7 +52,7 @@ formula run squares.fm
 | Build an optimized executable | `formula build squares.fm --release` |
 | Inspect the optimizer's output | `formula ir squares.fm square --release` |
 | Find a library procedure | `formula find println` |
-| Run tests in both modes | `formula test tests/` |
+| Run a project's tests in both modes | `formula test tests/` from the project root |
 | Time each compilation phase | `formula measure src/driver --threads 1` |
 
 ## Learn the language
@@ -74,10 +74,22 @@ The first line of output is `0: 9`.
 | Check a rule over many inputs and reproduce a failure | [Properties](https://formula.modus.systems/guide/#properties) and [replay](https://formula.modus.systems/guide/#replay) |
 
 For an existing codebase, preview edits with `formula migrate src`.
-Read the [upgrade guide](https://formula.modus.systems/guide/#upgrade) before you apply them.
+Read the [migration guide](https://formula.modus.systems/guide/#upgrade) before you apply them.
 
 The experimental [structured source commands](docs/structured-source.md) keep a project, its resources and its history in one file.
 Build it directly, edit the graph, inspect compiler performance or regenerate `.fm` files for other tools.
+
+## Update an installation
+
+If you installed Formula with Nix, update it through Nix.
+For an extracted release, run `formula upgrade --check` to check for a newer version.
+Close other programs that use the installation. Run `formula upgrade` to install the signed release.
+The compiler replaces `library/`, `src/` and its executable. Keep your own files outside these directories.
+
+If an upgrade stops, keep `.formula-upgrade-lock` and the private `.formula-upgrade-*` folder until you check the installation.
+Confirm that the installer has stopped. Copy the installation, including the hidden folders, before changing anything.
+The `backup/` folder holds previous files. The `stage/` folder holds files from the new archive.
+If you cannot confirm that all three components match, extract a fresh release into a new directory.
 
 ## Start a project
 
@@ -86,8 +98,10 @@ For a minimal program, run `formula init hello`, then `formula run hello/src`. B
 For an offline form, run `formula init my_app --template ui`, then `formula run my_app/src`.
 The standard library draws the widgets on the CPU. The window uses Wayland, X11 or Win32.
 The build needs no C toolchain, window toolkit or system fonts. Try the
-[signal generator](examples/ui/), [icon gallery](examples/icons/), [palette inspector](examples/inspector/main.fm) or
-[shared frame viewer](examples/frame_viewer/).
+[signal generator](https://github.com/sachahjkl/formula/tree/master/examples/ui),
+[icon gallery](https://github.com/sachahjkl/formula/tree/master/examples/icons),
+[palette inspector](https://github.com/sachahjkl/formula/blob/master/examples/inspector/main.fm) or
+[shared frame viewer](https://github.com/sachahjkl/formula/tree/master/examples/frame_viewer).
 
 For a window with Trame, run:
 
@@ -110,7 +124,7 @@ Run `formula vendor check` to verify the local copies against `lexicon.lex` and 
 ## What the compiler does
 
 - **Memory.** Pass an allocator to a procedure or set it in the implicit context. Use slices to borrow contiguous data.
-- **Compile-time execution.** Use `#run` to compute values and `#insert` to generate source. A [build program](tools/formulatool/build.fm) can compile another module and inspect its [build result](https://formula.modus.systems/ref/base/compiler/).
+- **Compile-time execution.** Use `#run` to compute values and `#insert` to generate source. A [build program](https://github.com/sachahjkl/formula/blob/master/tools/formulatool/build.fm) can compile another module and inspect its [build result](https://formula.modus.systems/ref/base/compiler/).
 - **Code generation.** The [checker](src/checker/) and [SSA optimizer](src/ir/) feed the [backends](src/backend/). The compiler emits Linux ELF, Windows PE, Modus modules and freestanding WebAssembly. See [target support](src/md/infrastructure/backends.md).
 - **Reproducibility.** The test suite compares compiler output across worker counts. The bootstrap checks that two successive builds of the compiler produce identical bytes in each mode.
 
@@ -125,7 +139,8 @@ This is the geometric mean of the per-program ratios, using the best of 5 runs o
 
 <!-- end formulatool readme -->
 
-See [each workload](https://formula.modus.systems/benchmarks/), the [raw counts](benchmarks/results.tsv) and the [measurement method](benchmarks/README.md).
+See [each workload](https://formula.modus.systems/benchmarks/), the [raw counts](https://github.com/sachahjkl/formula/blob/master/benchmarks/results.tsv)
+and the [measurement method](https://github.com/sachahjkl/formula/blob/master/benchmarks/README.md).
 The ratios measure the generated programs. Use `formula measure` to time the compiler itself.
 To compare worker counts on the compiler sources, run `./build/formulatool measure --scaling` after building from source.
 
@@ -189,7 +204,7 @@ Use **Alt+Left** and **Alt+Right** to revisit views and procedures within the cu
 
 For analysis without a window, import [`std:devenv/build/profile`](library/devenv/build/profile/).
 For example, pass `result.procedures` from `base:compiler` to `profile.procedure_summary` to get size counts and the largest procedures.
-The [tests](tests/build_profile_sizes.fm) show how to compare snapshots and build a treemap.
+The [tests](https://github.com/sachahjkl/formula/blob/master/tests/build_profile_sizes.fm) show how to compare snapshots and build a treemap.
 
 The view starts in dark mode. Use the toolbar to switch themes without rebuilding.
 To inspect a Windows build on Linux, add `--define BUILD_WINDOWS=true`. For a Linux build on Windows, use `--define BUILD_WINDOWS=false`.
@@ -252,22 +267,27 @@ Formula compiles systems and desktop software:
 
 ## Examples
 
-- [`examples/hello/`](examples/hello/) — Minimal ELF64 executable
-- [`examples/http_server/`](examples/http_server/) — Live HTTP/1.1, WebSocket, and UDP loopback server
-- [`examples/image_gen/`](examples/image_gen/) — Procedural PNG, QOI, BMP, and PPM generation
-- [`examples/term_demo/`](examples/term_demo/) — The showcase of `std:term`: styles, borders, a table, a tree, a diff, and a live region of several jobs
-- [`examples/media_kit/`](examples/media_kit/) — WAV synthesis, TTF glyph rasterization, PNG encoding, and tar/zip archiving
-- [`examples/raylib/`](examples/raylib/) — Native Raylib 6.2 C FFI demo (Linux dynamic ELF64 and Windows PE32+)
-- [`examples/visualiser/`](examples/visualiser/) — Interactive graphical canvas demo (`--impure`)
-- [`examples/efi_hello/`](examples/efi_hello/) & [`examples/modus_boot/`](examples/modus_boot/) — Freestanding UEFI PE32+ boot applications
-- [`examples/windows_system/`](examples/windows_system/) & [`examples/linux_system/`](examples/linux_system/) — Direct OS API and syscall programs
+Both release archives include these examples:
+
+- [Hello](examples/hello/) prints a message. [Commands](examples/commands/) builds a table of procedures marked with `@(command)`.
+- [Assertions](examples/assert/) and [bounds checks](examples/bounds/) show how to handle failures at run time.
+- [OS services](examples/stdlib_os/) uses the standard library. The [Linux](examples/linux_system/) and [Windows](examples/windows_system/) examples call system APIs directly.
+- [Visualiser](examples/visualiser/) opens an interactive canvas. [EFI hello](examples/efi_hello/) builds a UEFI application.
+
+The [repository](https://github.com/sachahjkl/formula/tree/master/examples) also has examples for
+[networking](https://github.com/sachahjkl/formula/tree/master/examples/http_server),
+[image generation](https://github.com/sachahjkl/formula/tree/master/examples/image_gen),
+[terminal output](https://github.com/sachahjkl/formula/tree/master/examples/term_demo),
+[media and archives](https://github.com/sachahjkl/formula/tree/master/examples/media_kit),
+[Raylib](https://github.com/sachahjkl/formula/tree/master/examples/raylib) and
+[booting Modus](https://github.com/sachahjkl/formula/tree/master/examples/modus_boot).
 
 ## Documentation & AI Agents
 
 - **Website & API Reference**: [formula.modus.systems](https://formula.modus.systems/)
-- **Language Guide**: [docs/README.md](docs/README.md)
+- **Language Guide**: [docs/README.md](https://github.com/sachahjkl/formula/blob/master/docs/README.md)
 - **Design & Architecture Intent**: [src/md/README.md](src/md/README.md)
-- **Roadmap & Changelog**: [ROADMAP.md](ROADMAP.md) & [CHANGELOG.md](CHANGELOG.md)
+- **Roadmap & Changelog**: [ROADMAP.md](https://github.com/sachahjkl/formula/blob/master/ROADMAP.md) & [CHANGELOG.md](https://github.com/sachahjkl/formula/blob/master/CHANGELOG.md)
 - **For AI Agents**: Point coding agents at [formula.modus.systems/SKILL.md](https://formula.modus.systems/SKILL.md) (compiler-verified examples and CLI rules).
 
 ## Credits

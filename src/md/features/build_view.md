@@ -157,6 +157,9 @@ Allow edits during ranking. Discard stale results after edits or closure.
 Report allocation failures separately from an empty result set.
 In a short pane, omit the column headings to keep one result visible
 below the filters, including in the embedded editor.
+At 360 × 190, reduce the height and spacing of both control rows first.
+Keep the name and context together so the user can distinguish two declarations with the same name.
+Use the same result bounds for the worker request, painting, keyboard selection and clicks.
 Use orange behind matched graphemes to distinguish them from gray
 navigation and row selection. Keep the text dark on bright orange and
 white on burnt orange.

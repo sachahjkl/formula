@@ -520,6 +520,17 @@ When Code loses rows, keep the selected heading's identifier visible if it was v
 Use folded positions even if the heading was already off screen. Keep the scroll position if the identifier was hidden.
 If another pane covers all Code rows, close that pane when returning to the target.
 Free scrolling can leave the selection outside the viewport. An idle frame must not bring it back into view.
+In Overview, changing the column count changes the row of every module.
+Keep the first visible module in the new first row when possible.
+If the selected module was visible before the resize, scroll only as far as needed to keep it visible.
+A resize must not reset a deliberate scroll away from that module. Apply the same rule when only the row count changes.
+
+The Symbols cursor is a search candidate while the user edits the prefix or browses the results.
+When navigation changes the declaration in Code, synchronize the filtered list by declaration identity.
+Two modules can declare the same name. The source position disambiguates those entries in the sorted index.
+Keep the prefix. If it excludes the new declaration, clear the highlight. Do not select an unrelated search result.
+Reuse the index lookup for rename. Search only when the target or the index changes, without scanning or allocating in a frame.
+
 Reserve space for one complete row and its controls. In a narrow window, shorten labels and then use the existing icons.
 Give controls disjoint hit areas. Keep the system caption and its drag area clear.
 In Data, shorten the count label to keep the numbers visible beside the system caption.
@@ -547,6 +558,17 @@ Check that Code reveals the target after a resize in another view and that each 
 If there is too little space to act safely, show the resize notice and keep the pending input.
 
 ## Qualification gates
+
+### Allocation failures
+
+The caller can keep using a revision after a failed edit, merge, query or history operation.
+Publish a replacement only after its storage is complete. A failed operation must release temporary storage and return no partial result.
+Test a sparse file replacement with the old handle still live. Check both inputs of a merge and both parents of a merged revision.
+
+For each fixed fixture, count allocations and resizes on a successful run. Repeat with each smaller allocation budget.
+Require an actual allocator refusal at each smaller budget. A failure before that request tests a different path.
+Check the result, the original inputs and the live allocations after each run. Include the first successful budget.
+An arbitrary loop limit can miss a new allocation. Keep exact counts only where the number itself is a contract.
 
 ### First extraction: measured baseline
 

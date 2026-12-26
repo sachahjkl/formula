@@ -136,6 +136,9 @@ namespace rules. Keep severity in the existing policy, including `-W` overrides.
 An explicit `default_severity` can replace the binary default on a rule.
 
 Build a host driver from the compiler and the selected packs, even for a cross target.
+Compile the driver and its packs in the compiler's own mode (`base:target.DEBUG`).
+CLI, GUI capture and LPF must select the same pack branches on cold and warm builds.
+The requested mode, target and definitions belong to the user's program.
 Disable pack discovery during this build. The driver receives the original target.
 Share the driver between build, check, migration and LPF. Key it by compiler identity,
 host, build options, ordered packs and their transitive inputs. Publish a complete

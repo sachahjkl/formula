@@ -2,7 +2,7 @@
 
 // Signed self-updater (`formula upgrade` / `formula update`) with post-quantum
 // Minisign 2 (`SLH-DSA-SHA2-128s`) verification, upgrade trace,
-// safe pure-Formula archive extraction, and atomic binary + `library/` swap.
+// safe pure-Formula archive extraction, and a rollback for failed installation.
 
 #import "base:target"
 #import "std:compress/gzip"
@@ -24,7 +24,6 @@ UPGRADE_MAX_ARCHIVE_BYTES :: 64 * 1024 * 1024
 UPGRADE_MAX_TAR\   _BYTES :: 256 * 1024 * 1024
 UPGRADE_MAX_META\  _BYTES :: 1024 * 1024
 UPGRADE_MAX_REDIRECTS :: 5
-UPGRADE_STAGE_DIR_NAME :: ".formula-upgrade-stage"
 UPGRADE_GITHUB_LATEST_URL :: "https://api.github.com/repos/sachahjkl/formula/releases/latest"
 UPGRADE_GITHUB_DOWNLOAD_PREFIX :: "https://github.com/sachahjkl/formula/releases/download"
 // The changelog page of the site; the anchor of a version is its number.
@@ -474,6 +473,10 @@ upgrade_sanitize_entry_path :: proc(raw_name: string, expected_top: string) -> (
 
 		comp := raw_name[start:cursor]
 		if comp == ".." do return "", false, false
+		#if target.OS == .Windows {
+			// Win32 can trim trailing dots and spaces when it resolves a path.
+			if comp != "." && (strings.has_suffix(comp, ".") || strings.has_suffix(comp, " ")) do return "", false, false
+		}
 		if cursor < len(bytes) do cursor += 1
 	}
 
@@ -499,20 +502,15 @@ upgrade_sanitize_entry_path :: proc(raw_name: string, expected_top: string) -> (
 }
 
 upgrade_join_stage_path :: proc(arena: ^memory.Arena, stage_dir: string, rel_path: string) -> string {
-	b   := strings.builder_make(len(stage_dir) + 1 + len(rel_path), memory.arena_allocator(arena))
-	_, _ = strings.builder_write_string(&b, stage_dir)
-	_    = strings.builder_write_byte(&b, '/')
-	rb  := transmute([]u8) rel_path
+	builder := strings.builder_make(len(stage_dir) + 1 + len(rel_path), memory.arena_allocator(arena))
+	if _, status := strings.builder_write_string(&builder, stage_dir); status != .None do return ""
+	if strings.builder_write_byte(&builder, '/') != .None do return ""
 
-	for ch in rb {
-		if ch == '\\' {
-			_ = strings.builder_write_byte(&b, '/')
-		} else {
-			_ = strings.builder_write_byte(&b, ch)
-		}
+	for character in transmute([]u8) rel_path {
+		if strings.builder_write_byte(&builder, '/' if character == '\\' else character) != .None do return ""
 	}
 
-	return strings.to_string(&b)
+	return strings.to_string(&builder)
 }
 
 upgrade_extract_archive :: proc(
@@ -544,6 +542,10 @@ upgrade_extract_archive :: proc(
 
 			entry_mark := memory.arena_mark(arena)
 			dst        := upgrade_join_stage_path(arena, stage_dir, rel)
+			if dst == "" {
+				memory.arena_reset(arena, entry_mark)
+				return "cannot allocate staged archive entry path", false
+			}
 			is_dir_entry := strings.has_suffix(entry.name, "/") || strings.has_suffix(entry.name, "\\")
 			if is_dir_entry {
 				if os.make_directory_all(dst) != .None {
@@ -605,6 +607,10 @@ upgrade_extract_archive :: proc(
 			}
 
 			dst := upgrade_join_stage_path(arena, stage_dir, rel)
+			if dst == "" {
+				memory.arena_reset(arena, entry_mark)
+				return "cannot allocate staged archive entry path", false
+			}
 			if entry.entry_type == .Directory {
 				if os.make_directory_all(dst) != .None {
 					memory.arena_reset(arena, entry_mark)
@@ -865,156 +871,18 @@ command_upgrade :: proc(arena: ^memory.Arena, options: Upgrade_Options, streams:
 
 	upgrade_event(log, {step = .Verified, version = meta.version, nanoseconds = t1 - t0})
 
-	// 6. Stage extraction into sibling `.formula-upgrade-stage` and self-test the staged binary.
-	upgrade_event(log, {step = .Staging})
-	if !os.is_dir(install_dir) {
-		if os.make_directory_all(install_dir) != .None {
-			upgrade_fail(streams, upgrade_join_str(arena, "cannot create install directory: ", install_dir))
-			return 1
-		}
-	}
-	stage_dir := path.join(install_dir, UPGRADE_STAGE_DIR_NAME, allocator = alloc)
-	if os.exists(stage_dir) {
-		_ = os.remove_all(stage_dir)
-	}
-	if os.make_directory_all(stage_dir) != .None {
-		upgrade_fail(streams, upgrade_join_str(arena, "cannot create staging directory: ", stage_dir))
+	changelog, changelog_error := strings.concatenate({UPGRADE_CHANGELOG_URL, meta.version}, alloc)
+	if changelog_error != .None {
+		upgrade_fail(streams, "cannot allocate changelog URL for ", meta.version)
 		return 1
 	}
-
-	bundle_dir    := upgrade_expected_bundle_dir(arena, meta.version)
-	ex_err, ex_ok := upgrade_extract_archive(arena, archive_bytes, bundle_dir, stage_dir)
-	if !ex_ok {
-		_ = os.remove_all(stage_dir)
-		upgrade_fail(streams, ex_err)
-		return 1
-	}
-
-	staged_bin := path.join(stage_dir, UPGRADE_BINARY_NAME, allocator = alloc)
-	staged_lib := path.join(stage_dir, "library", allocator = alloc)
-	if !os.is_file(staged_bin) || !os.is_dir(staged_lib) {
-		_ = os.remove_all(stage_dir)
-		upgrade_fail(streams, "staged archive is missing compiler binary or library/ directory")
-		return 1
-	}
-
-	#if target.OS != .Windows {
-		if os.chmod(staged_bin, os.perm_number(0o755)) != .None {
-			_ = os.remove_all(stage_dir)
-			upgrade_fail(streams, "failed to set executable permissions on staged binary")
-			return 1
-		}
-	}
-
-	probe_cmd := [staged_bin, "--version"]
-	probe_out, probe_err := os.process_run(os.Process_Desc {command = probe_cmd[:]}, alloc)
-	if probe_err != .None || probe_out.exit_code != 0 || !strings.contains(transmute(string) probe_out.stdout_bytes, meta.version) {
-		_ = os.remove_all(stage_dir)
-		upgrade_fail(streams, upgrade_join_str(arena, "staged binary failed --version check for ", meta.version))
-		return 1
-	}
-	upgrade_event(log, {step = .Staged, version = meta.version})
-
-	// 7. Atomic swap of `library/` and executable with full rollback on error.
-	upgrade_event(log, {step = .Installing})
-	target_lib := path.join(install_dir, "library", allocator = alloc)
-	old\  _lib := path.join(install_dir, "library.old", allocator = alloc)
-	target_bin := path.join(install_dir, UPGRADE_BINARY_NAME, allocator = alloc)
-
-	if os.exists(old_lib) {
-		_ = os.remove_all(old_lib)
-	}
-	had_old_lib := os.exists(target_lib)
-	if had_old_lib {
-		if os.rename(target_lib, old_lib) != .None {
-			_ = os.remove_all(stage_dir)
-			upgrade_fail(streams, "failed to back up existing library/ directory")
-			return 1
-		}
-	}
-	if os.rename(staged_lib, target_lib) != .None {
-		if had_old_lib do _ = os.rename(old_lib, target_lib)
-		_ = os.remove_all(stage_dir)
-		upgrade_fail(streams, "failed to install staged library/ directory")
-		return 1
-	}
-
-	// `src/`, the collection `formula:`, follows the binary: the staged one when the archive holds it, else none, so the
-	// source of the compiler never belongs to another release (src/md/infrastructure/backends.md, step 7).
-	staged_src := path.join(stage_dir, "src", allocator = alloc)
-	target_src := path.join(install_dir, "src", allocator = alloc)
-	old\  _src := path.join(install_dir, "src.old", allocator = alloc)
-	if os.exists(old_src) {
-		_ = os.remove_all(old_src)
-	}
-	had_old_src := os.exists(target_src)
-	if had_old_src && os.rename(target_src, old_src) != .None {
-		_ = os.remove_all(target_lib)
-		if had_old_lib do _ = os.rename(old_lib, target_lib)
-		_ = os.remove_all(stage_dir)
-		upgrade_fail(streams, "failed to back up existing src/ directory")
-		return 1
-	}
-	if os.is_dir(staged_src) && os.rename(staged_src, target_src) != .None {
-		if had_old_src do _ = os.rename(old_src, target_src)
-		_ = os.remove_all(target_lib)
-		if had_old_lib do _ = os.rename(old_lib, target_lib)
-		_ = os.remove_all(stage_dir)
-		upgrade_fail(streams, "failed to install staged src/ directory")
-		return 1
-	}
-	#if target.OS == .Windows {
-		old_bin := upgrade_join_str(arena, target_bin, ".old")
-		if os.exists(old_bin) {
-			_ = os.remove(old_bin)
-		}
-		had_old_bin := os.exists(target_bin)
-		if had_old_bin {
-			if os.rename(target_bin, old_bin) != .None {
-				_ = os.remove_all(target_src)
-				if had_old_src do _ = os.rename(old_src, target_src)
-				_ = os.remove_all(target_lib)
-				if had_old_lib do _ = os.rename(old_lib, target_lib)
-				_ = os.remove_all(stage_dir)
-				upgrade_fail(streams, "failed to back up existing formula.exe")
-				return 1
-			}
-		}
-		if os.rename(staged_bin, target_bin) != .None {
-			if had_old_bin do _ = os.rename(old_bin, target_bin)
-			_ = os.remove_all(target_src)
-			if had_old_src do _ = os.rename(old_src, target_src)
-			_ = os.remove_all(target_lib)
-			if had_old_lib do _ = os.rename(old_lib, target_lib)
-			_ = os.remove_all(stage_dir)
-			upgrade_fail(streams, "failed to install staged formula.exe")
-			return 1
-		}
-	} else {
-		if os.rename(staged_bin, target_bin) != .None {
-			_ = os.remove_all(target_src)
-			if had_old_src do _ = os.rename(old_src, target_src)
-			_ = os.remove_all(target_lib)
-			if had_old_lib do _ = os.rename(old_lib, target_lib)
-			_ = os.remove_all(stage_dir)
-			upgrade_fail(streams, "failed to install staged formula binary")
-			return 1
-		}
-	}
-
-	if had_old_lib {
-		_ = os.remove_all(old_lib)
-	}
-	if had_old_src {
-		_ = os.remove_all(old_src)
-	}
-	_ = os.remove_all(stage_dir)
+	if !upgrade_install(arena, archive_bytes, install_dir, meta, streams) do return 1
 
 	upgrade_event(log, {
 			step = .Installed,
 			current_version = FORMULA_VERSION,
 			version         = meta.version,
-			changelog       = upgrade_join_str(arena, UPGRADE_CHANGELOG_URL, meta.version),
+			.changelog,
 		})
 	return 0
 }

@@ -1,0 +1,182 @@
+#module commands
+
+#import "base:target"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "../version"
+
+@(private = "file")
+UPGRADE_LOCK_NAME :: ".formula-upgrade-lock"
+
+@(private = "file")
+Upgrade_Move :: struct {
+	source:      string,
+	destination: string,
+	replace:     bool,
+}
+
+@(private)
+upgrade_install :: proc(arena: ^memory.Arena, archive: []u8, install_folder: string, meta: Trusted_Meta, streams: Streams) -> bool {
+	allocator := memory.arena_allocator(arena)
+	log       := streams.trace
+	upgrade_event(log, {step = .Staging})
+	if os.make_directory_all(install_folder) != .None {
+		upgrade_fail(streams, "cannot create install directory: ", install_folder)
+		return false
+	}
+	install_dir, resolve_error := os.canonical_path(install_folder, allocator)
+	if resolve_error != .None {
+		upgrade_fail(streams, "cannot resolve install directory: ", install_folder)
+		return false
+	}
+	if strings.has_prefix(install_dir, "/nix/store/") || install_dir == "/nix/store" {
+		upgrade_fail(streams, "installed in a read-only Nix store; update with nix instead")
+		return false
+	}
+
+	lock, lock_path_error := strings.join({install_dir, UPGRADE_LOCK_NAME}, "/", allocator)
+	if lock_path_error != .None {
+		upgrade_fail(streams, "cannot allocate upgrade reservation path for ", install_dir)
+		return false
+	}
+	lock_error := os.make_directory(lock)
+	if lock_error != .None {
+		message := "upgrade reservation already exists: " if lock_error == .Already_Exists else "cannot reserve installation: "
+		upgrade_fail(streams, message, lock)
+		return false
+	}
+
+	work_dir      := ""
+	keep_recovery := false
+	defer {
+		if !keep_recovery {
+			if work_dir != "" && os.remove_all(work_dir) != .None {
+				report_diagnostic(streams, {severity = .Warning, path = work_dir, message = "cannot remove upgrade work directory"})
+			}
+			if os.remove(lock) != .None {
+				report_diagnostic(streams, {severity = .Warning, path = lock, message = "cannot release upgrade reservation"})
+			}
+		}
+	}
+
+	work_error: os.Error
+	work_dir, work_error = os.make_directory_temp(install_dir, ".formula-upgrade-*", allocator)
+	if work_error != .None {
+		upgrade_fail(streams, "cannot create upgrade work directory in ", install_dir)
+		return false
+	}
+	stage, stage_path_error   := strings.join({work_dir, "stage"}, "/", allocator)
+	backup, backup_path_error := strings.join({work_dir, "backup"}, "/", allocator)
+	if stage_path_error != .None || backup_path_error != .None {
+		upgrade_fail(streams, "cannot allocate staging and backup paths in ", work_dir)
+		return false
+	}
+	if os.make_directory(stage) != .None || os.make_directory(backup) != .None {
+		upgrade_fail(streams, "cannot create staging and backup directories in ", work_dir)
+		return false
+	}
+
+	bundle := upgrade_expected_bundle_dir(arena, meta.version)
+	extract_error, extracted := upgrade_extract_archive(arena, archive, bundle, stage)
+	if !extracted {
+		upgrade_fail(streams, extract_error)
+		return false
+	}
+
+	moves: [6]Upgrade_Move
+	move_count    := 0
+	staged_binary := ""
+
+	for name in ["library", "src", UPGRADE_BINARY_NAME] {
+		source, source_path_error := strings.join({stage, name}, "/", allocator)
+		destination, destination_path_error := strings.join({install_dir, name}, "/", allocator)
+		if source_path_error != .None || destination_path_error != .None {
+			upgrade_fail(streams, "cannot allocate upgrade paths for ", name)
+			return false
+		}
+
+		kind := os.File_Type.Regular if name == UPGRADE_BINARY_NAME else os.File_Type.Directory
+		staged, staged_error := os.lstat(source, {})
+		if staged_error != .None || staged.type != kind {
+			upgrade_fail(streams, "staged archive is missing a required entry or has an invalid entry: ", source)
+			return false
+		}
+		if name == UPGRADE_BINARY_NAME do staged_binary = source
+
+		installed, installed_error := os.lstat(destination, {})
+		if installed_error != .None && installed_error != .Not_Found {
+			upgrade_fail(streams, "cannot inspect upgrade target: ", destination)
+			return false
+		}
+		if installed_error == .None && installed.type != kind {
+			upgrade_fail(streams, "upgrade target has the wrong type: ", destination)
+			return false
+		}
+
+		// On Linux the last rename replaces the running binary and commits the transaction.
+		replace := target.OS != .Windows && name == UPGRADE_BINARY_NAME
+		if installed_error == .None && !replace {
+			saved, saved_path_error := strings.join({backup, name}, "/", allocator)
+			if saved_path_error != .None {
+				upgrade_fail(streams, "cannot allocate backup path for ", destination)
+				return false
+			}
+			if _, saved_error := os.lstat(saved, {}); saved_error != .Not_Found {
+				upgrade_fail(streams, "backup path is not available: ", saved)
+				return false
+			}
+			moves[move_count] = {source = destination, destination = saved}
+			move_count       += 1
+		}
+		moves[move_count] = {.source, .destination, .replace}
+		move_count       += 1
+	}
+
+	main_path, main_path_error := strings.join({stage, "src/driver/main.fm"}, "/", allocator)
+	if main_path_error != .None {
+		upgrade_fail(streams, "cannot allocate staged path for src/driver/main.fm")
+		return false
+	}
+	main_file, main_error := os.lstat(main_path, {})
+	if main_error != .None || main_file.type != .Regular {
+		upgrade_fail(streams, "staged archive needs a regular src/driver/main.fm: ", main_path)
+		return false
+	}
+
+	#if target.OS != .Windows {
+		if os.chmod(staged_binary, os.perm_number(0o755)) != .None {
+			upgrade_fail(streams, "cannot set executable permissions on ", staged_binary)
+			return false
+		}
+	}
+	probe_command := [staged_binary, "--version"]
+	probe_out, probe_error := os.process_run(os.Process_Desc {command = probe_command[:]}, allocator)
+	if probe_error != .None || probe_out.exit_code != 0 || !version.line_valid(string(probe_out.stdout_bytes), meta.version) {
+		upgrade_fail(streams, "staged binary failed --version check for ", meta.version)
+		return false
+	}
+	upgrade_event(log, {step = .Staged, version = meta.version})
+
+	upgrade_event(log, {step = .Installing})
+
+	for index in 0..<move_count {
+		move   := moves[index]
+		status := os.rename(move.source, move.destination) if move.replace else os.rename_new(move.source, move.destination)
+		if status == .None do continue
+
+		for previous := index - 1; previous >= 0; previous -= 1 {
+			restore := moves[previous]
+			if os.rename_new(restore.destination, restore.source) != .None do keep_recovery = true
+		}
+
+		if keep_recovery {
+			upgrade_fail(streams, "upgrade cannot restore the previous installation; recovery files remain in ", work_dir)
+		} else {
+			upgrade_fail(streams, "cannot publish upgrade move to ", move.destination)
+		}
+		return false
+	}
+
+	return true
+}
