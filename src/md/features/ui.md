@@ -122,6 +122,14 @@ of stretching a fixed bitmap into a tile. Convert shared edges once at the paint
 Rasterize text at the physical size and keep logical advances for selection and input.
 Cache the resulting masks per window and release them when the scale changes.
 
+On Wayland, the initial size of a main window is a preference. A compositor can give it a smaller tile.
+If the client acknowledges the tile but keeps its original surface, the compositor can clip commands and the status bar.
+Keep modal dialogs fixed in logical units. Apply the last proposed main window size only at the accompanying
+`xdg_surface.configure`. A zero dimension lets the client keep its current value. Never draw a partly applied configuration.
+Keep the viewport destination in surface coordinates. Derive the buffer size from those coordinates and the current scale.
+An independent scale event also requires a new frame. Neither change waits for pointer input.
+When the image size changes, retire both old buffers. The compositor can still hold either mapping.
+
 On Windows, opt the host thread into per-monitor DPI awareness for the lifetime
 of its windows. Use the actual client pixels for the renderer and the same scale
 for layout, glyphs and pointer events. Never stretch a completed frame for DPI.
