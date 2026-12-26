@@ -26,6 +26,17 @@ Source queries and the Build view in the editor use those settings on another ho
 For a command-line build, specify the captured target and mode.
 For example, on Windows use `--target linux-amd64 --release` for a Linux amd64 release database.
 
+`source freeze` saves the effective `formula_diagnostic.*.severity` settings for each project file in FMDB and FMPK.
+When you build the graph, Formula ignores `.editorconfig` in the build directory.
+The usual command-line options still apply. For example, `-Werror=A0001` enables the rule and treats it as an error.
+If you move code to another file, the destination file controls its diagnostics.
+The directory that holds the graph does not select analysis packs through `lexicon.lex`.
+To include a pack, pass `--analyzer <path>` to `formula build`. Repeat this option for each pack in order.
+
+`source export` writes the source files and resources. It does not generate an `.editorconfig` from the saved settings.
+For a text build, keep the corresponding `.editorconfig` files in your project.
+If you change these settings, make a new capture to use them in a graph build.
+
 Use `formula --threads 16 build` to decode independent files in parallel in a direct FMDB build.
 With `--threads 1`, the compiler reads the same files in sequence.
 Parallel builds also verify large files in batches. Both paths check the same whole-file pin before decoding.
@@ -34,7 +45,9 @@ For files with explicit identities, it resolves references through the file's id
 Both paths verify object digests and check the syntax graph before use.
 FMDB and FMPK rebuild registration from the saved declarations and derive source positions from the saved text.
 They store neither the text loader's registration groups nor its line index. Direct builds do not tokenize or parse the text again.
-This changes the file object layout. Regenerate earlier FMDB and FMPK captures from their source text.
+This version requires the diagnostic settings section, even when it is empty.
+To keep earlier captures, retain the compiler that created them. Use it to export the source before you create a new capture.
+The new capture starts a new history.
 
 **Use trusted inputs.** Obtain the pin from your own capture or a trusted release.
 A matching digest verifies the bytes. Checking a program can execute compile-time code, including during `show` and editing.

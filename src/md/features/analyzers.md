@@ -111,11 +111,15 @@ An editor must reject stale revisions and spans that split a UTF-8 character.
 
 ## Discover native packs without a build program
 
-A loose file gets the standard registry. For a project, use the nearest `lexicon.lex`
+A loose text file gets the standard registry. For a text project, use the nearest `lexicon.lex`
 of the explicit root, even for one file. Resolve pack paths relative to that manifest.
 For example, `lexicon { analyzers = ["./tools/lint", "vendor/name/path"], }`
 loads two packs in order. Each exports `pack :: proc() -> checker.Pack`.
 Append each explicit `--analyzer` path relative to the working directory.
+For a build with `--syntax-digest`, accept only explicit packs and the standard registry.
+The directory containing the graph once selected an unrelated project's packs before the compiler read the graph.
+Use the first explicit pack as the root for the linked driver's import collections. The graph supplies its own collections.
+Keep the same path validation, vendor pin checks, order and deduplication for explicit packs as for text.
 If migration roots select different packs, require separate invocations.
 Use `--no-analyzer-packs` to skip project packs and keep the standard registry.
 For `build` and `check`, `--no-analyzers` skips all optional analysis. Reject explicit

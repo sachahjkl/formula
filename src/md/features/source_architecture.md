@@ -375,6 +375,34 @@ Decode that file into persistent records and resolve its references once. Both p
 Both feed the same checker, compile-time evaluator, lowering, SSA optimization, register allocation, backends, output writers and linker.
 Never perform AST → text → lexer → parser → AST on the structured path. Keep a spelling mirror for diagnostics and lossless export.
 A trusted capture includes observed resources and definitions. Reject a missing resource or mismatched configuration. Do not resolve it on the host.
+
+### Diagnostic settings in a captured project
+
+The same portable database built in one directory and failed with A0001 in another.
+The checker resolved the saved relative name against the current directory and read a different `.editorconfig`.
+This also changed the work in the warnings pass during comparisons with text.
+
+Keep the effective diagnostic settings from the text check in the graph configuration, by source file.
+Use rule names and explicit severities. Include group settings and names that a linked pack can supply later.
+Do not capture callbacks, pack order, command-line options, unrelated properties or the paths of parent configuration files.
+The text check and capture must use the same observation. A second disk read can capture a different policy.
+
+Use the same policy builder for both inputs. Replay never searches the host for diagnostic settings.
+An empty set selects the rule defaults. Explicit command-line options still take precedence.
+The directory holding a pinned graph does not own it. Its `lexicon.lex` must not select code to run.
+Use built-in rules and [explicit packs](analyzers.md#discover-native-packs-without-a-build-program).
+Only the text build cache needs the project's `pins.lex` path.
+Keep the settings with their file through edits. When a declaration moves, the destination file supplies its settings.
+The compiler owns this table. It belongs outside the syntax objects, storage layer and editor.
+Check counts, file references, rule names, severities and uniqueness before using the table.
+Reject missing configuration data. An old capture cannot prove which settings applied when it was checked.
+
+Test both containers from two directories with conflicting settings. Remove the text project before replay.
+Cover default rules, local overrides, inherited settings, explicit command-line options and a saved edit.
+Compare diagnostics and executable bytes at one and sixteen threads. Include warnings in the timing comparison.
+
+### Resource identity
+
 The loader can borrow source text. A `#load` result has a different lifetime and identity.
 Give each normalized path one writable address per image, including empty files. Repeated reads reuse it.
 Give each `#run` its own copy of this storage. Writes in a run do not change the recorded input or seed later runs.

@@ -427,6 +427,16 @@ second :: proc() -> int { return grow(10) }
 	if !testing.expect_value(test, os.write_entire_file(first_path, transmute([]u8) string(first_source)), .None) do return
 	if !testing.expect_value(test, os.write_entire_file(second_path, transmute([]u8) string(second_source)), .None) do return
 	if !testing.expect_value(test, os.write_entire_file(resource_path, transmute([]u8) string("!\n")), .None) do return
+	configuration_path := path.join(folder, ".editorconfig")
+	configuration :: `root = true
+[main.fm]
+indent_size = 8
+formula_diagnostic.Z0001.severity = suggestion
+formula_diagnostic.A0001.severity = none
+[first.fm]
+formula_diagnostic.all.severity = silent
+`
+	if !testing.expect_value(test, os.write_entire_file(configuration_path, transmute([]u8) string(configuration)), .None) do return
 
 	snapshot_arena, snapshot_reserved := os.arena_reserve(8 << 20)
 	if !testing.expect(test, snapshot_reserved, "Reserve the snapshot arena") do return
@@ -441,7 +451,6 @@ second :: proc() -> int { return grow(10) }
 		program, created := checker.program_create(&arena)
 		if !testing.expect(test, created, "Create the text program") do return
 		defer checker.program_destroy(&program)
-		program.analysis_disabled = true
 		checker.program_add_define(&program, "EXPECTED", "1120")
 		_, premature := checker.capture_syntax_snapshot(&program, memory.arena_allocator(&snapshot_arena))
 		testing.expect_value(test, premature, false)
@@ -450,8 +459,10 @@ second :: proc() -> int { return grow(10) }
 		captured: bool
 		snapshot, captured = checker.capture_syntax_snapshot(&program, memory.arena_allocator(&snapshot_arena))
 		if !testing.expect(test, captured, "Capture the unchecked program") do return
+		if !testing.expect_value(test, os.remove(configuration_path), .None) do return
 		checked := checker.check_program(&program)
 		if !testing.expect(test, checked, checker.program_error_text(&program, false)) do return
+		testing.expect_value(test, program.files[0].analysis.marks[0], .None)
 		frozen, frozen_ok := checker.freeze_syntax(&snapshot, &program, folder)
 		if !testing.expect(test, frozen_ok, "Freeze the checked program") do return
 		expect_malformed_frozen_graphs(test, frozen, memory.arena_allocator(&arena))
@@ -459,8 +470,12 @@ second :: proc() -> int { return grow(10) }
 		packed, copy_failure := bytes.clone(frozen, snapshot_allocator)
 		if !testing.expect_value(test, copy_failure, .None) do return
 		pin := blake3.digest_hex(blake3.hash_bytes(packed))
-		frozen_graph, frozen_ok = checker.read_frozen_syntax(packed, string(pin[:]), snapshot_allocator)
-		if !testing.expect(test, frozen_ok, "Read the packed snapshot") do return
+		base, opened := checker.read_frozen_syntax(packed, string(pin[:]), snapshot_allocator, retain_records = true)
+		if !testing.expect(test, opened, "Read the packed snapshot") do return
+		frozen_graph, frozen_ok = checker.read_frozen_syntax(packed, string(pin[:]), snapshot_allocator, base = &base)
+		if !testing.expect(test, frozen_ok && checker.reusable_file_count(&frozen_graph) > 0, "Reuse unchanged file records") do return
+		reencoded, encoded_again := checker.encode_frozen_syntax(&frozen_graph, &arena, reuse = true)
+		if !testing.expect(test, encoded_again && bytes.equal(reencoded, packed), "Keep settings when reusing file records") do return
 		if !testing.expect_value(test, program.loaded_file_count, u32(2)) do return
 
 		for loaded in program.loaded_files[:program.loaded_file_count] {
@@ -495,7 +510,6 @@ second :: proc() -> int { return grow(10) }
 		program, created := checker.program_create(&arena)
 		if !testing.expect(test, created, "Create a fresh replay program") do return
 		defer checker.program_destroy(&program)
-		program.analysis_disabled = true
 		loaded := checker.load_frozen_syntax(&program, &frozen_graph) if packed else checker.load_syntax_snapshot(&program, &snapshot)
 		if !testing.expect(test, loaded, "Load the snapshot without its source files") do return
 		testing.expect_value(test, program.symbol_count, u32(1))
@@ -509,6 +523,8 @@ second :: proc() -> int { return grow(10) }
 		testing.expect_value(test, program.modules[binding.target_module].file_count, u32(2))
 		checked := checker.check_program(&program)
 		if !testing.expect(test, checked, checker.program_error_text(&program, false)) do return
+		testing.expect_value(test, root.analysis.marks[0], .None)
+		testing.expect_value(test, program.files[program.modules[binding.target_module].first_file].analysis.all, .Silent)
 
 		if !testing.expect_value(test, program.loaded_file_count, u32(2)) do return
 
@@ -627,6 +643,45 @@ expect_inconsistent_metadata :: proc(test: ^testing.T, entries: []pack.Entry, al
 
 	configuration_payload, decode_failure := codec.decode_metadata(.Configuration, configuration.data, configuration.key)
 	if !testing.expect_value(test, decode_failure, .None) do return
+	// The root has a0001 and z0001 (an unloaded pack). Only first.fm has all.
+	settings_size :: 4 + 8 + 10 + 10 + 8 + 8
+	start := len(configuration_payload) - settings_size
+	if !testing.expect(test, start >= 0) do return
+	settings := configuration_payload[start:]
+	if !testing.expect(test, bytes.unchecked_get_u32_le(settings) == 2 &&
+		string(settings[16:21]) == "a0001" && string(settings[26:31]) == "z0001" &&
+		string(settings[44:47]) == "all", "Encode explicit settings in file and ID order") do return
+	second_file := settings[32]
+	mutations := []struct { offset: int, value: u8, message: string } {
+		{0, 255, "Reject an excessive file count"},
+		{4, 255, "Reject an absent file"},
+		{4, second_file + 1, "Reject unordered files"},
+		{8, 255, "Reject an excessive rule count"},
+		{12, 255, "Reject a truncated rule ID"},
+		{16, '/', "Reject a path in a rule ID"},
+		{16, 'A', "Reject a noncanonical ID"},
+		{21, 0, "Reject a default severity"},
+		{21, 6, "Reject an unknown severity"},
+		{26, 'a', "Reject a duplicate rule"},
+		{32, 0, "Reject a duplicate file"},
+		{36, 0, "Reject an empty file entry"},
+	}
+
+	for mutation in mutations {
+		changed, failure := bytes.clone(configuration_payload, allocator)
+		if !testing.expect_value(test, failure, .None) do return
+		changed[start + mutation.offset] = mutation.value
+		expect_rejected_configuration(test, entries, configuration_index, program_index, changed, allocator, mutation.message)
+	}
+
+	changed, failure := bytes.clone(configuration_payload, allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	changed[start + 16], changed[start + 26] = 'z', 'a'
+	expect_rejected_configuration(test, entries, configuration_index, program_index, changed, allocator, "Reject unordered rules")
+	expect_rejected_configuration(test, entries, configuration_index, program_index, configuration_payload[:start], allocator, "Require a settings section")
+	expect_rejected_configuration(test, entries, configuration_index, program_index, configuration_payload[:len(configuration_payload) - 1], allocator, "Require the last severity")
+	changed[start] = 0
+	expect_rejected_configuration(test, entries, configuration_index, program_index, changed, allocator, "Reject trailing data after an empty section")
 	wrong_data, wrong_key, encode_failure := codec.encode_metadata(.Modules, configuration_payload, allocator)
 	if !testing.expect_value(test, encode_failure, .None) do return
 	entries[configuration_index] = {key = wrong_key, data = wrong_data}
@@ -648,6 +703,19 @@ expect_inconsistent_metadata :: proc(test: ^testing.T, entries: []pack.Entry, al
 	expect_rejected_frozen_pack(test, entries, allocator, "Reject an empty import table while files still reference its entries")
 	entries[imports_index] = imports
 	entries[program_index] = program
+}
+
+expect_rejected_configuration :: proc(test: ^testing.T, entries: []pack.Entry, configuration_index, program_index: int,
+	payload: []u8, allocator: Allocator, message: string) {
+	configuration := entries[configuration_index]
+	program       := entries[program_index]
+	data, key, failure := codec.encode_metadata(.Configuration, payload, allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	entries[configuration_index] = {.key, .data}
+	entries[program_index]       = replace_metadata_key(test, .Program, program, configuration.key, key, allocator)
+	expect_rejected_frozen_pack(test, entries, allocator, message)
+	entries[configuration_index] = configuration
+	entries[program_index]       = program
 }
 
 expect_rejected_frozen_pack :: proc(test: ^testing.T, entries: []pack.Entry, allocator: Allocator, message: string) {
