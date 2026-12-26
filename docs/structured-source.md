@@ -630,9 +630,32 @@ formula source export project.fms --syntax-digest "$pin" --update-from "$old_pin
 formula source export project.fms --syntax-digest "$pin" -o generated --check
 ```
 
-Run the first command in a pre-commit hook with filename passing disabled.
-If the hook changes files, review and stage them. Run the hook again. Keep the new pin for the next update.
-The hook reads the published program. An unfinished draft does not change the export.
+For `prek`, add these local hooks to `.pre-commit-config.yaml` in the project that owns the database.
+Replace `PREVIOUS_PIN` with the pin of the last export. Replace both `CURRENT_PIN` values with the current trusted file pin.
+The hook reads the published program. An unfinished draft changes the file pin but does not change the exported program.
+
+```yaml
+repos:
+  - repo: local
+    hooks:
+      - id: formula-regenerate
+        name: Regenerate published Formula source
+        language: system
+        entry: formula source export project.fms --syntax-digest CURRENT_PIN --update-from PREVIOUS_PIN -o generated
+        pass_filenames: false
+        always_run: true
+      - id: formula-verify
+        name: Check published Formula source
+        language: system
+        entry: formula source export project.fms --syntax-digest CURRENT_PIN -o generated --check
+        pass_filenames: false
+        always_run: true
+```
+
+Run `prek run --all-files`. If the hook changes files, review and stage them. Run the hook again.
+After the check passes, use the current pin as the previous pin for the next update.
+In CI, run `prek run formula-verify --all-files` on the committed tree.
+For a partial commit, use an isolated copy of the staged database, pins and generated tree.
 
 The old pin must identify a complete prefix of this database. Both generations must have the same paths.
 Formula refuses extra entries, missing files, symbolic links and bytes that match neither generation.
