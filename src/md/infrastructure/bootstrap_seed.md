@@ -19,6 +19,9 @@ breaks. Reject empty parts and split keywords. Keep the original token span
 for diagnostics and a separate name for lookup. Never rewrite file bytes:
 import paths, strings and comments can contain the same characters.
 The resulting bootstrap uses the project lexer to read `src/driver`.
+The shared word scan makes `std:text/ascii` a dependency of the seed build.
+The seed reads every procedure in that module, including the case conversions.
+Check allocation errors there with explicit results. The seed cannot parse a named `or` block.
 Keep invalid spellings in test data. The formatter must read every tracked
 `.fm` file. Check the lexical diagnostic because a missing input also fails.
 
