@@ -61,8 +61,8 @@ Checking an export at link time does not control ELF symbol interposition at run
 
 Qualify glibc 2.28 separately from the Linux 4.18 kernel floor. Neither floor
 implies the other. Keep standalone executables free of a loader and shared objects.
-For hosted executables, expose the glibc floor to conditional compilation separately
-from `target.OS_MINIMUM`. This is a qualification target, not a current guarantee.
+For hosted executables, expose the glibc floor through `target.GLIBC_MINIMUM`.
+Changing `target.OS_MINIMUM` does not select a different glibc.
 
 The host's default symbol version can be too new. For example, on amd64 glibc 2.44
 exports `__libc_start_main` at both GLIBC_2.2.5 and GLIBC_2.34. The latter is the
@@ -78,12 +78,23 @@ Verify the loader path, search paths, required libraries, versioned imports and 
 requirements of the final ELF on both the minimum and a recent system.
 Check third-party objects and runtime-loaded drivers independently.
 
+Revision `8b421834` ran on the Rocky Linux `4.18.0-553.201.1.el8_10.x86_64` kernel
+with the Debian `2.28-10+deb10u1` loader and libraries. A recent NixOS host built the executables.
+The standalone fixtures had no interpreter or library dependencies. The hosted fixtures exercised
+`getenv`, `statx`, `cos`, dynamic loading, initializers, argument passing and thread-local storage.
+The thread tests passed with both raw Linux threads and `libpthread.so.0`.
+The guest rebuilt the release compiler from text and a portable FMDB at one and sixteen threads.
+All four outputs matched the host compiler byte for byte with the implicit Linux minimum.
+This tests the distribution kernel, including its backports. It does not qualify every driver or third-party library.
+
 Use the default function exports of the target distribution, indexed by architecture,
 SONAME and symbol. For amd64 the first reference is Debian 10 libc6 2.28-10+deb10u1.
 Only the defaults in that reference define the target contracts. Older non-default
 aliases, private exports and versions found only on the build host are not candidates.
 Keep the four system libraries separate. A modern loader can satisfy a versioned
 libdl or libpthread reference from libc even when the compatibility object has no code.
+For E7060, distinguish the target's system exports from libraries found on disk.
+Changing the search path cannot add an export to the target's glibc tables.
 
 The linker passes a version string for each selected procedure to the ELF writer.
 The writer also takes a separate version for the implicit libc startup procedure.

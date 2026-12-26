@@ -235,6 +235,11 @@ Capture no prepared procedure groups from text loading. Their hashes, slots and 
 On replay, register the decoded declarations and resolve positions from the restored spelling.
 Do not persist a line index or rerun the lexer or parser for these operations.
 
+Compare the effective minimum system version when replaying FMPK and FMDB.
+The loader uses this version to create `base:target` before capture.
+Zero in a request or capture selects the target's default. An explicit request for that default selects the same declarations.
+Keep the stored setting unchanged. Reject a different effective minimum before installing the graph, even if the entry file ignores `target.OS_MINIMUM`.
+
 Portable capture uses the working directory for path relocation. The loaded graph keeps the project root found during project discovery.
 A parent `lexicon.lex` can put that root outside the capture, even when the entry file is local. Keep this refusal in both formats.
 Report the first rejected path from the relocation pass. If it is the project root, tell the user to run from that directory.

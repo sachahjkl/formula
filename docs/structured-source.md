@@ -25,6 +25,9 @@ The database records the target and build mode used during capture.
 Source queries and the Build view in the editor use those settings on another host.
 For a command-line build, specify the captured target and mode.
 For example, on Windows use `--target linux-amd64 --release` for a Linux amd64 release database.
+For FMDB and FMPK, the minimum system version must also match `target.OS_MINIMUM` in the capture.
+You can omit `--os-minimum` or specify the default explicitly: `4.18` for Linux and `10.0.17763` for Windows.
+Changing the minimum can change which declarations the compiler selects.
 
 `source freeze` saves the effective `formula_diagnostic.*.severity` settings for each project file in FMDB and FMPK.
 If Formula cannot read these settings or finish matching a pattern, capture fails with `E3223`.

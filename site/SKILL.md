@@ -99,7 +99,9 @@ The `.fms` extension covers three profiles. Choose the command for the source yo
 
 Use only trusted captures. Compile-time code can run during checking.
 Keep the `blake3` value from `--format json` outside the file. Pass it as `--syntax-digest` to build, inspect or export.
-For a direct build, match the captured target and build mode. The compiler reads the graph without parsing the text again.
+For a direct build, match the captured target, minimum system version and build mode.
+An explicit `--os-minimum` equal to the target default gives the same result as omitting it.
+The compiler reads the graph without parsing the text again.
 
 For `source edit`, obtain `--base` from the `snapshot` field of `source show --format json`.
 After each append, save the new file pin. Refresh the snapshot before the next edit.
@@ -938,6 +940,9 @@ main :: proc() {
 
 - A `#foreign` alias applies to its file. An active top-level `#if` can supply the alias or a library path before or after the block.
   If the alias is missing, expect E6060. A path must name a string constant (E6057).
+- For Linux amd64 executables, use a SONAME without a directory. Formula checks libc, libm, libdl and libpthread against glibc 2.28.
+  `target.GLIBC_MINIMUM` is independent of the kernel version in `target.OS_MINIMUM`.
+  If the program uses `std:threads` with system imports, pass `--define THREADS_PTHREAD=true`.
 - All `#c_vararg` parameter forms (`#c_vararg args: ..any`, `args: ..#c_vararg any`, `args: #c_vararg ..any`, and `...` shorthand) produce the same canonical procedure type.
 - The backend automatically promotes `f32` to `f64` in C variadic calls, sets `al = xmm_count` on SysV AMD64, and mirrors XMM arguments into paired integer registers on Win64.
 

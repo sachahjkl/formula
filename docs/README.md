@@ -1219,6 +1219,18 @@ If several blocks share a library, declare `libc :: #foreign "libc.so.6"` once. 
 The alias applies only to its file. An active top-level `#if` branch can declare it before or after any block that uses it.
 The branch can also declare a string constant that supplies a path in a library list.
 
+For a Linux amd64 executable, use a SONAME without a directory, such as `libm.so.6` for `cos`.
+The linker checks system imports against the glibc 2.28 exports of `libc.so.6`, `libm.so.6`, `libdl.so.2` and `libpthread.so.0`.
+Use `target.GLIBC_MINIMUM` to read this version. The `--os-minimum` option sets the kernel version independently.
+If you use `std:threads` with these imports, pass `--define THREADS_PTHREAD=true` to give each thread a glibc context.
+
+For other libraries, `FORMULA_LINUX_LIBRARY_PATH` lists directories separated by colons.
+The linker uses this list during the build and writes it to `DT_RUNPATH` for the loader.
+`FORMULA_LINUX_INTERPRETER` selects the absolute path of the glibc loader. The path must exist on the build and destination systems.
+On NixOS, the default loader can be in `/nix/store`. Check the destination paths before distributing the executable.
+If the compiler package sets either value, that value takes precedence over the environment variable.
+Standalone executables need neither the loader nor these libraries.
+
 `string(value)` converts a `cstring` into a view of the same bytes. It reads the length up to the first zero byte.
 For example, `len(string(cstring("a\x00b")))` is 1. A nil `cstring` gives an empty string.
 Both `string(value)` and `cast(string) value` apply this rule, including with distinct types.
