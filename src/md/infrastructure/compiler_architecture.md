@@ -891,7 +891,15 @@ The fold reuses each binary operand's opcode for replacement and constant checks
   For example, `examples/efi_hello` writes an EFI application with `std:binary/pe`. See [outputs](outputs.md).
 - **WebAssembly shares the lowering.** `src/backend/wasm` selects from SSA IR and encodes the module, including its startup. See [one IR](one_ir.md).
 - **The code of a procedure reaches other symbols only through patches.** The merge copies its bytes and moves its patches, so its bytes do not depend on the worker or on the code before it.
-- **Debug information never changes the code.** The rows of lines are collected from the symbols after the code of every procedure exists (`cg_collect_proc_debug_lines`), then written as DWARF v4 in ELF objects and as CodeView in COFF objects. No pass reads them.
+- **Debug information never changes the code.** The compiler records statement positions during emission. Only the image builder knows the final procedure addresses.
+  Build the file table, declaration locations and line rows there, after the workers join. Keep the original file IDs in the checker and profiler.
+  A specialization can have its own syntax and share its source path with another specialization. Resolve its location before mapping the file ID.
+  Give each debugger path one index, in first appearance order. Use this index for both declarations and statements in every native format.
+  Leave an unnamed input unmapped. A generated procedure can lack a declaration and still contain instructions with real source positions.
+  Keep the first such position even when it repeats the last location of the preceding procedure.
+  A declaration starts a new procedure even when the previous procedure ends on the same line.
+  Distinguish an image without debug information, one with declarations and one with statements. Profiling alone must not change this choice.
+  If storage for requested debug information runs out, fail the build. A partial table can give a debugger a plausible but false location.
 - **Debug information names a file by a relative path that a debugger can map** ("Determinism", rule 7). A file of the program has its output path, relative to `comp_dir` `.`, the folder of the build. A file of a collection has its output path with `/` for the `:`, `std/os/file.fm`, so one rule for each collection maps it to the folder of the library: `set substitute-path std <library>` in gdb, `settings set target.source-map std <library>` in lldb, a source path in Visual Studio and WinDbg. This is the form of `-fdebug-prefix-map=<folder>=.` of GCC and Clang and of `-trimpath` of Go: the binary names no folder of the machine that built it, and the user names the folder of the machine that debugs it. Refused: the absolute path, which ties the bytes to the place of the library and is wrong on any other machine; and `std:os/file.fm` in the debug information, as a debugger maps a prefix of whole folders and `std:os` would need one rule for each module.
 
 ## One workspace, many outputs

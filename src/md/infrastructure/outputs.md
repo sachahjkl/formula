@@ -15,6 +15,18 @@ For system imports, `commands.link_linux_executable` resolves the libraries and 
 Windows uses `pe.windows_file`. Relocatable objects use `elf.object_file` or `pe.object_file`.
 Modus modules use `std:binary/modus`.
 
+The line table names instructions inside a source procedure. Its last line stops at the end of that procedure.
+Alignment bytes, foreign stubs and the C startup code have no Formula source line.
+A single DWARF sequence for all of `.text` assigned the last line to the return address in the C startup code.
+Use a separate sequence for each procedure with source rows. Reset the DWARF state at each start.
+The object keeps a relocation for each start. The executable resolves the same addresses directly.
+CodeView and DWARF select rows by the same half-open interval. Only the rows have a guaranteed address order.
+The Modus debug file uses the same file indices for declarations and rows as the two object formats.
+A generated procedure can have a symbol and no declaration file. Keep its file index at -1 in the image.
+Omit the declaration location from its DWARF entry. Do not invent a CodeView line for it.
+Store the absent file as 0xffffffff and the absent line as zero in the Modus debug file.
+File zero identifies the first real file. Assigning it to a generated procedure sends the debugger to unrelated source.
+
 WebAssembly needs structured control flow and function indices.
 The `freestanding-wasm64p32` target uses `formula:backend/wasm` to encode the checked IR directly.
 If the module needs initialization, its start function runs global initializers and `@(init)` procedures at instantiation.

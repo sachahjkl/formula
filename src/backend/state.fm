@@ -3,7 +3,6 @@
 #import "std:collections"
 #import "std:memory"
 #import "std:lang/parser"
-#import "std:sort"
 encoder :: #import "std:arch/amd64"
 #import "amd64"
 #import "../buildcache"
@@ -77,13 +76,6 @@ Rodata_Op_Kind :: enum u8 {
 	Jump_Tables    = 4,
 	Check_Place    = 5,
 	Jump_Pointers  = 7,
-}
-
-Debug_Line_Entry :: struct {
-	code_offset: u32,
-	file_index:  u32,
-	line:        u32,
-	column:      u32,
 }
 
 Rodata_Op :: struct {
@@ -179,10 +171,6 @@ Codegen :: struct {
 	// The callees that the release inliner of this worker prepared, and the symbols that it never takes
 	// (`codegen_inline_cache`).
 	inline_cache: ir.Inline_Cache,
-	// Debug info (`-g` / `--debug-info`) side table — never read by code emission.
-	debug_info:       bool,
-	debug_lines:      []Debug_Line_Entry,
-	debug_line_count: u32,
 	// A native debug profile installs the allocator before selection. Workers use offsets in their own code buffer.
 	source_places: collections.Array(checker.Workspace_Source_Place),
 	failed:        bool,
@@ -813,106 +801,6 @@ cg_init_line_tables :: proc(p: ^checker.Program, reachable: []bool) {
 	}
 }
 
-// Returns the 1-based `(line, column)` of procedure `sym_id`'s declaration token.
-cg_proc_source_location :: proc(cg: ^Codegen, sym_id: u32) -> (line: u32, column: u32) {
-	p := cg.program
-	s := p.symbols[sym_id]
-	if u32(s.file_index) >= p.file_count do return 1, 1
-	lf := p.files[s.file_index]
-	if s.decl_node == parser.NO_NODE || s.decl_node >= lf.ast.node_count do return 1, 1
-	tok        := lf.ast.nodes[s.decl_node].token
-	offset     := int(lf.ast.tokens[tok].start) if tok < u32(len(lf.ast.tokens)) else 0
-	loc        := checker.file_location_of(p, s.file_index, u32(offset))
-	line\ _num := u32(loc.line) if loc.line > 0 else u32(1)
-	col\  _num := u32(loc.column) if loc.column > 0 else u32(1)
-	return line_num, col_num
-}
-
-@(cold)
-grow_debug_lines :: proc(cg: ^Codegen) -> bool {
-	new_cap := 256 if len(cg.debug_lines) == 0 else len(cg.debug_lines) * 2
-	raw     := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(Debug_Line_Entry), align_of(Debug_Line_Entry)) or_return
-	next    := ([^]Debug_Line_Entry)(raw_data(raw))[:new_cap]
-	if cg.debug_line_count > 0 {
-		_ = memory.bytes_copy(raw[:int(cg.debug_line_count) * size_of(Debug_Line_Entry)], ([^]u8)(raw_data(cg.debug_lines))[:int(cg.debug_line_count) * size_of(Debug_Line_Entry)])
-	}
-	cg.debug_lines = next
-	return true
-}
-
-// Appends a `(code_offset, file_index, line, column)` entry to the debug line side table.
-cg_record_debug_line :: proc(cg: ^Codegen, code_offset: u32, file_index: checker.File_Id, line: u32, column: u32, first_in_procedure := false) {
-	if !cg.debug_info do return
-	fi := u32(file_index)
-	ln := line if line > 0 else u32(1)
-	if cg.debug_line_count > 0 {
-		prev := &cg.debug_lines[cg.debug_line_count - 1]
-		if prev.code_offset == code_offset {
-			prev.file_index = fi
-			prev.line       = ln
-			prev.column     = column
-			return
-		}
-		if !first_in_procedure && prev.file_index == fi && prev.line == ln do return
-	}
-	if int(cg.debug_line_count) >= len(cg.debug_lines) {
-		if !grow_debug_lines(cg) do return
-	}
-	cg.debug_lines[cg.debug_line_count] = Debug_Line_Entry {
-		.code_offset,
-		file_index = fi,
-		line       = ln,
-		.column,
-	}
-	cg.debug_line_count += 1
-}
-
-@(private = "file")
-Procedure_Place :: struct {
-	symbol: u32,
-	offset: u32,
-}
-
-// Populates `cg.debug_lines` from declarations and emitted statements in ascending code order.
-// Runs strictly after code emission so `-g` never alters a single byte of `.text`.
-cg_collect_proc_debug_lines :: proc(cg: ^Codegen, proc_syms: []u32, source_places: []checker.Workspace_Source_Place) {
-	if !cg.debug_info || len(proc_syms) == 0 do return
-	p := cg.program
-	sorted, ok := memory.arena_allocate_slice_uninitialized(cg.arena, Procedure_Place, len(proc_syms))
-	if !ok do return
-	emitted := 0
-
-	for sid in proc_syms {
-		s := p.symbols[sid]
-		if s.code_size == 0 || s.is_foreign || u32(s.file_index) >= p.file_count do continue
-		sorted[emitted] = Procedure_Place {symbol = sid, offset = s.code_offset}
-		emitted        += 1
-	}
-
-	sort.sort_slice(sorted[:emitted], proc "contextless" (left, right: Procedure_Place) -> bool {
-			return left.offset < right.offset
-		})
-
-	source_index := 0
-
-	for procedure in sorted[:emitted] {
-		s := p.symbols[procedure.symbol]
-		line, column := cg_proc_source_location(cg, procedure.symbol)
-		cg_record_debug_line(cg, s.code_offset, s.file_index, line, column, first_in_procedure = len(source_places) > 0)
-
-		// Workers join their source places in final code order, so each place is visited once.
-		procedure_end := int(s.code_offset) + int(s.code_size)
-
-		for source_index < len(source_places) && source_places[source_index].code_offset < procedure_end {
-			place        := source_places[source_index]
-			source_index += 1
-			if place.code_offset < int(s.code_offset) || u32(place.file) >= p.file_count do continue
-			location := checker.file_location_of(p, place.file, place.offset)
-			cg_record_debug_line(cg, u32(place.code_offset), place.file, u32(location.line), u32(location.column))
-		}
-	}
-}
-
 buf_append_uleb128 :: proc(buf: ^encoder.Byte_Buffer, value: u64) {
 	v := value
 
@@ -949,23 +837,6 @@ patch_u16 :: proc(buf: ^encoder.Byte_Buffer, offset: u32, v: u16) {
 	if offset + 2 > buf.capacity do return
 	buf.data[offset]     = u8(v & 0xFF)
 	buf.data[offset + 1] = u8((v >> 8) & 0xFF)
-}
-
-// The name of a source file in debug information: its output path, with `/` for the `:` after its collection
-// (`std/os/file.fm`), so a debugger maps each collection to its folder with one rule (compiler_architecture.md, "Outputs
-// and debug information").
-source_debug_path :: proc(arena: ^memory.Arena, program: ^checker.Program, file: u32) -> string {
-	if file >= program.file_count do return "module.fm"
-	f := program.files[file]
-	if len(f.output_path) == 0 do return "module.fm"
-	collection := program.modules[f.module_index].collection
-	length     := len(collection)
-	if length == 0 || len(f.output_path) <= length || f.output_path[length] != ':' || f.output_path[:length] != collection do return f.output_path
-	bytes, ok := memory.arena_allocate_bytes_uninitialized(arena, len(f.output_path), 1)
-	if !ok do return f.output_path
-	_ = memory.bytes_copy(bytes, transmute([]u8) f.output_path)
-	bytes[length] = '/'
-	return transmute(string) bytes
 }
 
 // Returns the deduplicated `.rodata` offset for `program.files[loc_file].output_path`, cached per file: a source place
