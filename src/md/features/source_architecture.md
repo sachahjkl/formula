@@ -510,6 +510,14 @@ Keep the current split: `Editor` sends `Request` to `Worker`. `process` and `upd
 `Session` selects a `Checkpoint`. `Projection` owns rows, headings, symbols, folds and dependency indexes.
 A physical row or a slot is local to one projection. Resolve persistent IDs again after edits and history navigation.
 
+The 16 ms timer checks for work. An unchanged editor needs no layout or paint.
+Only advance a visible map transition. Resume it when Source is visible again.
+After releasing a reply or returning a draft buffer, the worker signals the editor.
+Coalesce notifications, but keep the existing ownership checks for each mailbox.
+Take the notification before reading a reply so a concurrent publication remains visible to the next tick.
+The worker owns the draft deadlines. Closing, reserving a larger mailbox and draining queued saves must work without further input.
+When Build is visible, check its progress and completions even if no editor request is pending.
+
 The Data filter borrows space for one hexadecimal digest. Count the bytes left after replacing the selection.
 Each digit needs a separate undo record. Let `ui.Text_Field` grow its history with the UI allocator and release it on close.
 If history allocation fails, keep the edit and the field's normal undo boundary.

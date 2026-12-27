@@ -81,7 +81,10 @@ It also checks an allocation failure during case folding, after the field has ac
 
 ## Window and worker
 
-The nonblocking boundary is `draw`. A tick reads the completion flag and submits work.
+The nonblocking boundary is `draw`. Check for work before sending a tick to the dashboard.
+Keep progress visible during a build. For an inspection or a search, wait for the worker's completion flag.
+A consumed completion must not keep an idle dashboard painting. Use the same rule inside Source and in a standalone window.
+Leave report ownership and scheduling with the normal frame. The readiness check cannot consume a result.
 Keep `finish_work` outside this boundary: it waits for the worker during shutdown.
 The UI starts at generation one. Zero marks unused worker state.
 Keep the generation outside the dashboard snapshot so headless capture cannot roll it back.

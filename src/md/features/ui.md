@@ -155,6 +155,10 @@ Keep the adapter outside the widget module so another host can supply its own ev
 The host sets one modifier bit set per input. Match a shortcut by exact equality so that
 Ctrl+Shift+S cannot also trigger Ctrl+S. Key repeat belongs to editing and navigation, not commands.
 An idle window waits for events. A caller can request a periodic tick to display external frames.
+Keep the timer independent of painting. With a readiness callback, ask the caller before dispatching a tick.
+If the caller has no work, advance the deadline and leave focus, capture and pending paints untouched.
+Native input, exposure, resize, a new zoom preference and a refused close can still require a paint.
+Without a callback, deliver every periodic tick. Keep the same rule on Wayland, X11 and Win32.
 Keep controls in logical coordinates. A fractional zoom rounds the surface size up.
 Map the pointer and the displayed pixels through the same inverse transform.
 
