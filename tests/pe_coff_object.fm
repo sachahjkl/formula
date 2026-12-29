@@ -9,6 +9,7 @@
 // The CLI tests check object symbols, TLS fallbacks, and stack probes.
 
 #import "base:compiler"
+encoder :: #import "std:arch/amd64"
 #import "std:binary/image"
 #import "std:binary/pe"
 #import "std:memory"
@@ -711,4 +712,141 @@ test_stack_page_probes :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(large_code, loop), "64 KiB frame probes pages in a loop")
 		testing.expect(t, strings.count(large_code, "\xF6\x04\x24\x00") >= 2, "64 KiB frame also probes the tail")
 	}
+}
+
+// A child workspace does not know whether its caller will request a COFF object or a PE image.
+#run verify_variable_workspace()
+
+verify_variable_workspace :: proc() {
+	workspace := compiler.workspace_create({system = .Windows})
+	assert(compiler.workspace_compile(workspace, "data/coff_variables.fm").ok)
+	program, ok := image.from_workspace(workspace)
+	assert(ok)
+	object := pe.file_object(workspace)
+	assert(len(object) >= pe.COFF_HEADER_SIZE)
+	header := section_header(object, ".text")
+	assert(header >= 0)
+	text       := section_bytes(object, header)
+	references := program.code_references
+	direct, indirect := false, false
+
+	for index in 0..<len(references) / image.REFERENCE_WORDS {
+		place, kind, target := image.reference_at(references, index)
+		if kind != image.IMPORT_ADDRESS do continue
+		item := program.foreign[target]
+		assert(item.place == image.FOREIGN_DATA)
+		assert(encoder.rip_operand_valid(program.bytes, place, encoder.OPCODE_MOV_R_RM))
+		if item.name == "external_counter" {
+			direct = encoder.rip_operand_valid(text, place, encoder.OPCODE_LEA)
+		} else if item.name == "dll_counter" {
+			indirect = encoder.rip_operand_valid(text, place, encoder.OPCODE_MOV_R_RM)
+		}
+	}
+
+	assert(direct && indirect)
+}
+
+@(test)
+test_variable_symbols_from_source :: proc(t: ^testing.T) {
+	object := build_object(t, #load("data/coff_variables.fm"))
+	if len(object) == 0 do return
+
+	for name in string.["external_counter", "__imp_dll_counter"] {
+		symbol := expect_symbol(t, object, name, pe.IMAGE_SYM_CLASS_EXTERNAL, pe.IMAGE_SYM_UNDEFINED)
+		testing.expect(t, has_relocation(object, section_header(object, ".text"), symbol, pe.IMAGE_REL_AMD64_REL32))
+	}
+}
+
+@(test)
+test_foreign_data_relocations :: proc(t: ^testing.T) {
+	// AMD64 MOV rax,[rip+disp32], LEA rax,[rip+disp32] and MOV r8,[rip+disp32].
+	load\ _address :: "\x48\x8B\x05\x00\x00\x00\x00"
+	direct_address :: "\x48\x8D\x05\x00\x00\x00\x00"
+	load_duplicate :: "\x4C\x8B\x05\x00\x00\x00\x00"
+	return_instruction :: "\xC3"
+	// The reserved procedure stub fits the executable's FF /4 jump through an IAT slot.
+	stub_bytes :: "\x00\x00" + "\x00\x00\x00\x00"
+	code :: load_address + load_address + load_duplicate + return_instruction + stub_bytes
+	expected_code :: load_address + direct_address + load_duplicate + return_instruction
+	displacement_offset :: len(load_address) - size_of(i32)
+	first\   _place :: displacement_offset
+	direct\  _place :: len(load_address) + displacement_offset
+	duplicate_place :: len(load_address + load_address) + displacement_offset
+	stub\    _place :: len(code) - len(stub_bytes)
+	// COFF Symbol Table: Type follows the name, value and section number.
+	short_symbol_name_size :: 8
+	symbol_type_offset :: short_symbol_name_size + size_of(u32) + size_of(u16)
+	// COFF File Header: NumberOfSymbols follows PointerToSymbolTable at byte 8.
+	symbol_count_offset :: 8 + size_of(u32)
+	// COFF Section Table: NumberOfRelocations follows the two relocation/line pointers.
+	relocation_count_offset :: 32
+
+	dll\     _index :: 0
+	procedure_index :: 1
+	direct\  _index :: 2
+	declarations := image.Foreign.[
+		{name = "dll_counter", library = "sample.dll", library_specified = true, place = image.FOREIGN_DATA, slot = -1},
+		{name = "call_sample", library = "sample.dll", library_specified = true, place = stub_place, slot = -1},
+		{name = "external_counter", place = image.FOREIGN_DATA, slot = -1},
+		{name = "unused_counter", place = image.FOREIGN_DATA, slot = -1},
+		{},
+	]
+	// A repeated declaration of the same DLL export follows the direct external and the unused declaration.
+	duplicate_index := len(declarations) - 1
+	declarations[duplicate_index] = declarations[dll_index]
+	// Each MOV or LEA contributes one reference.
+	address_count :: 3
+	records: [address_count * image.REFERENCE_WORDS]u32
+	image.put_reference(records[:], 0, duplicate_place, image.IMPORT_ADDRESS, u32(duplicate_index))
+	image.put_reference(records[:], 1, first_place, image.IMPORT_ADDRESS, dll_index)
+	image.put_reference(records[:], 2, direct_place, image.IMPORT_ADDRESS, direct_index)
+	program := image.Image {
+		bytes        = transmute([]u8) code,
+		code_size    = len(code),
+		rodata_start = len(code),
+		data_start   = len(code),
+		entry        = -1,
+		foreign      = declarations[:],
+		code_references = records[:],
+	}
+	object := pe.object_file(program, {}, context.allocator)
+	if !testing.expect(t, len(object) >= pe.COFF_HEADER_SIZE, "COFF accepts mixed imports") do return
+	text := section_header(object, ".text")
+	if !testing.expect(t, text >= 0, "COFF has a text section") do return
+	relocation_count := address_count + 1 // The procedure stub adds one relocation.
+	testing.expect_value(t, get_u16(object, text + relocation_count_offset), relocation_count)
+	symbol_count :: 4 // One section, two variables and one procedure.
+	testing.expect_value(t, get_u32(object, symbol_count_offset), symbol_count)
+	testing.expect(t, section_header(object, ".data") < 0 && section_header(object, ".bss") < 0)
+	testing.expect(t, symbol_index(object, "unused_counter") < 0 && symbol_index(object, "dll_counter") < 0)
+
+	for name, index in string.["__imp_dll_counter", "external_counter", "call_sample"] {
+		symbol := expect_symbol(t, object, name, pe.IMAGE_SYM_CLASS_EXTERNAL, pe.IMAGE_SYM_UNDEFINED)
+		if symbol < 0 do return
+		expected_type := pe.IMAGE_SYM_DTYPE_FUNCTION if name == "call_sample" else pe.IMAGE_SYM_TYPE_NULL
+		testing.expect_value(t, get_u16(object, symbol_offset(object, symbol) + symbol_type_offset), expected_type)
+		// AMD64 E9 has one opcode byte before the rel32 field of the procedure stub.
+		places := int.[first_place, direct_place, stub_place + size_of(u8)]
+		testing.expect(t, has_relocation(object, text, symbol, pe.IMAGE_REL_AMD64_REL32, places[index]))
+		if name == "__imp_dll_counter" do testing.expect(t, has_relocation(object, text, symbol, pe.IMAGE_REL_AMD64_REL32, duplicate_place))
+	}
+
+	emitted := section_bytes(object, text)
+	testing.expect_value(t, transmute(string) emitted[:stub_place], expected_code)
+	testing.expect_value(t, transmute(string) program.bytes, code)
+	testing.expect_value(t, emitted[stub_place], encoder.OPCODE_JMP_REL32)
+	program.code_references = records[:len(records) - 1]
+	testing.expect_value(t, len(pe.object_file(program, {}, context.allocator)), 0)
+	program.code_references = records[:]
+
+	for target in int.[procedure_index, len(declarations)] {
+		image.put_reference(records[:], 0, duplicate_place, image.IMPORT_ADDRESS, u32(target))
+		testing.expect_value(t, len(pe.object_file(program, {}, context.allocator)), 0)
+	}
+
+	image.put_reference(records[:], 0, u32(stub_place), image.IMPORT_ADDRESS, dll_index)
+	testing.expect_value(t, len(pe.object_file(program, {}, context.allocator)), 0)
+	program.bytes = transmute([]u8)(expected_code + stub_bytes)
+	image.put_reference(records[:], 0, duplicate_place, image.IMPORT_ADDRESS, dll_index)
+	testing.expect_value(t, len(pe.object_file(program, {}, context.allocator)), 0)
 }

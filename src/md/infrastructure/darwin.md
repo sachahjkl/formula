@@ -56,6 +56,9 @@ Objective-C sends use the exact fixed prototype of the method. A variadic declar
 Keep the text indivisible. Resolve branches within it after merging worker buffers.
 Each foreign procedure owns a 12-byte stub in the text. Calls and function pointers name the same stub.
 The object writer branches from it to an undefined symbol. The executable writer binds a pointer through dyld.
+An imported variable uses an `ADRP` and `LDR` pair without a branch or stub.
+An object names the external symbol in `GOT_LOAD_PAGE21` and `GOT_LOAD_PAGEOFF12`. A local page relocation loses the indirection.
+In an executable, use the same table of bound pointers as the procedure stubs. The pointer addresses the variable, even for a pointer-valued constant.
 An install name names a dylib or a framework. A symbol in the image lacks the Mach-O leading underscore.
 
 Use `image.Image` for both files. The hosted entry at `entry` has the C signature of `_main`.

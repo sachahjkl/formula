@@ -10,6 +10,20 @@ A native workspace and a direct build can use the same writers because they supp
 It records bytes, rebases, references, procedures, globals, exports and line information.
 Keep target and library selection in the compiler. Keep native file layout in `std:binary`.
 
+An imported variable denotes storage owned by another image. A local zero-filled copy silently changes both its value and its address.
+For example, passing a local zero to CoreText in place of `kCTFontURLAttribute` loses the file URL of a font.
+Keep each reachable import in `Image.foreign`. A procedure owns a stub. A variable has `image.FOREIGN_DATA` in place of a stub.
+Direct builds and child workspaces publish the same order and the same names. Imported storage has no `global_place` in this image.
+Only the native writer knows the final address of the import table. A reference to a variable names its index in `Image.foreign`.
+The generated code reads the address from the loader's slot. A subsequent load or store accesses the variable itself.
+This distinction also preserves aliases, address comparisons and updates made by the library.
+An AMD64 reference reserves `MOV` to load the address through the GOT or IAT.
+Only the COFF writer changes it to `LEA` for storage in another object (`#foreign _`).
+A workspace can feed both writers. Keep its input bytes unchanged.
+Keep instruction validation in `std:arch/amd64` so the ELF and PE writers agree on the displacement field.
+Reject a foreign thread-local variable when the target has no external TLS model. Local TLS would address the wrong thread block.
+An initializer that needs an imported address must execute at startup unless its output format can relocate the pointer directly.
+
 The [Darwin writer](darwin.md) consumes the same image for a Mach-O object and a signed executable.
 The child workspace owns its deployment version, thread storage and hosted entry.
 The build program can run on a different system. Reading these values from its target gives the wrong load commands.
@@ -126,9 +140,12 @@ The static and dynamic ELF writers check the signed fields they resolve. These i
 
 ## Native Linux programs with system imports
 
-Use the static writer unless the executable reaches a foreign procedure. For native Linux
-amd64, resolve system procedures against the target glibc tables. Read third-party
+Use the static writer unless the executable reaches an imported procedure or variable. For native Linux
+amd64, resolve system imports against the target glibc tables. Read third-party
 exports from the shared objects in the configured search path.
+Record each symbol's kind with its version. A procedure and a variable with the same spelling require different machine instructions.
+Accept default-visible object definitions. Exclude thread-local symbols and absolute version labels from the data exports.
+Reject a mismatch at link time. Never use the host's current exports to fill gaps in the target ABI.
 Reject missing symbols before writing the file. The compiler and build programs share the
 dynamic ELF writer. Neither an external linker nor C startup objects are required.
 

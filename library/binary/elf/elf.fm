@@ -18,6 +18,7 @@
 // ```
 
 #import "base:compiler"
+#import "std:arch/amd64"
 binary_image :: #import "std:binary/image"
 endian :: #import "std:bytes"
 #import "std:memory"
@@ -69,16 +70,45 @@ put_displacement :: proc(bytes: []u8, at: int, value: int, reference: string, fa
 write_thread_offsets :: proc(file: []u8, image_offset: int, program: binary_image.Image, block: int, failure: ^Displacement_Error) -> bool {
 	references := program.code_references
 
-	for reference := 0; reference + 2 < len(references); reference += 3 {
-		if references[reference + 1] != 4 do continue
-		index := int(references[reference + 2])
-		field := image_offset + int(references[reference])
-		if index >= len(program.thread_locals) || field + 4 > len(file) do return false
+	for reference in 0..<len(references) / binary_image.REFERENCE_WORDS {
+		place, kind, index := binary_image.reference_at(references, reference)
+		if kind != binary_image.THREAD_OFFSET do continue
+		if index < 0 || index >= len(program.thread_locals) || place < 0 || place > program.rodata_start - size_of(i32) do return false
+		field := image_offset + place
+		if field > len(file) - size_of(i32) do return false
 		offset := program.thread_locals[index].place - block
 		if !put_displacement(file, field, offset, "an ELF thread-local variable", failure) do return false
 	}
 
 	return true
+}
+
+// Zero marks an unused entry. The dynamic writer replaces the pending marker with the GOT file offset.
+@(private)
+IMPORT_ADDRESS_PENDING :: -1
+
+@(private)
+import_address_slots :: proc(program: binary_image.Image, allocator: Allocator, location: Source_Place) -> (slots: []int, ok: bool) {
+	references := program.code_references
+	if len(references) % binary_image.REFERENCE_WORDS != 0 do return nil, false
+
+	for reference in 0..<len(references) / binary_image.REFERENCE_WORDS {
+		place, kind, target := binary_image.reference_at(references, reference)
+		if kind != binary_image.IMPORT_ADDRESS do continue
+		if target < 0 || target >= len(program.foreign) do return nil, false
+		if program.code_size < size_of(i32) || program.code_size > program.rodata_start || program.code_size > len(program.bytes) do return nil, false
+		if place > program.code_size - size_of(i32) do return nil, false
+		foreign := program.foreign[target]
+		if foreign.place != binary_image.FOREIGN_DATA || foreign.slot != -1 || len(foreign.name) == 0 do return nil, false
+		if len(slots) == 0 {
+			allocated, failure := memory.make_slice(int, len(program.foreign), allocator, location)
+			if failure != .None do return nil, false
+			slots = allocated
+		}
+		slots[target] = IMPORT_ADDRESS_PENDING
+	}
+
+	return slots, true
 }
 
 // Writes a 64-bit little-endian integer into `bytes` at byte offset `at`.
@@ -337,9 +367,18 @@ linux_start :: proc(file: []u8, start: int, image_address: int, program: binary_
 // If the caller gives `owned_file_storage`, the writer can consume `program.bytes` in place. The image must start
 // at `IMAGE_OFFSET` in that storage, and the storage must fit the whole file. In that case the result aliases the
 // given storage. Otherwise the writer leaves the given storage intact and returns a separate file.
+// A static executable cannot resolve an imported variable.
 // If a signed displacement does not fit, returns nil and records the value in `displacement_error` when supplied.
 executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allocator, location := #caller_location, owned_file_storage: []u8 = nil, displacement_error: ^Displacement_Error = nil) -> []u8 {
 	if displacement_error != nil do displacement_error^ = {}
+	references := program.code_references
+	if len(references) % binary_image.REFERENCE_WORDS != 0 do return nil
+
+	for reference in 0..<len(references) / binary_image.REFERENCE_WORDS {
+		_, kind, _ := binary_image.reference_at(references, reference)
+		if kind == binary_image.IMPORT_ADDRESS do return nil
+	}
+
 	main := entry
 	if main < 0 do return nil
 	image   := program.bytes
@@ -449,10 +488,10 @@ executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allo
 	return file
 }
 
-// One shared library and its imported procedure names for dynamic ELF linking.
+// One shared library and its imported symbol names for dynamic ELF linking.
 Import_Library :: struct {
 	library_name:    string, // shared object SONAME or file name, for example "libraylib.so"
-	procedures:      []string, // exported symbol names to import and patch in `.text`
+	procedures:      []string, // exported symbol names to import, including variables
 	versions:        []string, // empty or parallel to procedures; an empty entry uses the global version index
 	startup_version: string, // version of the implicit __libc_start_main import from libc.so.6
 }
@@ -463,6 +502,7 @@ Resolved_Import :: struct {
 	name_offset:    int,
 	version_name:   string,
 	version_index:  int,
+	data: bool, // selects STT_OBJECT instead of STT_FUNC for a variable
 }
 
 @(private = "file")
@@ -470,6 +510,12 @@ Import_Jump :: struct {
 	file_offset:  int,
 	displacement: i32,
 }
+
+// AMD64 JMP [RIP + disp32] has one opcode byte and one ModR/M byte before the field.
+@(private = "file")
+IMPORT_JUMP_PREFIX_SIZE :: 2
+@(private = "file")
+IMPORT_JUMP_SIZE :: IMPORT_JUMP_PREFIX_SIZE + size_of(i32)
 
 // Internal resolved shared-library entry during dynamic ELF emission.
 Resolved_Library :: struct {
@@ -587,8 +633,8 @@ foreign_referenced :: proc(program: binary_image.Image, name: string) -> bool {
 // Builds a dynamic Linux x86-64 ELF executable (ET_EXEC) with `PT_PHDR`,
 // `PT_INTERP`, `PT_LOAD` segments, and `PT_DYNAMIC` linking `libraries` with
 // zero external linker. Patches each imported procedure stub in `.text` with
-// an indirect RIP-relative jump through `.got`. When a single `Import_Library`
-// has empty `procedures`, all referenced foreign procedures in `workspace` are
+// an indirect RIP-relative jump through `.got`. A variable loads its address from `.got` without a stub.
+// When a single `Import_Library` has empty `procedures`, all referenced foreign symbols in `workspace` are
 // imported automatically; when `procedures` is non-empty, only symbols
 // referenced by `workspace` are emitted into `.dynsym` and `.got`. Returns
 // empty on invalid inputs or missing `entry`.
@@ -655,6 +701,9 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	ok := main >= 0 && context_place >= 0 && rodata >= 0 && data >= rodata && len(image) >= data &&
 	rodata % 0x1000 == 0 && data % 0x1000 == 0 && len(image) % 0x1000 == 0 &&
 	len(interpreter) > 0 && INTERP_OFFSET + len(interpreter) + 1 <= STUB
+	if !ok do return nil
+	address_slots, addresses_ok := import_address_slots(program, allocator, location)
+	if !addresses_ok do return nil
 
 	foreign_total := len(program.foreign)
 	resolved_libraries, library_error := memory.make_slice(Resolved_Library, len(libraries), allocator, location)
@@ -678,10 +727,15 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 		}
 		if len(library.procedures) == 0 && len(libraries) == 1 {
 			for foreign_index in 0..<foreign_total {
-				procedure_name := program.foreign[foreign_index].name
+				foreign        := program.foreign[foreign_index]
+				procedure_name := foreign.name
 				if len(procedure_name) == 0 do continue
-				declaration := program.foreign[foreign_index].place
-				if declaration < 0 || declaration + 6 > rodata do ok = false
+				is_data := foreign.place == binary_image.FOREIGN_DATA
+				if is_data {
+					if len(address_slots) == 0 || address_slots[foreign_index] == 0 do continue
+				} else if foreign.place < 0 || foreign.place > rodata - IMPORT_JUMP_SIZE {
+					return nil
+				}
 				duplicate := false
 
 				for existing in 0..<import_count {
@@ -691,12 +745,24 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 				if duplicate do continue
 				resolved_imports[import_count] = Resolved_Import {
 					procedure_name = procedure_name,
+					data = is_data,
 				}
 				import_count += 1
 			}
 		} else {
 			for procedure_name, procedure_index in library.procedures {
-				if len(procedure_name) == 0 || !foreign_referenced(program, procedure_name) do continue
+				if len(procedure_name) == 0 do continue
+				found, is_data := false, false
+
+				for foreign, foreign_index in program.foreign {
+					if foreign.name != procedure_name do continue
+					is_data = foreign.place == binary_image.FOREIGN_DATA
+					if is_data && (len(address_slots) == 0 || address_slots[foreign_index] == 0) do continue
+					found = true
+					break
+				}
+
+				if !found do continue
 				duplicate := false
 
 				for existing in 0..<import_count {
@@ -706,6 +772,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 				if duplicate do continue
 				resolved_imports[import_count] = Resolved_Import {
 					procedure_name = procedure_name,
+					data = is_data,
 				}
 				if len(library.versions) > 0 {
 					resolved_imports[import_count].version_name = library.versions[procedure_index]
@@ -729,7 +796,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	hash\     _offset := dynamic_ro_offset
 	hash_size         := (4 + import_count) * 4 // nbucket(1), nchain(1+N), bucket[1], chain[1+N]
 	dynsym_offset     := align_up(hash_offset + hash_size, 8)
-	dynsym_size       := (1 + import_count) * 24
+	dynsym_size       := (1 + import_count) * ELF_SYMBOL_SIZE
 	dynstr_offset     := dynsym_offset + dynsym_size
 	dynstr_cursor     := 1
 
@@ -784,7 +851,9 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	if jump_error != .None do return nil
 	jump_count := 0
 
-	for foreign in program.foreign {
+	for foreign, foreign_index in program.foreign {
+		is_data := foreign.place == binary_image.FOREIGN_DATA
+		if is_data && (len(address_slots) == 0 || address_slots[foreign_index] == 0) do continue
 		matched := -1
 
 		for imported, index in resolved_imports[:import_count] {
@@ -795,16 +864,31 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 		}
 
 		if matched < 0 {
-			if hosted do return nil
+			if hosted || is_data do return nil
 			continue
 		}
-		if foreign.place < 0 || foreign.place + 6 > rodata do return nil
+		if resolved_imports[matched].data != is_data do return nil
+		if is_data {
+			address_slots[foreign_index] = got_offset + matched * size_of(u64)
+			continue
+		}
+		if foreign.place < 0 || foreign.place > rodata - IMPORT_JUMP_SIZE do return nil
 		jump_at       := image_offset + foreign.place
-		distance      := got_offset + matched * 8 - (jump_at + 6)
+		distance      := got_offset + matched * size_of(u64) - (jump_at + IMPORT_JUMP_SIZE)
 		encoded, fits := checked_displacement(distance, foreign.name, displacement_error)
 		if !fits do return nil
 		jumps[jump_count] = {jump_at, encoded}
 		jump_count       += 1
+	}
+
+	references := program.code_references
+
+	for reference in 0..<len(references) / binary_image.REFERENCE_WORDS {
+		place, kind, target := binary_image.reference_at(references, reference)
+		if kind != binary_image.IMPORT_ADDRESS do continue
+		distance := address_slots[target] - (image_offset + place + size_of(i32))
+		if _, fits := checked_displacement(distance, program.foreign[target].name, displacement_error); !fits do return nil
+		if !amd64.rip_operand_valid(program.bytes[:program.code_size], place, amd64.OPCODE_MOV_R_RM) do return nil
 	}
 
 	data_memory\ _size := len(image) - data
@@ -874,7 +958,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 		put_u32(result, hash_offset + 0, 1)
 		put_u32(result, hash_offset + 4, 1 + import_count)
 
-		// Write `.dynstr`: libraries, optional rpath, imported procedure names.
+		// Write `.dynstr`: libraries, optional rpath, imported symbol names.
 		for library_index in 0..<library_count {
 			_ = put_cstring(result, dynstr_offset + resolved_libraries[library_index].name_offset, resolved_libraries[library_index].library_name)
 		}
@@ -891,12 +975,12 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 			write_import_versions(result, dynstr_offset, versym_offset, verneed_offset, resolved_libraries[:library_count], resolved_imports[:import_count], versions, version_library_count)
 		}
 
-		// Write `.dynsym` and `.rela.dyn` (`R_X86_64_GLOB_DAT`), then patch every
-		// matching referenced foreign stub in `.text`.
+		// Write one `.dynsym` and `.rela.dyn` (`R_X86_64_GLOB_DAT`) entry per GOT slot.
 		for import_index in 0..<import_count {
-			symbol_entry := dynsym_offset + (1 + import_index) * 24
+			symbol_entry := dynsym_offset + (1 + import_index) * ELF_SYMBOL_SIZE
 			put_u32(result, symbol_entry + 0, resolved_imports[import_index].name_offset)
-			result[symbol_entry + 4] = 0x12 // STB_GLOBAL | STT_FUNC
+			symbol_kind := STT_OBJECT if resolved_imports[import_index].data else STT_FUNC
+			result[symbol_entry + ELF_SYMBOL_INFO_OFFSET] = ELF_GLOBAL_SYMBOL_INFO | symbol_kind
 			result[symbol_entry + 5] = 0
 			put_u16(result, symbol_entry + 6, 0) // SHN_UNDEF
 			put_u64(result, symbol_entry + 8, 0)
@@ -914,7 +998,14 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 			jump_at := jump.file_offset
 			result[jump_at + 0] = 0xFF
 			result[jump_at + 1] = 0x25
-			put_u32(result, jump_at + 2, int(jump.displacement))
+			put_u32(result, jump_at + IMPORT_JUMP_PREFIX_SIZE, int(jump.displacement))
+		}
+
+		for reference in 0..<len(references) / binary_image.REFERENCE_WORDS {
+			place, kind, target := binary_image.reference_at(references, reference)
+			if kind != binary_image.IMPORT_ADDRESS do continue
+			field := image_offset + place
+			put_u32(result, field, address_slots[target] - (field + size_of(i32)))
 		}
 
 		// Write `.dynamic`.

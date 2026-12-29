@@ -43,6 +43,11 @@ GLIBC_LIBM :: string(#load("../../library/sys/linux/glibc/amd64/2.28/libm.so.6.t
 GLIBC_LIBDL :: string(#load("../../library/sys/linux/glibc/amd64/2.28/libdl.so.2.txt"))
 GLIBC_LIBPTHREAD :: string(#load("../../library/sys/linux/glibc/amd64/2.28/libpthread.so.0.txt"))
 
+#assert(#run glibc_exports_valid(GLIBC_LIBC))
+#assert(#run glibc_exports_valid(GLIBC_LIBM))
+#assert(#run glibc_exports_valid(GLIBC_LIBDL))
+#assert(#run glibc_exports_valid(GLIBC_LIBPTHREAD))
+
 // The target's default exports can differ from every version on the build host.
 glibc_exports :: proc(architecture: string, minimum: u64, library: string) -> string {
 	if architecture != "amd64" || minimum != checker.GLIBC_2_28 do return ""
@@ -55,26 +60,72 @@ glibc_exports :: proc(architecture: string, minimum: u64, library: string) -> st
 	return ""
 }
 
-// The generated rows are sorted by symbol. Search them in place without allocating an index.
-glibc_symbol_version :: proc(exports, symbol: string) -> string {
+// A row is "name version" for a procedure or "name version object" for a variable.
+glibc_exports_valid :: proc "contextless" (exports: string) -> bool {
+	if len(exports) == 0 do return false
+	rows     := exports
+	previous := ""
+	prefix :: "GLIBC_"
+
+	for len(rows) > 0 {
+		row, rest, terminated    := strings.cut_byte(rows, '\n')
+		name, details, separated := strings.cut_byte(row, ' ')
+		version, kind, typed     := strings.cut_byte(details, ' ')
+		if !terminated || !separated || strings.compare(previous, name) >= 0 do return false
+		if typed && kind != "object" || !strings.has_prefix(version, prefix) do return false
+
+		for character in transmute([]u8) name {
+			if character <= ' ' || character > '~' || character == '@' do return false
+		}
+
+		components := version[len(prefix):]
+		count      := 0
+
+		for {
+			number, remaining, more := strings.cut_byte(components, '.')
+			if len(number) == 0 || len(number) > 1 && number[0] == '0' do return false
+
+			for digit in transmute([]u8) number {
+				if digit < '0' || digit > '9' do return false
+			}
+
+			count += 1
+			if !more do break
+			components = remaining
+		}
+
+		if count < 2 || count > 3 do return false
+		previous = name
+		rows     = rest
+	}
+
+	return true
+}
+
+// Search the validated rows in place without allocating an index.
+glibc_symbol_export :: proc(exports, symbol: string) -> (version: string, data: bool) {
 	rows := exports
 
 	for len(rows) > 0 {
 		start        := strings.last_index_byte(rows[:len(rows) / 2], '\n') + 1
 		row, rest, _ := strings.cut_byte(rows[start:], '\n')
-		name, version, _ := strings.cut_byte(row, ' ')
+		name, details, _ := strings.cut_byte(row, ' ')
 		order := strings.compare(symbol, name)
-		if order == 0 do return version
+		if order == 0 {
+			found_version, kind, _ := strings.cut_byte(details, ' ')
+			return found_version, kind == "object"
+		}
 		rows = rows[:start] if order < 0 else rest
 	}
 
-	return ""
+	return "", false
 }
 
 Linux_Import :: struct {
 	name:     string,
 	library:  string,
 	provider: string,
+	data:     bool,
 }
 
 linux_import_accepts_library :: proc(request: Linux_Import, library: string, search_unscoped: bool) -> bool {
@@ -115,48 +166,51 @@ linux_library_has_soname :: proc(file: []u8, header: elf.Header_64, library: str
 	return false
 }
 
-// Read exports instead of loading host code into the compiler. Only defined, visible functions can satisfy a call.
-linux_library_imports :: proc(file: []u8, library: string, requested: []Linux_Import, selected: []string) -> int {
+// Read exports without loading host code. Only visible definitions of the requested type can resolve an import.
+linux_library_imports :: proc(file: []u8, library: string, requested: []Linux_Import, selected: []string) -> (count: int, conflict: string) {
 	header, error := elf.parse_header(file)
-	if error != .None || header.machine != elf.ELF_MACHINE_X86_64 || header.file_type != elf.ELF_TYPE_DYN do return 0
-	if !linux_library_has_soname(file, header, library) do return 0
+	if error != .None || header.machine != elf.ELF_MACHINE_X86_64 || header.file_type != elf.ELF_TYPE_DYN do return 0, ""
+	if !linux_library_has_soname(file, header, library) do return 0, ""
 
 	for index in 0..<int(header.section_header_count) {
 		section, section_error := elf.parse_section_header(file, header, index)
-		if section_error != .None || section.kind != 11 || section.entry_size != 24 do continue // SHT_DYNSYM
+		if section_error != .None || section.kind != elf.SHT_DYNSYM || section.entry_size != elf.ELF_SYMBOL_SIZE do continue
 		table, table_error := elf.parse_section_header(file, header, int(section.link))
-		if table_error != .None do return 0
+		if table_error != .None do return 0, ""
 		names, names_error     := elf.section_header_bytes(file, table)
 		symbols, symbols_error := elf.section_header_bytes(file, section)
-		if names_error != .None || symbols_error != .None do return 0
-		count := 0
+		if names_error != .None || symbols_error != .None || len(symbols) % elf.ELF_SYMBOL_SIZE != 0 do return 0, ""
 
-		for offset := 0; offset + 24 <= len(symbols); offset += 24 {
-			symbol     := symbols[offset:offset + 24]
-			binding    := symbol[4] >> 4
-			kind       := symbol[4] & 15
-			visibility := symbol[5] & 3
-			if binding != 1 && binding != 2 do continue // global or weak
-			if kind != 2 && kind != 10 do continue // function or GNU indirect function
-			if visibility == 1 || visibility == 2 || bytes.unchecked_get_u16_le(symbol[6:8]) == 0 do continue
-			start := int(bytes.unchecked_get_u32_le(symbol[:4]))
-			if start >= len(names) do continue
+		for offset := 0; offset < len(symbols); offset += elf.ELF_SYMBOL_SIZE {
+			symbol     := symbols[offset:offset + elf.ELF_SYMBOL_SIZE]
+			info       := symbol[elf.ELF_SYMBOL_INFO_OFFSET]
+			binding    := info >> elf.ELF_SYMBOL_KIND_BITS
+			kind       := info & elf.ELF_SYMBOL_KIND_MASK
+			visibility := symbol[elf.ELF_SYMBOL_VISIBILITY_OFFSET] & elf.ELF_SYMBOL_VISIBILITY_MASK
+			if binding != elf.STB_GLOBAL && binding != elf.STB_WEAK && binding != elf.STB_GNU_UNIQUE do continue
+			if visibility == elf.STV_INTERNAL || visibility == elf.STV_HIDDEN do continue
+			if bytes.unchecked_get_u16_le(symbol[elf.ELF_SYMBOL_SECTION_OFFSET:]) == elf.SHN_UNDEF do continue
+			start := int(bytes.unchecked_get_u32_le(symbol))
+			if start < 0 || start >= len(names) do continue
 			length := bytes.index_byte(names[start:], 0)
 			if length <= 0 do continue
 			name := string(names[start:start + length])
 
 			for &request in requested {
-				if request.name != name || !linux_import_accepts_library(request, library, false) do continue
+				if request.name != name || request.library != library do continue
+				matches := kind == elf.STT_OBJECT if request.data else kind == elf.STT_FUNC || kind == elf.STT_GNU_IFUNC
+				if !matches do return 0, request.name
+				if len(request.provider) > 0 do continue
 				request.provider = library
 				selected[count]  = request.name
 				count += 1
 			}
 		}
 
-		return count
+		return count, ""
 	}
 
-	return 0
+	return 0, ""
 }
 
 link_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, record: image.Image) -> bool {
@@ -187,7 +241,7 @@ link_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, o
 
 	for symbol, index in record.foreign {
 		library := symbol.library
-		requested[index + 1] = Linux_Import {name = symbol.name, .library}
+		requested[index + 1] = Linux_Import {name = symbol.name, .library, data = symbol.place == image.FOREIGN_DATA}
 		if len(library) == 0 && !symbol.library_specified do continue
 		if !linux_soname_valid(library) {
 			checker.codegen_error_message(program, checker.message_two("cannot link Linux imports: invalid SONAME ", checker.subject_name(library), " for ", checker.subject_name(symbol.name), ""), "E7060")
@@ -224,8 +278,12 @@ link_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, o
 
 			for &request, position in requested {
 				if !linux_import_accepts_library(request, name, true) do continue
-				version := glibc_symbol_version(exports, request.name)
+				version, data := glibc_symbol_export(exports, request.name)
 				if len(version) == 0 do continue
+				if request.data != data {
+					checker.codegen_error_message(program, checker.message_two("cannot link Linux imports: ", checker.subject_name(name), " exports an incompatible type for ", checker.subject_name(request.name), ""), "E7060")
+					return false
+				}
 				request.provider = name
 				if position == 0 {
 					libraries[index].startup_version = version
@@ -251,7 +309,11 @@ link_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, o
 			defer memory.arena_reset(arena, mark)
 			filename := strings.concatenate({directory, "/", name}, allocator) or_continue
 			file     := os.read_entire_file(filename, allocator) or_continue
-			used     := linux_library_imports(file, name, requested, selected)
+			used, conflict := linux_library_imports(file, name, requested, selected)
+			if len(conflict) > 0 {
+				checker.codegen_error_message(program, checker.message_two("cannot link Linux imports: ", checker.subject_name(name), " exports an incompatible type for ", checker.subject_name(conflict), ""), "E7060")
+				return false
+			}
 			libraries[index].procedures = selected[:used]
 			selected = selected[used:]
 			break
@@ -270,9 +332,14 @@ link_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, o
 			return false
 		}
 
-		// The foreign stubs in the image are identified by symbol name.
+		// The dynamic symbol and its GOT slot are shared by all uses of its name.
 		for previous in requested[:index] {
-			if previous.name != request.name || previous.provider == request.provider do continue
+			if previous.name != request.name do continue
+			if previous.data != request.data {
+				checker.program_error_named(program, checker.NO_FILE, 0, "cannot link Linux imports: conflicting types for ", request.name, "", "E7060")
+				return false
+			}
+			if previous.provider == request.provider do continue
 			checker.codegen_error_message(program, checker.message_three("cannot link Linux imports: ", symbol, " resolves to both ", checker.subject_name(previous.provider), " and ", checker.subject_name(request.provider), ""), "E7060")
 			return false
 		}

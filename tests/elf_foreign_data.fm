@@ -1,0 +1,239 @@
+#+build linux
+#module elf_foreign_data
+
+#import "std:arch/amd64"
+#import "std:binary/elf"
+#import "std:binary/image"
+#import "std:bytes"
+#import "std:testing"
+
+INTERPRETER :: "/lib64/ld-linux-x86-64.so.2"
+LIBRARY\   _NAME :: "libexample.so"
+VARIABLE\  _NAME :: "external_counter"
+PROCEDURE\ _NAME :: "external_step"
+
+// Linux AMD64 maps the ELF image on 4 KiB page boundaries.
+IMAGE_PAGE_SIZE :: 0x1000
+
+// AMD64 MOV rax,[rip+disp32], followed by RET. The displacement follows REX.W, opcode and ModR/M.
+ADDRESS_LOAD :: u8.[0x48, 0x8B, 0x05, 0, 0, 0, 0]
+RETURN_OPCODE :: u8(0xC3)
+DISPLACEMENT_PLACE :: len(ADDRESS_LOAD) - size_of(i32)
+// The stubs follow both address loads and the return. The ELF executable uses JMP [rip+disp32].
+STUB_PLACE :: 2 * len(ADDRESS_LOAD) + size_of(u8)
+INDIRECT_JUMP :: u8.[0xFF, 0x25]
+DIRECT\ _JUMP :: u8(0xE9) // AMD64 JMP rel32, emitted by the object writer.
+STUB_SIZE :: len(INDIRECT_JUMP) + size_of(i32)
+
+// System V ELF64 Rela stores the offset, info and addend as three words.
+// The high half of info is the symbol index. The low half is the relocation type.
+RELA_INFO\ _OFFSET :: size_of(u64)
+RELA_ADDEND_OFFSET :: RELA_INFO_OFFSET + size_of(u64)
+RELA_SIZE :: RELA_ADDEND_OFFSET + size_of(u64)
+RELA_SYMBOL_SHIFT :: size_of(u32) * 8
+
+// Index the foreign records independently of the order of the dynamic symbol table.
+VARIABLE\  _INDEX :: 0
+PROCEDURE\ _INDEX :: 1
+UNUSED\    _INDEX :: 2
+OTHER_USE\ _INDEX :: 3
+FOREIGN\ _COUNT :: OTHER_USE_INDEX + 1
+REFERENCE_COUNT :: 2
+
+Fixture :: struct {
+	code:       [IMAGE_PAGE_SIZE]u8,
+	foreign:    [FOREIGN_COUNT]image.Foreign,
+	references: [REFERENCE_COUNT * image.REFERENCE_WORDS]u32,
+}
+
+fixture_image :: proc(fixture: ^Fixture) -> image.Image {
+	copy(fixture.code[:], ADDRESS_LOAD[:])
+	copy(fixture.code[len(ADDRESS_LOAD):], ADDRESS_LOAD[:])
+	fixture.code[STUB_PLACE - size_of(u8)] = RETURN_OPCODE
+	fixture.foreign[VARIABLE_INDEX]        = {name = VARIABLE_NAME, place = image.FOREIGN_DATA, slot = -1}
+	fixture.foreign[PROCEDURE_INDEX]       = {name = PROCEDURE_NAME, place = STUB_PLACE, slot = -1}
+	fixture.foreign[UNUSED_INDEX]    = {name = "unused", place = image.FOREIGN_DATA, slot = -1}
+	fixture.foreign[OTHER_USE_INDEX] = fixture.foreign[VARIABLE_INDEX]
+	image.put_reference(fixture.references[:], 0, DISPLACEMENT_PLACE, image.IMPORT_ADDRESS, OTHER_USE_INDEX)
+	image.put_reference(fixture.references[:], 1, len(ADDRESS_LOAD) + DISPLACEMENT_PLACE, image.IMPORT_ADDRESS, VARIABLE_INDEX)
+
+	return {
+		bytes        = fixture.code[:],
+		code_size    = STUB_PLACE + STUB_SIZE,
+		rodata_start = len(fixture.code),
+		data_start   = len(fixture.code),
+		entry        = -1,
+		initialize_arguments = -1,
+		environment     = -1,
+		foreign         = fixture.foreign[:],
+		code_references = fixture.references[:],
+	}
+}
+
+section_by_name :: proc(file: []u8, name: string) -> (section: elf.Section_Header_64, data: []u8, ok: bool) {
+	header, header_error := elf.parse_header(file)
+	if header_error != .None do return {}, nil, false
+	names_section, section_error := elf.parse_section_header(file, header, int(header.section_name_string_index))
+	if section_error != .None do return {}, nil, false
+	names, names_error := elf.section_header_bytes(file, names_section)
+	if names_error != .None do return {}, nil, false
+
+	for index in 0..<int(header.section_header_count) {
+		candidate, candidate_error := elf.parse_section_header(file, header, index)
+		if candidate_error != .None do return {}, nil, false
+		start := int(candidate.name_offset)
+		if start < 0 || start >= len(names) do return {}, nil, false
+		length := bytes.index_byte(names[start:], 0)
+		if length < 0 do return {}, nil, false
+		if string(names[start:start + length]) != name do continue
+		contents, contents_error := elf.section_header_bytes(file, candidate)
+		return candidate, contents, contents_error == .None
+	}
+
+	return {}, nil, false
+}
+
+@(test)
+test_object_foreign_data :: proc(t: ^testing.T) {
+	fixture: Fixture
+	program := fixture_image(&fixture)
+	file    := elf.object_file(program, context.allocator)
+	_, text, text_ok := section_by_name(file, ".text")
+	if !testing.expect(t, text_ok && len(text) == program.code_size, "the object keeps the original text size") do return
+	_, relocations, relocations_ok := section_by_name(file, ".rela.text")
+	if !testing.expect(t, relocations_ok && len(relocations) == (REFERENCE_COUNT + 1) * RELA_SIZE, "one relocation per use and one for the procedure stub") do return
+	_, symbols, symbols_ok := section_by_name(file, ".symtab")
+	if !testing.expect(t, symbols_ok, "the object has a symbol table") do return
+
+	testing.expect_value(t, text[STUB_PLACE], DIRECT_JUMP)
+	data_symbol := 0
+
+	for offset := 0; offset < len(relocations); offset += RELA_SIZE {
+		relocation := relocations[offset:offset + RELA_SIZE]
+		info       := bytes.unchecked_get_u64_le(relocation[RELA_INFO_OFFSET:])
+		place      := int(bytes.unchecked_get_u64_le(relocation))
+		symbol     := int(info >> RELA_SYMBOL_SHIFT)
+		addend     := i64(bytes.unchecked_get_u64_le(relocation[RELA_ADDEND_OFFSET:]))
+		testing.expect_value(t, addend, -i64(size_of(i32)))
+
+		if place == STUB_PLACE + size_of(DIRECT_JUMP) {
+			testing.expect_value(t, u32(info), u32(elf.R_X86_64_PLT32))
+			continue
+		}
+
+		testing.expect(t, place == DISPLACEMENT_PLACE || place == len(ADDRESS_LOAD) + DISPLACEMENT_PLACE, "a data relocation points at disp32")
+		testing.expect_value(t, u32(info), u32(elf.R_X86_64_GOTPCREL))
+		if data_symbol == 0 do data_symbol = symbol
+		testing.expect_value(t, symbol, data_symbol)
+	}
+
+	if !testing.expect(t, data_symbol > 0 && data_symbol < len(symbols) / elf.ELF_SYMBOL_SIZE, "both references name one undefined data symbol") do return
+	object := symbols[data_symbol * elf.ELF_SYMBOL_SIZE:]
+	testing.expect_value(t, object[elf.ELF_SYMBOL_INFO_OFFSET], (elf.STB_GLOBAL << elf.ELF_SYMBOL_KIND_BITS) | elf.STT_OBJECT)
+	testing.expect_value(t, bytes.unchecked_get_u16_le(object[elf.ELF_SYMBOL_SECTION_OFFSET:]), elf.SHN_UNDEF)
+}
+
+@(test)
+test_dynamic_foreign_data :: proc(t: ^testing.T) {
+	fixture: Fixture
+	program := fixture_image(&fixture)
+	// List the procedure first. The writer must map image indices to the chosen import order.
+	names     := string.[PROCEDURE_NAME, VARIABLE_NAME, fixture.foreign[UNUSED_INDEX].name]
+	libraries := elf.Import_Library.[{library_name = LIBRARY_NAME, procedures = names[:]}]
+	file      := elf.dynamic_executable_file(program, 0, libraries[:], INTERPRETER, "", context.allocator)
+
+	text_section, text, text_ok := section_by_name(file, ".text")
+	if !testing.expect(t, text_ok && len(text) >= program.code_size, "the executable contains the fixture text") do return
+	_, symbols, symbols_ok := section_by_name(file, ".dynsym")
+	if !testing.expect(t, symbols_ok && len(symbols) == len(names) * elf.ELF_SYMBOL_SIZE, "the null symbol and the two used imports are present") do return
+	_, relocations, relocations_ok := section_by_name(file, ".rela.dyn")
+	if !testing.expect(t, relocations_ok && len(relocations) == (len(names) - 1) * RELA_SIZE, "each used import has one GOT relocation") do return
+	got_section, _, got_ok := section_by_name(file, ".got")
+	if !testing.expect(t, got_ok, "the executable has a GOT") do return
+
+	// The null symbol precedes the requested procedure and variable. Their GOT slots follow the same order.
+	procedure\ _symbol := symbols[elf.ELF_SYMBOL_SIZE:]
+	variable\  _symbol := procedure_symbol[elf.ELF_SYMBOL_SIZE:]
+	testing.expect_value(t, procedure_symbol[elf.ELF_SYMBOL_INFO_OFFSET] & elf.ELF_SYMBOL_KIND_MASK, elf.STT_FUNC)
+	testing.expect_value(t, variable_symbol[elf.ELF_SYMBOL_INFO_OFFSET] & elf.ELF_SYMBOL_KIND_MASK, elf.STT_OBJECT)
+
+	procedure\ _got := int(got_section.address)
+	variable\  _got := procedure_got + size_of(u64)
+	testing.expect_value(t, bytes.unchecked_get_u64_le(relocations), u64(procedure_got))
+	data_relocation := relocations[RELA_SIZE:]
+	testing.expect_value(t, bytes.unchecked_get_u64_le(data_relocation), u64(variable_got))
+	info := bytes.unchecked_get_u64_le(data_relocation[RELA_INFO_OFFSET:])
+	testing.expect_value(t, int(info >> RELA_SYMBOL_SHIFT), len(symbols) / elf.ELF_SYMBOL_SIZE - 1)
+	testing.expect_value(t, u32(info), u32(elf.R_X86_64_GLOB_DAT))
+
+	for place in [DISPLACEMENT_PLACE, len(ADDRESS_LOAD) + DISPLACEMENT_PLACE] {
+		encoded := i32(bytes.unchecked_get_u32_le(text[place:]))
+		testing.expect_value(t, int(text_section.address) + place + size_of(i32) + int(encoded), variable_got)
+	}
+
+	testing.expect(t, bytes.equal(text[STUB_PLACE:STUB_PLACE + len(INDIRECT_JUMP)], INDIRECT_JUMP[:]), "the procedure keeps its indirect jump")
+	stub_field        := STUB_PLACE + len(INDIRECT_JUMP)
+	stub_displacement := i32(bytes.unchecked_get_u32_le(text[stub_field:]))
+	testing.expect_value(t, int(text_section.address) + stub_field + size_of(i32) + int(stub_displacement), procedure_got)
+}
+
+@(test)
+test_malformed_foreign_data :: proc(t: ^testing.T) {
+	fixture: Fixture
+	program   := fixture_image(&fixture)
+	libraries := elf.Import_Library.[{library_name = LIBRARY_NAME}]
+	Invalid_Reference :: struct { place, target: u32 }
+	bad_references := Invalid_Reference.[
+		{DISPLACEMENT_PLACE, FOREIGN_COUNT},
+		{DISPLACEMENT_PLACE, PROCEDURE_INDEX},
+		{0, VARIABLE_INDEX},
+		{u32(program.code_size - size_of(i32) + 1), VARIABLE_INDEX},
+	]
+
+	for invalid in bad_references {
+		image.put_reference(fixture.references[:], 0, invalid.place, image.IMPORT_ADDRESS, invalid.target)
+		testing.expect_value(t, len(elf.object_file(program, context.allocator)), 0)
+		testing.expect_value(t, len(elf.dynamic_executable_file(program, 0, libraries[:], INTERPRETER, "", context.allocator)), 0)
+	}
+
+	program = fixture_image(&fixture)
+	// LEA returns the address of the GOT slot. Reading the variable requires MOV.
+	opcode_after_rex :: 1
+	fixture.code[opcode_after_rex] = amd64.OPCODE_LEA
+	testing.expect_value(t, len(elf.object_file(program, context.allocator)), 0)
+	testing.expect_value(t, len(elf.dynamic_executable_file(program, 0, libraries[:], INTERPRETER, "", context.allocator)), 0)
+
+	program = fixture_image(&fixture)
+	program.code_references = program.code_references[:len(program.code_references) - 1]
+	testing.expect_value(t, len(elf.object_file(program, context.allocator)), 0)
+	testing.expect_value(t, len(elf.dynamic_executable_file(program, 0, libraries[:], INTERPRETER, "", context.allocator)), 0)
+
+	program = fixture_image(&fixture)
+	testing.expect_value(t, len(elf.executable_file(program, 0, context.allocator)), 0)
+	fixture.foreign[OTHER_USE_INDEX].slot = 0 // This denotes a slot instead of the required absent slot.
+	testing.expect_value(t, len(elf.object_file(program, context.allocator)), 0)
+	testing.expect_value(t, len(elf.dynamic_executable_file(program, 0, libraries[:], INTERPRETER, "", context.allocator)), 0)
+
+	program = fixture_image(&fixture)
+	testing.expect(t, len(elf.dynamic_executable_file(program, 0, libraries[:], INTERPRETER, "", context.allocator)) > 0, "implicit imports resolve a variable too")
+	only_procedure         := string.[PROCEDURE_NAME]
+	libraries[0].procedures = only_procedure[:]
+	testing.expect_value(t, len(elf.dynamic_executable_file(program, 0, libraries[:], INTERPRETER, "", context.allocator)), 0)
+
+	libraries[0].procedures = nil
+	fixture.foreign[PROCEDURE_INDEX].name = VARIABLE_NAME
+	testing.expect_value(t, len(elf.object_file(program, context.allocator)), 0)
+	testing.expect_value(t, len(elf.dynamic_executable_file(program, 0, libraries[:], INTERPRETER, "", context.allocator)), 0)
+}
+
+@(test)
+test_unused_foreign_data_preserves_object :: proc(t: ^testing.T) {
+	fixture: Fixture
+	program := fixture_image(&fixture)
+	program.code_references = nil
+	with_unused := elf.object_file(program, context.allocator)
+
+	program.foreign = program.foreign[PROCEDURE_INDEX:PROCEDURE_INDEX + 1]
+	procedure_only := elf.object_file(program, context.allocator)
+	testing.expect(t, len(procedure_only) > 0 && bytes.equal(with_unused, procedure_only), "data without a reference does not change object bytes")
+}

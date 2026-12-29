@@ -7,6 +7,7 @@
 // calls it.
 
 #import "base:compiler"
+#import "std:arch/amd64"
 #import "std:binary/image"
 #import "std:memory"
 
@@ -41,6 +42,8 @@ R_X86_64_64 :: 1
 R_X86_64_PC32 :: 2
 // x86-64 ELF relocation type for a 32-bit PLT-relative call or branch.
 R_X86_64_PLT32 :: 4
+// AMD64 psABI relocation for a signed PC-relative displacement to a symbol's GOT entry.
+R_X86_64_GOTPCREL :: 9
 // x86-64 ELF relocation type for a 32-bit direct absolute address (an offset in a debug section).
 R_X86_64_32 :: 10
 // x86-64 ELF relocation type for the offset of a thread-local variable from the thread pointer.
@@ -494,7 +497,9 @@ object_file :: proc(program: image.Image, allocator: Allocator, location := #cal
 	text_base_size := program.code_size
 	rodata\  _size := program.rodata_size
 	data\    _size := program.data_size
-	if text_base_size < 0 || rodata_start < text_base_size || data_start < rodata_start + rodata_size || len(bytes) < data_start + data_size || len(code_refs) % 3 != 0 do return nil
+	if text_base_size < 0 || rodata_start < text_base_size || data_start < rodata_start + rodata_size || len(bytes) < data_start + data_size do return nil
+	address_slots, addresses_ok := import_address_slots(program, allocator, location)
+	if !addresses_ok do return nil
 	has_entry := program.entry >= 0
 	has_tls   := len(program.thread_locals) > 0
 	has_debug := len(program.lines) > 0 || len(program.files) > 0
@@ -520,15 +525,19 @@ object_file :: proc(program: image.Image, allocator: Allocator, location := #cal
 		if !debug_ok do return nil
 	}
 
-	code_ref\  _count := len(code_refs) / 3
-	rela_text\ _count := len(program.foreign) + start_fixup_count
+	code_ref\  _count := len(code_refs) / image.REFERENCE_WORDS
+	rela_text\ _count := start_fixup_count
 	rela_rodata_count := 0
 	rela_data\ _count := 0
 
+	for foreign in program.foreign {
+		if foreign.place != image.FOREIGN_DATA do rela_text_count += 1
+	}
+
 	for ref_index in 0..<code_ref_count {
-		kind := code_refs[3 * ref_index + 1]
-		if kind == 5 do return nil // the index of a thread-local block is a fact of Windows
-		if kind == 3 do rela_rodata_count += 1
+		_, kind, _ := image.reference_at(code_refs, ref_index)
+		if kind == image.THREAD_INDEX do return nil // the index of a thread-local block is a fact of Windows
+		if kind == image.JUMP_TABLE_ENTRY do rela_rodata_count += 1
 		else do rela_text_count += 1
 	}
 
@@ -613,7 +622,8 @@ object_file :: proc(program: image.Image, allocator: Allocator, location := #cal
 	debug_abbrev_sym := section_symbol(symbols, &symbol_count, debug_abbrev_shndx)
 	debug_line\ _sym := section_symbol(symbols, &symbol_count, debug_line_shndx)
 
-	for foreign in program.foreign {
+	for foreign, index in program.foreign {
+		if foreign.place == image.FOREIGN_DATA && (len(address_slots) == 0 || address_slots[index] == 0) do continue
 		_, seen := image.symbol_find(foreign_table, foreign.name)
 		if !seen do image.symbol_set(foreign_table, foreign.name, -1)
 	}
@@ -654,14 +664,20 @@ object_file :: proc(program: image.Image, allocator: Allocator, location := #cal
 	}
 
 	for foreign, index in program.foreign {
+		is_data := foreign.place == image.FOREIGN_DATA
+		if is_data && (len(address_slots) == 0 || address_slots[index] == 0) do continue
+		// Keep STT_NOTYPE for procedure imports, as in objects without data imports.
+		kind        := STT_OBJECT if is_data else STT_NOTYPE
+		info        := ELF_GLOBAL_SYMBOL_INFO | kind
 		existing, _ := image.symbol_find(foreign_table, foreign.name)
 		if existing >= 0 {
+			if symbols[existing].info != info do return nil
 			foreign_symbol[index] = existing
 			continue
 		}
 		foreign_symbol[index] = symbol_count
 		image.symbol_set(foreign_table, foreign.name, symbol_count)
-		symbols[symbol_count] = Object_Symbol {name = foreign.name, info = 0x10} // STB_GLOBAL | STT_NOTYPE, SHN_UNDEF
+		symbols[symbol_count] = Object_Symbol {name = foreign.name, .info, section = int(SHN_UNDEF)}
 		symbol_count         += 1
 	}
 
@@ -764,6 +780,7 @@ object_file :: proc(program: image.Image, allocator: Allocator, location := #cal
 
 	for foreign, index in program.foreign {
 		stub := foreign.place
+		if stub == image.FOREIGN_DATA do continue
 		if stub < 0 || stub + 5 > text_base_size do return nil
 		result[text_offset + stub] = 0xE9 // jmp rel32
 		put_u32(result, text_offset + stub + 1, 0)
@@ -773,22 +790,26 @@ object_file :: proc(program: image.Image, allocator: Allocator, location := #cal
 	}
 
 	for ref_index in 0..<code_ref_count {
-		place  := int(code_refs[3 * ref_index + 0])
-		kind   := code_refs[3 * ref_index + 1]
-		target := int(code_refs[3 * ref_index + 2])
-		if kind == 3 do continue
-		if place < 0 || place + 4 > text_base_size do return nil
-		symbol     := 0
-		addend     := target - 4
+		place, kind, target := image.reference_at(code_refs, ref_index)
+		if kind == image.JUMP_TABLE_ENTRY do continue
+		if place < 0 || place > text_base_size - size_of(i32) do return nil
+		symbol := 0
+		// AMD64 RIP-relative fields are relative to the end of the signed displacement.
+		addend     := target - size_of(i32)
 		relocation := R_X86_64_PC32
-		if kind == 1 {
+		if kind == image.RODATA_ADDRESS {
 			symbol = rodata_sym
-		} else if kind == 2 {
+		} else if kind == image.DATA_ADDRESS {
 			symbol = data_sym
-		} else if kind == 4 && target < len(program.thread_locals) {
+		} else if kind == image.THREAD_OFFSET && target >= 0 && target < len(program.thread_locals) {
 			symbol     = thread_local_symbol[target]
 			addend     = 0
 			relocation = R_X86_64_TPOFF32
+		} else if kind == image.IMPORT_ADDRESS {
+			if !amd64.rip_operand_valid(program.bytes[:text_base_size], place, amd64.OPCODE_MOV_R_RM) do return nil
+			symbol     = foreign_symbol[target]
+			addend     = -size_of(i32)
+			relocation = R_X86_64_GOTPCREL
 		}
 		if symbol == 0 do return nil
 		put_u32(result, text_offset + place, 0)
@@ -808,11 +829,11 @@ object_file :: proc(program: image.Image, allocator: Allocator, location := #cal
 	rela_data\ _cursor := rela_data_offset
 
 	for ref_index in 0..<code_ref_count {
-		if code_refs[3 * ref_index + 1] != 3 do continue
-		place := int(code_refs[3 * ref_index + 0])
+		place, kind, target := image.reference_at(code_refs, ref_index)
+		if kind != image.JUMP_TABLE_ENTRY do continue
 		if place < rodata_start || place + 4 > rodata_start + rodata_size do return nil
 		put_u32(result, rodata_offset + place - rodata_start, 0)
-		put_rela(result, rela_rodata_cursor, place - rodata_start, text_sym, R_X86_64_PC32, int(code_refs[3 * ref_index + 2]))
+		put_rela(result, rela_rodata_cursor, place - rodata_start, text_sym, R_X86_64_PC32, target)
 		rela_rodata_cursor += 24
 	}
 

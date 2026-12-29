@@ -13,6 +13,7 @@
 encoder :: #import "std:arch/amd64"
 #import "std:binary/image"
 #import "std:memory"
+#import "std:strings"
 
 // COFF section flag of zero data, which the file does not hold (`.bss`).
 IMAGE_SCN_CNT_UNINITIALIZED_DATA :: 0x00000080
@@ -476,7 +477,8 @@ coff_codeview :: proc(program: image.Image, procedure_symbols: []int, symbols: [
 // the start of a Windows program when the image has an entry), `.rdata`, `.data` or `.bss`, `.tls$M`, `.drectve`, the
 // resources in the form of `cvtres` (`.rsrc$01`, the tree, and `.rsrc$02`, the data, whose entries an
 // `IMAGE_REL_AMD64_ADDR32NB` relocation names), and `.debug$S` and `.debug$T` when the image has debug data.
-// Returns nil if the image lacks a part, its debug records do not fit, or `resources_layout` refuses `identity`.
+// Data references name `__imp_<name>` for DLL imports, or the external name for a block without a library.
+// Returns nil for invalid references, a missing image part, a debug record out of range, or invalid resources.
 // If supplied, `range_error` receives the line number or record length that CodeView cannot encode.
 object_file :: proc(program: image.Image, identity: Program_Identity, allocator: Allocator, location := #caller_location, range_error: ^CodeView_Range_Error = nil) -> []u8 {
 	if range_error != nil do range_error^ = {}
@@ -485,7 +487,9 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 	rodata_start := program.rodata_start
 	data\ _start := program.data_start
 	text_base_size := program.code_size
-	if text_base_size < 0 || rodata_start < text_base_size || data_start < rodata_start + program.rodata_size || len(bytes) < data_start + program.data_size || len(code_refs) % 3 != 0 do return nil
+	if text_base_size < 0 || rodata_start < text_base_size || data_start < rodata_start || data_start > len(bytes) do return nil
+	if program.rodata_size < 0 || program.rodata_size > data_start - rodata_start do return nil
+	if program.data_size < 0 || program.data_size > len(bytes) - data_start || len(code_refs) % image.REFERENCE_WORDS != 0 do return nil
 	resources, identity_error := resources_layout(identity)
 	if identity_error.problem != .None do return nil
 	has_entry     := program.entry >= 0
@@ -530,14 +534,40 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 	}
 
 	// The relocations of each section.
-	code_ref\    _count := len(code_refs) / 3
-	reloc_text\  _count := len(program.foreign) + start_fixup_count
+	code_ref\    _count := len(code_refs) / image.REFERENCE_WORDS
+	reloc_text\  _count := start_fixup_count
 	reloc_rdata\ _count := 3 if tls_fallbacks else 0
 	reloc_data\  _count := 0
 
+	for foreign in program.foreign {
+		if foreign.place != image.FOREIGN_DATA do reloc_text_count += 1
+	}
+
+	data_names: []string
+
 	for ref_index in 0..<code_ref_count {
-		if code_refs[3 * ref_index + 1] == 3 do reloc_rdata_count += 1
+		place, kind, target := image.reference_at(code_refs, ref_index)
+		if kind == image.JUMP_TABLE_ENTRY do reloc_rdata_count += 1
 		else do reloc_text_count += 1
+		if kind != image.IMPORT_ADDRESS do continue
+		if !foreign_data_reference_valid(program, place, target) do return nil
+		if data_names == nil {
+			names_error: memory.Allocator_Error
+			data_names, names_error = memory.make_slice(string, len(program.foreign), allocator, location)
+			if names_error != .None do return nil
+		}
+		if len(data_names[target]) != 0 do continue
+		foreign := program.foreign[target]
+		if len(foreign.library) == 0 {
+			data_names[target] = foreign.name
+		} else {
+			// The AMD64 COFF import library defines this symbol as the address-table slot.
+			import_prefix :: "__imp_"
+			parts := string.[import_prefix, foreign.name]
+			name, name_error := strings.concatenate(parts[:], allocator, location)
+			if name_error != .None do return nil
+			data_names[target] = name
+		}
 	}
 
 	for place in program.rebases {
@@ -600,9 +630,14 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 
 	// The names that no procedure of the image may take: each foreign name, and the names of the start and of the
 	// thread-local runtime. A foreign name maps to its symbol plus one once it is written.
-	for foreign in program.foreign {
-		_, seen := image.symbol_find(foreign_table, foreign.name)
-		if !seen do image.symbol_set(foreign_table, foreign.name, 0)
+	for foreign, index in program.foreign {
+		name := foreign.name
+		if foreign.place == image.FOREIGN_DATA {
+			if data_names == nil || len(data_names[index]) == 0 do continue
+			name = data_names[index]
+		}
+		_, seen := image.symbol_find(foreign_table, name)
+		if !seen do image.symbol_set(foreign_table, name, 0)
 	}
 
 	if has_entry {
@@ -710,20 +745,36 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 		if len(debug_types) == 0 do return nil
 	}
 
-	foreign_or_exit :: proc(symbols: []Coff_Symbol, count: ^int, table: []image.Symbol_Slot, name: string) -> int {
+	foreign_or_exit :: proc(symbols: []Coff_Symbol, count: ^int, table: []image.Symbol_Slot, name: string, type_field: int) -> int {
 		existing, _ := image.symbol_find(table, name)
-		if existing > 0 do return existing - 1
+		if existing > 0 {
+			index := existing - 1
+			return index if symbols[index].type_field == type_field else -1
+		}
 		index := count^
 		image.symbol_set(table, name, index + 1)
-		symbols[index] = Coff_Symbol {name = name, section = IMAGE_SYM_UNDEFINED, type_field = IMAGE_SYM_DTYPE_FUNCTION, storage_class = IMAGE_SYM_CLASS_EXTERNAL}
+		symbols[index] = Coff_Symbol {name = name, section = IMAGE_SYM_UNDEFINED, type_field = type_field, storage_class = IMAGE_SYM_CLASS_EXTERNAL}
 		count^        += 1
 		return index
 	}
 
-	for foreign, index in program.foreign do foreign_symbol[index] = foreign_or_exit(symbols, &symbol_count, foreign_table, foreign.name)
+	for foreign, index in program.foreign {
+		name       := foreign.name
+		type_field := IMAGE_SYM_DTYPE_FUNCTION
+		if foreign.place == image.FOREIGN_DATA {
+			if data_names == nil || len(data_names[index]) == 0 do continue
+			name       = data_names[index]
+			type_field = IMAGE_SYM_TYPE_NULL
+		}
+		foreign_symbol[index] = foreign_or_exit(symbols, &symbol_count, foreign_table, name, type_field)
+		if foreign_symbol[index] < 0 do return nil
+	}
 
 	exit_process_sym := -1
-	if has_entry do exit_process_sym = foreign_or_exit(symbols, &symbol_count, foreign_table, "ExitProcess")
+	if has_entry {
+		exit_process_sym = foreign_or_exit(symbols, &symbol_count, foreign_table, "ExitProcess", IMAGE_SYM_DTYPE_FUNCTION)
+		if exit_process_sym < 0 do return nil
+	}
 	strtab_size := 4
 
 	for index in 0..<symbol_count {
@@ -823,6 +874,7 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 
 	for foreign, index in program.foreign {
 		stub := foreign.place
+		if stub == image.FOREIGN_DATA do continue
 		if stub < 0 || stub + 5 > text_base_size do return nil
 		result[text_raw_offset + stub] = 0xE9 // jmp rel32
 		put_u32(result, text_raw_offset + stub + 1, 0)
@@ -842,31 +894,34 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 	reloc_rdata := coff_relocations_begin(result, reloc_rdata_offset, reloc_rdata_count)
 
 	for ref_index in 0..<code_ref_count {
-		place  := int(code_refs[3 * ref_index + 0])
-		kind   := code_refs[3 * ref_index + 1]
-		target := int(code_refs[3 * ref_index + 2])
-		if kind == 3 {
-			// An entry of a jump table: REL32 counts from the end of the field, so its addend is the place plus 4.
-			if place < rodata_start || place + 4 > rodata_start + program.rodata_size do return nil
-			put_u32(result, rdata_raw_offset + place - rodata_start, target + 4)
+		place, kind, target := image.reference_at(code_refs, ref_index)
+		if kind == image.JUMP_TABLE_ENTRY {
+			// REL32 counts from the end of the field. The jump table counts from its start.
+			if place < rodata_start || place + size_of(i32) > rodata_start + program.rodata_size do return nil
+			put_u32(result, rdata_raw_offset + place - rodata_start, target + size_of(i32))
 			put_coff_reloc(result, reloc_rdata, place - rodata_start, text_sym, IMAGE_REL_AMD64_REL32)
 			reloc_rdata += COFF_RELOCATION_SIZE
 			continue
 		}
-		if place < 0 || place + 4 > text_base_size do return nil
+		if place < 0 || place > text_base_size - size_of(i32) do return nil
 		symbol     := -1
 		addend     := target
 		relocation := IMAGE_REL_AMD64_REL32
-		if kind == 1 {
+		if kind == image.RODATA_ADDRESS {
 			symbol = rdata_sym
-		} else if kind == 2 {
+		} else if kind == image.DATA_ADDRESS {
 			symbol = data_sym
-		} else if kind == 4 && target < len(program.thread_locals) {
+		} else if kind == image.THREAD_OFFSET && target >= 0 && target < len(program.thread_locals) {
 			symbol     = thread_local_symbol[target]
 			addend     = 0
 			relocation = IMAGE_REL_AMD64_SECREL
-		} else if kind == 5 {
+		} else if kind == image.THREAD_INDEX {
 			symbol = tls_index_sym
+			addend = 0
+		} else if kind == image.IMPORT_ADDRESS {
+			// A definition in another COFF object has no IAT slot. Only change the copy in the object.
+			if len(program.foreign[target].library) == 0 && !encoder.relax_rip_load(result, text_raw_offset + place) do return nil
+			symbol = foreign_symbol[target]
 			addend = 0
 		}
 		if symbol < 0 do return nil

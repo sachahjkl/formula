@@ -84,22 +84,25 @@ windows_import_dll :: proc(library: string, allocator: Allocator, location := #c
 
 // Writes the Windows executable of `program`, whose entry procedure is at `entry` and whose declarations that
 // `bindings` name take their code (a binding with no place writes nothing), with `subsystem` (`SUBSYSTEM_WINDOWS_CUI` or `SUBSYSTEM_WINDOWS_GUI`) and the
-// resources of `identity`, in memory of `allocator`. Each foreign procedure of the image takes its stub to its DLL. Each eager import goes into the table of its DLL, the DLLs in
-// the order of their names; each weak import into the table of the start procedure, which the entry stub calls
-// before the entry procedure. Returns nil when the image has no start or does not hold its parts, when a foreign
-// procedure is no export of the DLL of its block, or when `resources_layout` refuses `identity`.
+// resources of `identity`, in memory of `allocator`. Each eager import goes into the table of its DLL, in DLL name order.
+// Each reached data reference reads its address from that table. Data imports have no procedure stub or weak slot.
+// The start procedure resolves weak procedure imports before the entry procedure runs.
+// Returns nil for invalid references, a missing image part or start, a missing export, or invalid resources.
 // If supplied, `layout` receives the emitted sections and resources in memory of `allocator`.
 // If a size or displacement does not fit, returns nil and records the value in `range_error` when supplied.
 windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Binding, subsystem: int, identity: Program_Identity, allocator: Allocator, location := #caller_location, layout: ^Windows_Layout = nil, range_error: ^Windows_Range_Error = nil) -> []u8 {
 	if layout != nil do layout^ = {}
 	if range_error != nil do range_error^ = {}
 	code_size := program.code_size
+	code_refs := program.code_references
 	rodata    := program.rodata_start
 	data      := program.data_start
 	if subsystem != SUBSYSTEM_WINDOWS_CUI && subsystem != SUBSYSTEM_WINDOWS_GUI do return nil
 	if entry < 0 || program.startup < 0 || program.context_place < 0 do return nil
 	if code_size <= 0 || code_size > rodata || rodata % SECTION_ALIGN != 0 || data < rodata || data % SECTION_ALIGN != 0 do return nil
 	if program.rodata_size < 0 || program.rodata_size > data - rodata || len(program.bytes) < data || len(program.bytes) % SECTION_ALIGN != 0 do return nil
+	if len(code_refs) % image.REFERENCE_WORDS != 0 do return nil
+	reference_count  := len(code_refs) / image.REFERENCE_WORDS
 	entry_references := windows_entry_references(len(program.bytes), program.startup, program.context_place, program.initialize_arguments, entry)
 
 	for reference in entry_references do if !windows_relative_fits(reference.displacement, range_error) do return nil
@@ -108,7 +111,7 @@ windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Bindi
 	if identity_error.problem != .None do return nil
 	resources_size := resources.tree_size + resources.data_size
 
-	// Each eager import once, by its DLL and its name: the foreign procedures of the image, then the procedures that
+	// Each eager import once, by its DLL and its name: the imports of the image, then the procedures that
 	// the start procedure calls (`start.PROCEDURES`, with ExitProcess, which the entry stub calls). A weak import goes
 	// to the table of the start, by DLL in the order of their names, then in the order of the image.
 	foreign_count      := len(program.foreign)
@@ -119,17 +122,37 @@ windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Bindi
 	foreign_imports, imports_error := memory.make_slice(int, foreign_count + 1, allocator, location)
 	weak_sources, weak_error       := memory.make_slice(start.Source, foreign_count + 1, allocator, location)
 	if names_error != .None || dlls_error != .None || slots_error != .None || imports_error != .None || weak_error != .None do return nil
+	reached_data: []bool
+
+	for reference in 0..<reference_count {
+		place, kind, target := image.reference_at(code_refs, reference)
+		if kind != image.IMPORT_ADDRESS do continue
+		if !foreign_data_reference_valid(program, place, target) do return nil
+		if reached_data == nil {
+			reached_error: memory.Allocator_Error
+			reached_data, reached_error = memory.make_slice(bool, foreign_count, allocator, location)
+			if reached_error != .None do return nil
+		}
+		reached_data[target] = true
+	}
+
 	import_count := 0
 	weak\ _count := 0
 
 	for foreign, index in program.foreign {
 		foreign_imports[index] = -1
-		if len(foreign.name) == 0 || windows_bound(bindings, foreign.name) do continue
+		is_data := foreign.place == image.FOREIGN_DATA
+		if is_data {
+			if reached_data == nil || !reached_data[index] do continue
+		} else if len(foreign.name) == 0 || windows_bound(bindings, foreign.name) {
+			continue
+		}
 		dll, dll_ok := windows_import_dll(foreign.library, allocator)
 		if !dll_ok do return nil
 		// Windows refuses at its start a program that imports a name that its DLL does not export
 		// (`windows_missing_import`).
-		if check, _ := windows.import_check(dll, foreign.name, program.os_minimum); check == .Missing do return nil
+		check, _ := windows.import_check(dll, foreign.name, program.os_minimum)
+		if check == .Missing || (is_data && check == .Newer) do return nil
 		if foreign.slot >= 0 {
 			at := weak_count
 
@@ -402,8 +425,6 @@ windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Bindi
 	flags := start.MESSAGE_BOX if subsystem == SUBSYSTEM_WINDOWS_GUI else 0
 	start.table_write(result[idata_file_at + table_offset:idata_file_at + table_offset + table_size], program.os_minimum, flags, procedure_slots[:], weak_sources[:weak_count])
 
-	// Each stub of a foreign procedure becomes `jmp qword ptr [rip + slot]`: the slot of the import table, or the weak slot
-	// in `.data`.
 	text_file_at := sections_file_at(sections[:count], IMAGE_PLACE)
 	if tls_block > 0 {
 		directory := idata_file_at + tls_directory_offset
@@ -412,25 +433,35 @@ windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Bindi
 		put_u64(result, directory + 16, IMAGE_BASE + idata_place + tls_index_offset)
 		put_u64(result, directory + 24, IMAGE_BASE + idata_place + tls_callbacks_offset)
 		put_u32(result, directory + 36, TLS_ALIGN_64_BYTES)
-
-		// Each thread-local field of the code: `_tls_index` relative to the end of the field, or the place of the
-		// variable in the block.
-		for reference := 0; reference + 2 < len(program.code_references); reference += 3 {
-			place := int(program.code_references[reference])
-			switch program.code_references[reference + 1] {
-			case 4:
-				distance := program.thread_locals[program.code_references[reference + 2]].place
-				if !windows_relative_fits(distance, range_error) do return nil
-				put_u32(result, text_file_at + place, distance)
-			case 5:
-				distance := (idata_place + tls_index_offset) - (IMAGE_PLACE + place + 4)
-				if !windows_relative_fits(distance, range_error) do return nil
-				put_u32(result, text_file_at + place, distance)
-			}
-		}
 	}
 
+	// The flat image already holds its internal distances. The writer places the TLS fields and the IAT.
+	for reference in 0..<reference_count {
+		place, kind, target := image.reference_at(code_refs, reference)
+		distance: int
+		field_end := IMAGE_PLACE + place + size_of(i32)
+		switch kind {
+		case image.RODATA_ADDRESS, image.DATA_ADDRESS, image.JUMP_TABLE_ENTRY:
+			continue
+		case image.THREAD_OFFSET:
+			if tls_block <= 0 || target < 0 || target >= len(program.thread_locals) do return nil
+			distance = program.thread_locals[target].place
+		case image.THREAD_INDEX:
+			if tls_block <= 0 do return nil
+			distance = idata_place + tls_index_offset - field_end
+		case image.IMPORT_ADDRESS:
+			slot    := import_slots[foreign_imports[target]]
+			distance = idata_place + slot * size_of(u64) - field_end
+		case:
+			return nil
+		}
+		if place < 0 || place > code_size - size_of(i32) || !windows_relative_fits(distance, range_error) do return nil
+		put_u32(result, text_file_at + place, distance)
+	}
+
+	// Each procedure stub jumps through the IAT or its weak slot in `.data`.
 	for foreign, index in program.foreign {
+		if foreign.place == image.FOREIGN_DATA do continue
 		slot_place := -1
 		if foreign_imports[index] >= 0 {
 			slot_place = idata_place + import_slots[foreign_imports[index]] * 8
