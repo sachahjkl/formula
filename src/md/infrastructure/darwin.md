@@ -91,6 +91,13 @@ Run temporary executables through `std:os` so they inherit the process environme
 Use `std:format` to print a procedure result. This keeps system calls and number formatting out of the generated harness.
 On Darwin, output from the formatter and the failure handler must work before the caller installs a context or an allocator.
 
+Trame replaces documents by descriptor, checks private directories and handles broken pipes. Wren maps files and reads modification times.
+Expose the common Unix operations in `std:sys/posix`. Keep Darwin declarations and the layout of system records in `std:sys/darwin`.
+Use one file status record for libSystem, POSIX and the compiler. A copy can lose the inode, the birth time or bits of the mode.
+Darwin has a 16-bit `mode_t`. Promote the mode to an integer only for the variadic argument of `open`.
+Keep Darwin's own flag bits and errno values. Read errno on the calling thread immediately after a failed call.
+Use the public `sigaction` layout. The kernel's private trampoline field has no place in the record passed to libSystem.
+
 For `kill_tree`, keep the group leader waitable until close. Its identifier must stay reserved while descendants can receive a signal.
 An exited leader does not imply an empty group. Always signal the group before reaping the leader.
 XNU's [killpg1](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sig.c) skips zombies and reports `EPERM` when no member accepts the signal.
