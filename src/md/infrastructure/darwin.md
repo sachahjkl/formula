@@ -107,7 +107,22 @@ Darwin has a 16-bit `mode_t`. Promote the mode to C `int` for the variadic argum
 Keep Darwin's own flag bits and errno values. Read errno on the calling thread immediately after a failed call.
 Use the public `sigaction` layout. The kernel's private trampoline field has no place in the record passed to libSystem.
 
+Wren bounds calls into Wasmtime with the usable stack of the calling thread. Darwin reports the top of a downward-growing stack.
+Read its bounds on each thread before entering its event loop. A configured worker size says nothing about the main stack.
+Use [pthread QoS](https://github.com/apple-oss-distributions/libpthread/blob/main/include/pthread/qos.h) for scheduling requests.
+The requested class and the effective priority can differ during a join.
+
+Ardoise and Trame connect to other processes through Unix sockets. Darwin stores a byte length before the address family.
+Reserve a terminator inside `sun_path`. Reject embedded NULs and names that need more storage instead of silently contacting another endpoint.
+Read the connected peer's identity from the socket. The directory owner alone does not identify a process.
+Keep name resolution on a worker. In [Darwin's addrinfo](https://github.com/apple-oss-distributions/Libinfo/blob/main/lookup.subproj/netdb.h)
+the canonical name precedes the address. Both belong to the result list until `freeaddrinfo`.
+
 Classeur publishes files relative to open directories. Moving a directory must not redirect an operation to its former path.
+Finder can spell the same name differently from the directory stream. Ask the volume for `ATTR_CMN_NAME` with `FSOPT_NOFOLLOW`.
+`realpath` also replaces symbolic links with their targets. For example, it changes `/var` into `/private/var`.
+That would give an open tab a second path and can select a target instead of the link.
+Keep the name lookup separate from path resolution. Reject a truncated attribute record before reading its relative offset.
 The caller supplies child names and owns the directory descriptors. Reject absolute paths and `..` before calling libSystem.
 Use `O_NOFOLLOW_ANY` to refuse symbolic links in any component. Use `AT_SYMLINK_NOFOLLOW` to inspect the link itself.
 With `RENAME_EXCL`, publication cannot overwrite an existing destination.
@@ -115,6 +130,7 @@ Plume also needs `RENAME_SWAP` to keep the previous entry available for verifica
 An exchange changes both names atomically. The caller still checks which file each name denotes.
 Keep the flag values, `AT_FDCWD`, `NAME_MAX` and the Finder visibility bit in the Darwin bindings.
 Opening a candidate file with `O_NOCTTY` keeps a terminal from becoming the process's controlling terminal.
+Plume also checks that a second hard link prevents replacement and that an explicit timestamp change invalidates a saved snapshot.
 Successful `fdopendir` transfers the descriptor to the stream. Close it with `closedir`. On failure the caller still owns it.
 See the [XNU headers](https://github.com/apple-oss-distributions/xnu/tree/main/bsd/sys) and the [libc directory interface](https://github.com/apple-oss-distributions/Libc/blob/main/include/dirent.h).
 
