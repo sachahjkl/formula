@@ -89,6 +89,8 @@ Keep one diagnostic per offending declaration and field, even when the procedure
 
 A `compiles` probe owns the signature checks it starts. Finish these checks within the probe, even inside another record's layout.
 An invalid recursive signature makes the probe false. Leaving the probe must neither consume enclosing checks nor publish a deferred diagnostic.
+If a record layout fails after queuing a callback, its signature cannot restart that layout in the same probe.
+Each retry queues the callback again before reaching the invalid field.
 An ordinary use after the probe still gets its own check.
 The enclosing layout can already own an instance when the probe first resolves one of its fields.
 The signature of that field belongs to the instance. Its allocation time alone cannot identify its owner.
