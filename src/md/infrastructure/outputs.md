@@ -189,12 +189,16 @@ The guest rebuilt the release compiler from text and a portable FMDB at one and 
 All four outputs matched the host compiler byte for byte with the implicit Linux minimum.
 This tests the distribution kernel, including its backports. It does not qualify every driver or third-party library.
 
-Use the default function exports of the target distribution, indexed by architecture,
-SONAME and symbol. For amd64 the first reference is Debian 10 libc6 2.28-10+deb10u1.
+Use the default procedure and object exports of the target distribution, indexed by architecture,
+SONAME and symbol. For amd64 the reference is Debian 10 libc6 2.28-10+deb10u1.
 Only the defaults in that reference define the target contracts. Older non-default
 aliases, private exports and versions found only on the build host are not candidates.
 Keep the four system libraries separate. A modern loader can satisfy a versioned
 libdl or libpthread reference from libc even when the compatibility object has no code.
+`std:sys/linux/glibc` owns the portable tables, row validation and lookup.
+The linker selects the target and minimum. The generator and `formulatool check` share the row validator.
+Use `#load` so table edits invalidate cached analyzer drivers like other file inputs.
+Validate at generation and repository check time so importing the tables does not execute `#run`.
 For E7060, distinguish the target's system exports from libraries found on disk.
 Changing the search path cannot add an export to the target's glibc tables.
 

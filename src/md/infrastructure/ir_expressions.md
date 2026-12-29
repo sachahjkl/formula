@@ -139,7 +139,7 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
   A field promoted by `using` keeps the first direct field on its path. That field selects the column.
   Subtract its offset from the first address calculation. Offsets after a pointer load are relative to its target.
   Compare the elements of corresponding columns. Never compare the padding between columns or assume the stride of an ordinary array.
-- **`cstring(text)` reads the pointer of the string.** Ordinary constant strings point to read-only data. A direct `#load` view points to the writable bytes of its resource. A slice keeps the same address and counts whole elements. The checker rejects numeric conversions of structs before lowering, including elements gathered from `#soa` columns.
+- **`cstring(text)` reads the pointer of the string.** Ordinary constant strings point to read-only data. A direct `#load` view points to the writable bytes of its resource. Record the resource identity on the checked directive. Lowering uses that identity because the path expression can depend on bindings that exist only during the check. A slice keeps the same address and counts whole elements. The checker rejects numeric conversions of structs before lowering, including elements gathered from `#soa` columns.
 - **A substring of a loaded resource is a view, including in a constant declaration.**
   Use the checked range index to lower its resource address and byte offset, with its own length.
   Fold the bounds when known. Read the bytes when the code runs, including for constant indices and string matches.

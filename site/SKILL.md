@@ -782,7 +782,7 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
   Use a constant index. Arguments keep source order and exclude omitted defaults.
 - `#insert` splices a compile-time `string` or `Code` (`#code { ... }`) value.
 - Use `#insert(code)` within a larger expression. An `#expand` procedure can accept `code: Code` and splice it in scope.
-- `#load("path")` embeds file bytes at compile time.
+- `#load("path")` embeds file bytes at compile time. The path can be a string constant set by `#config`.
   The default view is `[]u8`. A string or typed slice of the same normalized path shares those bytes.
   Different paths have different addresses, even if the files contain the same bytes or are empty.
   Each `#run` uses its own copy. Writes leave the file and later runs unchanged.

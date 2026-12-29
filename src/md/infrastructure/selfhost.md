@@ -38,6 +38,8 @@ Keep the module overviews focused on their responsibilities. File counts and lis
 
 For native Windows qualification, dispatch `ci.yml` with `windows_only` on the candidate branch.
 Run the same Windows job as a full build, including the seed chain, both fixed points and the linker test.
+Report the NTFS policy before the first IR write separately from the policy after replacement.
+Record the debugger path and its native exit status if it cannot start. A startup failure yields no PDB transcript.
 Keep the release objects from the worker retry step for byte comparisons with Linux hosts.
 This dispatch skips the Linux job and both fuzz jobs so it consumes no campaign seeds.
 
@@ -84,6 +86,7 @@ Decided on 2026-12-10: the suite took 7 min 14 s with 11 min of CPU on 16 thread
 - **The seed chain runs first, then every step at once.** Each step needs `stage3_release`, and the seed chain (hex0 to the release fixed point) takes 4 s, so the seed chain is the step `seed`, first in the list, and each other step needs it. Each step runs as a child process of the tool, `formulatool --root <root> test-step <name>`, with its output in `build/test_steps/<name>.log`; a thread waits for each child. A step starts when the steps that it names have passed: `module_run` needs `examples` and `selfhost`, `elf_symbols` needs `examples`, the steps that read `build/modus` need `modus_stage`. A step whose need did not pass does not run.
 - **A process for each step**, not a thread: a step writes on the standard streams and keeps its own arena, so a process keeps its output apart with no change to the step.
 - **A step is one line, as a file of `formula test` is** ([../features/command_line.md](../features/command_line.md), "formulatool"): `✓` with its time, `✗` with its exit code, `·` with the step that it needed and that did not pass. On a terminal, each line goes above a live region of `std:term` (the bar of the steps, then the oldest step that runs with its time and how many run) as its step ends; with no terminal, the lines print in the order of the list, each when the steps above it have ended, so the log is the same in each run. Then the counts and the time of the suite, and the log of each step that failed, under the badge `FAIL`. The log of a step that passed stays in its file: on 2026-12-10 the suite printed 615 lines, 522 of them a file that passed, and a failure was a line in that flow.
+  If the Linux CI suite fails and the runner can still execute steps, keep the step logs. Ordered output can hide the results of later steps when the suite ends before its summary.
 - **The order of the list is the order of the start**: `modus_stage` first, as four steps wait for it, then the longest steps, as they bound the suite.
 - **The check of determinism is 16 steps**, each a shard of `tests/*.fm`: with one step it ran 1,896 compiles one after another.
 - **The battery of `selfhost` reads the stages that the seed chain built** and checked (`selfhost_test_impl` with `rebuild_seed` false): the suite built the seed chain twice. `formulatool selfhost-test` alone still builds it. On Windows the battery is only the seed chain and the fixed points, so the suite has no `selfhost` step there.
