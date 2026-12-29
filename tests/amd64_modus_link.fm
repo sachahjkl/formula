@@ -1,0 +1,323 @@
+#module amd64_modus_link
+
+#import "std:arch/amd64/assembler"
+#import "std:binary/elf"
+modus :: #import "std:binary/modus"
+#import "std:binary/modus/linker"
+#import "std:bytes"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+FIRST_SEGMENT :: 1 // The Modus segment table starts with a sentinel.
+EMPTY_IMPORT_TABLE_COUNT :: 1 // Only the sentinel is present.
+// After a direct RELR entry, bit 0 marks a bitmap and bit 1 names the next word.
+NEXT_WORD_BITMAP :: 0b11
+
+section_named :: proc(object: []u8, name: string) -> (section: elf.Section_Header_64, index: int, found: bool) {
+	header       := elf.parse_header(object) or { return {}, 0, false }
+	names_header := elf.parse_section_header(object, header, int(header.section_name_string_index)) or { return {}, 0, false }
+	names        := elf.section_header_bytes(object, names_header) or { return {}, 0, false }
+
+	for index in 1..<int(header.section_header_count) {
+		section := elf.parse_section_header(object, header, index) or { return {}, 0, false }
+		start   := int(section.name_offset)
+		if start >= len(names) do return {}, 0, false
+		name_bytes := transmute(string) names[start:]
+		if strings.index_byte(name_bytes, 0) == len(name) && strings.has_prefix(name_bytes, name) do return section, index, true
+	}
+
+	return {}, 0, false
+}
+
+section_bytes :: proc(object: []u8, name: string) -> []u8 {
+	section, _ := section_named(object, name) or { return nil }
+	return elf.section_header_bytes(object, section) or { return nil }
+}
+
+module_bytes :: proc(module: []u8, segment: modus.Segment) -> []u8 {
+	return module[segment.file_offset:segment.file_offset + segment.file_size]
+}
+
+CALLER :: `#module caller
+
+#foreign _ {
+	first_value: u64
+	second_value: u64
+}
+
+@(export)
+entry :: proc "c" () -> u64 { return first_value + second_value }
+
+@(export)
+again :: proc "c" () -> u64 { return first_value }
+
+@(export)
+message :: proc "c" () -> string { return "constant payload" }
+`
+
+@(test)
+link_foreign_data :: proc(t: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	push_context (allocator = memory.growing_arena_allocator(&arena)) {
+		check_foreign_data(t)
+	}
+}
+
+check_foreign_data :: proc(t: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(t, found, "FORMULA_TEST_BIN names the compiler") do return
+	folder, folder_error := os.make_directory_temp("", "formula_modus_link_*")
+	if !testing.expect_value(t, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	source := path.join(folder, "caller.fm")
+	object := path.join(folder, "caller.o")
+	if !testing.expect_value(t, os.write_entire_file(source, transmute([]u8) CALLER), os.Error.None) do return
+	command := string.[compiler, "--threads", "2", "build", source, "--target", "linux", "--emit", "obj", "--no-simd", "-g", "--cache", "never", "-o", object]
+	result, build_error := os.process_run(os.Process_Desc {command = command[:]})
+	if !testing.expect(t, build_error == .None && result.exit_code == 0, string(result.stderr_bytes)) do return
+	caller, read_error := os.read_entire_file(object)
+	if !testing.expect_value(t, read_error, os.Error.None) do return
+
+	FIRST\  _WORD :: u64(0x1122334455667788)
+	SECOND\ _WORD :: u64(0x2233445566778899)
+	data_source := format.to_string(`section .data
+global first_value
+global second_value
+first_value: dq {}
+second_value: dq {}
+`, FIRST_WORD, SECOND_WORD)
+	if !testing.expect(t, len(data_source) > 0, "format the two assembly words") do return
+	data, assembly_error := assembler.assemble(data_source, context.allocator)
+	if !testing.expect_value(t, assembly_error, "") do return
+
+	caller_snapshot := memory.make_slice(u8, len(caller)) or { testing.expect(t, false, "reserve the caller snapshot"); return }
+	copy(caller_snapshot, caller)
+	data_snapshot := memory.make_slice(u8, len(data)) or { testing.expect(t, false, "reserve the data snapshot"); return }
+	copy(data_snapshot, data)
+	inspection: [2][]u8
+	module, issue := linker.link([][]u8 {caller, data}, "entry", inspection[:])
+	if !testing.expectf(t, len(module) > 0 && len(issue) == 0, "link a debug object with foreign data: {}", issue) do return
+	again, _ := linker.link([][]u8 {caller, data}, "entry")
+	testing.expect(t, bytes.compare(module, again) == 0, "repeated links give the same module")
+	testing.expect(t, bytes.compare(caller, caller_snapshot) == 0 && bytes.compare(data, data_snapshot) == 0, "link leaves both inputs untouched")
+	testing.expect(t, bytes.compare(data, inspection[1]) == 0, "a definition without relocations needs no changes")
+
+	// The compiler contributes text, constants and data. The assembler contributes only data.
+	CODE\      _SEGMENT :: FIRST_SEGMENT
+	CONSTANT\  _SEGMENT :: CODE_SEGMENT + 1
+	CALLER_DATA_SEGMENT :: CONSTANT_SEGMENT + 1
+	ASSEMBLER_DATA_SEGMENT :: CALLER_DATA_SEGMENT + 1
+	GOT_SEGMENT :: ASSEMBLER_DATA_SEGMENT + 1
+	testing.expect_value(t, modus.count(module, .Segments), u32(GOT_SEGMENT + 1))
+	code, code_ok := modus.record(module, .Segments, CODE_SEGMENT, modus.Segment)
+	constants, constants_ok := modus.record(module, .Segments, CONSTANT_SEGMENT, modus.Segment)
+	writable, writable_ok   := modus.record(module, .Segments, ASSEMBLER_DATA_SEGMENT, modus.Segment)
+	got, got_ok := modus.record(module, .Segments, GOT_SEGMENT, modus.Segment)
+	if !testing.expect(t, code_ok && constants_ok && writable_ok && got_ok, "read the code, constants, assembler data and GOT") do return
+	testing.expect_value(t, code.flags, modus.Segment_Flags {.Read, .Execute})
+	testing.expect_value(t, constants.flags, modus.Segment_Flags {.Read})
+	testing.expect_value(t, writable.flags, modus.Segment_Flags {.Read, .Write})
+	testing.expect_value(t, got.flags, modus.Segment_Flags {.Read, .Write, .Read_Only_After_Load})
+	testing.expect_value(t, got.memory_offset, writable.memory_offset + writable.memory_size)
+	// The module writer omits trailing zeros. The loader restores them.
+	got_bytes: [2 * size_of(u64)]u8
+	if !testing.expect(t, got.file_size > 0 && got.file_size <= len(got_bytes), "the GOT has at most two words of file bytes") do return
+	copy(got_bytes[:], module_bytes(module, got))
+	testing.expect_value(t, bytes.unchecked_get_u64_le(got_bytes[:]), writable.memory_offset)
+	testing.expect_value(t, bytes.unchecked_get_u64_le(got_bytes[size_of(u64):]), writable.memory_offset + size_of(u64))
+	if !testing.expect_value(t, writable.file_size, u64(2 * size_of(u64))) do return
+	testing.expect_value(t, bytes.unchecked_get_u64_le(module_bytes(module, writable)), FIRST_WORD)
+	testing.expect_value(t, bytes.unchecked_get_u64_le(module_bytes(module, writable)[size_of(u64):]), SECOND_WORD)
+	testing.expect_value(t, modus.count(module, .Imports), EMPTY_IMPORT_TABLE_COUNT)
+
+	rebases := modus.table(module, .Rebases)
+	if !testing.expect_value(t, rebases.count, 2) do return
+	testing.expect_value(t, bytes.unchecked_get_u64_le(module[rebases.offset:]), got.memory_offset)
+	testing.expect_value(t, bytes.unchecked_get_u64_le(module[rebases.offset + modus.REBASE_WORD_SIZE:]), NEXT_WORD_BITMAP)
+
+	original\ _code := section_bytes(caller, ".text")
+	patched\  _code := section_bytes(inspection[0], ".text")
+	debug_info      := section_bytes(caller, ".debug_info")
+	if !testing.expect(t, len(debug_info) > 0 && bytes.compare(debug_info, section_bytes(inspection[0], ".debug_info")) == 0, "keep ELF debug data intact") do return
+	if !testing.expect(t, bytes.compare(patched_code, module_bytes(module, code)) == 0, "inspection contains the relocated text") do return
+	rela, _     := section_named(caller, ".rela.text") or { testing.expect(t, false, "find the text relocations"); return }
+	relocations := caller[rela.file_offset:rela.file_offset + rela.size]
+	got_references: int
+	first_record, second_record: int
+
+	for at := 0; at < len(relocations); at += int(rela.entry_size) {
+		record := relocations[at:]
+		if bytes.unchecked_get_u32_le(record[elf.ELF_RELA_KIND_OFFSET:]) != elf.R_X86_64_GOTPCREL do continue
+		place := int(bytes.unchecked_get_u64_le(record))
+		// In the compiler's RIP-relative load, the REX prefix, opcode and ModRM byte precede the displacement.
+		MOV_PREFIX_SIZE :: 3
+		MOV_OPCODE_DISTANCE :: 2
+		MOV_LOAD_OPCODE :: 0x8b
+		testing.expect_value(t, original_code[place - MOV_OPCODE_DISTANCE], MOV_LOAD_OPCODE)
+		testing.expect(t, bytes.compare(original_code[place - MOV_PREFIX_SIZE:place], patched_code[place - MOV_PREFIX_SIZE:place]) == 0,
+			"the linker changes only the MOV displacement")
+		displacement := i32(bytes.unchecked_get_u32_le(patched_code[place:]))
+		slot         := i64(code.memory_offset) + i64(place + size_of(i32)) + i64(displacement)
+		expected_slot := got.memory_offset + size_of(u64) if got_references == 1 else got.memory_offset
+		testing.expect_value(t, slot, i64(expected_slot))
+		if got_references == 0 do first_record = int(rela.file_offset) + at
+		if got_references == 1 do second_record = int(rela.file_offset) + at
+		got_references += 1
+	}
+
+	if !testing.expect(t, got_references == 3, "the compiler emitted two references to one symbol and one to another") do return
+
+	variant := memory.make_slice(u8, len(caller)) or { testing.expect(t, false, "reserve the ELF variant"); return }
+
+	for kind in u32.[elf.R_X86_64_GOTPCRELX, elf.R_X86_64_REX_GOTPCRELX,
+		elf.R_X86_64_CODE_4_GOTPCRELX, elf.R_X86_64_CODE_5_GOTPCRELX, elf.R_X86_64_CODE_6_GOTPCRELX] {
+		copy(variant, caller)
+		bytes.unchecked_put_u32_le(variant[first_record + elf.ELF_RELA_KIND_OFFSET:], kind)
+		modified, _ := linker.link([][]u8 {variant, data}, "entry")
+		testing.expect(t, bytes.compare(module, modified) == 0, "relaxable GOT references keep the same instruction and slot")
+	}
+
+	copy(variant, caller)
+	first_place  := int(bytes.unchecked_get_u64_le(variant[first_record:]))
+	first_addend := bytes.unchecked_get_u64_le(variant[first_record + elf.ELF_RELA_ADDEND_OFFSET:])
+	// Adding one word addresses the next slot, without changing either slot's contents.
+	bytes.unchecked_put_u64_le(variant[first_record + elf.ELF_RELA_ADDEND_OFFSET:], first_addend + size_of(u64))
+	shifted, shifted_issue := linker.link([][]u8 {variant, data}, "entry", inspection[:])
+	if !testing.expect_value(t, shifted_issue, "") do return
+	shifted_code := section_bytes(inspection[0], ".text")
+	original\ _displacement := i32(bytes.unchecked_get_u32_le(patched_code[first_place:]))
+	shifted\  _displacement := i32(bytes.unchecked_get_u32_le(shifted_code[first_place:]))
+	testing.expect_value(t, shifted_displacement, original_displacement + size_of(u64))
+	testing.expect(t, bytes.compare(module_bytes(shifted, got), module_bytes(module, got)) == 0, "the addend does not change the GOT")
+
+	LARGE_ADDEND :: u64(1) << 40 // Larger than any signed i32 displacement.
+
+	for kind in u32.[elf.R_X86_64_GOTPCREL, elf.R_X86_64_PC32] {
+		copy(variant, caller)
+		bytes.unchecked_put_u32_le(variant[first_record + elf.ELF_RELA_KIND_OFFSET:], kind)
+		bytes.unchecked_put_u64_le(variant[first_record + elf.ELF_RELA_ADDEND_OFFSET:], LARGE_ADDEND)
+		reject_link(t, [][]u8 {variant, data}, "relative reference out of range")
+	}
+
+	copy(variant, caller)
+	BAD_SYMBOL_INDEX :: ~u32(0)
+	bytes.unchecked_put_u32_le(variant[first_record + elf.ELF_RELA_SYMBOL_OFFSET:], BAD_SYMBOL_INDEX)
+	reject_link(t, [][]u8 {variant, data}, "invalid relocation symbol index")
+
+	copy(variant, caller)
+	OVERLAP_DELTA :: 1 // The second field starts inside the first displacement.
+	bytes.unchecked_put_u64_le(variant[second_record:], u64(first_place + OVERLAP_DELTA))
+	reject_link(t, [][]u8 {variant, data}, "overlapping module relocations")
+
+	reject_link(t, [][]u8 {caller}, "unresolved module symbol")
+	reject_link(t, [][]u8 {caller, data, data}, "duplicate global module symbol")
+}
+
+reject_link :: proc(t: ^testing.T, objects: [][]u8, expected: string) {
+	original := u8.[0]
+	inspection, allocation := memory.make_slice([]u8, len(objects))
+	if !testing.expect_value(t, allocation, memory.Allocator_Error.None) do return
+
+	for index in 0..<len(inspection) do inspection[index] = original[:]
+
+	module, reason := linker.link(objects, "entry", inspection)
+	testing.expect_value(t, len(module), 0)
+	testing.expect_value(t, reason, expected)
+
+	for retained in inspection do testing.expect(t, raw_data(retained) == raw_data(original[:]), "failed link leaves inspection intact")
+}
+
+// The assembler emits only .text and .data. Reuse its ELF records with a different data section.
+with_data_section :: proc(object: []u8, name: string, kind, flags, size: int) -> ([]u8, bool) {
+	header       := elf.parse_header(object) or { return nil, false }
+	data, index  := section_named(object, ".data") or { return nil, false }
+	names_index  := int(header.section_name_string_index)
+	names_header := elf.parse_section_header(object, header, names_index) or { return nil, false }
+	names        := elf.section_header_bytes(object, names_header) or { return nil, false }
+	output       := memory.make_slice(u8, len(object) + len(names) + len(name) + 1) or { return nil, false }
+	copy(output, object)
+	copy(output[len(object):], names)
+	copy(output[len(object) + len(names):], transmute([]u8) name)
+
+	table      := int(header.section_header_offset)
+	entry_size := int(header.section_header_entry_size)
+	elf.section_header(output, table + names_index * entry_size, int(names_header.name_offset), elf.SHT_STRTAB,
+		0, 0, len(object), len(output) - len(object), 0, 0, int(names_header.alignment), 0)
+	elf.section_header(output, table + index * entry_size, len(names), kind, flags,
+		0, int(data.file_offset), size, 0, 0, int(data.alignment), 0)
+	return output, true
+}
+
+POINTERS :: `section .text
+global entry
+entry:
+ret
+target:
+ret
+section .data
+dq target
+dq entry
+`
+
+@(test)
+link_read_only_and_zero_fill :: proc(t: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	push_context (allocator = memory.growing_arena_allocator(&arena)) {
+		check_read_only_and_zero_fill(t)
+	}
+}
+
+check_read_only_and_zero_fill :: proc(t: ^testing.T) {
+	object, assembly_issue := assembler.assemble(POINTERS)
+	if !testing.expect_value(t, assembly_issue, "") do return
+	zero_template, zero_issue := assembler.assemble("section .data\ndq 0\n")
+	if !testing.expect_value(t, zero_issue, "") do return
+	ZERO_SIZE :: modus.PAGE_SIZE + size_of(u64)
+	zero_fill, zero_ok := with_data_section(zero_template, ".bss", elf.SHT_NOBITS, elf.SHF_ALLOC | elf.SHF_WRITE, ZERO_SIZE)
+	if !testing.expect(t, zero_ok, "make a BSS object") do return
+
+	DATA\ _SEGMENT :: FIRST_SEGMENT + 1
+	BSS\  _SEGMENT :: DATA_SEGMENT + 1
+	TARGET_OFFSET :: 1 // A one-byte RET separates entry from target.
+	Section_Kind :: struct { name: string, flags: int, protection: modus.Segment_Flags }
+
+	for section in Section_Kind.[
+		{".rodata", elf.SHF_ALLOC, {.Read, .Write, .Read_Only_After_Load}},
+		{".data.rel.ro", elf.SHF_ALLOC | elf.SHF_WRITE, {.Read, .Write, .Read_Only_After_Load}},
+		{".data", elf.SHF_ALLOC | elf.SHF_WRITE, {.Read, .Write}},
+	] {
+		input, built := with_data_section(object, section.name, elf.SHT_PROGBITS, section.flags, 2 * size_of(u64))
+		if !testing.expect(t, built, "make the pointer object") do return
+		inspection: [2][]u8
+		output, issue := linker.link([][]u8 {input, zero_fill}, "entry", inspection[:])
+		if !testing.expect_value(t, issue, "") do return
+		data, data_ok := modus.record(output, .Segments, DATA_SEGMENT, modus.Segment)
+		bss, bss_ok   := modus.record(output, .Segments, BSS_SEGMENT, modus.Segment)
+		if !testing.expect(t, data_ok && bss_ok, "read the pointers and zero-fill segments") do return
+		testing.expect_value(t, data.flags, section.protection)
+		testing.expect_value(t, bss.flags, modus.Segment_Flags {.Read, .Write})
+		testing.expect_value(t, bss.file_size, 0)
+		testing.expect_value(t, bss.memory_size, u64(elf.align_up(ZERO_SIZE, modus.PAGE_SIZE)))
+		testing.expect_value(t, bss.memory_offset, data.memory_offset + data.memory_size)
+		testing.expect(t, bytes.compare(zero_fill, inspection[1]) == 0, "inspection does not copy bytes into BSS")
+		pointers := section_bytes(inspection[0], section.name)
+		if !testing.expect_value(t, len(pointers), 2 * size_of(u64)) do return
+		testing.expect_value(t, bytes.unchecked_get_u64_le(pointers), TARGET_OFFSET)
+		testing.expect_value(t, bytes.unchecked_get_u64_le(pointers[size_of(u64):]), 0)
+		rebases := modus.table(output, .Rebases)
+		if !testing.expect_value(t, rebases.count, 2) do return
+		testing.expect_value(t, bytes.unchecked_get_u64_le(output[rebases.offset:]), data.memory_offset)
+		testing.expect_value(t, bytes.unchecked_get_u64_le(output[rebases.offset + modus.REBASE_WORD_SIZE:]), NEXT_WORD_BITMAP)
+	}
+
+	relocates_bss, invalid_ok := with_data_section(object, ".bss", elf.SHT_NOBITS, elf.SHF_ALLOC | elf.SHF_WRITE, ZERO_SIZE)
+	if !testing.expect(t, invalid_ok, "make a BSS object with relocations") do return
+	reject_link(t, [][]u8 {relocates_bss}, "relocation outside file-backed module bytes")
+}

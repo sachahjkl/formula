@@ -286,6 +286,15 @@ the published report and visits visible rows. A new request replaces the last re
 
 The ELF64 linker takes an ordered list of objects and an entry symbol. It returns a module and can retain relocated copies for disassembly. It never changes the input objects. Section permissions and the relocation set belong to the module format. The caller chooses the sources and the entry.
 
+Keep non-allocated debug sections and their relocations outside the module. Map each nonempty allocated section on separate pages.
+Map `.text` as executable, `.data` and `.bss` as writable, and `.rodata` and `.data.rel.ro` as read-only after loading.
+An ELF `SHT_NOBITS` section reserves zero-filled memory without file bytes.
+
+Allocate one static GOT slot per defining ELF symbol, in order of first use. Resolve plain and relaxable GOT references
+as a signed displacement from the relocation place to the slot, plus the ELF addend. Do not relax instructions.
+The loader rebases each slot and each absolute pointer before it removes write access from the GOT and read-only sections.
+Resolve references to local symbols or to one strong global definition. Reject overlapping relocation fields and writes to zero-fill data.
+
 The design of modus refuses a second writer of the module format: "Two writers drift apart" (`src/md/features/first_compiler.md` of modus).
 
 - **Formula's writer is the one implementation, and modus uses it** (decided by the owner on 2026-12-10). `std:binary/modus` is the one tested writer of the format, the union of what `src/codegen/modus.fm` and the writer of modus (`modus:contract/module_file_writer`) did: version 9, RELR rebases, exports, the debug data. `formula build --target modus` writes through it, and modus imports the same writer. **A change of the format lands in formula first**, with its tests, then in modus through the pin. Step 5 of [backends.md](backends.md), landing 7, builds it. It stands alone: the compiler builds with no collection `modus:`, so `std:binary/modus` holds its own types of the format and imports nothing of modus (decided by the owner on 2026-12-10, after the measure of [backends.md](backends.md): the writer calls `module.validate` and about 15 checks of the contract, most of the 8,119 lines of `modus:contract/module` and parts of 11 other packages). It ports the whole writer of modus, each table, with the checks of the parts that it makes itself; the check of the written file by `module.validate` and the checks of the readers become tests, which the steps `modus_direct`, `module_run` and `modus-modules` run with the readers of modus. Refused: porting the readers too, a second copy of them in formula.

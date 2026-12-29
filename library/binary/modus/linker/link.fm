@@ -1,7 +1,8 @@
 #module linker
 
 // Links AMD64 ELF64 objects in input order. The entry symbol must have one global definition.
-// The linker accepts .text, .data and .data.rel.ro sections. It resolves PC32, PLT32 and absolute 64-bit relocations.
+// The linker accepts .text, .rodata, .data.rel.ro, .data and .bss sections.
+// It resolves PC32, PLT32, GOTPCREL and its relaxable variants, and absolute 64-bit relocations.
 // Use an arena. The result and temporary storage share its lifetime.
 //
 // ```formula
@@ -26,12 +27,17 @@
 #import "std:binary/elf"
 writer :: #import "std:binary/modus"
 #import "std:bytes"
+#import "std:collections"
 #import "std:memory"
 #import "std:sort"
 
-// ELF64 Sym and Rela records both occupy 24 bytes.
+// Keep the image within reach of signed 32-bit PC-relative instructions.
 @(private)
-RECORD_SIZE :: 24
+IMAGE_SIZE_LIMIT :: u64(1) << 31
+@(private)
+DISPLACEMENT_MINIMUM :: -i64(IMAGE_SIZE_LIMIT)
+@(private)
+DISPLACEMENT_MAXIMUM :: i64(IMAGE_SIZE_LIMIT) - 1
 
 @(private)
 Section :: struct {
@@ -51,6 +57,25 @@ Object :: struct {
 }
 
 @(private)
+Byte_Range :: struct {
+	offset, end: u64,
+}
+
+@(private)
+range_before :: proc(left, right: Byte_Range) -> bool { return left.offset < right.offset }
+
+@(private)
+ranges_overlap :: proc(ranges: []Byte_Range) -> bool {
+	sort.sort_slice(ranges, range_before)
+
+	for index in 1..<len(ranges) {
+		if ranges[index].offset < ranges[index - 1].end do return true
+	}
+
+	return false
+}
+
+@(private)
 name_at :: proc(table: []u8, offset: u32) -> (string, bool) {
 	if int(offset) >= len(table) do return "", false
 
@@ -64,26 +89,40 @@ name_at :: proc(table: []u8, offset: u32) -> (string, bool) {
 @(private)
 read_object :: proc(file: []u8, allocator: Allocator, location: Source_Place) -> (Object, bool) {
 	h, err := elf.parse_header(file)
-	if err != .None || h.file_type != elf.ET_REL || h.machine != elf.ELF_MACHINE_X86_64 do return {}, false
+	if err != .None || h.file_type != elf.ET_REL || h.machine != elf.ELF_MACHINE_X86_64 || h.program_header_count != 0 do return {}, false
 	sections, sections_error := memory.make_slice(Section, int(h.section_header_count), allocator, location)
 	if sections_error != .None do return {}, false
 	obj := Object {.sections}
+	// A relocated inspection copy must not overwrite another section or the ELF headers.
+	ranges, ranges_error := memory.make_slice(Byte_Range, len(sections) + 2, allocator, location)
+	if ranges_error != .None || h.header_size < elf.ELF_HEADER_SIZE do return {}, false
+	ranges[0]    = {0, u64(h.header_size)}
+	ranges[1]    = {h.section_header_offset, h.section_header_offset + u64(h.section_header_count) * u64(h.section_header_entry_size)}
+	range_count := 2
 
 	for i in 0..<len(sections) {
 		header, problem := elf.parse_section_header(file, h, i)
-		if problem != .None do return {}, false
-		data, issue := elf.section_header_bytes(file, header)
-		if issue != .None do return {}, false
+		if problem != .None || header.flags & elf.SHF_TLS != 0 do return {}, false
+		data: []u8
+		if header.kind != elf.SHT_NOBITS {
+			issue: elf.Parse_Error
+			data, issue = elf.section_header_bytes(file, header)
+			if issue != .None do return {}, false
+			if len(data) != 0 {
+				ranges[range_count] = {header.file_offset, header.file_offset + header.size}
+				range_count        += 1
+			}
+		}
 		sections[i] = Section {.header, .data}
 		if header.kind == elf.SHT_SYMTAB {
-			if i == 0 || obj.symbol_index != 0 || header.entry_size != RECORD_SIZE || len(data) % RECORD_SIZE != 0 do return {}, false
+			if i == 0 || obj.symbol_index != 0 || header.entry_size != elf.ELF_SYMBOL_SIZE || len(data) < elf.ELF_SYMBOL_SIZE || len(data) % elf.ELF_SYMBOL_SIZE != 0 do return {}, false
 			if int(header.link) >= len(sections) do return {}, false
 			obj.symbol_index = i
 			obj.symbols      = data
 		}
 	}
 
-	if obj.symbol_index == 0 || int(h.section_name_string_index) >= len(sections) do return {}, false
+	if obj.symbol_index == 0 || int(h.section_name_string_index) >= len(sections) || ranges_overlap(ranges[:range_count]) do return {}, false
 	names := sections[sections[obj.symbol_index].header.link]
 	if names.header.kind != elf.SHT_STRTAB do return {}, false
 	obj.names      = names.data
@@ -94,35 +133,41 @@ read_object :: proc(file: []u8, allocator: Allocator, location: Source_Place) ->
 }
 
 @(private)
-symbol_address :: proc(obj: Object, record: []u8) -> (u64, bool) {
-	index := bytes.unchecked_get_u16_le(record[6:])
-	if int(index) >= len(obj.sections) do return 0, false
-	section := obj.sections[index]
-	offset  := bytes.unchecked_get_u64_le(record[8:])
-	if !section.mapped || offset > section.header.size do return 0, false
+Symbol :: struct {
+	object_index: int,
+	record_index: int,
+}
+
+@(private)
+symbol_address :: proc(object: Object, record: []u8) -> (u64, bool) {
+	index := bytes.unchecked_get_u16_le(record[elf.ELF_SYMBOL_SECTION_OFFSET:])
+	kind  := record[elf.ELF_SYMBOL_INFO_OFFSET] & elf.ELF_SYMBOL_KIND_MASK
+	if index == elf.SHN_UNDEF || index >= elf.SHN_LORESERVE || int(index) >= len(object.sections) do return 0, false
+	if kind == elf.STT_TLS || kind == elf.STT_GNU_IFUNC do return 0, false
+	section := object.sections[index]
+	offset  := bytes.unchecked_get_u64_le(record[elf.ELF_SYMBOL_VALUE_OFFSET:])
+	size    := bytes.unchecked_get_u64_le(record[elf.ELF_SYMBOL_SIZE_OFFSET:])
+	if !section.mapped || offset > section.header.size || size > section.header.size - offset do return 0, false
 	return section.address + offset, true
 }
 
 @(private)
-resolve :: proc(objects: []Object, name: string) -> (u64, bool) {
-	if len(name) == 0 do return 0, false
-	value: u64
-	found := false
-
-	for obj in objects {
-		for at := 0; at < len(obj.symbols); at += RECORD_SIZE {
-			record := obj.symbols[at:at + RECORD_SIZE]
-			// Only a global definition can satisfy an external reference.
-			if record[4] >> 4 != 1 || bytes.unchecked_get_u16_le(record[6:]) == 0 do continue
-			key := name_at(obj.names, bytes.unchecked_get_u32_le(record)) or { return 0, false }
-			if key != name do continue
-			if found do return 0, false
-			value = symbol_address(obj, record) or { return 0, false }
-			found = true
+index_globals :: proc(objects: []Object, globals: ^collections.Map(string, Symbol), location: Source_Place) -> string {
+	for object, object_index in objects {
+		for record_index in 1..<len(object.symbols) / elf.ELF_SYMBOL_SIZE {
+			record  := object.symbols[record_index * elf.ELF_SYMBOL_SIZE:][:elf.ELF_SYMBOL_SIZE]
+			index   := bytes.unchecked_get_u16_le(record[elf.ELF_SYMBOL_SECTION_OFFSET:])
+			binding := record[elf.ELF_SYMBOL_INFO_OFFSET] >> elf.ELF_SYMBOL_KIND_BITS
+			if binding == elf.STB_LOCAL || index == elf.SHN_UNDEF do continue
+			if binding != elf.STB_GLOBAL do return "unsupported module symbol binding"
+			name := name_at(object.names, bytes.unchecked_get_u32_le(record)) or { return "missing global symbol name" }
+			if len(name) == 0 do return "missing global symbol name"
+			if _, found := collections.map_get(globals, name); found do return "duplicate global module symbol"
+			if collections.map_set(globals, name, Symbol { object_index, record_index }, location) != .None do return "cannot index module symbols"
 		}
 	}
 
-	return value, found
+	return ""
 }
 
 @(private)
@@ -130,6 +175,7 @@ less :: proc(a, b: u64) -> bool { return a < b }
 
 // Returns the module and an empty string on success. On failure, returns nil and a diagnostic.
 // If supplied, inspection must have one slot per input. Each slot receives a relocated copy for disassembly.
+// On failure, inspection is unchanged. The caller owns all arena storage, including temporary allocations.
 link :: proc(files: [][]u8, entry_name: string, inspection: [][]u8 = nil, allocator: Allocator = context.allocator, location := #caller_location) -> ([]u8, string) {
 	if len(files) == 0 || len(entry_name) == 0 || (inspection != nil && len(inspection) != len(files)) do return nil, "wrong object list or entry name"
 	objects, allocation := memory.make_slice(Object, len(files), allocator, location)
@@ -142,11 +188,14 @@ link :: proc(files: [][]u8, entry_name: string, inspection: [][]u8 = nil, alloca
 		section_count += len(obj.sections)
 
 		for section in obj.sections {
-			if section.header.kind == elf.SHT_RELA do relocation_count += len(section.data) / RECORD_SIZE
+			target := int(section.header.info)
+			if section.header.kind == elf.SHT_RELA && target < len(obj.sections) && obj.sections[target].header.flags & elf.SHF_ALLOC != 0 {
+				relocation_count += len(section.data) / elf.ELF_RELA_SIZE
+			}
 		}
 	}
 
-	segments, segments_error := memory.make_slice(writer.Segment_Part, section_count, allocator, location)
+	segments, segments_error := memory.make_slice(writer.Segment_Part, section_count + 1, allocator, location)
 	if segments_error != .None { return nil, "cannot reserve the segments" }
 	rebases, rebases_error := memory.make_slice(u64, relocation_count, allocator, location)
 	if rebases_error != .None do return nil, "cannot reserve the rebases"
@@ -159,80 +208,160 @@ link :: proc(files: [][]u8, entry_name: string, inspection: [][]u8 = nil, alloca
 		for i in 0..<len(obj.sections) {
 			section := &obj.sections[i]
 			header  := section.header
-			if header.flags & elf.SHF_ALLOC == 0 || header.size == 0 do continue
+			if header.flags & elf.SHF_ALLOC == 0 do continue
 			name := name_at(names, header.name_offset) or { return nil, "cannot read a section name" }
-			if header.kind != elf.SHT_PROGBITS || header.alignment > writer.PAGE_SIZE || header.size != u64(len(section.data)) do return nil, "unsupported module section"
+			if header.alignment > writer.PAGE_SIZE || (header.alignment != 0 && header.alignment & (header.alignment - 1) != 0) do return nil, "unsupported module section alignment"
 			flags: writer.Segment_Flags
 			switch name {
 			case ".text":
-				if header.flags != elf.SHF_ALLOC | elf.SHF_EXECINSTR do return nil, "wrong code permissions"
+				if header.flags != elf.SHF_ALLOC | elf.SHF_EXECINSTR || header.kind != elf.SHT_PROGBITS do return nil, "invalid code section"
 				flags = {.Read, .Execute}
-			case ".data", ".data.rel.ro":
+			case ".rodata":
+				if header.flags != elf.SHF_ALLOC || header.kind != elf.SHT_PROGBITS do return nil, "invalid read-only data section"
+				// The writer drops Write and Read_Only_After_Load when no rebase needs them.
+				flags = {.Read, .Write, .Read_Only_After_Load}
+			case ".data.rel.ro":
+				if header.flags != elf.SHF_ALLOC | elf.SHF_WRITE || header.kind != elf.SHT_PROGBITS do return nil, "invalid read-only data section"
+				flags = {.Read, .Write, .Read_Only_After_Load}
+			case ".data", ".bss":
 				if header.flags != elf.SHF_ALLOC | elf.SHF_WRITE do return nil, "wrong data permissions"
+				// Formula can also name an entirely zero-filled data section .data.
+				if header.kind != elf.SHT_NOBITS && (name == ".bss" || header.kind != elf.SHT_PROGBITS) do return nil, "invalid writable data section"
 				flags = {.Read, .Write}
-				if name == ".data.rel.ro" do flags += { .Read_Only_After_Load }
 			case:
 				return nil, "unknown allocated module section"
 			}
-			size := (header.size + writer.PAGE_SIZE - 1) &~ u64(writer.PAGE_SIZE - 1)
-			// A signed PC-relative displacement must reach across the image.
-			if cursor + size > 1 << 31 do return nil, "module exceeds the relative address range"
-			data, data_error := memory.make_slice(u8, len(section.data), allocator, location)
-			if data_error != .None { return nil, "cannot reserve a module section" }
-			copy(data, section.data)
-			section.data    = data
+			if header.size > IMAGE_SIZE_LIMIT - cursor do return nil, "module exceeds the relative address range"
 			section.address = cursor
 			section.mapped  = true
+			if header.size == 0 do continue
+			size := u64(elf.align_up(int(header.size), writer.PAGE_SIZE))
+			data: []u8
+			if len(section.data) != 0 {
+				data_error: memory.Allocator_Error
+				data, data_error = memory.make_slice(u8, len(section.data), allocator, location)
+				if data_error != .None do return nil, "cannot reserve a module section"
+				copy(data, section.data)
+			}
+			section.data    = data
 			segments[count] = {memory_offset = cursor, memory_size = size, .flags, .data}
 			cursor         += size
 			count += 1
 		}
 	}
 
-	entry := resolve(objects[:], entry_name) or { return nil, "cannot resolve the module entry" }
+	globals := collections.Map(string, Symbol) {allocator = allocator}
+	if issue := index_globals(objects, &globals, location); len(issue) != 0 do return nil, issue
+	entry_symbol  := collections.map_get(&globals, entry_name) or { return nil, "cannot resolve the module entry" }
+	entry_object  := objects[entry_symbol.object_index]
+	entry_record  := entry_object.symbols[entry_symbol.record_index * elf.ELF_SYMBOL_SIZE:][:elf.ELF_SYMBOL_SIZE]
+	entry         := symbol_address(entry_object, entry_record) or { return nil, "entry symbol outside its section" }
+	entry_section := entry_object.sections[bytes.unchecked_get_u16_le(entry_record[elf.ELF_SYMBOL_SECTION_OFFSET:])]
+	if entry_section.header.flags & elf.SHF_EXECINSTR == 0 || entry - entry_section.address >= entry_section.header.size do return nil, "entry symbol outside the code"
 
-	for obj in objects {
-		for section in obj.sections {
-			h := section.header
-			if h.kind != elf.SHT_RELA do continue
-			if int(h.info) >= len(obj.sections) || int(h.link) != obj.symbol_index || h.entry_size != RECORD_SIZE || len(section.data) % RECORD_SIZE != 0 do return nil, "damaged relocation table"
-			target := obj.sections[h.info]
+	patches, patch_error := memory.make_slice(Byte_Range, relocation_count, allocator, location)
+	if patch_error != .None do return nil, "cannot reserve the relocation ranges"
+	patch_count := 0
+	got_slots   := collections.Map(Symbol, u64) {allocator = allocator}
+	got_values  := collections.Array(u64) {allocator = allocator}
+
+	for object, object_index in objects {
+		for section in object.sections {
+			header := section.header
+			switch header.kind {
+			case elf.SHT_REL, elf.SHT_RELR:
+				if header.info == 0 || int(header.info) >= len(object.sections) || object.sections[header.info].mapped do return nil, "unsupported module relocation table"
+				continue
+			case elf.SHT_RELA:
+			case:
+				continue
+			}
+			if header.info == 0 || int(header.info) >= len(object.sections) || int(header.link) != object.symbol_index || header.entry_size != elf.ELF_RELA_SIZE || len(section.data) % elf.ELF_RELA_SIZE != 0 do return nil, "damaged relocation table"
+			target := object.sections[header.info]
 			if !target.mapped do continue
 
-			for at := 0; at < len(section.data); at += RECORD_SIZE {
-				record := section.data[at:at + RECORD_SIZE]
-				offset := bytes.unchecked_get_u64_le(record)
-				kind   := bytes.unchecked_get_u32_le(record[8:])
-				symbol := int(bytes.unchecked_get_u32_le(record[12:]))
-				addend := bytes.unchecked_get_u64_le(record[16:])
-				if symbol >= len(obj.symbols) / RECORD_SIZE || offset >= target.header.size do return nil, "relocation outside the object"
-				sym := obj.symbols[symbol * RECORD_SIZE:][:RECORD_SIZE]
-				value: u64
-				if bytes.unchecked_get_u16_le(sym[6:]) == 0 {
-					name := name_at(obj.names, bytes.unchecked_get_u32_le(sym)) or { return nil, "missing external name" }
-					value = resolve(objects[:], name) or { return nil, "unresolved or duplicate module symbol" }
-				} else {
-					value = symbol_address(obj, sym) or { return nil, "symbol outside its section" }
-				}
-				place := target.address + offset
-				dest  := target.data[int(offset):]
-				// ELF addends are signed. Compute modulo 2^64 and check the result before narrowing.
-				result := value + addend
+			for at := 0; at < len(section.data); at += elf.ELF_RELA_SIZE {
+				record   := section.data[at:at + elf.ELF_RELA_SIZE]
+				offset   := bytes.unchecked_get_u64_le(record)
+				kind     := bytes.unchecked_get_u32_le(record[elf.ELF_RELA_KIND_OFFSET:])
+				index    := int(bytes.unchecked_get_u32_le(record[elf.ELF_RELA_SYMBOL_OFFSET:]))
+				addend   := i64(bytes.unchecked_get_u64_le(record[elf.ELF_RELA_ADDEND_OFFSET:]))
+				width    := u64(size_of(i32))
+				uses_got := false
 				switch kind {
-				case elf.R_X86_64_64:
-					if len(dest) < 8 || place % 8 != 0 || target.header.flags & elf.SHF_WRITE == 0 || result > cursor do return nil, "bad module pointer relocation"
-					bytes.unchecked_put_u64_le(dest, result)
-					rebases[used] = place
-					used         += 1
 				case elf.R_X86_64_PC32, elf.R_X86_64_PLT32:
-					delta := i64(result - place)
-					if len(dest) < 4 || i64(i32(delta)) != delta do return nil, "relative reference out of range"
-					bytes.unchecked_put_u32_le(dest, u32(delta))
+				case elf.R_X86_64_GOTPCREL, elf.R_X86_64_GOTPCRELX, elf.R_X86_64_REX_GOTPCRELX,
+					elf.R_X86_64_CODE_4_GOTPCRELX, elf.R_X86_64_CODE_5_GOTPCRELX, elf.R_X86_64_CODE_6_GOTPCRELX:
+					uses_got = true
+				case elf.R_X86_64_64:
+					width = size_of(u64)
 				case:
 					return nil, "unsupported module relocation"
 				}
+				if offset > u64(len(target.data)) || width > u64(len(target.data)) - offset do return nil, "relocation outside file-backed module bytes"
+				if index == 0 || index >= len(object.symbols) / elf.ELF_SYMBOL_SIZE do return nil, "invalid relocation symbol index"
+
+				symbol        := Symbol {object_index, record_index = index}
+				definition    := object
+				symbol_record := object.symbols[index * elf.ELF_SYMBOL_SIZE:][:elf.ELF_SYMBOL_SIZE]
+				if bytes.unchecked_get_u16_le(symbol_record[elf.ELF_SYMBOL_SECTION_OFFSET:]) == elf.SHN_UNDEF {
+					info := symbol_record[elf.ELF_SYMBOL_INFO_OFFSET]
+					if info >> elf.ELF_SYMBOL_KIND_BITS != elf.STB_GLOBAL do return nil, "unsupported module symbol binding"
+					kind := info & elf.ELF_SYMBOL_KIND_MASK
+					if kind == elf.STT_TLS || kind == elf.STT_GNU_IFUNC do return nil, "unsupported module symbol type"
+					name         := name_at(object.names, bytes.unchecked_get_u32_le(symbol_record)) or { return nil, "missing external name" }
+					symbol        = collections.map_get(&globals, name) or { return nil, "unresolved module symbol" }
+					definition    = objects[symbol.object_index]
+					symbol_record = definition.symbols[symbol.record_index * elf.ELF_SYMBOL_SIZE:][:elf.ELF_SYMBOL_SIZE]
+				}
+				value       := symbol_address(definition, symbol_record) or { return nil, "symbol outside its section or unsupported" }
+				place       := target.address + offset
+				destination := target.data[int(offset):]
+				patches[patch_count] = {place, place + width}
+				patch_count         += 1
+
+				if uses_got {
+					slot, found := collections.map_get(&got_slots, symbol)
+					if !found {
+						space := IMAGE_SIZE_LIMIT - cursor
+						if u64(got_values.count) >= space / size_of(u64) do return nil, "module GOT exceeds the relative address range"
+						slot = cursor + u64(got_values.count) * size_of(u64)
+						if collections.append(&got_values, value, location) != .None do return nil, "cannot reserve a GOT value"
+						if collections.map_set(&got_slots, symbol, slot, location) != .None do return nil, "cannot index a GOT slot"
+						rebases[used] = slot
+						used         += 1
+					}
+					value = slot
+				}
+
+				if kind == elf.R_X86_64_64 {
+					if place % size_of(u64) != 0 || target.header.flags & elf.SHF_EXECINSTR != 0 || addend < -i64(value) || addend > i64(cursor) - i64(value) do return nil, "bad module pointer relocation"
+					bytes.unchecked_put_u64_le(destination, u64(i64(value) + addend))
+					rebases[used] = place
+					used         += 1
+				} else {
+					// Subtract the bounded addresses first. Check the addend before adding it.
+					delta := i64(value) - i64(place)
+					if addend < DISPLACEMENT_MINIMUM - delta || addend > DISPLACEMENT_MAXIMUM - delta do return nil, "relative reference out of range"
+					bytes.unchecked_put_u32_le(destination, u32(delta + addend))
+				}
 			}
 		}
+	}
+
+	if ranges_overlap(patches[:patch_count]) do return nil, "overlapping module relocations"
+
+	if got_values.count != 0 {
+		data, data_error := memory.make_slice(u8, got_values.count * size_of(u64), allocator, location)
+		if data_error != .None do return nil, "cannot reserve the module GOT"
+
+		for value, index in collections.to_slice(&got_values) {
+			bytes.unchecked_put_u64_le(data[index * size_of(u64):], value)
+		}
+
+		size := u64(elf.align_up(len(data), writer.PAGE_SIZE))
+		segments[count] = {memory_offset = cursor, memory_size = size, flags = {.Read, .Write, .Read_Only_After_Load}, .data}
+		count += 1
 	}
 
 	sort.sort_slice(rebases[:used], less)
@@ -247,17 +376,22 @@ link :: proc(files: [][]u8, entry_name: string, inspection: [][]u8 = nil, alloca
 	// Keep the symbol boundaries for disassembly, but check the instruction
 	// bytes after relocation. The compiler inputs remain immutable.
 	if inspection != nil {
+		copies, copies_error := memory.make_slice([]u8, len(files), allocator, location)
+		if copies_error != .None do return nil, "cannot reserve the disassembly inputs"
+
 		for obj, index in objects {
 			file, file_error := memory.make_slice(u8, len(files[index]), allocator, location)
 			if file_error != .None { return nil, "cannot reserve the disassembly input" }
 			copy(file, files[index])
 
 			for section in obj.sections {
-				if section.mapped do copy(file[int(section.header.file_offset):], section.data)
+				if section.mapped && len(section.data) != 0 do copy(file[int(section.header.file_offset):], section.data)
 			}
 
-			inspection[index] = file
+			copies[index] = file
 		}
+
+		copy(inspection, copies)
 	}
 	return output, ""
 }

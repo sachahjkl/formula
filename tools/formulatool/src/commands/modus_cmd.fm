@@ -9,6 +9,8 @@
 // embedding).
 
 #import "base:target"
+#import "std:arch/amd64/assembler"
+#import "std:binary/modus/linker"
 #import "std:collections"
 #import "std:format"
 #import "std:lang/build_tags"
@@ -287,8 +289,7 @@ command_modus_tests :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> 
 	} else {
 		source, found := os.lookup_env("MODUS_SOURCE", memory.growing_arena_allocator(arena))
 		if !found || len(source) == 0 {
-			write_stderr("formulatool: MODUS_SOURCE is not set; skipping modus_tests outside nix develop\n")
-			return 0
+			return fail_status("MODUS_SOURCE is not set; run modus-tests in nix develop")
 		}
 		src_root, sr_ok := join_path(arena, source, "src")
 		if !sr_ok || !os.is_dir(src_root) {
@@ -424,12 +425,7 @@ command_modus_tests :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> 
 	}
 }
 
-// Verifies direct compilation of the pinned Modus kernel (`build/modus/modulus`) and
-// UEFI bootloader (`build/modus/boot`) on self-hosted `build/formula --no-simd`:
-//   1. `modulus` -> Modus v9 `.module` (debug & `--release`, deterministic 1 vs 4 threads).
-//   2. `modulus` -> `--release --no-simd --emit obj` with 0 forbidden SIMD/x87 instructions (`objdump -d`).
-//   3. `boot` -> `--target windows --no-simd --emit obj` embedding the compiled `modulus.module`
-//      (debug & `--release`, valid COFF x64, deterministic 1 vs 4 threads).
+// Verifies the pinned kernel and UEFI bootloader in debug and release at one and four threads.
 modus_kernel_and_boot_test :: proc(
 	arena: ^memory.Growing_Arena,
 	repo_root: string,
@@ -447,64 +443,88 @@ modus_kernel_and_boot_test :: proc(
 		modulus_src, ms_ok := join_path(arena, modus_dir, "modulus")
 		boot_src, bs_ok    := join_path(arena, modus_dir, "boot")
 		if !cd_ok || !ms_ok || !bs_ok do return false
-		if !os.is_dir(modulus_src) || !os.is_dir(boot_src) do return true
+		if !os.is_dir(modulus_src) do return fail("missing Modus kernel source: ", modulus_src)
+		if !os.is_dir(boot_src) do return fail("missing Modus UEFI bootloader source: ", boot_src)
 		if os.exists(check_dir) {
 			if !remove_tree(check_dir) do return false
 		}
 		if !make_directory_all(check_dir) do return false
 
-		// 1. Direct Modus kernel -> Modus v9 `.module` (debug & release, 1 vs 4 threads).
-		mod_rel_path := ""
+		build_plan := join_path(arena, check_dir, "build.fm") or { return false }
+		if !write_file_bytes(build_plan, #load("../../modus_kernel/build.fm")) do return false
+		assembly_path := join_path(arena, modulus_src, "processor.asm") or { return false }
+		assembly      := read_file_bytes(arena, assembly_path) or { return false }
+		allocator     := memory.growing_arena_allocator(arena)
+		processor_object, assembly_error := assembler.assemble(transmute(string) assembly, allocator)
+		if len(assembly_error) > 0 do return fail("cannot assemble Modus processor.asm: ", assembly_error)
+		processor_path := join_path(arena, check_dir, "processor.asm.o") or { return false }
+		if !write_file_bytes(processor_path, processor_object) do return false
 
-		for mode_idx in 0..<2 {
-			is_rel      := mode_idx == 1
-			out1_name   := "modulus_rel_1.module" if is_rel else "modulus_dbg_1.module"
-			out4_name   := "modulus_rel_4.module" if is_rel else "modulus_dbg_4.module"
-			out1, o1_ok := join_path(arena, check_dir, out1_name)
-			out4, o4_ok := join_path(arena, check_dir, out4_name)
-			if !o1_ok || !o4_ok do return false
+		// The linker supplies the assembly definitions that direct module emission cannot resolve.
+		for mode in ["dbg", "rel"] {
+			mode_mark := memory.growing_arena_mark(arena)
+			defer memory.growing_arena_reset(arena, mode_mark)
 
-			for th_idx in 0..<2 {
-				th_mark := memory.growing_arena_mark(arena)
-				out_p   := out1 if th_idx == 0 else out4
-				th_s    := "1" if th_idx == 0 else "4"
-				cmd     := collections.array_make(string, 0, memory.growing_arena_allocator(arena))
+			release := mode == "rel"
+			kernel_objects: [2][]u8
+			kernel_modules: [2][]u8
+
+			for threads, index in ["1", "4"] {
+				build\  _name := format.to_string("modulus_{}_{}", mode, threads, allocator = allocator)
+				module\ _name := format.to_string("{}.module", build_name, allocator = allocator)
+				if len(build_name) == 0 || len(module_name) == 0 do return out_of_memory()
+				output_dir := join_path(arena, check_dir, build_name) or { return false }
+				if !make_directory_all(output_dir) do return false
+				object_path := join_path(arena, output_dir, "kernel_formula.o") or { return false }
+				module_path := join_path(arena, check_dir, module_name) or { return false }
+
+				arguments := collections.array_make(string, 0, allocator)
 				head := [
-					"--threads", th_s,
-					"build", modulus_src, "-o", out_p,
-					"--no-simd", "--cache", "never",
-					"--target",
+					"--threads", threads, "build", build_plan, "--out", output_dir,
+					"--target", "linux-amd64", "--no-simd", "--cache", "never",
 				]
-				tail := ["modus", "--define", "TARGET_OS=Freestanding"]
-				if collections.append_slice(&cmd, head) != .None ||
-				collections.append(&cmd, tail[0]) != .None ||
-				collections.append_slice(&cmd, collection_args) != .None ||
-				collections.append_slice(&cmd, tail[1:]) != .None ||
-				(is_rel && collections.append(&cmd, "--release") != .None) {
+				defines := [
+					"--define", "TEST_BUILD_CHECKS_LOCK_ORDER=false",
+					"--define", "TEST_BUILD_CHECKS_FRAME_SUMS=false",
+					"--define", "TEST_BUILD_CHECKS_PLACEMENT=false",
+					"--define", "KERNEL_EDGE_COUNTERS=false",
+				]
+				if collections.append_slice(&arguments, head) != .None ||
+				collections.append_slice(&arguments, collection_args) != .None ||
+				collections.append_slice(&arguments, defines) != .None ||
+				(release && collections.append(&arguments, "--release") != .None) {
 					return out_of_memory()
 				}
-				res, rok := run_capture(arena, compiler_bin, collections.to_slice(&cmd))
-				if !rok || res.exit_code != 0 {
-					write_stderr("formulatool: direct Modus kernel build failed\n")
-					write_stderr(transmute(string) res.stdout_bytes)
-					write_stderr(transmute(string) res.stderr_bytes)
+
+				result, ran := run_capture(arena, compiler_bin, collections.to_slice(&arguments))
+				if !ran || result.exit_code != 0 {
+					write_stderr("formulatool: Modus kernel object build failed\n")
+					write_stderr(transmute(string) result.stdout_bytes)
+					write_stderr(transmute(string) result.stderr_bytes)
 					return false
 				}
-				memory.growing_arena_reset(arena, th_mark)
+				kernel_objects[index] = read_file_bytes(arena, object_path) or { return false }
+				objects := [2][]u8 {kernel_objects[index], processor_object}
+				inspection: [2][]u8
+				kernel, link_error := linker.link(objects, "entry", inspection[:] if index == 0 else nil, allocator = allocator)
+				if len(link_error) > 0 do return fail("cannot link Modus kernel: ", link_error)
+				kernel_modules[index] = kernel
+				if !write_file_bytes(module_path, kernel) do return false
+
+				// Inspect relocated compiler code only. The assembly uses vector state.
+				if index == 0 {
+					inspection_path := join_path(arena, output_dir, "kernel_formula_relocated.o") or { return false }
+					if !write_file_bytes(inspection_path, inspection[0]) || !modus_kernel_no_simd(arena, inspection_path) do return false
+				}
 			}
 
-			b1, r1_ok := read_file_bytes(arena, out1)
-			b4, r4_ok := read_file_bytes(arena, out4)
-			if !r1_ok || !r4_ok || len(b1) < 64 || !memory.bytes_equal(b1, b4) {
-				write_stderr("formulatool: direct Modus kernel .module output differs across thread counts\n")
-				return false
-			}
-			if is_rel do mod_rel_path = out1
+			if !memory.bytes_equal(kernel_objects[0], kernel_objects[1]) do return fail("Modus kernel object differs across thread counts")
+			if !memory.bytes_equal(kernel_modules[0], kernel_modules[1]) do return fail("linked Modus kernel differs across thread counts")
 		}
 
-		// 1b. The readers of modus over the modules that `std:binary/modus` wrote, the checks that the writer of modus
-		//     makes of each file that it writes (`tests/data/modus_reader`): the kernel and the module of
-		//     `tests/compiler/modus_export_module.fm`, in debug and `--release`.
+		mod_rel_path := join_path(arena, check_dir, "modulus_rel_1.module") or { return false }
+
+		// The pinned Modus reader validates both linked kernels and both compiler export samples.
 		{
 			reader_mark := memory.growing_arena_mark(arena)
 			defer memory.growing_arena_reset(arena, reader_mark)
@@ -547,44 +567,13 @@ modus_kernel_and_boot_test :: proc(
 			}
 		}
 
-		// 2. Direct Modus kernel `--release --no-simd --emit obj`: verify 0 forbidden SIMD/x87 instructions.
-		mod_obj := join_path(arena, check_dir, "modulus_rel.o") or { return false }
-		obj_cmd := collections.array_make(string, 0, memory.growing_arena_allocator(arena))
-		obj_head := [
-			"build", modulus_src, "-o", mod_obj,
-			"--release", "--no-simd", "--cache", "never", "--emit", "obj",
-		]
-		obj_tail := ["--define", "TARGET_OS=Freestanding"]
-		if collections.append_slice(&obj_cmd, obj_head) != .None ||
-		collections.append_slice(&obj_cmd, collection_args) != .None ||
-		collections.append_slice(&obj_cmd, obj_tail) != .None {
-			return out_of_memory()
-		}
-		obj_res, or_ok := run_capture(arena, compiler_bin, collections.to_slice(&obj_cmd))
-		if !or_ok || obj_res.exit_code != 0 {
-			write_stderr("formulatool: direct Modus kernel ELF64 --emit obj build failed\n")
-			write_stderr(transmute(string) obj_res.stdout_bytes)
-			write_stderr(transmute(string) obj_res.stderr_bytes)
-			return false
-		}
-		dis_args       := ["-d", mod_obj]
-		dis_res, dr_ok := run_capture(arena, "objdump", dis_args, quiet = true)
-		if dr_ok && dis_res.exit_code == 0 {
-			dis_text := transmute(string) dis_res.stdout_bytes
-			if strings.contains(dis_text, "%xmm") || strings.contains(dis_text, "%ymm") || strings.contains(dis_text, "%zmm") {
-				write_stderr("formulatool: Modus --no-simd kernel emitted forbidden SIMD vector registers\n")
-				return false
-			}
-		}
-
-		// 3. Direct Modus UEFI bootloader (`build/modus/boot`) embedding the compiled kernel `.module`.
+		// Build the UEFI bootloader with the linked release kernel.
 		boot_img, bi_ok := join_path(arena, check_dir, "boot.image")
 		sys_key, sk_ok  := join_path(arena, check_dir, "system_key.bin")
 		if !bi_ok || !sk_ok do return false
 		if !write_file_bytes(boot_img, transmute([]u8) string("MODUS_BOOT_IMAGE")) do return false
 		zero_key: [32]u8
 		if !write_file_bytes(sys_key, zero_key) do return false
-		_ = mod_rel_path
 
 		for mode_idx in 0..<2 {
 			is_rel      := mode_idx == 1
@@ -635,9 +624,40 @@ modus_kernel_and_boot_test :: proc(
 			}
 		}
 
-		format.println("modus_direct: kernel (.module + 0-SIMD ELF64 .o), 4 modules read by modus and UEFI boot (COFF .obj) PASSED (debug & --release, 1 == 4 threads)")
+		format.println("modus_direct: kernel (2 ELF64 objects linked), 4 modules read by Modus and UEFI boot (x64 COFF) PASSED (debug & --release, 1 == 4 threads)")
 		return true
 	}
+}
+
+modus_kernel_no_simd :: proc(arena: ^memory.Growing_Arena, object_path: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+	arguments   := ["-d", "--no-show-raw-insn", "-j", ".text", object_path]
+	result, ran := run_capture(arena, "objdump", arguments)
+	if !ran || result.exit_code != 0 {
+		write_stderr(transmute(string) result.stderr_bytes)
+		return fail("cannot disassemble the Modus kernel object: ", object_path)
+	}
+
+	listing      := transmute(string) result.stdout_bytes
+	instructions := 0
+
+	for line in strings.lines_iterator(&listing) {
+		address, operands, separated := strings.cut_byte(line, ':')
+		if !separated || !strings.has_prefix(address, " ") || strings.contains(address, "<") do continue
+		instruction := strings.trim_space(operands)
+		if len(instruction) == 0 do continue
+		instructions += 1
+		if strings.has_prefix(instruction, "f") || strings.has_prefix(instruction, "vzero") ||
+		strings.contains(instruction, "%xmm") || strings.contains(instruction, "%ymm") ||
+		strings.contains(instruction, "%zmm") || strings.contains(instruction, "%mm") ||
+		strings.contains(instruction, "%k") || strings.contains(instruction, "%st") {
+			return fail("Modus --no-simd kernel emitted a forbidden instruction: ", instruction)
+		}
+	}
+
+	if instructions == 0 do return fail("objdump found no Modus kernel instructions: ", object_path)
+	return true
 }
 
 // Verifies compiling pure-Formula `tools/module_run/build.fm` with self-hosted
