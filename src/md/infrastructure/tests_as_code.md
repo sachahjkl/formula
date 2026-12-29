@@ -21,6 +21,9 @@ Measured on 2026-12-09 over `tests/` and `tests/language/`: 1,292 `// run:` line
 
 ## Decisions
 
+`testing.fail_now` ends control flow through `panic`. A test helper can delegate its own `-> !` contract to it.
+The panic stops the process. Use `fail` when the test must return to the runner for cleanup.
+
 | Today | Becomes |
 |---|---|
 | `// run: f() == 7` | A `@(test)` procedure: `testing.expect_value(t, f(), 7)`, the procedure of `std:testing` that exists. No second name for it. |
