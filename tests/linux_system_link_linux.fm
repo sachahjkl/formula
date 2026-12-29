@@ -3,6 +3,7 @@
 
 #import "base:target"
 #import "std:binary/elf"
+#import "std:bytes"
 #import "std:os"
 #import "std:path"
 #import "std:strings"
@@ -351,4 +352,167 @@ test_link_system_imports :: proc(t: ^testing.T) {
 	_ = run(t, object, no_compiler, 0)
 
 	_ = run(t, {executable, "two words"}, environment, 41)
+}
+
+PROBE_LIBRARY :: `int probe_storage;
+int old_counter(void) { return 0; }
+int old_storage;
+__asm__(".symver probe_storage,probe_counter@@LIBFOO_2.0");
+__asm__(".symver old_counter,probe_counter@LIBFOO_1.0");
+__asm__(".symver old_storage,old_only@LIBFOO_1.0");
+__attribute__((visibility("protected"))) int protected_counter;
+__thread int tls_counter;
+__asm__(".pushsection .probe.metadata,\"\",@progbits\n"
+        ".globl metadata_counter\n"
+        ".type metadata_counter,@object\n"
+        "metadata_counter: .long 0\n"
+        ".size metadata_counter,.-metadata_counter\n"
+        ".popsection");
+static int step(void) { return 0; }
+static int (*resolve_step(void))(void) { return step; }
+int probe_step(void) __attribute__((ifunc("resolve_step")));
+`
+
+PROBE_VERSIONS :: `LIBFOO_1.0 {};
+LIBFOO_2.0 {
+	global: probe_counter; old_only; protected_counter; tls_counter; metadata_counter; probe_step;
+	local: *;
+} LIBFOO_1.0;
+`
+
+UNVERSIONED_PROBE_LIBRARY :: `int probe_counter;
+int probe_step(void) { return 0; }
+`
+
+PROBE_IMPORT :: `#module program
+#foreign "libformula_object_probe.so" {
+	@(link_name = "NAME")
+	counter: i32
+}
+main :: proc() { counter = 1 }
+`
+
+PROBE_DEFAULT_IMPORT :: `#module program
+#foreign "libformula_object_probe.so" {
+	probe_counter: i32
+	@(link_name = "probe_counter")
+	alias: i32
+	probe_step :: proc "c" () -> i32 ---
+}
+main :: proc() {
+	assert(alias == 0)
+	probe_counter = 1
+	assert(alias == 1 && &alias == &probe_counter)
+	assert(probe_step() == 0)
+}
+`
+
+expect_missing_object :: proc(t: ^testing.T, build, environment: []string, name: string) {
+	rejected   := run(t, build, environment, 1)
+	diagnostic := string(rejected.stderr_bytes)
+	testing.expect(t, strings.contains(diagnostic, "E7060"), diagnostic)
+	testing.expect(t, strings.contains(diagnostic, "does not provide"), diagnostic)
+	testing.expect(t, strings.contains(diagnostic, name), diagnostic)
+}
+
+@(test)
+test_link_auxiliary_objects :: proc(t: ^testing.T) {
+	tool, tool_error := os.process_run(os.Process_Desc {command = {"cc", "--version"}})
+	// The zero-C development shell need not have a system linker.
+	if tool_error == .Not_Found do return
+	if !testing.expect_value(t, tool_error, os.Error.None) || !testing.expect_value(t, tool.exit_code, 0) do return
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(t, found && strings.has_prefix(compiler, "/"), "FORMULA_TEST_BIN names the compiler by its absolute path") do return
+	folder := os.make_directory_temp("", "formula auxiliary objects *") or { testing.fail_now(t, "create the probe folder") }
+	defer _ = os.remove_all(folder)
+
+	source   := path.join(folder, "program.fm")
+	probe    := path.join(folder, "probe.c")
+	versions := path.join(folder, "probe.map")
+	library  := path.join(folder, "libformula_object_probe.so")
+	output   := path.join(folder, "program")
+	map_flag := strings.concatenate({"-Wl,--version-script=", versions}) or_else ""
+	if !write_source(t, probe, PROBE_LIBRARY) || !write_source(t, versions, PROBE_VERSIONS) do return
+	_ = run(t, {"cc", "-nostdlib", "-shared", "-fPIC", "-Wl,-soname,libformula_object_probe.so", map_flag, probe, "-o", library}, nil, 0)
+
+	mode        := "--quiet" if target.DEBUG else "--release"
+	build       := []string {compiler, "--threads", "2", "build", source, mode, "--cache", "never", "-o", output}
+	search_path := strings.concatenate({"FORMULA_LINUX_LIBRARY_PATH=", folder, ":", os.get_env("FORMULA_LINUX_LIBRARY_PATH")}) or_else ""
+	interpreter := strings.concatenate({"FORMULA_LINUX_INTERPRETER=", os.get_env("FORMULA_LINUX_INTERPRETER")}) or_else ""
+	environment := []string {search_path, interpreter}
+
+	for name in string.["LIBFOO_1.0", "metadata_counter", "protected_counter", "old_only"] {
+		text := strings.replace_all(PROBE_IMPORT, "NAME", name) or_else ""
+		if !write_source(t, source, text) do return
+		expect_missing_object(t, build, environment, name)
+	}
+
+	if !write_source(t, source, PROBE_DEFAULT_IMPORT) do return
+	result := run(t, build, environment, 0)
+	if result.exit_code == 0 do _ = run(t, { output }, environment, 0)
+
+	file   := os.read_entire_file(library) or { testing.fail_now(t, "read the probe library") }
+	header := elf.parse_header(file) or { testing.fail_now(t, "parse the probe library header") }
+	symbols, indices: []u8
+	symbol_names: []u8
+
+	for index in 1..<int(header.section_header_count) {
+		section := elf.parse_section_header(file, header, index) or { testing.fail_now(t, "parse a probe section") }
+		switch section.kind {
+		case elf.SHT_DYNSYM:
+			symbols      = elf.section_header_bytes(file, section) or { testing.fail_now(t, "read the probe symbols") }
+			table       := elf.parse_section_header(file, header, int(section.link)) or { testing.fail_now(t, "parse the probe name table") }
+			symbol_names = elf.section_header_bytes(file, table) or { testing.fail_now(t, "read the probe names") }
+		case elf.SHT_GNU_VERSYM:
+			indices = elf.section_header_bytes(file, section) or { testing.fail_now(t, "read the probe version indices") }
+		}
+	}
+
+	text := strings.replace_all(PROBE_IMPORT, "NAME", "probe_counter") or_else ""
+	if !write_source(t, source, text) do return
+	changed := false
+	tls     := false
+
+	for index in 1..<len(symbols) / elf.ELF_SYMBOL_SIZE {
+		symbol := symbols[index * elf.ELF_SYMBOL_SIZE:][:elf.ELF_SYMBOL_SIZE]
+		name   := bytes.cstring_at(symbol_names, int(bytes.unchecked_get_u32_le(symbol))) or_continue
+		if name == "tls_counter" {
+			// A TLS section cannot back an ordinary object, even if the symbol claims that type.
+			info := symbol[elf.ELF_SYMBOL_INFO_OFFSET]
+			symbol[elf.ELF_SYMBOL_INFO_OFFSET] = (info &~ elf.ELF_SYMBOL_KIND_MASK) | elf.STT_OBJECT
+			if !testing.expect_value(t, os.write_entire_file(library, file), os.Error.None) do return
+			tls_text := strings.replace_all(PROBE_IMPORT, "NAME", name) or_else ""
+			if !write_source(t, source, tls_text) do return
+			expect_missing_object(t, build, environment, name)
+			symbol[elf.ELF_SYMBOL_INFO_OFFSET] = info
+			if !write_source(t, source, text) do return
+			tls = true
+		}
+		if name != "probe_counter" || symbol[elf.ELF_SYMBOL_INFO_OFFSET] & elf.ELF_SYMBOL_KIND_MASK != elf.STT_OBJECT do continue
+
+		section_field := symbol[elf.ELF_SYMBOL_SECTION_OFFSET:]
+		storage       := bytes.unchecked_get_u16_le(section_field)
+		bytes.unchecked_put_u16_le(section_field, header.section_header_count)
+		if !testing.expect_value(t, os.write_entire_file(library, file), os.Error.None) do return
+		expect_missing_object(t, build, environment, name)
+		bytes.unchecked_put_u16_le(section_field, storage)
+
+		// The probe defines two public versions. The last non-hidden index is outside that table.
+		version_field    := indices[index * size_of(u16):]
+		original_version := bytes.unchecked_get_u16_le(version_field)
+		absent_version :: elf.GNU_VERSION_HIDDEN - 1
+		bytes.unchecked_put_u16_le(version_field, absent_version)
+		if !testing.expect_value(t, os.write_entire_file(library, file), os.Error.None) do return
+		expect_missing_object(t, build, environment, name)
+		bytes.unchecked_put_u16_le(version_field, original_version)
+		changed = true
+	}
+
+	testing.expect(t, changed, "the probe contains a default object definition to alter")
+	testing.expect(t, tls, "the probe contains a TLS definition to alter")
+
+	if !write_source(t, probe, UNVERSIONED_PROBE_LIBRARY) || !write_source(t, source, PROBE_DEFAULT_IMPORT) do return
+	_      = run(t, {"cc", "-nostdlib", "-shared", "-fPIC", "-Wl,-soname,libformula_object_probe.so", probe, "-o", library}, nil, 0)
+	result = run(t, build, environment, 0)
+	if result.exit_code == 0 do _ = run(t, { output }, environment, 0)
 }

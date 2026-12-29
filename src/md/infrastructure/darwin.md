@@ -60,6 +60,12 @@ An imported variable uses an `ADRP` and `LDR` pair without a branch or stub.
 An object names the external symbol in `GOT_LOAD_PAGE21` and `GOT_LOAD_PAGEOFF12`. A local page relocation loses the indirection.
 In an executable, use the same table of bound pointers as the procedure stubs. The pointer addresses the variable, even for a pointer-valued constant.
 An install name names a dylib or a framework. A symbol in the image lacks the Mach-O leading underscore.
+Use the install name supplied by the binding. Framework versions differ, so the file writer cannot infer a path from a framework name.
+Assign dyld library ordinals in first-use order after libSystem.
+
+An external name identifies one kind of import in both files. A procedure and a referenced variable cannot share a name.
+Check the implicit thread resolver as a procedure even when only thread descriptors refer to it.
+Skip unreferenced variables. Aliases of the same kind and provider share an import slot.
 
 Use `image.Image` for both files. The hosted entry at `entry` has the C signature of `_main`.
 The compiler supplies this entry. It preserves the incoming arguments, installs the context, initializes `os.args` when needed,

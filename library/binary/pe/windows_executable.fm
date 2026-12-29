@@ -7,7 +7,6 @@
 // after `.idata`.
 
 #import "base:compiler"
-#import "base:target"
 #import "std:binary/image"
 #import "std:memory"
 #import "std:strings"
@@ -90,9 +89,11 @@ windows_import_dll :: proc(library: string, allocator: Allocator, location := #c
 // Returns nil for invalid references, a missing image part or start, a missing export, or invalid resources.
 // If supplied, `layout` receives the emitted sections and resources in memory of `allocator`.
 // If a size or displacement does not fit, returns nil and records the value in `range_error` when supplied.
-windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Binding, subsystem: int, identity: Program_Identity, allocator: Allocator, location := #caller_location, layout: ^Windows_Layout = nil, range_error: ^Windows_Range_Error = nil) -> []u8 {
+// If an export is used for both code and data, returns nil and records the name in `import_conflict` when supplied.
+windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Binding, subsystem: int, identity: Program_Identity, allocator: Allocator, location := #caller_location, layout: ^Windows_Layout = nil, range_error: ^Windows_Range_Error = nil, import_conflict: ^Import_Conflict = nil) -> []u8 {
 	if layout != nil do layout^ = {}
 	if range_error != nil do range_error^ = {}
+	if import_conflict != nil do import_conflict^ = {}
 	code_size := program.code_size
 	code_refs := program.code_references
 	rodata    := program.rodata_start
@@ -118,23 +119,12 @@ windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Bindi
 	import_most        := foreign_count + start.PROCEDURE_COUNT
 	names, names_error := memory.make_slice(string, import_most, allocator, location)
 	dlls, dlls_error   := memory.make_slice(string, import_most, allocator, location)
+	data_imports, data_error       := memory.make_slice(int, import_most, allocator, location)
 	import_slots, slots_error      := memory.make_slice(int, import_most, allocator, location)
 	foreign_imports, imports_error := memory.make_slice(int, foreign_count + 1, allocator, location)
 	weak_sources, weak_error       := memory.make_slice(start.Source, foreign_count + 1, allocator, location)
-	if names_error != .None || dlls_error != .None || slots_error != .None || imports_error != .None || weak_error != .None do return nil
-	reached_data: []bool
-
-	for reference in 0..<reference_count {
-		place, kind, target := image.reference_at(code_refs, reference)
-		if kind != image.IMPORT_ADDRESS do continue
-		if !foreign_data_reference_valid(program, place, target) do return nil
-		if reached_data == nil {
-			reached_error: memory.Allocator_Error
-			reached_data, reached_error = memory.make_slice(bool, foreign_count, allocator, location)
-			if reached_error != .None do return nil
-		}
-		reached_data[target] = true
-	}
+	if names_error != .None || dlls_error != .None || data_error != .None || slots_error != .None || imports_error != .None || weak_error != .None do return nil
+	reached_data := windows_referenced_data(program, allocator, location) or { return nil }
 
 	import_count := 0
 	weak\ _count := 0
@@ -149,10 +139,7 @@ windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Bindi
 		}
 		dll, dll_ok := windows_import_dll(foreign.library, allocator)
 		if !dll_ok do return nil
-		// Windows refuses at its start a program that imports a name that its DLL does not export
-		// (`windows_missing_import`).
-		check, _ := windows.import_check(dll, foreign.name, program.os_minimum)
-		if check == .Missing || (is_data && check == .Newer) do return nil
+		if windows_import_unavailable(dll, foreign, program.os_minimum) do return nil
 		if foreign.slot >= 0 {
 			at := weak_count
 
@@ -170,6 +157,10 @@ windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Bindi
 
 		for existing in 0..<import_count {
 			if names[existing] == foreign.name && dlls[existing] == dll {
+				if (data_imports[existing] != 0) != is_data {
+					if import_conflict != nil do import_conflict^ = { name = foreign.name, .dll, foreign_index = index }
+					return nil
+				}
 				found = existing
 				break
 			}
@@ -179,9 +170,21 @@ windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Bindi
 			found = import_count
 			names[import_count] = foreign.name
 			dlls[import_count]  = dll
-			import_count       += 1
+			// Zero marks a procedure. Other values locate the first declaration of the variable.
+			if is_data do data_imports[import_count] = index + 1
+			import_count += 1
 		}
 		foreign_imports[index] = found
+	}
+
+	if reached_data != nil {
+		for weak in weak_sources[:weak_count] {
+			for existing in 0..<import_count {
+				if data_imports[existing] == 0 || names[existing] != weak.name || dlls[existing] != weak.library do continue
+				if import_conflict != nil do import_conflict^ = { name = weak.name, dll = weak.library, foreign_index = data_imports[existing] - 1 }
+				return nil
+			}
+		}
 	}
 
 	procedure_imports: [start.PROCEDURE_COUNT]int
@@ -191,6 +194,10 @@ windows_file :: proc(program: image.Image, entry: int, bindings: []Windows_Bindi
 
 		for existing in 0..<import_count {
 			if names[existing] == procedure.name && dlls[existing] == procedure.library {
+				if data_imports[existing] != 0 {
+					if import_conflict != nil do import_conflict^ = { name = procedure.name, dll = procedure.library, foreign_index = data_imports[existing] - 1 }
+					return nil
+				}
 				found = existing
 				break
 			}
@@ -548,14 +555,37 @@ windows_bound :: proc "contextless" (bindings: []Windows_Binding, name: string) 
 	return false
 }
 
-// Builds a Windows x86-64 executable from the image of `workspace` with `windows_file`. Its entry stub calls `entry`
-// after the start procedure. Each foreign procedure comes from the DLL of its `#foreign` block, eager or weak as the
-// checker decided for the oldest Windows of the program (`target.OS_MINIMUM`, which the workspace inherits).
-// `bindings` replace the declarations that they name, and the section `.rsrc` holds the resources of `identity`; its
-// zero value writes no section. The workspace is compiled for Windows (`--target windows`). Returns empty if the image
-// is not, if `entry` is missing, if a binding has no code, if a foreign procedure is no export of the DLL of its block
-// (`windows_missing_import` names it), or if `resources_layout` refuses `identity`.
-file_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: int, bindings: []Binding, identity: Program_Identity = {}) -> []u8 {
+// The query and writer must skip variables with no references in the emitted code.
+@(private = "file")
+windows_referenced_data :: proc(program: image.Image, allocator: Allocator, location := #caller_location) -> (reached: []bool, ok: bool) {
+	references := program.code_references
+	if len(references) % image.REFERENCE_WORDS != 0 do return nil, false
+
+	for index in 0..<len(references) / image.REFERENCE_WORDS {
+		place, kind, target := image.reference_at(references, index)
+		if kind != image.IMPORT_ADDRESS do continue
+		if !foreign_data_reference_valid(program, place, target) do return nil, false
+		if reached == nil {
+			reached = memory.make_slice(bool, len(program.foreign), allocator, location) or { return nil, false }
+		}
+		reached[target] = true
+	}
+
+	return reached, true
+}
+
+// Only a procedure can defer resolution until startup on a newer Windows version.
+@(private = "file")
+windows_import_unavailable :: proc(dll: string, foreign: image.Foreign, minimum: u64) -> bool {
+	check, _ := windows.import_check(dll, foreign.name, minimum)
+	return check == .Missing || (foreign.place == image.FOREIGN_DATA && check == .Newer)
+}
+
+// Builds a Windows x86-64 executable. The entry stub calls `entry` after startup.
+// `bindings` supply procedure code. If `identity` is nonzero, `.rsrc` holds its resources.
+// Returns empty for an invalid image, entry, binding, resource or import. `windows_missing_import`
+// identifies the first unavailable export. A mixed import is an error at the call.
+file_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: int, bindings: []Binding, identity: Program_Identity = {}, location := #caller_location) -> []u8 {
 	allocator := image.compiler_bytes_allocator()
 	program, program_ok := image.from_workspace(workspace)
 	bound, bound_error  := memory.make_slice(Windows_Binding, len(bindings), allocator)
@@ -565,36 +595,38 @@ file_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: in
 		bound[index] = Windows_Binding {name = binding.name, place = compiler.procedure_place(workspace, binding.name), code = binding.code}
 	}
 
-	return windows_file(program, compiler.procedure_place(workspace, entry), bound, subsystem, identity, allocator)
+	conflict: Import_Conflict
+	bytes := windows_file(program, compiler.procedure_place(workspace, entry), bound, subsystem, identity, allocator, import_conflict = &conflict)
+	if len(conflict.name) > 0 do _ = compiler.error(location, import_conflict_message(conflict, allocator), IMPORT_CONFLICT_HELP)
+	return bytes
 }
 
-// The first foreign procedure of `workspace` that the DLL of its block does not export, with the library of its block,
-// which makes `file_windows` write nothing: Windows refuses at its start a program that imports such a name. Empty
-// strings when there is none. The interpreter of `#run` drops the message of `assert`, so a build program that wants
-// the reason asks it here.
+// Returns the first unavailable import and its declared library, or two empty strings.
+// A variable must exist at the Windows minimum of the child workspace.
 windows_missing_import :: proc(workspace: compiler.Workspace, bindings: []Binding = nil) -> (name: string, library: string) {
 	allocator := image.compiler_bytes_allocator()
+	program   := image.from_workspace(workspace) or { return "", "" }
+	reached   := windows_referenced_data(program, allocator) or { return "", "" }
 
-	for index in 0..<compiler.foreign_count(workspace) {
-		foreign_name    := compiler.foreign_name(workspace, index)
-		foreign_library := compiler.foreign_library(workspace, index)
-		bound := false
+	for foreign, index in program.foreign {
+		if foreign.place == image.FOREIGN_DATA {
+			if reached == nil || !reached[index] do continue
+		} else {
+			bound := false
 
-		for binding in bindings {
-			if binding.name == foreign_name do bound = true
+			for binding in bindings { if binding.name == foreign.name do bound = true }
+
+			if bound || len(foreign.name) == 0 do continue
 		}
-
-		if bound || len(foreign_name) == 0 do continue
-		dll, dll_ok := windows_import_dll(foreign_library, allocator)
-		if !dll_ok do continue
-		if check, _ := windows.import_check(dll, foreign_name, u64(target.OS_MINIMUM)); check == .Missing do return foreign_name, foreign_library
+		dll := windows_import_dll(foreign.library, allocator) or_continue
+		if windows_import_unavailable(dll, foreign, program.os_minimum) do return foreign.name, foreign.library
 	}
 
 	return "", ""
 }
 
 // Builds a Windows executable with `file_windows` and writes it to the output `name` through `compiler.output_write`.
-write_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: int, bindings: []Binding, name: string, identity: Program_Identity = {}) -> bool {
-	bytes := file_windows(workspace, entry, subsystem, bindings, identity)
+write_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: int, bindings: []Binding, name: string, identity: Program_Identity = {}, location := #caller_location) -> bool {
+	bytes := file_windows(workspace, entry, subsystem, bindings, identity, location)
 	return len(bytes) > 0 && compiler.output_write(name, bytes, false)
 }
