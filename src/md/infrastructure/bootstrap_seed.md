@@ -23,6 +23,9 @@ Every entry in `seed_constants_refused/` must be a case directory with Formula s
 A loose file there escapes both runners.
 The runners only parse the entries they execute.
 
+Generated seed tests share a temporary folder. Keep each binary stem and append the host executable suffix, regardless of the seed target.
+The refusal check requires status 1, the expected diagnostic and no output binary. A prior successful test must use a different path.
+
 ## Untyped integer ordering
 
 The seed folds `min`, `max`, `clamp` and `abs` on untyped integer
