@@ -37,6 +37,9 @@ echo $?
 ./formula run tests/darwin/calls.fm narrow -- -120 5888
 ./formula test tests/darwin/process.fm --cache never
 ./formula test tests/darwin/publication_darwin.fm --cache never
+./formula test tests/darwin/signals_darwin.fm --cache never
+./formula test tests/darwin_syscall.fm --cache never
+./formula test tests/x11_protocol.fm --cache never
 ./formula test tests/sync_wait_contract.fm --cache never
 ```
 
@@ -44,6 +47,10 @@ echo $?
 The named procedure prints `-97`. The process tests check argument passing, streams, working directories and timeouts.
 The publication test renames an open directory and checks where new files appear.
 It also checks that an exclusive rename preserves an existing file.
+The signal tests check that a protected pipe writer reports `EPIPE` and preserves the process signal handler.
+The compiler rejects direct calls and aliases of `base:intrinsics.syscall` on Darwin with `E4197`.
+Use `std:sys/posix` or `std:sys/darwin` for system calls.
+The X11 tests check protocol fields without connecting to a display.
 The synchronization tests check expired waits and available semaphore permits.
 
 ## Check the GPU

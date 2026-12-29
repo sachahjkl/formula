@@ -108,6 +108,11 @@ Use one file status record for libSystem, POSIX and the compiler. A copy can los
 Darwin has a 16-bit `mode_t`. Promote the mode to C `int` for the variadic argument of `open` or `openat`.
 Keep Darwin's own flag bits and errno values. Read errno on the calling thread immediately after a failed call.
 Use the public `sigaction` layout. The kernel's private trampoline field has no place in the record passed to libSystem.
+For Wren's helper pipe, a thread mask cannot protect the process.
+On a broken pipe, [XNU sends SIGPIPE to the process](https://github.com/apple-oss-distributions/xnu/blob/xnu-8792.61.2/bsd/kern/sys_generic.c#L611-L613).
+Set `F_SETNOSIGPIPE` on the private write end before the first write.
+The [flag belongs to the open file description](https://github.com/apple-oss-distributions/xnu/blob/xnu-8792.61.2/bsd/kern/kern_descrip.c#L2922-L2958).
+Duplicates share it. The read end and the process signal disposition stay unchanged.
 
 Wren bounds calls into Wasmtime with the usable stack of the calling thread. Darwin reports the top of a downward-growing stack.
 Read its bounds on each thread before entering its event loop. A configured worker size says nothing about the main stack.
@@ -170,3 +175,5 @@ The [Mac test archive](../../../docs/darwin.md) keeps the compiler next to its l
 Pass the complete Git revision as `FORMULA_COMMIT` on both hosts. Keep that input in `revision.txt` for local rebuilds.
 This identifies the tested development build even after a user extracts the archive outside the checkout.
 Run a build outside that directory with `FORMULA_ROOT` unset to detect accidental use of the checkout.
+Include the nested workspace and protocol fixtures in that archive. The native driver must reject Linux system calls
+for a Darwin child and accept the portable X11 protocol without a display or the Linux transport.

@@ -12,6 +12,9 @@ A graphical program in Formula that runs **live inside `#run`** under `formula b
 - **Two dependency-free native window hosts selected by `compiler.HOST_OS`.**
   - **Linux (`examples/visualiser/src/host_linux/`)**: shares the local X11 socket, authentication, window creation and striped framebuffer requests of `std:windowing/x11` with `std:ui/window`. The visualiser keeps its own input loop because compiler messages also drive its frames.
   - **Windows (`examples/visualiser/src/host_windows/`)**: uses `std:sys/windows` (`kernel32.dll`, `user32.dll`, `gdi32.dll`) bound dynamically by `--impure` native `#run`, registers a native `proc "win64"` window class, pumps `PeekMessageW`, and blits via `StretchDIBits`. Zero MSVC, zero external linker.
+- **X11 protocol and transport use different build rules.** The protocol declarations and decoders need no socket and can be used on Darwin.
+  The local socket transport uses Linux system calls. Its build tag follows the Linux wrappers and excludes Darwin.
+  A Linux `#run` host can use this transport while the compiler targets Windows.
 - **Artificial slow mode and live interactive concurrent demo.** `--define SLOW_MS=<ms>` (default `45`) spaces each `compiler.message_next` step so a person can watch compilation unfold in real time (`Space` pause, `R` live recompile of the workspace, `Up`/`Down`/`+`/`-` adjust delay, `Esc`/`Q` quit). A 60 FPS interactive orbital wave field runs concurrently inside the same window, spawning colored pulse rings as each live compiler message arrives and reacting to pointer movement and clicks.
 - **Deterministic headless verification.** `formula build --impure --define HEADLESS=1 --define SLOW_MS=0 examples/visualiser` executes the entire live `#run` native JIT + `compiler.message_next` + 960x600 `std:media/canvas` rendering pipeline without opening any OS window, verifying module coverage, phase progression, and pixel checksums on both Linux and Windows CI.
 

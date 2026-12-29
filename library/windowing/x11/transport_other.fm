@@ -1,0 +1,349 @@
+#+build !darwin
+#module x11
+
+// Select the same targets as the Linux syscall wrappers. A Linux #run host
+// also needs the transport when the compiler targets Windows.
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:sys/linux"
+#import "std:text/strconv"
+
+// Every core request starts with an opcode, a request-specific byte, and a length in words.
+@(private)
+X11_REQUEST_OPCODE_OFFSET :: 0
+@(private)
+X11_REQUEST_DETAIL_OFFSET :: 1
+@(private)
+X11_REQUEST_LENGTH_OFFSET :: 2
+
+// PutImage addresses the last pixel with signed 16-bit coordinates.
+@(private)
+X11_MAXIMUM_IMAGE_DIMENSION :: int(max(i16)) + 1
+
+// ChangeProperty formats give the width of one property element in bits.
+@(private)
+X11_PROPERTY_FORMAT_BYTE :: 8
+@(private)
+X11_PROPERTY_FORMAT_WORD :: 32
+
+// Servers without access control accept a setup request without credentials.
+@(private)
+xauthority_read :: proc(display: string, cookie: ^[XAUTHORITY_COOKIE_BYTES]u8) -> bool {
+	filename := os.get_env("XAUTHORITY")
+	if len(filename) == 0 {
+		home := os.lookup_env("HOME") or { return false }
+		defer memory.free(home)
+		filename = path.join(home, ".Xauthority")
+		if len(filename) == 0 do return false
+	}
+	defer memory.free(filename)
+	data, err := os.read_entire_file(filename)
+	if err != .None do return false
+	defer memory.free(data)
+	value := xauthority_cookie(data, display)
+	if len(value) == 0 do return false
+	_ = memory.bytes_copy(cookie[:], value)
+	return true
+}
+
+// Open the local socket for DISPLAY and read the first screen. Pass an unused connection.
+// On success the caller owns the socket. On failure the connection stays unchanged.
+x11_connect :: proc(connection: ^X11_Connection) -> bool {
+	// The largest supported display number is max(u16), which has five decimal digits.
+	maximum_display_digits :: 5
+
+	display_text := os.lookup_env("DISPLAY") or { return false }
+	defer memory.free(display_text)
+	display_number := display_number_parse(display_text)
+	if display_number < 0 do return false
+
+	digits: [maximum_display_digits]u8
+	display    := strconv.format_int(digits[:], display_number) or { return false }
+	descriptor := linux.unix_stream_connect("/tmp/.X11-unix/X", display)
+	if descriptor < 0 do return false
+
+	// The setup request selects byte order and protocol version before the authorization fields.
+	little_endian_order :: 'l'
+	protocol_major_version :: 11
+	protocol_minor_version :: 0
+	setup_request_header_bytes :: 12
+	major_version_offset :: 2
+	minor_version_offset :: 4
+	authorization_name_length_offset :: 6
+	authorization_data_length_offset :: 8
+	padded_name :: (len(XAUTHORITY_NAME) + X11_WORD_PADDING_MASK) &~ X11_WORD_PADDING_MASK
+	handshake: [setup_request_header_bytes + padded_name + XAUTHORITY_COOKIE_BYTES]u8
+	handshake[0] = little_endian_order
+	put_u16_le(handshake[:], major_version_offset, protocol_major_version)
+	put_u16_le(handshake[:], minor_version_offset, protocol_minor_version)
+	length := setup_request_header_bytes
+	cookie: [XAUTHORITY_COOKIE_BYTES]u8
+	if xauthority_read(display, &cookie) {
+		put_u16_le(handshake[:], authorization_name_length_offset, u16(len(XAUTHORITY_NAME)))
+		put_u16_le(handshake[:], authorization_data_length_offset, u16(len(cookie)))
+		_      = memory.bytes_copy(handshake[setup_request_header_bytes:], transmute([]u8) XAUTHORITY_NAME)
+		_      = memory.bytes_copy(handshake[setup_request_header_bytes + padded_name:], cookie[:])
+		length = len(handshake)
+	}
+	if !linux.socket_write_all(descriptor, handshake[:length]) {
+		_ = linux.file_close(descriptor)
+		return false
+	}
+
+	// The setup reply prefix gives the status and the number of words that follow it.
+	setup_reply_prefix_bytes :: 8
+	setup_success :: 1
+	additional_words_offset :: 6
+	reply_header: [setup_reply_prefix_bytes]u8
+	if !linux.socket_read_exact(descriptor, reply_header[:]) || reply_header[0] != setup_success {
+		_ = linux.file_close(descriptor)
+		return false
+	}
+	additional_bytes := int(get_u16_le(reply_header[:], additional_words_offset)) * X11_WORD_BYTES
+	if additional_bytes < X11_SETUP_FIXED_BYTES {
+		_ = linux.file_close(descriptor)
+		return false
+	}
+	scratch, allocation_error := memory.allocate_bytes_non_zeroed(additional_bytes)
+	if allocation_error != .None {
+		_ = linux.file_close(descriptor)
+		return false
+	}
+	defer memory.free(scratch)
+	if !linux.socket_read_exact(descriptor, scratch) {
+		_ = linux.file_close(descriptor)
+		return false
+	}
+
+	if !setup_decode(scratch, connection) {
+		_ = linux.file_close(descriptor)
+		return false
+	}
+	connection.socket_descriptor = descriptor
+	return true
+}
+
+// Resolve or create an atom before events can enter the reply stream. This call reads the next 32 bytes as a reply.
+// Return zero on failure. Names must fit in 65535 bytes and the padded request must fit the server limit.
+x11_intern_atom :: proc(connection: ^X11_Connection, name: string) -> u32 {
+	// InternAtom puts the name after the fixed header and returns the atom in a fixed reply.
+	intern_atom_opcode :: 16
+	request_header_bytes :: 8
+	name_length_offset :: 4
+	reply_bytes :: 32
+	reply_type :: 1
+	atom_offset :: 8
+	request: [request_header_bytes]u8
+	padded        := (len(name) + X11_WORD_PADDING_MASK) &~ X11_WORD_PADDING_MASK
+	request_bytes := len(request) + padded
+	if len(name) > int(max(u16)) || request_bytes > connection.maximum_request_bytes do return 0
+	request[X11_REQUEST_OPCODE_OFFSET] = intern_atom_opcode
+	put_u16_le(request[:], X11_REQUEST_LENGTH_OFFSET, u16(request_bytes / X11_WORD_BYTES))
+	put_u16_le(request[:], name_length_offset, u16(len(name)))
+	descriptor := connection.socket_descriptor
+	padding: [X11_WORD_PADDING_MASK]u8
+	if !linux.socket_write_all(descriptor, request[:]) || !linux.socket_write_all(descriptor, transmute([]u8) name) || !linux.socket_write_all(descriptor, padding[:padded - len(name)]) do return 0
+	reply: [reply_bytes]u8
+	if !linux.socket_read_exact(descriptor, reply[:]) || reply[0] != reply_type do return 0
+	return get_u32_le(reply[:], atom_offset)
+}
+
+// ChangeProperty counts elements, but the request length counts padded words.
+// Append subsequent chunks so each request fits the server's advertised limit.
+x11_change_property :: proc(connection: ^X11_Connection, window, property, atom: u32, format: u8, data: []u8) -> bool {
+	property_format_halfword :: 16
+	bits_per_byte :: 8
+	// Keep the byte count within the range of the element-count field even for format 8.
+	maximum_property_bytes :: u64(max(u32))
+	if format != X11_PROPERTY_FORMAT_BYTE && format != property_format_halfword && format != X11_PROPERTY_FORMAT_WORD do return false
+	unit := int(format) / bits_per_byte
+	if len(data) % unit != 0 || u64(len(data)) > maximum_property_bytes do return false
+
+	// ChangeProperty sends the data after this fixed header.
+	change_property_opcode :: 18
+	request_header_bytes :: 24
+	window\ _offset :: 4
+	property_offset :: 8
+	type\   _offset :: 12
+	format\ _offset :: 16
+	element_count_offset :: 20
+	replace\ _mode :: 0
+	append\  _mode :: 2
+	header: [request_header_bytes]u8
+	header[X11_REQUEST_OPCODE_OFFSET] = change_property_opcode
+	header[X11_REQUEST_DETAIL_OFFSET] = replace_mode
+	put_u32_le(header[:], window_offset, window)
+	put_u32_le(header[:], property_offset, property)
+	put_u32_le(header[:], type_offset, atom)
+	header[format_offset] = format
+	descriptor := connection.socket_descriptor
+	padding: [X11_WORD_PADDING_MASK]u8
+	offset := 0
+
+	for {
+		count := min(len(data) - offset, connection.maximum_request_bytes - len(header))
+		if count < 0 || (count == 0 && offset < len(data)) do return false
+		padded := (count + X11_WORD_PADDING_MASK) &~ X11_WORD_PADDING_MASK
+		put_u16_le(header[:], X11_REQUEST_LENGTH_OFFSET, u16((len(header) + padded) / X11_WORD_BYTES))
+		put_u32_le(header[:], element_count_offset, u32(count / unit))
+		if !linux.socket_write_all(descriptor, header[:]) || !linux.socket_write_all(descriptor, data[offset:offset + count]) || !linux.socket_write_all(descriptor, padding[:padded - count]) do return false
+		offset += count
+		if offset == len(data) do return true
+		header[X11_REQUEST_DETAIL_OFFSET] = append_mode
+	}
+}
+
+// Send creation and mapping requests for the current window ID. Each dimension must be 1 through 32768 pixels.
+// Create the main window first. For a modal, supply a fresh window ID and the owner's ID as parent.
+// Success reports completed writes. Failure can leave some requests on the server.
+x11_create_window :: proc(connection: ^X11_Connection, width: int, height: int, title: string, event_mask: u32, parent: u32 = 0) -> bool {
+	if width <= 0 || width > X11_MAXIMUM_IMAGE_DIMENSION || height <= 0 || height > X11_MAXIMUM_IMAGE_DIMENSION do return false
+
+	// Resolve atoms before the first window can queue events on this socket.
+	if parent == 0 {
+		connection.wm_protocols   = x11_intern_atom(connection, "WM_PROTOCOLS")
+		connection.wm_delete_atom = x11_intern_atom(connection, "WM_DELETE_WINDOW")
+		connection.net_state      = x11_intern_atom(connection, "_NET_WM_STATE")
+		connection.net_modal      = x11_intern_atom(connection, "_NET_WM_STATE_MODAL")
+		connection.net_name       = x11_intern_atom(connection, "_NET_WM_NAME")
+		connection.utf8_string    = x11_intern_atom(connection, "UTF8_STRING")
+		if connection.wm_protocols == 0 || connection.wm_delete_atom == 0 || connection.net_state == 0 || connection.net_modal == 0 || connection.net_name == 0 || connection.utf8_string == 0 do return false
+	}
+
+	// CreateWindow puts one value after its fixed header, for the event-mask attribute.
+	create_window_opcode :: 1
+	create_window_header_bytes :: 32
+	window_id\      _offset :: 4
+	parent_window\  _offset :: 8
+	window_x\       _offset :: 12
+	window_y\       _offset :: 14
+	window_width\   _offset :: 16
+	window_height\  _offset :: 18
+	border_width\   _offset :: 20
+	window_class\   _offset :: 22
+	visual_offset :: 24
+	attribute_mask\ _offset :: 28
+	event_mask_attribute_bit :: u32(1 << 11)
+	input_output_window_class :: 1
+	// Request an initial position away from the screen edges. Leave borders to the window manager.
+	initial_x :: 80
+	initial_y :: 60
+	client_border_width :: 0
+	create_window: [create_window_header_bytes + size_of(u32)]u8
+	create_window[X11_REQUEST_OPCODE_OFFSET] = create_window_opcode
+	create_window[X11_REQUEST_DETAIL_OFFSET] = connection.root_depth
+	put_u16_le(create_window[:], X11_REQUEST_LENGTH_OFFSET, u16(len(create_window) / X11_WORD_BYTES))
+	put_u32_le(create_window[:], window_id_offset, connection.window_id)
+	put_u32_le(create_window[:], parent_window_offset, connection.root_window)
+	put_u16_le(create_window[:], window_x_offset, initial_x)
+	put_u16_le(create_window[:], window_y_offset, initial_y)
+	put_u16_le(create_window[:], window_width_offset, u16(width))
+	put_u16_le(create_window[:], window_height_offset, u16(height))
+	put_u16_le(create_window[:], border_width_offset, client_border_width)
+	put_u16_le(create_window[:], window_class_offset, input_output_window_class)
+	put_u32_le(create_window[:], visual_offset, connection.root_visual)
+	put_u32_le(create_window[:], attribute_mask_offset, event_mask_attribute_bit)
+	put_u32_le(create_window[:], create_window_header_bytes, event_mask)
+	if !linux.socket_write_all(connection.socket_descriptor, create_window[:]) do return false
+
+	window      := connection.window_id
+	title_bytes := transmute([]u8) title
+	// Predefined atoms identify the legacy title and the types of its value and the protocol list.
+	wm_name\ _atom :: 39
+	string\  _atom :: 31
+	atom_type :: 4
+	if !x11_change_property(connection, window, wm_name_atom, string_atom, X11_PROPERTY_FORMAT_BYTE, title_bytes) do return false
+	if !x11_change_property(connection, window, connection.net_name, connection.utf8_string, X11_PROPERTY_FORMAT_BYTE, title_bytes) do return false
+	value: [size_of(u32)]u8
+	put_u32_le(value[:], 0, connection.wm_delete_atom)
+	if !x11_change_property(connection, window, connection.wm_protocols, atom_type, X11_PROPERTY_FORMAT_WORD, value[:]) do return false
+	if parent != 0 {
+		// WM_TRANSIENT_FOR takes a WINDOW value so the window manager can find the owner.
+		wm_transient_for_atom :: 68
+		window_atom :: 33
+		put_u32_le(value[:], 0, parent)
+		if !x11_change_property(connection, window, wm_transient_for_atom, window_atom, X11_PROPERTY_FORMAT_WORD, value[:]) do return false
+		put_u32_le(value[:], 0, connection.net_modal)
+		if !x11_change_property(connection, window, connection.net_state, atom_type, X11_PROPERTY_FORMAT_WORD, value[:]) do return false
+	} else {
+		// All windows on the connection share the root depth and graphics context.
+		create_gc_opcode :: 55
+		create_gc_header_bytes :: 16
+		graphics_context_offset :: 4
+		drawable\       _offset :: 8
+		create_gc: [create_gc_header_bytes]u8
+		create_gc[X11_REQUEST_OPCODE_OFFSET] = create_gc_opcode
+		put_u16_le(create_gc[:], X11_REQUEST_LENGTH_OFFSET, u16(len(create_gc) / X11_WORD_BYTES))
+		put_u32_le(create_gc[:], graphics_context_offset, connection.graphics_context)
+		put_u32_le(create_gc[:], drawable_offset, window)
+		if !linux.socket_write_all(connection.socket_descriptor, create_gc[:]) do return false
+	}
+
+	// MapWindow has no payload beyond the window ID.
+	map_window_opcode :: 8
+	map_window_bytes :: 8
+	map_window_id_offset :: 4
+	map_window: [map_window_bytes]u8
+	map_window[X11_REQUEST_OPCODE_OFFSET] = map_window_opcode
+	put_u16_le(map_window[:], X11_REQUEST_LENGTH_OFFSET, u16(len(map_window) / X11_WORD_BYTES))
+	put_u32_le(map_window[:], map_window_id_offset, connection.window_id)
+	return linux.socket_write_all(connection.socket_descriptor, map_window[:])
+}
+
+// PutImage uses a signed 16-bit destination ordinate and a 24-byte header.
+// Supply 1 through 32768 pixels per dimension and at least width times height pixels in row order.
+// Provide separate writable scratch space of at least 28 bytes. Both slices remain caller-owned.
+// A failed write can leave a partial image on the server.
+x11_present_framebuffer :: proc(connection: ^X11_Connection, pixels: []u32, strip_packet: []u8, width: int, height: int) -> bool {
+	// PutImage needs a fixed header followed by the packed pixel data of a ZPixmap.
+	put_image_opcode :: 72
+	zpixmap_format :: 2
+	request_header_bytes :: 24
+	drawable_offset :: 4
+	graphics_context_offset :: 8
+	width\       _offset :: 12
+	height\      _offset :: 14
+	destination_x_offset :: 16
+	destination_y_offset :: 18
+	left_pad\    _offset :: 20
+	depth\       _offset :: 21
+	reserved\    _offset :: 22
+	pixel_size_bytes :: size_of(u32)
+
+	if width <= 0 || width > X11_MAXIMUM_IMAGE_DIMENSION || height <= 0 || height > X11_MAXIMUM_IMAGE_DIMENSION do return false
+	if len(pixels) < width * height do return false
+	// A scanline can exceed the server request limit. Split such rows horizontally.
+	capacity := (min(len(strip_packet), connection.maximum_request_bytes) - request_header_bytes) / pixel_size_bytes
+	if capacity <= 0 do return false
+	strip_rows := max(1, capacity / width)
+
+	for y := 0; y < height; y += strip_rows {
+		rows := min(strip_rows, height - y)
+
+		for x := 0; x < width; x += capacity {
+			columns     := min(capacity, width - x)
+			pixel_bytes := columns * rows * pixel_size_bytes
+			total_bytes := request_header_bytes + pixel_bytes
+			strip_packet[X11_REQUEST_OPCODE_OFFSET] = put_image_opcode
+			strip_packet[X11_REQUEST_DETAIL_OFFSET] = zpixmap_format
+			put_u16_le(strip_packet, X11_REQUEST_LENGTH_OFFSET, u16(total_bytes / X11_WORD_BYTES))
+			put_u32_le(strip_packet, drawable_offset, connection.window_id)
+			put_u32_le(strip_packet, graphics_context_offset, connection.graphics_context)
+			put_u16_le(strip_packet, width_offset, u16(columns))
+			put_u16_le(strip_packet, height_offset, u16(rows))
+			put_u16_le(strip_packet, destination_x_offset, u16(x))
+			put_u16_le(strip_packet, destination_y_offset, u16(y))
+			// ZPixmap starts with a pixel. Clear the reserved bytes in the reused header.
+			no_left_padding :: 0
+			strip_packet[left_pad_offset] = no_left_padding
+			strip_packet[depth_offset]    = connection.root_depth
+			put_u16_le(strip_packet, reserved_offset, 0)
+			source := ([^]u8)(&pixels[y * width + x])[:pixel_bytes]
+			_       = memory.bytes_copy(strip_packet[request_header_bytes:total_bytes], source)
+			if !linux.socket_write_all(connection.socket_descriptor, strip_packet[:total_bytes]) do return false
+		}
+	}
+
+	return true
+}

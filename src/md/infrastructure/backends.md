@@ -503,6 +503,15 @@ Decided on 2026-12-11, in the night mode of the owner, who reviews what lands. E
 - **The settings of a build hold the system and the architecture apart**: `Compile_Settings.target` (`backend.Target_OS`) and `Compile_Settings.architecture` (`backend.Architecture`). The architecture picks the machine (`settings_machine`) and the architecture of the program (`target.ARCH`, the tags of file names and `#+build`); the key of the cache holds it through the machine. The WASM output keeps `Target_OS.Wasm64p32` until step 6 of [one_ir.md](one_ir.md) moves it to the IR.
 - **A report of an internal error names the target as the command line writes it**: `--target linux-amd64`.
 
+### System-specific calls
+
+The checker rejects `base:intrinsics.syscall` calls for Darwin, including calls through constant aliases.
+Darwin uses libSystem. The arm64 selector has no raw syscall implementation.
+Apply the rule to the selected source in both the driver and compilation workspaces.
+The driver imports Linux ABI data to describe Linux targets even when it runs on Darwin.
+Exclude the Linux syscall wrappers from Darwin builds. Keep the ABI data and version parsing available.
+Keep the Linux arm64 allocation check independent of this rule.
+
 ### The stub
 
 - **The machine of arm64** (`formula:backend/arm64`, `machine_make`): the general registers x0 to x28 for the allocator (x29 the frame, x30 the link, x31 the stack), v0 to v31, x8 for the address of an indirect result, x16 and x17 the scratch of the selection, x28 the register of the context. Vectors of 16 bytes (NEON), whose native operations the table names: the add, the subtract and the compares of each integer lane but 64-bit products, the four float operations. `REGISTER_LIMIT` grows from 16 to 32, as arm64 has more than 16 registers in each class.
