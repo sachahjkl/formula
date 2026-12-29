@@ -53,7 +53,9 @@ This dispatch skips the Linux job and both fuzz jobs so it consumes no campaign 
    Compare the uncached bootstrap builds of `src/driver` at 4 and 16 threads with the serial `debug-1` build.
    Give each worker count and cache step a separate output path. A successful command can otherwise leave an earlier result in place.
    The driver's dependencies contain `#run`, so even `--cache verify` skips the cache.
-   Use the hello example in a private cache. A valid manifest skips loading. An invalid manifest forces loading before the object hit.
+   Use the import-free `bootstrap/tests/seed_assertion` program in a private cache on every host.
+   The hello example imports `std:os`. On Windows, that imports `std:text/utf16`, whose `#run` excludes the program from the cache.
+   A valid manifest skips loading. An invalid manifest forces loading before the object hit.
    Verification must reject a damaged object and reproduce the original bytes after restoration.
    If a worker join fails, wait for the worker's completion flag before reading its job or releasing borrowed storage.
    Record the same completion time, CPU accounting and activity spans on both paths.
