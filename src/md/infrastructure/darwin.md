@@ -103,8 +103,14 @@ Use the public `sigaction` layout. The kernel's private trampoline field has no 
 
 For `kill_tree`, keep the group leader waitable until close. Its identifier must stay reserved while descendants can receive a signal.
 An exited leader does not imply an empty group. Always signal the group before reaping the leader.
-XNU's [killpg1](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sig.c) skips zombies and reports `EPERM` when no member accepts the signal.
-Treat this as success only after confirming that the exited leader is the sole member.
+XNU's [killpg1](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sig.c) reports `EPERM` if no member accepts the signal.
+This includes groups whose members have all exited. A pipe can reach EOF while a descendant still appears in `proc_listpgrppids`.
+The [exit path](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_exit.c) drops process references before it closes files.
+Both [getpgid](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_prot.c) and
+[pgrp_iterate](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_proc.c) look up live members with `proc_find`.
+Accept `EPERM` only if a complete list includes the reserved leader and every lookup reports `ESRCH`.
+An incomplete list or any other lookup result leaves the permission error intact.
+Test this with two children in one group. Hold both exit statuses until the group closes, independent of launchd's schedule.
 On a real signal error, report the error and still arrange to reap the direct child. Close consumes the handle in both cases.
 
 Compile the existing `quad.bento` entry points to AIR libraries. Load the libraries through Metal without a shader compiler on the user's Mac.
