@@ -111,6 +111,10 @@ Classeur publishes files relative to open directories. Moving a directory must n
 The caller supplies child names and owns the directory descriptors. Reject absolute paths and `..` before calling libSystem.
 Use `O_NOFOLLOW_ANY` to refuse symbolic links in any component. Use `AT_SYMLINK_NOFOLLOW` to inspect the link itself.
 With `RENAME_EXCL`, publication cannot overwrite an existing destination.
+Plume also needs `RENAME_SWAP` to keep the previous entry available for verification and undo.
+An exchange changes both names atomically. The caller still checks which file each name denotes.
+Keep the flag values, `AT_FDCWD`, `NAME_MAX` and the Finder visibility bit in the Darwin bindings.
+Opening a candidate file with `O_NOCTTY` keeps a terminal from becoming the process's controlling terminal.
 Successful `fdopendir` transfers the descriptor to the stream. Close it with `closedir`. On failure the caller still owns it.
 See the [XNU headers](https://github.com/apple-oss-distributions/xnu/tree/main/bsd/sys) and the [libc directory interface](https://github.com/apple-oss-distributions/Libc/blob/main/include/dirent.h).
 
