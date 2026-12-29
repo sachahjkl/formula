@@ -1,0 +1,185 @@
+#+build linux amd64
+#module workspace_context_defaults
+
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+LIBRARY_SOURCE :: `#module defaults
+
+#foreign _ {
+	imported_value: i64
+	check_defaults :: proc "c" () -> i32
+}
+
+ORDINARY_DEFAULT :: i64(37) // A nonzero scalar distinguishes initialized data from the zero record.
+WRONG\ _ADDRESS :: i32(1) // The default must keep the address of the external definition.
+WRONG\   _VALUE :: i32(2) // The pointer must observe the external value even after a write from C.
+WRONG\  _SCALAR :: i32(3) // The adjacent scalar must also come from the writable record.
+WRONG\  _ACTIVE :: i32(4) // The C entry must install the same defaults as context_default().
+#add_context imported_default: ^i64 = &imported_value
+#add_context ordinary_default: i64 = ORDINARY_DEFAULT
+
+@(export)
+read_context_defaults :: proc "c" (imported_address: ^i64, imported_expected, ordinary_expected: i64) -> i32 {
+	defaults := context_default()
+	if defaults.imported_default != imported_address do return WRONG_ADDRESS
+	if defaults.imported_default^ != imported_expected do return WRONG_VALUE
+	if defaults.ordinary_default != ordinary_expected do return WRONG_SCALAR
+	return 0
+}
+
+launch :: proc() -> i32 {
+	if context.imported_default != &imported_value || context.ordinary_default != ORDINARY_DEFAULT do return WRONG_ACTIVE
+	return check_defaults()
+}
+`
+
+STARTUP_SOURCE :: LIBRARY_SOURCE + `
+runtime_value :: proc() -> i64 { return imported_value }
+initialized_at_startup := runtime_value()
+
+main :: proc() -> i32 {
+	MISSING_INITIALIZATION :: i32(5) // A separate status identifies a skipped runtime initializer.
+	if initialized_at_startup != imported_value do return MISSING_INITIALIZATION
+	return launch()
+}
+`
+
+DYNAMIC_SOURCE :: LIBRARY_SOURCE + `
+runtime_value :: proc() -> i64 { return imported_value }
+needs_startup := runtime_value()
+`
+
+NO_CONTEXT_SOURCE :: `#module no_context
+
+plain :: proc "c" () -> i32 { return 0 }
+`
+
+C_SOURCE :: `#include <stdint.h>
+
+enum {
+    IMPORTED_VALUE = 67,  /* A nonzero value from storage defined outside Formula. */
+    UPDATED_VALUE = 83,   /* A new value proves the default keeps the imported address. */
+    ORDINARY_DEFAULT = 37 /* Match Formula's nonzero scalar. */
+};
+
+int64_t imported_value = IMPORTED_VALUE;
+extern int read_context_defaults(int64_t *, int64_t, int64_t);
+
+int check_defaults(void) {
+    int status = read_context_defaults(&imported_value, imported_value, ORDINARY_DEFAULT);
+    if (status != 0) return status;
+    imported_value = UPDATED_VALUE;
+    return read_context_defaults(&imported_value, UPDATED_VALUE, ORDINARY_DEFAULT);
+}
+
+#ifndef FORMULA_ENTRY
+int main(void) {
+    return check_defaults();
+}
+#endif
+`
+
+WORKSPACE_SOURCE :: `#module build_context_defaults
+
+#import "base:compiler"
+#import "std:binary/elf"
+#import "std:binary/image"
+
+build_objects :: proc() {
+	freestanding := compiler.workspace_create({system = .Freestanding})
+	assert(compiler.output_context_place(freestanding) == -1)
+	assert(compiler.output_layout(freestanding).context_default_place == -1)
+	assert(compiler.workspace_compile(freestanding, "plain.fm").ok)
+	plain, plain_ok := image.from_workspace(freestanding)
+	assert(plain_ok && plain.entry == -1 && len(plain.foreign) == 0)
+	assert(plain.context_place >= plain.rodata_start && plain.context_place < plain.data_start)
+
+	library := compiler.workspace_create({system = .Linux})
+	result := compiler.workspace_compile(library, "library.fm")
+	assert(result.ok && result.output.available)
+	program, ok := image.from_workspace(library)
+	assert(ok && program.entry == -1)
+	assert(program.context_place >= program.rodata_start && program.context_place < program.data_start)
+	assert(program.context_place == result.output.context_place)
+	assert(program.context_default == compiler.output_layout(library).context_default_place)
+	assert(program.context_default == result.output.context_default_place)
+	assert(program.context_default >= program.data_start && program.context_default < len(program.bytes))
+	count, valid := image.import_pointer_count(program)
+	CONTEXT_IMPORT_COUNT :: 1 // Only the context pointer needs a link-time data relocation.
+	assert(valid && count == CONTEXT_IMPORT_COUNT)
+	assert(elf.write_object(library, "workspace.o"))
+	// The writer chooses its C entry after the workspace has compiled without startup.
+	assert(elf.write_object(library, "workspace-selected.o", "launch"))
+
+	startup := compiler.workspace_create({system = .Linux})
+	assert(compiler.workspace_compile(startup, "startup.fm").ok)
+	executable, startup_ok := image.from_workspace(startup, "main")
+	assert(startup_ok && executable.context_default >= executable.data_start)
+	count, valid = image.import_pointer_count(executable)
+	assert(valid && count == 0) // The startup procedure resolves the imported address itself.
+	assert(elf.write_object(startup, "workspace-startup.o", "main"))
+
+	// Recompiling without startup must reject the dynamic initializer and clear the old context places.
+	refused := compiler.workspace_compile(library, "dynamic.fm")
+	assert(!refused.ok && !refused.output.available)
+	assert(refused.output.context_place == -1 && refused.output.context_default_place == -1)
+	assert(compiler.output_layout(library).context_default_place == -1)
+	assert(compiler.output_context_place(library) == -1)
+}
+
+#run build_objects()
+`
+
+run_check :: proc(test: ^testing.T, folder: string, command: []string, status: int, diagnostic: string = "") -> bool {
+	result, error := os.process_run({.command, working_dir = folder})
+	if !testing.expect_value(test, error, os.Error.None) do return false
+	defer os.process_output_destroy(result)
+	stderr := string(result.stderr_bytes)
+	return testing.expectf(test, result.exit_code == status && (diagnostic == "" || strings.contains(stderr, diagnostic)),
+		"{}: exit {}, expected {}; {}", command[len(command) - 1], result.exit_code, status, stderr)
+}
+
+@(test)
+link_workspace_and_direct_context_defaults :: proc(test: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found) do return
+	folder, failure := os.make_directory_temp("build", "workspace-context-defaults-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	Source :: struct { name, text: string }
+
+	for source in Source.[
+		{name = "library.fm", text = LIBRARY_SOURCE},
+		{name = "startup.fm", text = STARTUP_SOURCE},
+		{name = "dynamic.fm", text = DYNAMIC_SOURCE},
+		{name = "plain.fm", text = NO_CONTEXT_SOURCE},
+		{name = "build.fm", text = WORKSPACE_SOURCE},
+		{name = "probe.c", text = C_SOURCE},
+	] {
+		if !testing.expect_value(test, os.write_entire_file(path.join(folder, source.name), transmute([]u8) source.text), os.Error.None) do return
+	}
+
+	_ = run_check(test, folder, {compiler, "--threads", "2", "build", "--cache", "never", "--emit", "obj", "library.fm", "-o", "direct.o"}, 0)
+	_ = run_check(test, folder, {compiler, "--threads", "2", "build", "--cache", "never", "--emit", "obj", "startup.fm", "-o", "direct-startup.o"}, 0)
+	if !run_check(test, folder, { compiler, "--threads", "2", "build", "--cache", "never", "build.fm", "--out", "." }, 0) do return
+	_ = run_check(test, folder, {compiler, "--threads", "2", "build", "--cache", "never", "--emit", "obj", "dynamic.fm", "-o", "rejected.o"}, 1, "the initializer of `needs_startup` needs execution")
+
+	Object :: struct { name: string, has_entry: bool }
+
+	for object in Object.[
+		{name = "direct.o"},
+		{name = "workspace.o"},
+		{name = "workspace-selected.o", has_entry = true},
+		{name = "direct-startup.o", has_entry = true},
+		{name = "workspace-startup.o", has_entry = true},
+	] {
+		compile := string.["cc", "probe.c", object.name, "-o", "probe", "-DFORMULA_ENTRY"]
+		if run_check(test, folder, compile[:len(compile) if object.has_entry else len(compile) - 1], 0) {
+			testing.expect(test, run_check(test, folder, {"./probe"}, 0), object.name)
+		}
+	}
+}

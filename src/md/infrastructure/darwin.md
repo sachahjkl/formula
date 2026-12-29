@@ -79,6 +79,8 @@ This keeps the architecture's pages of 4 KiB separate from Darwin's segment alig
 
 `std:binary/macho` produces a relocatable object for the system linker and a position-independent executable for dyld.
 The object is an independent interoperability check. Linking it with Apple tools is optional for normal builds.
+The [pointer fixture](../../../tests/data/import_pointer/library.fm) has no entry procedure or code reference to the C storage.
+Clang must resolve both a context default and a global pointer before the first call, including the offset of the second field.
 End an object at the end of its string table. Only an executable needs alignment before its signature.
 Put the signature command last, as the Apple linker does. Finalize every load command before hashing the executable pages.
 Describe on-disk fields with fixed-width records. Derive their offsets and sizes from the records.

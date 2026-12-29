@@ -39,7 +39,7 @@ reserve_default_context :: proc(cg: ^backend.Codegen, alignment: int) -> bool {
 }
 
 @(private = "file")
-prepare_static_globals :: proc(cg: ^backend.Codegen, reachable: []bool, skip_tls: bool, data_alignment: ^int, context_values: []checker.Comptime_Value) -> (values: []checker.Comptime_Value, ok: bool) {
+prepare_static_globals :: proc(cg: ^backend.Codegen, reachable: []bool, skip_tls, static_import_addresses: bool, data_alignment: ^int, context_values: []checker.Comptime_Value) -> (values: []checker.Comptime_Value, ok: bool) {
 	program      := cg.program
 	constants    := backend.image_constants(cg)
 	first_object := max(constants.constant_object_count, u32(1))
@@ -52,7 +52,7 @@ prepare_static_globals :: proc(cg: ^backend.Codegen, reachable: []bool, skip_tls
 		if info.kind_data.global.retained_value != 0 || ws_global_is_zero_init(program, symbol, false) do continue
 		declaration  := program.files[info.file_index].ast.nodes[info.decl_node]
 		initializer  := declaration.c if info.is_static_local else declaration.b
-		value, state := checker.fold_static_initializer(constants, info.file_index, initializer, info.type_id, info.kind_data.global.position_owner)
+		value, state := checker.fold_static_initializer(constants, info.file_index, initializer, info.type_id, info.kind_data.global.position_owner, static_import_addresses)
 		if !backend.image_constants_kept(cg) do return nil, false
 		if state == .Needs_Execution {
 			static_initializer_requires_entry(program, symbol, initializer)
@@ -66,7 +66,7 @@ prepare_static_globals :: proc(cg: ^backend.Codegen, reachable: []bool, skip_tls
 		default := program.context_defaults[index]
 		if default.source != .Program || default.value_node == parser.NO_NODE do continue
 		field        := &program.fields[program.types[program.context_type].first_field + default.field_index]
-		value, state := checker.fold_static_initializer(constants, default.file_index, default.value_node, field.type_id)
+		value, state := checker.fold_static_initializer(constants, default.file_index, default.value_node, field.type_id, static_import_addresses = static_import_addresses)
 		if !backend.image_constants_kept(cg) do return nil, false
 		if state == .Needs_Execution {
 			checker.program_error_named(program, default.file_index, program.files[default.file_index].ast.nodes[default.value_node].token,
@@ -510,6 +510,9 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 
 	// Two-pass writable global layout: initialized globals first, zero-initialized globals at `.data` tail (`.bss`).
 	entry_initializes_globals := cg.startup_symbol != 0
+	static_import_addresses   := !entry_initializes_globals && (purpose == .Object || purpose == .Workspace) &&
+	((cg.machine.architecture == .amd64 && (program.target_os == "Linux" || program.target_os == "Windows")) ||
+		(cg.machine.architecture == .arm64 && program.target_os == "Darwin"))
 	data_alignment := 16 // The startup slots need at least this alignment.
 
 	for sid in u32(1)..<u32(symbol_count) {
@@ -529,7 +532,8 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	static\  _values: []checker.Comptime_Value
 	context\ _values: []checker.Comptime_Value
 	// Without startup, callers can read the program defaults before any Formula code runs.
-	if !entry_initializes_globals && (purpose == .Object || purpose == .Module) && program.has_context_use && program.context_type != checker.TYPE_INVALID {
+	if !entry_initializes_globals && (purpose == .Object || purpose == .Module || static_import_addresses) &&
+	program.has_context_use && program.context_type != checker.TYPE_INVALID {
 		count := int(program.context_default_count)
 
 		for default in program.context_defaults[:count] {
@@ -545,7 +549,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	}
 	if !entry_initializes_globals {
 		ready: bool
-		static_values, ready = prepare_static_globals(&cg, reachable_slice, thread_local_block, &data_alignment, context_values)
+		static_values, ready = prepare_static_globals(&cg, reachable_slice, thread_local_block, static_import_addresses, &data_alignment, context_values)
 		if !ready do return fail
 	}
 	initialized_size := cg.data_size
@@ -723,9 +727,12 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		entry.target = offset
 	}
 
+	import_pointer_count := 0
+
 	for &entry in data_relocs.items[:data_relocs.count] {
+		if entry.target_kind == .Imported_Data do import_pointer_count += 1
 		if entry.target_kind != .Loaded_File do continue
-		offset, ok := image_file_offset(&cg, entry.target, entry.file_offset)
+		offset, ok := image_file_offset(&cg, entry.target, entry.addend)
 		if !ok do return fail
 		entry.target = offset
 	}
@@ -763,9 +770,9 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	data\ _start := u32(read_only_extent)
 	total_image  := u32(image_extent)
 
-	// Each patch produces at most one rebase or one reference. A data relocation only needs a rebase.
-	rebase\  _capacity  := int(cg.patch_count) + int(data_relocs.count)
-	reference_capacity  := int(cg.patch_count) * image.REFERENCE_WORDS
+	// Each patch or data relocation produces at most one rebase or one reference.
+	rebase\  _capacity  := int(cg.patch_count) + int(data_relocs.count) - import_pointer_count
+	reference_capacity  := (int(cg.patch_count) + import_pointer_count) * image.REFERENCE_WORDS
 	rebases, rebases_ok := memory.arena_allocate_slice_uninitialized(arena, u32, rebase_capacity)
 	code_refs, references_ok := memory.arena_allocate_slice_uninitialized(arena, u32, reference_capacity)
 	if !backend.codegen_allocated(program, rebases_ok && references_ok, (rebase_capacity + reference_capacity) * size_of(u32), " bytes to the relocations of the image") do return fail
@@ -907,16 +914,52 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 
 	if !backend.codegen_buffers_kept(&cg) do return fail
 
-	// Resolve all static `.data` pointer relocations relative to flat image base 0 and record `.data` rebases.
+	// Reuse the relocation log for the imported pointers that still need to reach the linker.
+	import_pointer_index := 0
+
 	for ri in u32(0)..<data_relocs.count {
 		rel := data_relocs.items[ri]
 		// An explicit member can replace a default pointer.
 		if rel.target_kind == .None do continue
+		if rel.target_kind == .Imported_Data {
+			data_relocs.items[import_pointer_index] = rel
+			import_pointer_index += 1
+			continue
+		}
 		if !image_data_relocation(program, emitted_procedures, static_data, rel, rodata_start, data_start, global_data_offset, &rebases[rebase_count]) {
 			image_patch_error(program, rel.offset)
 			return fail
 		}
 		rebase_count += 1
+	}
+
+	// PE uses increasing rebase offsets for its base relocation blocks.
+	sort.american_flag_sort_u32(rebases[:rebase_count])
+	if import_pointer_count != 0 {
+		POINTER_BYTES :: size_of(u64) // The linker replaces an entire native pointer word.
+		pointers := data_relocs.items[:import_pointer_count]
+		sort.sort_slice(pointers, proc(left, right: backend.Data_Reloc) -> bool { return left.offset < right.offset })
+		globals_start := data_start + global_data_offset
+		next_place    := int(globals_start)
+		rebase        := 0
+
+		for rel in pointers {
+			index, found := slice.binary_search(foreign_syms, rel.target)
+			place        := int(globals_start) + int(rel.offset)
+
+			for rebase < rebase_count && int(rebases[rebase]) + POINTER_BYTES <= place { rebase += 1 }
+
+			if !static_import_addresses || !found || program.symbols[rel.target].kind != .Global ||
+			!checker.constant_object_span(len(static_data), rel.offset, POINTER_BYTES) || place < next_place ||
+			(rebase < rebase_count && int(rebases[rebase]) < place + POINTER_BYTES) {
+				image_patch_error(program, rel.offset)
+				return fail
+			}
+			checker.constant_object_put_u64(static_data, rel.offset, u64(rel.addend))
+			image.put_reference(code_refs, cref_count, u32(place), image.IMPORT_POINTER, u32(index))
+			cref_count += 1
+			next_place  = place + POINTER_BYTES
+		}
 	}
 
 	if purpose == .Executable && ws_target == .Windows && startup != 0 && reachable_slice[startup] && program.entry_symbol != 0 {
@@ -968,9 +1011,6 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		_      = memory.bytes_copy(image[place:place + len(bytes)], bytes)
 	}
 
-	// Sort rebases ascending (required by `std:binary/pe` base relocation blocks).
-	sort.american_flag_sort_u32(rebases[:rebase_count])
-
 	if file_storage != nil && raw_data(image) == raw_data(file_storage[elf.IMAGE_OFFSET:]) {
 		elf_storage^ = file_storage
 	}
@@ -1008,7 +1048,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		.foreign_syms,
 		data_size = cg.data_size,
 		.entry_place,
-		context_default_place      = i64(data_start + cg.ctx_def_data_off) if object && cg.has_ctx_runtime else -1,
+		context_default_place      = i64(data_start + cg.ctx_def_data_off) if cg.has_ctx_runtime else -1,
 		initialize_arguments_place = i64(program.symbols[initialize_arguments_sym].code_offset) if initialize_arguments_sym != 0 else -1,
 		environment_place       = i64(data_start + program.symbols[environment_sym].global_offset) if environment_sym != 0 else -1,
 		thread_local_size       = cg.tbss_size,

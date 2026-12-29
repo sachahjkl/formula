@@ -96,4 +96,13 @@ The deployment target defaults to `13.0`. To raise it, pass `--os-minimum` with 
 ```
 
 The object exports `formula_report` for a C caller. The [native workflow](../.github/workflows/darwin.yml) links the caller with Clang.
+The archive also contains `import_pointer.o`. On a Mac with the Command Line Tools, check its link-time addresses:
+
+```sh
+xcrun clang -arch arm64 -mmacosx-version-min=13.0 import_pointer.o tests/data/import_pointer/caller.c -o import-pointer
+./import-pointer
+```
+
+The caller checks that the first Formula call writes both fields of its C variable and returns the second field's address.
+
 On Darwin, `std:os` does not yet support `kill_with_parent`, `process_open`, `process_list` or `process_info_by_pid`.

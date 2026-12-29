@@ -64,6 +64,7 @@ If an initializer needs execution, the compiler reports `E7096`. Move the comput
 For WebAssembly, use `--target freestanding-wasm64p32`.
 The compiler keeps `main`, exported procedures, `@(init)` procedures and the code they use.
 Each instance runs initialization once. The host decides when to call `main`.
+The module can import foreign procedures. If the module needs the address of a foreign variable, the compiler reports `E7102`.
 
 ## Inspect SSA costs
 
@@ -1226,6 +1227,11 @@ At program startup, ordinary globals start at zero. Imported modules initialize 
 Within a module, initializers run in declaration order.
 The initializer of `early` reads `later` before its assignment. The program therefore sees zero in `early`.
 After the global initializers, startup applies context defaults and calls the `@(init)` procedures.
+
+A native object without startup can store context defaults in writable data. A C caller can read them with `context_default()`.
+The linker resolves pointers to imported variables in those defaults when the object format supports it.
+For a compiled workspace, `compiler.output_layout(workspace).context_default_place` gives the writable record's image offset.
+An offset of -1 means the record is absent. `compiler.output_context_place(workspace)` gives the separate read-only zero record.
 
 A local declared with `@(static)` keeps its value across calls. Declare one variable at a time.
 At startup, reachable statics initialize in declaration order, before the first call.

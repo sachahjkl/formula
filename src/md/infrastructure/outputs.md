@@ -26,6 +26,20 @@ An initializer that needs an imported address must execute at startup unless its
 The checker rejects an imported address in a constant, including a field or element of a constant aggregate.
 The loader's address is unknown during constant evaluation. A zero field or a reference to local storage gives a different value.
 
+An object without startup can initialize a mutable pointer or view of external storage at link time.
+Use the same address rules for `&`, array views and `raw_data`. A view changes the addend and records its length.
+Keep the symbol and field or element offset separate until the writer knows the linker's representation.
+An `image.IMPORT_POINTER` record names the pointer's place in writable data and an index in `Image.foreign`.
+The 64-bit little-endian word at that place holds the addend. It occupies space even when the addend is zero.
+The compiler emits both imported pointers and local rebases in increasing address order.
+The shared image reader merges the lists by address. It rejects out-of-order or overlapping words, including a rebase after the last import.
+Each writer checks the section and target constraints of its format.
+
+ELF moves the addend into the `R_X86_64_64` relocation. Mach-O and direct COFF references keep it in the word.
+In COFF an import library for a DLL exposes the address of the import slot. A pointer to that slot denotes different storage.
+Require startup for that case. An executable with startup keeps its normal initializer and reads the loader's slot at runtime.
+Keep these link-time addresses out of immutable constants, compile-time execution and thread-local storage.
+
 The [Darwin writer](darwin.md) consumes the same image for a Mach-O object and a signed executable.
 The child workspace owns its deployment version, thread storage and hosted entry.
 The build program can run on a different system. Reading these values from its target gives the wrong load commands.
@@ -80,6 +94,9 @@ File zero identifies the first real file. Assigning it to a generated procedure 
 WebAssembly needs structured control flow and function indices.
 The `freestanding-wasm64p32` target uses `formula:backend/wasm` to encode the checked IR directly.
 If the module needs initialization, its start function runs global initializers and `@(init)` procedures at instantiation.
+The backend imports functions. It has no binding for storage in foreign linear memory.
+Reject a reference to a foreign variable when the output needs its address, including in the start function.
+Address zero cannot stand for an unresolved import.
 When the prelude type table is reachable, reserve its global in the active data segment.
 Both writers use [the same descriptor table](../features/runtime_type_info.md) and a private view of the image constants.
 The checked program owns the diagnostics and the original constant objects. Neither writer changes their bytes.
@@ -102,10 +119,12 @@ Select the startup procedure once per native image. Layout, lowering and the mer
 
 Without a startup procedure, fold checked initializers to values and constant objects without resolving names or executing code again. Materialize slice backing in the initialized part of writable data. Use the same relocation records for initializer values and constant objects. Reject an initializer that needs execution. Substituting zero changes the first read.
 
-An object without a startup procedure stores the program's context defaults in initialized writable data, as a Modus module does.
+An object or a child workspace without startup can store the program's context defaults in initialized writable data, as a Modus module does.
 `context_default()` and `push_context()` can read those defaults on the first call from C.
 Fold the program defaults with the static initializers. Use their data relocations for pointers, including the program's assertion handler.
-The startup procedure still owns context initialization when present.
+The startup procedure still owns context initialization when present. Its writable record can start zeroed.
+Publish the writable record's image offset separately from the read-only zero record. Report -1 when a record has no place.
+Use the same offset contract for a direct object and for the child workspace. Writers cannot infer the writable record's place from its bytes.
 
 A reachable deferred aggregate folds with the same checked bindings as a static global initializer. Use the named constant's checked type to realize a byte slice from an untyped string. Read the stored value and retain its backing and offset. A loaded file has one writable allocation, even when it is empty or a view starts inside it. Aggregates that the image does not reach stay deferred.
 
@@ -333,6 +352,9 @@ An export can establish a context of its own. Validate the use that the checker 
 An implicit check in a Formula procedure can also need the failure handler. The caller has no context register to lend.
 Use the module's default record for that path. Preserve the caller's register on return. A local context still takes precedence.
 The loader maps data before the first call. It does not run the startup code of an executable.
+The loader binds explicit import slots by module hash and export index. It does not resolve a foreign variable by library and symbol name.
+Reject image references that load a foreign variable from code or initialize a pointer to one in data.
+An import slot writes the address of an export without an addend. Preserve explicit slots for module imports, including the Linux syscall table.
 Store the program's constant context defaults with the initialized globals, including their relocations.
 An `any` that borrows a global needs its address and its concrete type ID. Resolve the address in the same way as `&global`.
 Keep the addend for a field or array element. Do not copy the value into a second object.
