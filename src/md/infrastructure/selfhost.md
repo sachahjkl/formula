@@ -38,8 +38,13 @@ Keep the module overviews focused on their responsibilities. File counts and lis
 
 For native Windows qualification, dispatch `ci.yml` with `windows_only` on the candidate branch.
 Run the same Windows job as a full build, including the seed chain, both fixed points and the linker test.
+Create the destination of the inherited policy with an empty, unprotected DACL inside the private test directory.
+Set the parent DACL after the destination exists. [NTFS propagates inheritable ACEs](https://learn.microsoft.com/en-us/windows/win32/secauthz/automatic-propagation-of-inheritable-aces) and marks the inherited entries.
+The protected destination keeps its explicit DACL when the parent DACL changes.
 Report the NTFS policy before the first IR write separately from the policy after replacement.
-Record the debugger path and its native exit status if it cannot start. A startup failure yields no PDB transcript.
+The [LLVM 20.1.8 Windows x64 release build](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/utils/release/build_llvm_release.bat) links LLDB to x64 CPython 3.10.
+Use GitHub's Python setup action to put that runtime on the job's path.
+Record the debugger path, its DLL imports and its native exit status if it cannot start. A startup failure yields no PDB transcript.
 Keep the release objects from the worker retry step for byte comparisons with Linux hosts.
 This dispatch skips the Linux job and both fuzz jobs so it consumes no campaign seeds.
 
