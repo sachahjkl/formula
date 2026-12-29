@@ -6,6 +6,9 @@ Status: **Decided on 2026-12-10 (the owner approved the model in a session on th
 
 A Windows program starts only on a Windows whose DLLs export each procedure that it imports. The program states the oldest Windows that it supports, the compiler checks each import against it, and the program can call a newer procedure where the system has it. No fact of the platform is hidden: the oldest Windows is a constant that the code and the build program read and branch on, so a library writes a fallback for an older Windows as plain code.
 
+Import availability and control flow are separate. The [ExitProcess contract](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess) ends the calling process.
+Its `-> !` type lets Wren end a shutdown handler with that call. `TerminateProcess` can fail and return to the handler.
+
 ## Before step 1
 
 - `library/sys/windows/exports/<dll>.txt` tells whether a DLL of the CI runner (Windows Server 2025, build 26100) exports a name. It gives no version. A program that imports a procedure of a later Windows than the one that runs it builds, and the loader refuses it at its start (0xC0000139).
