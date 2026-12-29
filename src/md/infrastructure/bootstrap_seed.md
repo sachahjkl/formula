@@ -553,6 +553,10 @@ The consumers `std:devenv/actions` and `std:lang/source/codec` pass each rune to
 - **Sources**: The seed uses `seed/os_linux.fm` or `seed/os_windows.fm` and the shared files in `seed/`.
   The Linux and Windows bootstrap commands pass the same shared files to the bridge, in the same order.
 - **CLI**: `seed [--target linux|windows] build <root> -o <out>`.
+- **Entry status**: A void `main` gives the process status zero on Linux and Windows.
+  A void procedure leaves the return register undefined. Clear the exit argument after the call.
+  If `main` returns an integer, move its low 32 bits to the exit argument.
+  Both instructions take two bytes without a REX prefix. This keeps the rest of each entry stub at its existing offsets.
 - **Windows imports**: the seed links `kernel32.dll`, `ntdll.dll` and `advapi32.dll`.
   `std:sync` uses the address wait and wake procedures from `ntdll.dll`.
   Publishing an IR file preserves its access rights through the security descriptor procedures from `advapi32.dll`. An unqualified
