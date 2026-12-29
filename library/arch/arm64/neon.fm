@@ -1,0 +1,249 @@
+#module arm64
+
+// Arm DDI 0602, "Advanced SIMD". Q selects a 128-bit register. The U bit
+// selects a variant of the opcode. Its meaning depends on each instruction group.
+// Simd_Group is bits 28:24: 01110 vector, 01111 shift immediate, 11110 scalar copy.
+@(private)
+Simd_Group :: enum u8 {
+	Vector = 0b01110,
+	Shift_Immediate = 0b01111,
+	Scalar_Copy     = 0b11110,
+}
+
+@(private)
+Simd_Instruction :: bit_field u32 {
+	destination, left: u8 | 5,
+	low: bool | 1,
+	opcode: u8 | 5,
+	right: u8 | 5,
+	high: bool | 1,
+	size: u8 | 2,
+	group: Simd_Group | 5,
+	variant, full, reserved: bool | 1,
+}
+
+// Advanced SIMD three same. Bit 21 and bit 10 are both set. The opcode is bits 15:11;
+// U (bit 29) and size (bits 23:22) vary with the operation.
+// The integer operations use the lane width for size; bitwise and FP operations reuse it.
+@(private)
+Three_Same :: enum u8 {
+	Logical       = 0b00011,
+	Add_Subtract  = 0b10000,
+	Compare_Equal = 0b10001,
+	Multiply      = 0b10011,
+	Float_Multiply_Add = 0b11001,
+	Float_Add_Subtract = 0b11010,
+	Float_Multiply     = 0b11011,
+	Float_Compare      = 0b11100,
+	Float_Divide       = 0b11111,
+}
+
+@(private)
+three_same :: proc "contextless" (opcode: Three_Same, size: u8, variant: bool, destination, left, right: u8) -> u32 {
+	assert(destination < REGISTER_COUNT && left < REGISTER_COUNT && right < REGISTER_COUNT)
+	return transmute(u32) Simd_Instruction {
+		destination = destination, left = left, right = right, low = true, high = true,
+		group = .Vector, full = true, variant = variant, size = size, opcode = u8(opcode),
+	}
+}
+
+// Select integer addition, subtraction, multiplication, or equality comparison in each lane.
+Neon_Integer :: enum u8 { ADD, SUB, MUL, CMEQ }
+
+// Encode an integer operation on all lanes of a 128-bit vector. Pass the lane size in bytes.
+// Use `neon_lane_fits` to check the lane size. MUL does not support 8-byte lanes.
+neon_integer :: proc "contextless" (operation: Neon_Integer, size: u32, destination, left, right: u8) -> u32 {
+	// Advanced SIMD has no 64-bit integer vector multiply.
+	assert(neon_lane_fits(size, 0) && (operation != .MUL || size != 8))
+	opcode := Three_Same.Add_Subtract
+	if operation == .MUL do opcode = .Multiply
+	if operation == .CMEQ do opcode = .Compare_Equal
+	variant := operation == .SUB || operation == .CMEQ
+	return three_same(opcode, element_size(size), variant, destination, left, right)
+}
+
+// The logical operations use U:size as a single opcode: U is bit 2, size bits 1:0.
+Neon_Bits :: enum u8 { AND = 0b0_00, BIC = 0b0_01, ORR = 0b0_10, EOR = 0b1_00, BSL = 0b1_01 }
+
+// Encode a bitwise operation on a 128-bit vector. BSL uses the original destination as the bit mask.
+neon_bits :: proc "contextless" (operation: Neon_Bits, destination, left, right: u8) -> u32 {
+	SIZE_MASK :: 0b11
+	U_SHIFT :: 2
+	size    := u8(operation) & SIZE_MASK
+	variant := (u8(operation) >> U_SHIFT) != 0
+	return three_same(.Logical, size, variant, destination, left, right)
+}
+
+// MOV is ORR with two identical inputs. It copies both halves of the register.
+move_vector :: proc "contextless" (destination, source: u8) -> u32 {
+	return neon_bits(.ORR, destination, source, source)
+}
+
+// Select a floating-point operation in each lane, including fused accumulation and greater-than comparison.
+Neon_Float :: enum u8 { FADD, FSUB, FMUL, FDIV, FMLA, FMLS, FCMGT }
+
+// Encode a floating-point operation on four single-precision lanes or, when `double` is true, two double-precision lanes.
+// FMLA and FMLS use the original destination as the accumulator.
+neon_float :: proc "contextless" (operation: Neon_Float, double: bool, destination, left, right: u8) -> u32 {
+	opcode: Three_Same
+	switch operation {
+	case .FADD, .FSUB: opcode = .Float_Add_Subtract
+	case .FMUL: opcode = .Float_Multiply
+	case .FDIV: opcode = .Float_Divide
+	case .FMLA, .FMLS: opcode = .Float_Multiply_Add
+	case .FCMGT: opcode = .Float_Compare
+	}
+	// The low size bit selects precision. The high bit selects subtraction or the strict comparison.
+	// U (variant) is one for FMUL, FDIV and FCMGT; the other operations use U = 0.
+	high    := operation == .FSUB || operation == .FMLS || operation == .FCMGT
+	variant := operation == .FMUL || operation == .FDIV || operation == .FCMGT
+	return three_same(opcode, u8(high) << 1 | u8(double), variant, destination, left, right)
+}
+
+// Advanced SIMD two-register miscellaneous. U distinguishes NOT from CNT.
+@(private)
+COUNT_OR_INVERT :: 0b01011
+
+// Encode NOT to invert all 128 bits of the source vector.
+neon_not :: proc "contextless" (destination, source: u8) -> u32 {
+	assert(destination < REGISTER_COUNT && source < REGISTER_COUNT)
+	return transmute(u32) Simd_Instruction {
+		destination = destination, left = source, opcode = COUNT_OR_INVERT, high = true, group = .Vector, variant = true, full = true,
+	}
+}
+
+// Encode CNT to count the set bits in each of the low eight byte lanes.
+cnt_8b :: proc "contextless" (destination, source: u8) -> u32 {
+	assert(destination < REGISTER_COUNT && source < REGISTER_COUNT)
+	return transmute(u32) Simd_Instruction {
+		destination = destination, left = source, opcode = COUNT_OR_INVERT, high = true, group = .Vector,
+	}
+}
+
+// Encode ADDV to sum the low eight byte lanes into one byte, modulo 256.
+addv_8b :: proc "contextless" (destination, source: u8) -> u32 {
+	// ADDV Bd, Vn.8B reduces eight bytes. The field normally occupied by Rm selects across-lane reduction.
+	ACROSS_LANES :: 0b10001
+	ADD_VECTOR :: 0b10111
+	assert(destination < REGISTER_COUNT && source < REGISTER_COUNT)
+	return transmute(u32) Simd_Instruction {
+		destination = destination, left = source, opcode = ADD_VECTOR, right = ACROSS_LANES, high = true, group = .Vector,
+	}
+}
+
+// Encode FNEG on four single-precision lanes or, when `double` is true, two double-precision lanes.
+neon_negate :: proc "contextless" (double: bool, destination, source: u8) -> u32 {
+	// FNEG shares its opcode with FABS. U selects negation and size[1] selects floating point.
+	ABSOLUTE_OR_NEGATE :: 0b11111
+	FLOAT_SIZE :: 0b10
+	assert(destination < REGISTER_COUNT && source < REGISTER_COUNT)
+	return transmute(u32) Simd_Instruction {
+		destination = destination, left = source, opcode = ABSOLUTE_OR_NEGATE, high = true, size = FLOAT_SIZE | u8(double),
+		group = .Vector, variant = true, full = true,
+	}
+}
+
+// Encode ZIP1 with two 64-bit lanes. Place the low lane of `left` first and the low lane of `right` second.
+neon_pair :: proc "contextless" (destination, left, right: u8) -> u32 {
+	// ZIP1 Vd.2D, Vn.2D, Vm.2D interleaves the low halves of two registers.
+	ZIP_FIRST :: 0b00111
+	DOUBLEWORD :: 0b11
+	assert(destination < REGISTER_COUNT && left < REGISTER_COUNT && right < REGISTER_COUNT)
+	return transmute(u32) Simd_Instruction {
+		destination = destination, left = left, right = right, opcode = ZIP_FIRST, size = DOUBLEWORD, group = .Vector, full = true,
+	}
+}
+
+// A full register holds 16 bytes. The element size determines the number of lanes.
+neon_lane_fits :: proc "contextless" (size, index: u32) -> bool {
+	FULL_REGISTER_BYTES :: 16
+	return (size == 1 || size == 2 || size == 4 || size == 8) && index < FULL_REGISTER_BYTES / size
+}
+
+// Advanced SIMD copy. In imm5 the lowest set bit gives the lane size. The higher bits give the index.
+@(private)
+Copy_Form :: enum u8 {
+	Duplicate_Lane    = 0b0000,
+	Duplicate_Integer = 0b0001,
+	Insert_Integer    = 0b0011,
+	Unsigned_Move     = 0b0111,
+}
+
+@(private)
+lane_copy :: proc "contextless" (group: Simd_Group, full, insert: bool, size, index: u32, destination, source, selector: u8) -> u32 {
+	assert(neon_lane_fits(size, index) && destination < REGISTER_COUNT && source < REGISTER_COUNT)
+	// imm5 has the lane size as its lowest set bit and the index above it: (2*index + 1)*size.
+	lane := u8((2 * index + 1) * size)
+	return transmute(u32) Simd_Instruction {
+		destination = destination, left = source, opcode = selector, right = lane, low = true,
+		group = group, variant = insert, full = full,
+	}
+}
+
+// Encode DUP to broadcast lane zero across a 128-bit destination.
+// If `from_integer` is true, broadcast the low bits of a general-purpose register instead.
+// Pass the lane size in bytes.
+neon_duplicate :: proc "contextless" (from_integer: bool, size: u32, destination, source: u8) -> u32 {
+	form := Copy_Form.Duplicate_Integer if from_integer else Copy_Form.Duplicate_Lane
+	return lane_copy(.Vector, true, false, size, 0, destination, source, u8(form))
+}
+
+// Encode extraction of a zero-based source lane to a scalar SIMD register.
+// Pass the lane size in bytes.
+// If `to_integer` is true, encode UMOV to an X register for an 8-byte lane or a W register otherwise.
+neon_extract :: proc "contextless" (to_integer: bool, size: u32, destination, source: u8, index: u32) -> u32 {
+	// UMOV to an X register uses Q = 1 only for a 64-bit lane; W destinations use Q = 0.
+	if to_integer do return lane_copy(.Vector, size == 8, false, size, index, destination, source, u8(Copy_Form.Unsigned_Move))
+	return lane_copy(.Scalar_Copy, true, false, size, index, destination, source, u8(Copy_Form.Duplicate_Lane))
+}
+
+// Encode INS to copy the low bits of a general-purpose register into one destination lane.
+// Pass the lane size in bytes and the destination lane index from zero.
+neon_insert_integer :: proc "contextless" (size: u32, destination, source: u8, index: u32) -> u32 {
+	return lane_copy(.Vector, true, false, size, index, destination, source, u8(Copy_Form.Insert_Integer))
+}
+
+// Encode INS to copy source lane `from` to destination lane `index` without changing the other lanes.
+// Pass the lane size in bytes and count both lane indices from zero.
+neon_insert_lane :: proc "contextless" (size: u32, destination, source: u8, index, from: u32) -> u32 {
+	assert(neon_lane_fits(size, from))
+	// INS reuses the four selector bits for the source byte offset.
+	return lane_copy(.Vector, true, true, size, index, destination, source, u8(from * size))
+}
+
+// Advanced SIMD shift by immediate. The opcode selects right shift, accumulation or left insertion.
+Neon_Shift :: enum u8 { USHR = 0b00000, USRA = 0b00010, SLI = 0b01010 }
+
+// Report whether the lane size in bytes and the shift count in bits fit the operation.
+// For SLI, the count starts at zero and must be below the lane width.
+// For USHR and USRA, the count starts at one and can equal the lane width.
+neon_shift_fits :: proc "contextless" (operation: Neon_Shift, size, count: u32) -> bool {
+	if !neon_lane_fits(size, 0) do return false
+	if operation == .SLI do return count < size * 8
+	return count > 0 && count <= size * 8
+}
+
+// Encode an immediate shift on each lane of a 128-bit vector.
+// Pass the lane size in bytes and the shift count in bits. Use `neon_shift_fits` to check both.
+neon_shift :: proc "contextless" (operation: Neon_Shift, size: u32, destination, source: u8, count: u32) -> u32 {
+	Instruction :: bit_field u32 {
+		destination, source: u8 | 5,
+		// Bit 10 is fixed at one in shift-by-immediate encodings.
+		immediate_form: bool | 1,
+		operation: Neon_Shift | 5,
+		immediate: u32 | 7,
+		reserved: bool | 1,
+		group: Simd_Group | 5,
+		// U = 1 selects USHR, USRA and SLI here; bit 31 stays zero.
+		unsigned, full, fixed: bool | 1,
+	}
+	assert(neon_shift_fits(operation, size, count) && destination < REGISTER_COUNT && source < REGISTER_COUNT)
+	// The highest set bit of immh:immb marks the lane width in bits (8 per byte).
+	// Right shifts count down from twice that width.
+	width     := size * 8
+	immediate := width + count if operation == .SLI else 2 * width - count
+	return transmute(u32) Instruction {
+		destination = destination, source = source, operation = operation, immediate_form = true, immediate = immediate,
+		group = .Shift_Immediate, unsigned = true, full = true,
+	}
+}

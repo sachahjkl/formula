@@ -1,0 +1,254 @@
+#module arm64
+
+#import "std:arch"
+encoding :: #import "std:arch/arm64"
+#import "std:binary/image"
+#import "../../backend"
+#import "../../checker"
+#import "../../ir"
+
+// A complete zero word is UDF #0. It traps on a fallthrough or an unbound stub.
+PROCEDURE_PADDING :: u8(0)
+
+emit_foreign_stub :: proc(buffer: ^arch.Byte_Buffer) {
+	arch.buffer_append_zeros(buffer, image.ARM64_STUB_BYTES)
+}
+
+// A worker owns one emitter until it publishes the complete procedure or discards its mark.
+Emitter :: struct {
+	cg:         ^backend.Codegen,
+	function:   ^ir.Ir_Function,
+	allocation: ^backend.Register_Allocation,
+	static_slot_base:    u32,
+	parameter_locations: []Argument_Location,
+	parameter_offsets:   []i32,
+	result_offset:       i32,
+	result_layout:       Value_Layout,
+}
+
+word :: proc(emitter: ^Emitter, instruction: u32) {
+	arch.emit_u32(&emitter.cg.code, instruction)
+}
+
+patch_word :: proc(emitter: ^Emitter, place, instruction: u32) {
+	arch.patch_u32(&emitter.cg.code, place, instruction)
+}
+
+refuse :: proc(emitter: ^Emitter, location := #caller_location) {
+	if emitter.cg.report.lowering.reason == .None {
+		emitter.cg.report.lowering = {reason = .Construct, place = location, file_index = checker.NO_FILE}
+	}
+}
+
+move_integer :: proc(emitter: ^Emitter, destination, source: u8) {
+	if destination != source do word(emitter, encoding.binary(.ORR, true, destination, ZR, source))
+}
+
+integer_constant :: proc(emitter: ^Emitter, destination: u8, bits: u64) {
+	// Choose the initial fill from the high bits. A negative small constant then occupies one word.
+	HALFWORD_BITS :: size_of(u16) * BITS_PER_BYTE
+	TOP_SHIFT :: GENERAL_BITS - HALFWORD_BITS
+	fill  := u32(max(u16)) if bits >> TOP_SHIFT == u64(max(u16)) else u32(0)
+	first := true
+
+	for shift := u32(0); shift <= TOP_SHIFT; shift += HALFWORD_BITS {
+		part := u32(u16(bits >> shift))
+		if part == fill && (!first || shift != TOP_SHIFT) do continue
+		if first {
+			operation := encoding.Move_Wide.MOVZ if fill == 0 else encoding.Move_Wide.MOVN
+			word(emitter, encoding.move_wide(operation, true, destination, part ~ fill, shift))
+			first = false
+		} else {
+			word(emitter, encoding.move_wide(.MOVK, true, destination, part, shift))
+		}
+	}
+}
+
+// x12 and x13 never hold operands across a call to a materialization or memory helper.
+address :: proc(emitter: ^Emitter, destination, base: u8, offset: i64) {
+	if offset == 0 && destination == base do return
+	operation := encoding.Arithmetic.SUB if offset < 0 else encoding.Arithmetic.ADD
+	magnitude := u64(0) - u64(offset) if offset < 0 else u64(offset)
+	// One shifted and one unshifted ADD or SUB cover two adjacent 12-bit fields.
+	FIELD_BITS :: 12
+	if magnitude < 1 << (2 * FIELD_BITS) {
+		high   := u32(magnitude >> FIELD_BITS)
+		low    := u32(magnitude % (1 << FIELD_BITS))
+		source := base
+		if high != 0 {
+			word(emitter, encoding.arithmetic_immediate(operation, true, destination, source, high, true))
+			source = destination
+		}
+		if low != 0 || high == 0 do word(emitter, encoding.arithmetic_immediate(operation, true, destination, source, low, false))
+		return
+	}
+	// Register 31 in a shifted-register ADD is the zero register.
+	source := base
+	if base == SP {
+		word(emitter, encoding.arithmetic_immediate(.ADD, true, X13, SP, 0, false))
+		source = X13
+	}
+	integer_constant(emitter, X12, u64(offset))
+	word(emitter, encoding.arithmetic_register(.ADD, true, X13, source, X12))
+	if destination == SP {
+		word(emitter, encoding.arithmetic_immediate(.ADD, true, SP, X13, 0, false))
+	} else {
+		move_integer(emitter, destination, X13)
+	}
+}
+
+access :: proc(emitter: ^Emitter, operation: encoding.Access, register, base: u8, offset: i64) {
+	if encoding.scaled_fits(operation, offset) {
+		word(emitter, encoding.access_scaled(operation, register, base, offset))
+	} else if encoding.unscaled_fits(offset) {
+		word(emitter, encoding.access_unscaled(operation, register, base, offset))
+	} else {
+		address(emitter, X13, base, offset)
+		word(emitter, encoding.access_scaled(operation, register, X13, 0))
+	}
+}
+
+// A cross-build probes the target's stack pages. Apple Silicon maps 16 KiB per page.
+reserve_stack :: proc(emitter: ^Emitter, bytes: u32) {
+	STACK_PAGE :: 16 * 1024
+	// SUB immediate shifts its immediate left by 12 when the shift bit is set.
+	SHIFTED_UNIT :: 1 << 12
+	pages := bytes / STACK_PAGE
+	if pages != 0 {
+		integer_constant(emitter, X12, u64(pages))
+		loop := emitter.cg.code.length
+		word(emitter, encoding.arithmetic_immediate(.SUB, true, SP, SP, STACK_PAGE / SHIFTED_UNIT, true))
+		// Touch every crossed page so large frames cannot skip the stack guard.
+		word(emitter, encoding.access_scaled(.STRX, ZR, SP, 0))
+		word(emitter, encoding.arithmetic_immediate(.SUBS, true, X12, X12, 1, false))
+		word(emitter, encoding.branch_condition(.NE, i64(loop) - i64(emitter.cg.code.length)))
+	}
+	address(emitter, SP, SP, -i64(bytes % STACK_PAGE))
+}
+
+direct_call :: proc(emitter: ^Emitter, symbol: u32) {
+	backend.add_patch(emitter.cg, .Branch_26, .Procedure, emitter.cg.code.length, symbol)
+	word(emitter, encoding.branch(true, 0))
+}
+
+image_address :: proc(emitter: ^Emitter, destination: u8, kind: backend.Patch_Target, target: u32, file_offset: u32 = 0) {
+	backend.add_patch(emitter.cg, .Page_Address, kind, emitter.cg.code.length, target, file_offset)
+	word(emitter, encoding.adrp(destination, 0))
+	word(emitter, encoding.arithmetic_immediate(.ADD, true, destination, destination, 0, false))
+}
+
+// Darwin's TLV resolver preserves every vector register and all general registers except x0, x16, x17 and LR.
+// Keep even the scratch operands: an address can be the last operand materialized for a store or an atomic update.
+@(private)
+thread_address :: proc(emitter: ^Emitter, destination: u8, symbol: u32) {
+	SCRATCH_BYTES :: 2 * size_of(u64)
+	backend.stack_scratch(emitter.cg, SCRATCH_BYTES)
+	word(emitter, encoding.access_pair(false, .Pre_Index, X16, X17, SP, -SCRATCH_BYTES))
+	move_integer(emitter, X13, X0)
+	image_address(emitter, X0, .Thread_Local, symbol)
+	access(emitter, .LDRX, X16, X0, 0)
+	word(emitter, encoding.branch_register(.BLR, X16))
+	program   := emitter.cg.program
+	alignment := program.types[program.symbols[symbol].type_id].align
+	if alignment > THREAD_BLOCK_ALIGNMENT {
+		// The greatest adjustment is alignment minus one guaranteed unit. Stay within the reserved padding.
+		address(emitter, X0, X0, i64(alignment) - THREAD_BLOCK_ALIGNMENT)
+		integer_constant(emitter, X16, u64(0) - u64(alignment))
+		word(emitter, encoding.binary(.AND, true, X0, X0, X16))
+	}
+	word(emitter, encoding.access_pair(true, .Post_Index, X16, X17, SP, SCRATCH_BYTES))
+	move_integer(emitter, destination, X0)
+	if destination != X0 do move_integer(emitter, X0, X13)
+}
+
+integer_value :: proc(emitter: ^Emitter, operand: ir.Value_Id, scratch: u8) -> u8 {
+	function := emitter.function
+	value    := ir.ir_operand(function, operand)
+	argument := function.operand_a[value]
+	#partial switch function.ops[value] {
+	case .Constant:
+		integer_constant(emitter, scratch, u64(function.constants[value]))
+	case .Slot:
+		offset := emitter.allocation.value_slot[value]
+		if function.flags[value] & ir.FLAG_SLOT_STATIC != 0 {
+			image_address(emitter, scratch, .Data, emitter.static_slot_base + u32(offset))
+		} else {
+			address(emitter, scratch, X29, i64(offset))
+		}
+	case .Global_Address:
+		symbol := &emitter.cg.program.symbols[argument]
+		if symbol.kind == .Const && symbol.const_is_array {
+			image_address(emitter, scratch, .Rodata, symbol.rodata_offset)
+		} else if symbol.is_thread_local {
+			thread_address(emitter, scratch, argument)
+		} else {
+			image_address(emitter, scratch, .Data, symbol.global_offset)
+		}
+	case .Rodata_Address:
+		literal := &function.strings[argument]
+		if literal.loaded_file != 0 {
+			image_address(emitter, scratch, .Loaded_File, literal.loaded_file, literal.file_offset)
+		} else {
+			image_address(emitter, scratch, backend.rodata_patch_target(emitter.cg), backend.rodata_add_string(emitter.cg, literal.text))
+		}
+	case .Procedure_Address:
+		image_address(emitter, scratch, .Procedure, argument)
+	case:
+		register := emitter.allocation.value_reg[value]
+		if register != backend.SPILLED do return register
+		access(emitter, .LDRX, scratch, X29, i64(emitter.allocation.value_slot[value]))
+	}
+	return scratch
+}
+
+// Every integer home contains the canonical extension of its IR type, including a spill on the stack.
+store_integer :: proc(emitter: ^Emitter, value: ir.Value_Id, source: u8) {
+	kind     := emitter.function.types[value]
+	register := emitter.allocation.value_reg[value]
+	offset   := emitter.allocation.value_slot[value]
+	if register == backend.SPILLED && offset == 0 do return
+	destination := register if register != backend.SPILLED else u8(X14)
+	if kind == .Integer_64 {
+		move_integer(emitter, destination, source)
+	} else {
+		operation := encoding.Bitfield.SBFM if ir.ir_type_is_signed_integer(kind) else encoding.Bitfield.UBFM
+		word(emitter, encoding.bitfield(operation, true, destination, source, 0, ir.ir_type_bits(kind) - 1))
+	}
+	if register == backend.SPILLED do access(emitter, .STRX, destination, X29, i64(offset))
+}
+
+float_value :: proc(emitter: ^Emitter, operand: ir.Value_Id, scratch: u8) -> u8 {
+	function := emitter.function
+	value    := ir.ir_operand(function, operand)
+	kind     := function.types[value]
+	if function.ops[value] == .Constant {
+		integer_constant(emitter, X12, u64(function.constants[value]))
+		word(emitter, encoding.float_move(true, kind == .Float_64, scratch, X12))
+		return scratch
+	}
+	register := emitter.allocation.value_reg[value]
+	if register != backend.SPILLED do return register
+	operation := encoding.Access.LDRS if kind == .Float_32 else encoding.Access.LDRD
+	if ir.ir_type_is_vector(kind) do operation = .LDRQ
+	access(emitter, operation, scratch, X29, i64(emitter.allocation.value_slot[value]))
+	return scratch
+}
+
+store_float :: proc(emitter: ^Emitter, value: ir.Value_Id, source: u8) {
+	kind     := emitter.function.types[value]
+	register := emitter.allocation.value_reg[value]
+	if register != backend.SPILLED {
+		if register == source do return
+		if kind == .Vector_128 {
+			word(emitter, encoding.move_vector(register, source))
+		} else {
+			word(emitter, encoding.float_unary(.FMOV, kind == .Float_64, register, source))
+		}
+		return
+	}
+	offset := emitter.allocation.value_slot[value]
+	if offset == 0 do return
+	operation := encoding.Access.STRS if kind == .Float_32 else encoding.Access.STRD
+	if ir.ir_type_is_vector(kind) do operation = .STRQ
+	access(emitter, operation, source, X29, i64(offset))
+}

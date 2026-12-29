@@ -10,6 +10,10 @@ A native workspace and a direct build can use the same writers because they supp
 It records bytes, rebases, references, procedures, globals, exports and line information.
 Keep target and library selection in the compiler. Keep native file layout in `std:binary`.
 
+The [Darwin writer](darwin.md) consumes the same image for a Mach-O object and a signed executable.
+The child workspace owns its deployment version, thread storage and hosted entry.
+The build program can run on a different system. Reading these values from its target gives the wrong load commands.
+
 Native images and Wasm use the same reachability walk. Allocate one mark per symbol.
 The roots can also include the startup procedure. Widen the symbol count before adding this slot.
 At the last 32-bit count, adding first gave the native writer empty tables.
@@ -81,6 +85,11 @@ An object without `main` uses each concrete procedure and global of the root mod
 Select the startup procedure once per native image. Layout, lowering and the merge of worker data must use the same symbol. An object without `main` is a library. Calling a procedure named `entry` in that library must not reset its globals or static locals. A build program can use a parameterless `entry` in a workspace without `main`. A Modus module has no startup procedure.
 
 Without a startup procedure, fold checked initializers to values and constant objects without resolving names or executing code again. Materialize slice backing in the initialized part of writable data. Use the same relocation records for initializer values and constant objects. Reject an initializer that needs execution. Substituting zero changes the first read.
+
+An object without a startup procedure stores the program's context defaults in initialized writable data, as a Modus module does.
+`context_default()` and `push_context()` can read those defaults on the first call from C.
+Fold the program defaults with the static initializers. Use their data relocations for pointers, including the program's assertion handler.
+The startup procedure still owns context initialization when present.
 
 A reachable deferred aggregate folds with the same checked bindings as a static global initializer. Use the named constant's checked type to realize a byte slice from an untyped string. Read the stored value and retain its backing and offset. A loaded file has one writable allocation, even when it is empty or a view starts inside it. Aggregates that the image does not reach stay deferred.
 

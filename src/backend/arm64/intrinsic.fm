@@ -1,0 +1,88 @@
+#module arm64
+
+encoding :: #import "std:arch/arm64"
+#import "../../checker"
+#import "../../ir"
+
+emit_intrinsic :: proc(emitter: ^Emitter, value: ir.Value_Id) {
+	function := emitter.function
+	kind     := ir.Intrinsic_Kind(function.operand_a[value])
+	#partial switch kind {
+	case .Fence:
+		// A signal fence orders the compiler alone.
+		if function.constants[value] != checker.ATOMIC_ORDER_RELAXED do word(emitter, encoding.DMB_ISH)
+	case .Pause:
+		word(emitter, encoding.YIELD)
+	case .Cycle_Counter:
+		word(emitter, encoding.read_virtual_counter(X14))
+		store_integer(emitter, value, X14)
+	case .Atomic_Exchange, .Atomic_Add, .Atomic_Subtract, .Atomic_And, .Atomic_Or, .Atomic_Xor, .Atomic_Nand, .Atomic_Compare_Exchange:
+		emit_atomic_update(emitter, value, kind)
+	case:
+		// Only x86_div produces Divide_Wide.
+		refuse(emitter)
+	}
+}
+
+@(private)
+emit_atomic_update :: proc(emitter: ^Emitter, value: ir.Value_Id, kind: ir.Intrinsic_Kind) {
+	// A 64-bit atomic uses an X register; narrower accesses use a W register.
+	WIDE_ATOMIC_BYTES :: u32(size_of(u64))
+	// LDAXRB and LDAXRH zero-extend into W registers. Compare-exchange below a W width
+	// must zero-extend the expected value to match that 32-bit register width.
+	WIDE_REGISTER_BYTES :: u32(size_of(u32))
+	// A64 branch offsets count from the branch instruction. Four words reach CLREX from the
+	// failed compare, skipping STLXR, the retry branch and the success branch.
+	MISMATCH_TO_CLREX_BYTES :: 4 * encoding.INSTRUCTION_BYTES
+	// Two words from the success branch skip the one-word CLREX before the result store.
+	SUCCESS_OVER_CLREX_BYTES :: 2 * encoding.INSTRUCTION_BYTES
+
+	function := emitter.function
+	size     := u32(function.constants[value])
+	if !encoding.atomic_size_fits(size) {
+		refuse(emitter)
+		return
+	}
+
+	// Materialize all operands before LDAXR. A spill or a thread address can break the reservation.
+	list    := function.operand_c[value]
+	base    := integer_value(emitter, ir.Value_Id(function.extra.items[list + 1]), X14)
+	operand := integer_value(emitter, ir.Value_Id(function.extra.items[list + 2]), X15)
+	desired := operand
+	wide    := size == WIDE_ATOMIC_BYTES
+	if kind == .Atomic_Compare_Exchange {
+		desired = integer_value(emitter, ir.Value_Id(function.extra.items[list + 3]), X16)
+		// LDAXRB and LDAXRH zero-extend even when the expected value is negative.
+		if size < WIDE_REGISTER_BYTES {
+			word(emitter, encoding.bitfield(.UBFM, false, X15, operand, 0, size * BITS_PER_BYTE - 1))
+			operand = X15
+		}
+	}
+
+	retry := emitter.cg.code.length
+	word(emitter, encoding.atomic(.LDAXR, size, X17, base))
+	#partial switch kind {
+	case .Atomic_Compare_Exchange:
+		word(emitter, encoding.cmp(wide, X17, operand))
+		word(emitter, encoding.branch_condition(.NE, MISMATCH_TO_CLREX_BYTES))
+	case .Atomic_Add, .Atomic_Subtract:
+		operation := encoding.Arithmetic.ADD if kind == .Atomic_Add else encoding.Arithmetic.SUB
+		word(emitter, encoding.arithmetic_register(operation, wide, X16, X17, operand))
+		desired = X16
+	case .Atomic_And, .Atomic_Or, .Atomic_Xor, .Atomic_Nand:
+		operation := encoding.Binary.AND
+		if kind == .Atomic_Or do operation = .ORR
+		if kind == .Atomic_Xor do operation = .EOR
+		word(emitter, encoding.binary(operation, wide, X16, X17, operand))
+		if kind == .Atomic_Nand do word(emitter, encoding.binary(.ORN, wide, X16, ZR, X16))
+		desired = X16
+	}
+	word(emitter, encoding.stlxr(size, X12, desired, base))
+	word(emitter, encoding.compare_branch(true, false, X12, i64(retry) - i64(emitter.cg.code.length)))
+	if kind == .Atomic_Compare_Exchange {
+		// Only a comparison mismatch leaves the reservation active.
+		word(emitter, encoding.branch(false, SUCCESS_OVER_CLREX_BYTES))
+		word(emitter, encoding.CLREX)
+	}
+	store_integer(emitter, value, X17)
+}

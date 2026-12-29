@@ -4,7 +4,7 @@
 //
 // Use `thread_spawn` and `thread_join` for a caller-owned handle.
 // Use `create`, `start`, `join` and `destroy` for a heap-owned worker.
-// Linux, Windows and Modus support native workers. Bare freestanding targets reject a spawn.
+// Linux, Windows, Darwin and Modus support native workers. Bare freestanding targets reject a spawn.
 //
 // ```formula
 // #module example
@@ -54,7 +54,7 @@ Thread :: struct {
 	_name_bytes:  [64]u8, // UTF-8 OS thread name applied on worker entry
 	_name_length: u8, // byte length of `_name_bytes`
 	_heap_owned:  bool, // true when `Thread` was allocated by `create`
-	_joined:      bool, // guards against double-join between `join` and `destroy`
+	_running_id:  Atomic(int), // identifies the callback while the owner can wait for it
 }
 
 // The stack of a thread when `thread_spawn` gets no size: the stack of the main thread under the default limit of Linux
@@ -90,7 +90,9 @@ high_level_thread_body :: proc(thread: ^Thread) {
 	temp_arena := memory.growing_arena_make(os.page_allocator())
 	push_context (temp_allocator = memory.growing_arena_allocator(&temp_arena)) {
 		if thread.procedure != nil {
+			thread._running_id.store(os.current_thread_id(), .Release)
 			thread.procedure(thread)
+			thread._running_id.store(0, .Release)
 		}
 	}
 	memory.growing_arena_destroy(&temp_arena)
@@ -148,8 +150,7 @@ start_checked :: proc(thread: ^Thread) -> bool {
 	detached_reap_sweep()
 	thread.done.store(false, .Release)
 	thread._started.store(0, .Release)
-	thread._joined = false
-	spawned, ok   := thread_spawn(high_level_thread_entry, rawptr(thread))
+	spawned, ok := thread_spawn(high_level_thread_entry, rawptr(thread))
 	if !ok do return false
 	thread.handle  = spawned.handle
 	thread.backing = spawned.backing
@@ -189,7 +190,7 @@ with_data_runner :: proc(thread: ^Thread) {
 @(contract = "blocking")
 thread_join :: proc(thread: ^Thread) -> bool {
 	if thread == nil || thread.handle == nil || thread._heap_owned do return false
-	ok     := thread_join_native(thread)
+	ok     := thread_join_native(thread, retryable = false)
 	thread^ = {}
 	return ok
 }
@@ -213,24 +214,24 @@ start :: proc(thread: ^Thread) {
 	_ = start_checked(thread)
 }
 
-// Wait for a managed worker. Repeated calls have no effect.
-// The caller still owns the worker and its boxed arguments until `destroy`.
-join :: proc(thread: ^Thread) {
-	if thread == nil || thread._joined do return
-	if thread.handle != nil {
-		_ = thread_join_native(thread)
-		thread.handle  = nil
-		thread.backing = nil
-	}
-	thread._joined = true
+// Wait for a managed worker. Return true for an inactive or already joined worker.
+// On failure, the owner retains the worker and can retry the join.
+join :: proc(thread: ^Thread) -> bool {
+	if thread == nil || thread.handle == nil do return true
+	// A native wait on the calling thread can block forever.
+	running := thread._running_id.load(.Acquire)
+	if running != 0 && running == os.current_thread_id() do return false
+	if !thread_join_native(thread, retryable = true) do return false
+	thread.handle  = nil
+	thread.backing = nil
+	return true
 }
 
-// Joins thread if still active, releases any boxed argument memory, and frees thread.
-destroy :: proc(thread: ^Thread, location := #caller_location) {
-	if thread == nil do return
-	if !thread._joined && thread.handle != nil {
-		join(thread)
-	}
+// Join the worker before freeing its boxed arguments and allocation.
+// On failure, keep the worker alive so the owner can retry destruction.
+destroy :: proc(thread: ^Thread, location := #caller_location) -> bool {
+	if thread == nil do return true
+	if !join(thread) do return false
 	if len(thread._payload) > 0 {
 		payload        := thread._payload
 		thread._payload = nil
@@ -240,6 +241,7 @@ destroy :: proc(thread: ^Thread, location := #caller_location) {
 		thread._heap_owned = false
 		memory.free(thread, os.heap_allocator(), location)
 	}
+	return true
 }
 
 // Return true for nil or after the managed callback returns. A true result publishes the callback's writes.

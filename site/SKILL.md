@@ -52,8 +52,8 @@ The global flags (`--color`, `--format`, `--threads`, `-q`, `-v`) come before or
 |---|---|
 | `-O`, `--release` | Enable release optimizations (inlining, SROA, GVN, LICM, SSE2/SLP vectorization, tail-call elimination, register allocation). |
 | `--no-simd` | Disable implicit SIMD and XMM instructions (required for OS kernels). |
-| `--target linux\|windows\|modus\|linux-amd64\|linux-arm64\|windows-amd64\|modus-amd64\|freestanding-wasm64p32` | Select the system, or the system and the architecture (`--target=...` also accepted). A system alone takes the architecture of the host. A build for `linux-arm64` runs each stage up to the allocation of the registers and its verifier, then stops with the exit code 3: arm64 has no instruction selection yet. |
-| `--os-minimum <version>` | The oldest system that the program supports, read as `target.OS_MINIMUM`: Windows `10.0.<build>`, 10.0.17763 by default, or Linux `<major>.<minor>`, 4.18 by default. A use of a procedure that only a newer Windows exports needs a guard. |
+| `--target linux\|windows\|darwin\|modus\|linux-amd64\|linux-arm64\|windows-amd64\|darwin-arm64\|modus-amd64\|freestanding-wasm64p32` | Select a system or an explicit system and architecture. `darwin` selects arm64. Linux, Windows and Modus default to amd64. `linux-arm64` checks register allocation and exits with status 3. |
+| `--os-minimum <version>` | Set `target.OS_MINIMUM`. The defaults are Windows `10.0.17763`, Linux `4.18` and macOS `13.0`. macOS accepts a patch number, for example `14.2.1`. Guard imports that require a newer Windows release. |
 | `--cpu baseline\|x86-64-v3\|x86-64-v4\|native` | Select the instructions of the processor. |
 | `-o <path>`, `--out <path>` | Set the output file or the build output directory; the default is the name of the root. |
 | `--emit exe\|obj\|module\|ir` | Write an executable, a relocatable object, a Modus module or the IR. |
@@ -885,7 +885,7 @@ Rules:
 
 Calling conventions are compile-time `abi.Descriptor` constants in `std:sys/abi`:
 
-- Predefined descriptors: `abi.Formula`, `abi.Contextless`, `abi.C`, `abi.SysV`, `abi.Win64`, `abi.Preserve_All`, `abi.Naked`, `abi.Interrupt`, `abi.Syscall`; for arm64, `abi.Aapcs64` and `abi.Formula_Aapcs64`. A procedure with a body takes a convention of the architecture of its build.
+- Predefined descriptors: `abi.Formula`, `abi.Contextless`, `abi.C`, `abi.SysV`, `abi.Win64`, `abi.Preserve_All`, `abi.Naked`, `abi.Interrupt`, `abi.Syscall`; for arm64, `abi.Aapcs64`, `abi.Darwin_Aapcs64` and `abi.Formula_Aapcs64`. On Apple Silicon, `abi.C` passes unnamed arguments on the stack. A procedure with a body takes a convention of the architecture of its build.
 - Structural procedure type identity: two procedure types with equal canonical `abi.Descriptor` fields have the same `typeid`. `proc "win64" (u64) -> u64` and `proc #abi(abi.Win64) (u64) -> u64` are identical types.
 - Custom conventions define a compile-time `abi.Descriptor` constant specifying `architecture`, `integer_arguments`, `float_arguments`, `slot_pairing` (`.Independent` or `.Shared`), `integer_returns`, `float_returns`, `preserved_registers` (`abi.Register_Set`), `shadow_space`, `stack_alignment`, `aggregate_rule`, `indirect_return_mode`, `indirect_return_register`, `indirect_return_in_return_register`, `context_mode`, `variadic_arguments_rule`, and `return_kind` (`.Return`, `.Interrupt_Return`, `.Syscall_Return`, `.Naked`).
 

@@ -9,9 +9,11 @@
 #import "std:os"
 #import "std:sort"
 #import "std:lang/parser"
+#import "std:arch"
 encoder :: #import "std:arch/amd64"
 #import "../backend"
 #import "../backend/amd64"
+#import "../backend/arm64"
 #import "../checker"
 
 WS_CODE\      _CAP :: 2097152 // 2 MiB
@@ -376,7 +378,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	// A doubled read-only buffer must not consume the arena that owns the final image.
 	read_only := memory.growing_arena_make(os.page_allocator())
 	defer memory.growing_arena_destroy(&read_only)
-	ro_buf, rodata_allocated := encoder.buffer_make(WS_RODATA_CAP, memory.growing_arena_allocator(&read_only))
+	ro_buf, rodata_allocated := arch.buffer_make(WS_RODATA_CAP, memory.growing_arena_allocator(&read_only))
 	if !backend.codegen_allocated(program, rodata_allocated, WS_RODATA_CAP, " bytes to the read-only data") do return fail
 	patches, patches_allocated := memory.arena_allocate_slice(arena, backend.Patch, backend.CODEGEN_DEFAULT_PATCH_CAP)
 	if !backend.codegen_allocated(program, patches_allocated, backend.CODEGEN_DEFAULT_PATCH_CAP * size_of(backend.Patch), " bytes to the patches of the code") do return fail
@@ -389,13 +391,14 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	ws_target: backend.Target_OS = .Linux
 	if program.target_os == "Windows" {
 		ws_target = .Windows
+	} else if program.target_os == "Darwin" {
+		ws_target = .Darwin
 	} else if program.target_os == "Modus" || purpose == .Module {
 		ws_target = .Modus
 	}
 
-	// The thread-local globals of an object, and of an executable of Linux or of Windows, live in a block of each thread
-	// (src/md/features/thread_local.md); the other images keep them in their data.
-	thread_local_block := object || (purpose == .Executable && (ws_target == .Linux || ws_target == .Windows))
+	// Mach-O workspaces also need descriptors for thread-local addresses.
+	thread_local_block := object || ws_target == .Darwin || (purpose == .Executable && (ws_target == .Linux || ws_target == .Windows))
 
 	header_allocator := os.heap_allocator()
 	constant_view    := checker.image_program_view(program, arena, header_allocator)
@@ -418,7 +421,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	// Both ELF startup and C main supply the environment. Only arguments need an extra procedure root.
 	initialize_arguments_sym := u32(0)
 	environment_sym := u32(0)
-	hosted_start    := ((object || purpose == .Executable) && program.entry_symbol != 0) || (purpose == .Workspace && ws_target == .Linux)
+	hosted_start    := ((object || purpose == .Executable) && program.entry_symbol != 0) || (purpose == .Workspace && (ws_target == .Linux || ws_target == .Darwin))
 	if hosted_start {
 		if os_module, has_os := image_library_module(program, "os"); has_os {
 			arguments\  _sym := checker.lookup_module_symbol(program, os_module, "args")
@@ -459,7 +462,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	if own_elf && release {
 		// Code offsets stay relative to the image, after the ELF header.
 		size := backend.CODEGEN_DEFAULT_CODE_CAP + u32(elf.IMAGE_OFFSET)
-		buffer, allocated := encoder.buffer_make(size, memory.arena_allocator(arena))
+		buffer, allocated := arch.buffer_make(size, memory.arena_allocator(arena))
 		if allocated {
 			file_storage     = buffer.data[:buffer.capacity]
 			buffer.data      = raw_data(file_storage[elf.IMAGE_OFFSET:])
@@ -468,7 +471,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		}
 	}
 	if cg.code.data == nil {
-		buffer, allocated := encoder.buffer_make(WS_CODE_CAP, memory.arena_allocator(arena))
+		buffer, allocated := arch.buffer_make(WS_CODE_CAP, memory.arena_allocator(arena))
 		if !backend.codegen_allocated(program, allocated, WS_CODE_CAP, " bytes to the code") do return fail
 		cg.code = buffer
 	}
@@ -489,7 +492,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		}
 
 		for _ in u32(0)..<ctx_ro_size {
-			encoder.emit_u8(&cg.rodata, 0)
+			arch.emit_u8(&cg.rodata, 0)
 		}
 	}
 
@@ -513,8 +516,8 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	if !backend.codegen_buffers_kept(&cg) do return fail
 	static\  _values: []checker.Comptime_Value
 	context\ _values: []checker.Comptime_Value
-	// Only explicit uses root the program defaults in the reachability walk.
-	if purpose == .Module && program.has_context_use && program.context_type != checker.TYPE_INVALID {
+	// Without startup, callers can read the program defaults before any Formula code runs.
+	if !entry_initializes_globals && (purpose == .Object || purpose == .Module) && program.has_context_use && program.context_type != checker.TYPE_INVALID {
 		count := int(program.context_default_count)
 
 		for default in program.context_defaults[:count] {
@@ -569,8 +572,14 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 			t  := program.types[s.type_id]
 			al := t.align
 			if al < 1 do al = 1
+			slot_size := int(t.size)
+			if ws_target == .Darwin && al > arm64.THREAD_BLOCK_ALIGNMENT {
+				// Dyld aligns only the block. The selector rounds up within this slot after each TLV lookup.
+				slot_size += int(al) - arm64.THREAD_BLOCK_ALIGNMENT
+				al         = arm64.THREAD_BLOCK_ALIGNMENT
+			}
 			if al > thread_local_align do thread_local_align = al
-			if !image_allocate_slot(program, "thread-local data", &cg.tbss_size, int(t.size), int(al), &s.global_offset) do return fail
+			if !image_allocate_slot(program, "thread-local data", &cg.tbss_size, slot_size, int(al), &s.global_offset) do return fail
 			thread_local_index[sid]      = u32(tls_count)
 			thread_local_syms[tls_count] = sid
 			tls_count += 1
@@ -587,7 +596,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	if thread_local_block && purpose == .Executable && len(thread_local_syms) > 0 {
 		thread_local_extent = i64(memory.align_forward(int(cg.tbss_size), int(thread_local_align)))
 	}
-	if thread_local_block && !object && len(thread_local_syms) > 0 {
+	if thread_local_block && !object && ws_target != .Darwin && len(thread_local_syms) > 0 {
 		if thread_local_align > 64 {
 			checker.codegen_error_message(program, checker.message_one("a thread-local variable of an executable is aligned to at most 64 bytes, and one here takes ", checker.subject_value(i64(thread_local_align)), ""), "E7050")
 			return fail
@@ -640,7 +649,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 			debug_mode = .Statements
 		}
 	}
-	if (debug_mode == .Statements || (program.native_profile != nil && !release)) && cg.machine.architecture == .amd64 {
+	if debug_mode == .Statements || (program.native_profile != nil && !release) {
 		cg.source_places.allocator = memory.arena_allocator(arena)
 	}
 	if (purpose == .Executable || purpose == .Workspace) && ws_target == .Linux && !object && release && !debug_info && cg.machine.architecture == .amd64 {
@@ -653,20 +662,25 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	foreign_count := 0
 
 	// A module of modus imports no foreign procedure: the stub of one stops the process.
-	stub_kind: backend.Foreign_Stub_Kind = .Ud2 if purpose == .Module else .Jmp_Rel32_Int3
+	stub_kind: backend.Foreign_Stub_Kind = .Trap if purpose == .Module else .Import
 	if !backend.emit_all_procedures(&cg, reachable_slice, stub_kind, proc_syms, &proc_count, foreign_syms, &foreign_count, true) {
 		return fail
 	}
 	profile        := program.native_profile
 	finalize_start := checker.profile_time(profile)
 	defer if profile != nil do checker.profile_worker_span(profile, .Generate, finalize_start, checker.profile_time(profile), 0, .Finalize)
-	// A machine with no selection stops after its procedures: each one reached the verifier of its allocation, and no
-	// code exists to place (src/md/infrastructure/backends.md, "Landing 3 as planned: the reach"). The build of an
-	// executable or of an object stops there; a workspace has no code to run.
-	if cg.machine.architecture != .amd64 {
+	// The Linux arm64 reach test verifies allocations without producing an image.
+	if cg.machine.architecture == .arm64 && ws_target != .Darwin {
 		if purpose == .Executable || purpose == .Object do return checker.Workspace_Compile_Output { ok = true }
-		checker.codegen_error_message(program, checker.message_one("the instruction selection of ", checker.subject_name(backend.machine_name(cg.machine)), " is not implemented, so a workspace has no code"), "E7051")
+		checker.codegen_error_message(program, checker.message_one("the ", checker.subject_name("linux-arm64"), " target stops after register allocation verification, so a workspace has no code"), "E7051")
 		return fail
+	}
+	entry_place := i64(-1)
+	if ws_target == .Darwin && cg.startup_symbol != 0 {
+		backend.align_proc_entry(&cg.code, cg.machine.architecture)
+		entry_place = i64(arm64.emit_hosted_entry(&cg, cg.startup_symbol, initialize_arguments_sym))
+	} else if object && program.entry_symbol != 0 {
+		entry_place = i64(program.symbols[program.entry_symbol].code_offset)
 	}
 	// The entry of each export of a module of modus, after the procedures: the convention of a caller of modus
 	// (`amd64.emit_module_export_thunk`).
@@ -753,11 +767,18 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	for i in u32(0)..<cg.patch_count {
 		pt     := cg.patches[i]
 		buffer := &cg.rodata if pt.in_rodata else &cg.code
-		width  := u32(8) if pt.form == .Absolute_64 || pt.form == .Entry_Absolute_64 else u32(4)
+		width  := u32(8) if pt.form == .Absolute_64 || pt.form == .Entry_Absolute_64 || pt.form == .Page_Address else u32(4)
 		entry  := pt.form == .Entry_Absolute_64 || pt.form == .Entry_Relative_32
 		if pt.target_kind == .Deferred_Rodata || (entry && (!pt.in_rodata || pt.target_kind != .Procedure)) || !checker.constant_object_span(int(buffer.length), pt.code_offset, width) {
 			image_patch_error(program, pt.code_offset)
 			return fail
+		}
+		if pt.form == .Page_Address || pt.form == .Branch_26 {
+			if pt.in_rodata || pt.code_offset % size_of(u32) != 0 || cg.machine.architecture != .arm64 ||
+			(pt.form == .Branch_26 && pt.target_kind != .Procedure) || pt.target_kind == .None {
+				image_patch_error(program, pt.code_offset)
+				return fail
+			}
 		}
 		if pt.target_kind == .Data {
 			if pt.target > max(u32) - global_data_offset {
@@ -775,6 +796,10 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 				return fail
 			}
 			// Most patches are calls: a field of the code at a distance from a procedure.
+			if pt.form == .Branch_26 {
+				if !arm64.patch_call(&cg, pt.code_offset, procedure_offset) do return fail
+				continue
+			}
 			if pt.form == .Relative_32 && !pt.in_rodata {
 				if !image_displacement_fits(program, "a procedure reference", i64(procedure_offset) - (i64(pt.code_offset) + 4)) do return fail
 				encoder.patch_rel32(&cg.code, pt.code_offset, procedure_offset)
@@ -796,14 +821,14 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 					image_patch_error(program, pt.code_offset)
 					return fail
 				}
-				if purpose == .Executable {
+				if purpose == .Executable && pt.form != .Page_Address {
 					offset := i64(program.symbols[pt.target].global_offset)
 					if ws_target == .Linux do offset -= thread_local_extent
 					if !image_displacement_fits(program, "a thread-local reference", offset) do return fail
 				}
 			}
 			code_refs[cref_count * 3 + 0] = pt.code_offset
-			code_refs[cref_count * 3 + 1] = 4 if pt.target_kind == .Thread_Local else 5
+			code_refs[cref_count * 3 + 1] = image.ARM64_THREAD_ADDRESS if pt.form == .Page_Address else (4 if pt.target_kind == .Thread_Local else 5)
 			code_refs[cref_count * 3 + 2] = local_index
 			cref_count += 1
 			continue
@@ -826,13 +851,19 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 			image_patch_error(program, pt.code_offset)
 			return fail
 		}
-		if pt.form == .Relative_32 {
+		if pt.form == .Page_Address {
+			// Section placement determines both the page displacement and the low offset.
+			code_refs[cref_count * 3 + 0] = u32(place)
+			code_refs[cref_count * 3 + 1] = image.ARM64_ADDRESS
+			code_refs[cref_count * 3 + 2] = u32(target_place)
+			cref_count += 1
+		} else if pt.form == .Relative_32 {
 			section_reference := pt.target_kind == .Rodata || pt.target_kind == .Data
 			// A relocatable object leaves the distance between sections to its linker.
 			displacement := target_place - (place + 4)
 			if purpose != .Object || !section_reference || displacement == i64(i32(displacement)) {
 				if !image_displacement_fits(program, "a relative reference", displacement) do return fail
-				encoder.patch_u32(buffer, pt.code_offset, u32(i32(displacement)))
+				arch.patch_u32(buffer, pt.code_offset, u32(i32(displacement)))
 			}
 			if section_reference {
 				code_refs[cref_count * 3 + 0] = u32(place)
@@ -841,7 +872,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 				cref_count += 1
 			}
 		} else if pt.form == .Absolute_64 || pt.form == .Entry_Absolute_64 {
-			encoder.patch_u64(buffer, pt.code_offset, u64(target_place))
+			arch.patch_u64(buffer, pt.code_offset, u64(target_place))
 			if !backend.codegen_buffers_kept(&cg) do return fail
 			rebases[rebase_count] = u32(place)
 			rebase_count         += 1
@@ -851,7 +882,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 			displacement := target_place - place
 			if purpose != .Object || displacement == i64(i32(displacement)) {
 				if !image_displacement_fits(program, "a jump table entry", displacement) do return fail
-				encoder.patch_u32(buffer, pt.code_offset, u32(i32(displacement)))
+				arch.patch_u32(buffer, pt.code_offset, u32(i32(displacement)))
 			}
 			code_refs[cref_count * 3 + 0] = u32(place)
 			code_refs[cref_count * 3 + 1] = 3
@@ -961,7 +992,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		proc_syms     = proc_syms[:proc_count],
 		foreign_syms  = foreign_syms[:foreign_count],
 		data_size     = cg.data_size,
-		entry_place   = i64(program.symbols[program.entry_symbol].code_offset) if object && program.entry_symbol != 0 else -1,
+		.entry_place,
 		context_default_place      = i64(data_start + cg.ctx_def_data_off) if object && cg.has_ctx_runtime else -1,
 		initialize_arguments_place = i64(program.symbols[initialize_arguments_sym].code_offset) if initialize_arguments_sym != 0 else -1,
 		environment_place       = i64(data_start + program.symbols[environment_sym].global_offset) if environment_sym != 0 else -1,

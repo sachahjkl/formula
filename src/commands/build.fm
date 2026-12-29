@@ -2,17 +2,13 @@
 
 // Build, check, run, code dump, `--test`, `--impure`, and temporary child-process execution.
 
-#import "base:intrinsics"
 #import "base:target"
 #import "std:binary/elf"
 #import "std:binary/pe"
 #import "std:memory"
 #import "std:os"
 #import "std:strings"
-#import "std:text/utf16"
 #import "std:vendor"
-#import "std:sys/linux"
-#import "std:sys/windows"
 #import "std:lang/parser"
 #import "../backend"
 #import "../buildcache"
@@ -20,168 +16,25 @@
 #import "../codegen"
 #import "../trace"
 
-MS_PER_SEC :: 1000
-NS_PER_MS :: 1_000_000
-NS_PER_SEC :: 1_000_000_000
-WIN_TERMINATE_WAIT_MS :: u32(2000)
+// The test runner uses the exit status of the timeout command when its deadline expires.
 EXIT_CODE_TIMEOUT :: 124
-EXIT_CODE_EXEC_FAILED :: 127
-EXIT_CODE_SIGNAL_BASE :: 128
-WAIT_SIGNAL_MASK :: 0x7F
-WAIT_EXIT_STATUS_SHIFT :: 8
-WAIT_EXIT_STATUS_MASK :: 0xFF
 TEMP_HARNESS_SLACK_BYTES :: 4096
 
-win_append_quoted_arg :: proc(b: ^strings.Builder, arg: string) {
-	bytes        := transmute([]u8) arg
-	needs_quotes := len(bytes) == 0
-
-	for ch in bytes {
-		if ch == ' ' || ch == '\t' || ch == '"' {
-			needs_quotes = true
-			break
-		}
-	}
-
-	if !needs_quotes {
-		_, _ = strings.builder_write_string(b, arg)
-		return
-	}
-	_ = strings.builder_write_byte(b, '"')
-	backslashes := 0
-
-	for ch in bytes {
-		if ch == '\\' {
-			backslashes += 1
-		} else if ch == '"' {
-			for _ in 0..<backslashes * 2 + 1 do _ = strings.builder_write_byte(b, '\\')
-
-			_ = strings.builder_write_byte(b, '"')
-			backslashes = 0
-		} else {
-			for _ in 0..<backslashes do _ = strings.builder_write_byte(b, '\\')
-
-			backslashes = 0
-			_ = strings.builder_write_byte(b, ch)
-		}
-	}
-
-	for _ in 0..<backslashes * 2 do _ = strings.builder_write_byte(b, '\\')
-
-	_ = strings.builder_write_byte(b, '"')
-}
-
-// Executes a temporary executable with an optional timeout (seconds), then deletes it.
+// Pass each argument intact. The host implementation inherits the environment and owns command line quoting.
 @(contract = "blocking")
-exec_and_unlink :: proc(arena: ^memory.Arena, bin_path: string, extra_args: []string, envp: [^][^]u8, timeout_secs: u64) -> (exit_code: int, ok: bool) {
-	#if target.OS == .Windows {
-		_ = envp
-		scratch: utf16.Scratch
-		wapp, problem := checker.win_path_encode(arena, &scratch, bin_path)
-		if problem != .None {
-			_ = os.remove(bin_path)
-			return 1, false
-		}
-		defer utf16.scratch_release(&scratch)
-		cb := strings.builder_make(0, memory.arena_allocator(arena))
-		win_append_quoted_arg(&cb, bin_path)
+exec_and_unlink :: proc(arena: ^memory.Arena, path: string, arguments: []string) -> (exit_code: int, ok: bool) {
+	defer _ = os.remove(path)
+	command, allocated := memory.arena_allocate_slice_uninitialized(arena, string, len(arguments) + 1)
+	if !allocated do return 1, false
+	command[0] = path
 
-		for arg in extra_args {
-			_ = strings.builder_write_byte(&cb, ' ')
-			win_append_quoted_arg(&cb, arg)
-		}
+	for argument, index in arguments do command[index + 1] = argument
 
-		wcmd, wcok := checker.win_utf8_to_utf16(arena, strings.to_string(&cb))
-		if !wcok {
-			_ = os.remove(bin_path)
-			return 1, false
-		}
-		si: windows.STARTUPINFOW
-		si.cb = u32(size_of(windows.STARTUPINFOW))
-		pi: windows.PROCESS_INFORMATION
-		if !bool(windows.CreateProcessW(wapp, wcmd, nil, nil, windows.TRUE, 0, nil, nil, &si, &pi)) {
-			_ = os.remove(bin_path)
-			return 1, false
-		}
-		wait_ms := windows.INFINITE if timeout_secs == 0 else u32(timeout_secs * MS_PER_SEC)
-		wait_rc := windows.WaitForSingleObject(pi.hProcess, wait_ms)
-		if wait_rc == windows.WAIT_TIMEOUT {
-			_ = windows.TerminateProcess(pi.hProcess, EXIT_CODE_TIMEOUT)
-			_ = windows.WaitForSingleObject(pi.hProcess, WIN_TERMINATE_WAIT_MS)
-			_ = windows.CloseHandle(pi.hThread)
-			_ = windows.CloseHandle(pi.hProcess)
-			_ = os.remove(bin_path)
-			return EXIT_CODE_TIMEOUT, true
-		}
-		code: windows.DWORD = 1
-		_ = windows.GetExitCodeProcess(pi.hProcess, &code)
-		_ = windows.CloseHandle(pi.hThread)
-		_ = windows.CloseHandle(pi.hProcess)
-		_ = os.remove(bin_path)
-		return int(code), true
-	} else {
-		cpath := to_cstr(arena, bin_path)
-		if cpath == nil do return 1, false
-
-		argv_raw, argv_ok := memory.arena_allocate_bytes(arena, (len(extra_args) + 2) * size_of([^]u8), align_of([^]u8))
-		if !argv_ok do return 1, false
-		argv_buf   := ([^][^]u8)(raw_data(argv_raw))[:len(extra_args) + 2]
-		argv_buf[0] = cpath
-		argc       := 1
-
-		for arg in extra_args {
-			argv_buf[argc] = to_cstr(arena, arg)
-			argc += 1
-		}
-
-		argv_buf[argc] = nil
-		fallback_envp: [1][^]u8
-		fallback_envp[0] = nil
-		exec_envp       := envp if envp != nil else raw_data(fallback_envp[:])
-
-		pid := linux.process_fork()
-		if pid < 0 {
-			_ = os.remove(bin_path)
-			return 1, false
-		}
-		if pid == 0 {
-			_ = intrinsics.syscall(linux.SYS_EXECVE, uintptr(cpath), uintptr(&argv_buf[0]), uintptr(exec_envp))
-			_ = intrinsics.syscall(linux.SYS_EXIT, EXIT_CODE_EXEC_FAILED)
-		}
-
-		status: i32
-		if timeout_secs == 0 {
-			_ = intrinsics.syscall(linux.SYS_WAIT4, uintptr(pid), uintptr(&status), 0, 0)
-		} else {
-			deadline  := os.monotonic_nanoseconds() + i64(timeout_secs) * NS_PER_SEC
-			wnohang   := uintptr(u32(1) << u32(linux.Wait_Option.WNOHANG))
-			timed_out := false
-
-			for {
-				got := i64(intrinsics.syscall(linux.SYS_WAIT4, uintptr(pid), uintptr(&status), wnohang, 0))
-				if got == pid || got < 0 do break
-				if os.monotonic_nanoseconds() >= deadline {
-					timed_out = true
-					_         = intrinsics.syscall(linux.SYS_KILL, uintptr(pid), uintptr(u32(linux.Signal.SIGKILL)))
-					_         = intrinsics.syscall(linux.SYS_WAIT4, uintptr(pid), uintptr(&status), 0, 0)
-					break
-				}
-				_ = linux.sleep_nanoseconds(NS_PER_MS)
-			}
-
-			if timed_out {
-				_ = os.remove(bin_path)
-				return EXIT_CODE_TIMEOUT, true
-			}
-		}
-		_ = os.remove(bin_path)
-
-		sig := status & WAIT_SIGNAL_MASK
-		if sig != 0 {
-			return EXIT_CODE_SIGNAL_BASE + int(sig), true
-		}
-		return int((status >> WAIT_EXIT_STATUS_SHIFT) & WAIT_EXIT_STATUS_MASK), true
-	}
+	child, start_error := os.process_start({.command})
+	if start_error != .None do return 1, false
+	defer _ = os.process_close(&child)
+	state, wait_error := os.process_wait(&child)
+	return state.exit_code, wait_error == .None && state.exited
 }
 
 make_temp_bin_path :: proc(arena: ^memory.Arena, tag: string, seq: int) -> string {
@@ -218,6 +71,8 @@ make_temp_bin_path :: proc(arena: ^memory.Arena, tag: string, seq: int) -> strin
 emit_host_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release_mode: bool, no_simd: bool, output: ^Executable_Output = nil) -> bool {
 	#if target.OS == .Windows {
 		return codegen.emit_windows_pe(arena, program, output_path, release_mode, no_simd, image_bytes = &output.bytes if output != nil else nil)
+	} else #if target.OS == .Darwin {
+		return codegen.compile_to_macho(arena, program, output_path, release_mode, no_simd, false, .Executable, &output.bytes if output != nil else nil)
 	} else {
 		return emit_linux_executable(arena, program, output_path, release_mode, no_simd, false, output)
 	}
@@ -442,7 +297,6 @@ run_procedure_missing_error :: proc(arena: ^memory.Arena, program: ^checker.Prog
 command_run :: proc(arena: ^memory.Arena, root_path: string, procedure: string, arguments: []string, settings: ^Compile_Settings, streams: Streams) -> int {
 	release_mode := settings.release
 	no_simd      := settings.no_simd
-	envp         := process_environment(arena)
 	extra_src    := ""
 	use_custom_entry := false
 	child_args       := arguments
@@ -450,12 +304,8 @@ command_run :: proc(arena: ^memory.Arena, root_path: string, procedure: string, 
 		proc_name := procedure
 		if proc_name != "main" {
 			// The loader adds the module header after it reads the root.
-			hb := strings.builder_make(0, memory.arena_allocator(arena))
-			#if target.OS == .Windows {
-				_, _ = strings.builder_write_string(&hb, "\n#foreign _ {\n\tGetStdHandle :: proc \"win64\" (dev: u32) -> rawptr ---\n\tWriteFile :: proc \"win64\" (h: rawptr, buf: rawptr, n: u32, written: ^u32, ov: rawptr) -> i32 ---\n}\n__fm_run_entry :: proc() -> int {\n\tv := i64(")
-			} else {
-				_, _ = strings.builder_write_string(&hb, "\n#import \"base:intrinsics\"\n__fm_run_entry :: proc() -> int {\n\tv := i64(")
-			}
+			hb  := strings.builder_make(0, memory.arena_allocator(arena))
+			_, _ = strings.builder_write_string(&hb, "\n__fm_format :: #import \"std:format\"\n__fm_run_entry :: proc() -> int {\n\t__fm_format.println(\"{}\", i64(")
 			_, _ = strings.builder_write_string(&hb, proc_name)
 			_    = strings.builder_write_byte(&hb, '(')
 
@@ -464,15 +314,8 @@ command_run :: proc(arena: ^memory.Arena, root_path: string, procedure: string, 
 				_, _ = strings.builder_write_string(&hb, argument)
 			}
 
-			#if target.OS == .Windows {
-				_, _ = strings.builder_write_string(&hb, "))\n\tbuf: [32]u8\n\tpos := 0\n\tneg := v < 0\n\tmag := u64(-v) if neg else u64(v)\n\tif mag == 0 { buf[pos] = '0'; pos += 1 } else { for mag > 0 { buf[pos] = u8('0' + (mag % 10)); pos += 1; mag /= 10 } }\n\tif neg { buf[pos] = '-'; pos += 1 }\n\tfor i := 0; i < pos / 2; i += 1 { tmp := buf[i]; buf[i] = buf[pos - 1 - i]; buf[pos - 1 - i] = tmp }\n\tbuf[pos] = '\\n'\n\tpos += 1\n\tw: u32 = 0\n\t_ = WriteFile(GetStdHandle(0xFFFFFFF5), &buf[0], u32(pos), &w, nil)\n\treturn 0\n}\n")
-			} else {
-				sys_write := "64" if settings.architecture == .arm64 else "1"
-				_, _       = strings.builder_write_string(&hb, "))\n\tbuf: [32]u8\n\tpos := 0\n\tneg := v < 0\n\tmag := u64(-v) if neg else u64(v)\n\tif mag == 0 { buf[pos] = '0'; pos += 1 } else { for mag > 0 { buf[pos] = u8('0' + (mag % 10)); pos += 1; mag /= 10 } }\n\tif neg { buf[pos] = '-'; pos += 1 }\n\tfor i := 0; i < pos / 2; i += 1 { tmp := buf[i]; buf[i] = buf[pos - 1 - i]; buf[pos - 1 - i] = tmp }\n\tbuf[pos] = '\\n'\n\tpos += 1\n\t_ = intrinsics.syscall(")
-				_, _       = strings.builder_write_string(&hb, sys_write)
-				_, _       = strings.builder_write_string(&hb, ", 1, uintptr(&buf[0]), uintptr(pos))\n\treturn 0\n}\n")
-			}
-			extra_src        = strings.to_string(&hb)
+			_, _      = strings.builder_write_string(&hb, ")))\n\treturn 0\n}\n")
+			extra_src = strings.to_string(&hb)
 			use_custom_entry = true
 			child_args       = nil
 		}
@@ -527,7 +370,7 @@ command_run :: proc(arena: ^memory.Arena, root_path: string, procedure: string, 
 	}
 	// The warnings of the program come before its output; they do not stop the run.
 	if program.diagnostic_count > 0 do _, _, _ = report_errors(streams, &program, command)
-	rc, exec_ok := exec_and_unlink(arena, tmp_path, child_args, envp, 0)
+	rc, exec_ok := exec_and_unlink(arena, tmp_path, child_args)
 	if !exec_ok {
 		command_error(streams, {problem = .Operation, detail = "failed to execute compiled binary for ", subject = root_path})
 		return 1
@@ -617,6 +460,8 @@ emit_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, setting
 		return codegen.compile_to_modus(arena, program, path, settings.release, settings.no_simd, debug_info)
 	case .Wasm64p32:
 		return codegen.compile_to_wasm(arena, program, path, settings.release)
+	case .Darwin:
+		return codegen.compile_to_macho(arena, program, path, settings.release, settings.no_simd, debug_info, .Executable, &output.bytes if output != nil else nil)
 	case .Linux:
 	}
 	return emit_linux_executable(arena, program, path, settings.release, settings.no_simd, debug_info, output)
@@ -957,7 +802,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	if has_load && program.entry_symbol != 0 && program.diagnostic_count == 0 && !program.explanation_written &&
 	program.load_input_failed.load(.Relaxed) == 0 && program.workspace_count == 0 &&
 	!selection_missing(settings) && (plan.emit != .Module || settings.target == .Modus) &&
-	(!emit_obj || settings.target == .Linux || settings.target == .Windows) {
+	(!emit_obj || settings.target == .Linux || settings.target == .Windows || settings.target == .Darwin) {
 		eff_out := default_output_path(arena, plan, settings)
 		identity, problem := program_identity(arena, constant_identity, plan.identity, eff_out)
 		// A Windows identity without an explicit name uses the output path, which the cache key omits.
@@ -1094,7 +939,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 				observe_build_phase(observation, .Generate, generation_started)
 				generation_started = 0
 			}
-			rc, exec_ok := exec_and_unlink(arena, tmp_path, nil, process_environment(arena), 0)
+			rc, exec_ok := exec_and_unlink(arena, tmp_path, nil)
 			if !exec_ok {
 				return build_refused(streams, plan, .Generate, started, progress, "failed to execute --impure binary")
 			}
@@ -1106,9 +951,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	}
 	if observation != nil && generation_started == 0 do generation_started = os.monotonic_nanoseconds()
 
-	// A target with no selection of instructions runs the stages that it has on each procedure of the image of an
-	// executable or of an object, up to the verifier of the allocation, then stops with an exit code of its own
-	// (src/md/infrastructure/backends.md, "Landing 3 as planned: the reach").
+	// Exercise the complete shared pipeline even when the target has no writer.
 	if selection_missing(settings) {
 		if plan.emit == .Exe || plan.emit == .Obj {
 			purpose: codegen.Image_Purpose = .Object if plan.emit == .Obj else .Executable
@@ -1150,8 +993,10 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 			emit_ok = codegen.compile_to_elf_object(arena, program, output_path, release_mode, no_simd, plan.debug_info)
 		} else if settings.target == .Windows {
 			emit_ok = codegen.compile_to_coff_object(arena, program, output_path, release_mode, no_simd, plan.debug_info, identity)
+		} else if settings.target == .Darwin {
+			emit_ok = codegen.compile_to_macho(arena, program, output_path, release_mode, no_simd, plan.debug_info, .Object)
 		} else {
-			return build_refused(streams, plan, .Generate, started, progress, "--emit obj supports --target linux and --target windows only", 2)
+			return build_refused(streams, plan, .Generate, started, progress, "--emit obj supports --target linux, --target windows and --target darwin", 2)
 		}
 	case .Module:
 		if settings.target != .Modus {

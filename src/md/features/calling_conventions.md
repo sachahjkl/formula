@@ -6,6 +6,10 @@ Calling conventions belong in typed data, not scattered booleans (`is_c_conv`, `
 
 ## Design
 
+The [Darwin arm64 backend](../infrastructure/darwin.md) shares its aggregate classifier with the Linux arm64 verifier.
+Both preserve a homogeneous aggregate of short vectors in the vector bank.
+The Darwin C convention selects stack slots for unnamed arguments. A fixed Objective-C prototype keeps its named arguments in registers.
+
 ### Stage 1: Internal `Abi_Descriptor` in the compiler
 
 Every procedure and procedure type carries a single typed `Calling_Convention` enum value, never parallel booleans. The backend resolves `Calling_Convention` to a static `Abi_Descriptor` table entry:

@@ -1,0 +1,155 @@
+#module macho
+
+#import "std:arch/arm64"
+#import "std:binary/image"
+codec :: #import "std:bytes"
+#import "std:memory"
+#import "std:sort"
+#import "std:sys/darwin"
+
+// std:binary/image.Image.code_references records place, kind and target.
+@(private)
+REFERENCE_WIDTH :: 3
+@(private)
+JUMP_TABLE_ENTRY :: u32(3)
+@(private)
+INSTRUCTION_SIZE :: arm64.INSTRUCTION_BYTES
+@(private)
+STUB_SIZE :: image.ARM64_STUB_BYTES
+@(private)
+PAIR_SIZE :: 2 * INSTRUCTION_SIZE
+
+@(private)
+minimum_version :: proc(minimum: u64) -> (int, bool) {
+	version := darwin.DARWIN_FLOOR if minimum == 0 else minimum
+	if !darwin.version_supported(version) do return 0, false
+	major, minor, patch := darwin.version_parts(version)
+	return packed_version(int(major), int(minor), int(patch)), true
+}
+
+@(private)
+valid_sections :: proc(program: image.Image, executable: bool) -> bool {
+	if len(program.bytes) > int(max(u32)) || program.code_size < 0 || program.code_size % INSTRUCTION_SIZE != 0 do return false
+	if program.rodata_start < program.code_size || program.data_start < program.rodata_start do return false
+	if program.rodata_size < 0 || program.rodata_size > program.data_start - program.rodata_start do return false
+	if program.data_size < 0 || program.data_start > len(program.bytes) - program.data_size do return false
+	if program.entry == -1 do return !executable
+	return program.entry >= 0 && program.entry % INSTRUCTION_SIZE == 0 && program.entry <= program.code_size - INSTRUCTION_SIZE
+}
+
+// Sorting unsigned start/end pairs keeps validation linear without marking every byte of a large image.
+@(private)
+interval :: proc(start, size: int) -> u64 {
+	return u64(start) << SORT_OFFSET_SHIFT | u64(start + size)
+}
+
+@(private)
+disjoint :: proc(ranges: []u64, allocator: Allocator) -> bool {
+	if len(ranges) < 2 do return true
+	if !sort.radix_sort_u64_alloc(ranges, allocator) do return false
+	end := 0
+
+	for item in ranges {
+		if int(item >> SORT_OFFSET_SHIFT) < end do return false
+		end = int(u32(item))
+	}
+
+	return true
+}
+
+@(private)
+valid_storage :: proc(program: image.Image, ranges: []u64, allocator: Allocator) -> bool {
+	alignment := program.thread_local_align
+	if alignment < 0 || alignment > SEGMENT_ALIGNMENT || alignment & (alignment - 1) != 0 do return false
+	if len(program.thread_locals) == 0 do return program.thread_local_size == 0
+	if alignment == 0 || program.thread_local_size <= 0 || program.thread_local_size > int(max(u32)) do return false
+	count := 0
+
+	for item in program.thread_locals {
+		if item.place < 0 || item.size < 0 || item.place > program.thread_local_size - item.size do return false
+		if item.size == 0 do continue
+		ranges[count] = interval(item.place, item.size)
+		count        += 1
+	}
+
+	return disjoint(ranges[:count], allocator)
+}
+
+@(private)
+valid_target :: proc(program: image.Image, target: int, empty_end: bool) -> bool {
+	if target < program.code_size || (empty_end && target == program.code_size) do return true
+	if target >= program.rodata_start && target < program.rodata_start + program.rodata_size do return true
+	return target >= program.data_start && target < program.data_start + program.data_size
+}
+
+@(private)
+valid_image :: proc(program: image.Image, executable: bool, allocator: Allocator) -> bool {
+	if !valid_sections(program, executable) || len(program.code_references) % REFERENCE_WIDTH != 0 do return false
+	if len(program.procedures) > 1 << RELOCATION_SYMBOL_BITS || len(program.foreign) > program.code_size / STUB_SIZE do return false
+	if len(program.thread_locals) > int(max(u32)) / TLV_DESCRIPTOR_SIZE do return false
+	empty_end := false
+
+	for item in program.procedures {
+		if !valid_name(item.name) || item.size < 0 || item.place < 0 || item.place > program.code_size - item.size do return false
+		if item.place % INSTRUCTION_SIZE != 0 || item.size % INSTRUCTION_SIZE != 0 do return false
+		if item.foreign && item.size != STUB_SIZE do return false
+		if item.place == program.code_size do empty_end = true
+	}
+
+	count := len(program.foreign) + len(program.code_references) / REFERENCE_WIDTH + len(program.rebases)
+	if count > len(program.bytes) / INSTRUCTION_SIZE do return false
+	ranges, failure := memory.make_slice(u64, max(count, len(program.thread_locals)), allocator)
+	if failure != .None do return false
+	defer memory.free_slice(ranges, allocator)
+	if !valid_storage(program, ranges, allocator) do return false
+	used := 0
+
+	for item in program.foreign {
+		if item.place < 0 || item.place % INSTRUCTION_SIZE != 0 || item.place > program.code_size - STUB_SIZE do return false
+		if program.entry >= item.place && program.entry < item.place + STUB_SIZE do return false
+		if !executable && item.place > int(max(i32)) do return false
+		ranges[used] = interval(item.place, STUB_SIZE)
+		used        += 1
+	}
+
+	references := program.code_references
+
+	for index := 0; index < len(references); index += REFERENCE_WIDTH {
+		place  := int(references[index])
+		kind   := references[index + 1]
+		target := int(references[index + 2])
+		if kind == JUMP_TABLE_ENTRY {
+			// Each jump-table element is a signed displacement from its own address.
+			ENTRY_SIZE :: size_of(i32)
+			offset := place - program.rodata_start
+			if offset < 0 || offset % ENTRY_SIZE != 0 || offset > program.rodata_size - ENTRY_SIZE do return false
+			if target % INSTRUCTION_SIZE != 0 || target >= program.code_size do return false
+			if !executable && offset > int(max(i32)) do return false
+			ranges[used] = interval(place, ENTRY_SIZE)
+		} else {
+			if place % INSTRUCTION_SIZE != 0 || place > program.code_size - PAIR_SIZE do return false
+			if !executable && place + INSTRUCTION_SIZE > int(max(i32)) do return false
+			if kind == image.ARM64_THREAD_ADDRESS {
+				if target >= len(program.thread_locals) do return false
+			} else if kind != image.ARM64_ADDRESS || !valid_target(program, target, empty_end) do return false
+			ranges[used] = interval(place, PAIR_SIZE)
+		}
+		used += 1
+	}
+
+	previous := -POINTER_SIZE
+
+	for position in program.rebases {
+		place := int(position)
+		if place < previous + POINTER_SIZE || place < program.rodata_start || place > program.data_start + program.data_size - POINTER_SIZE do return false
+		if place < program.data_start && place > program.rodata_start + program.rodata_size - POINTER_SIZE do return false
+		if !executable && place - program.rodata_start > int(max(i32)) do return false
+		target := codec.unchecked_get_u64_le(program.bytes[place:])
+		if target > u64(max(u32)) || !valid_target(program, int(target), empty_end) do return false
+		ranges[used] = interval(place, POINTER_SIZE)
+		used        += 1
+		previous     = place
+	}
+
+	return disjoint(ranges[:used], allocator)
+}

@@ -17,7 +17,7 @@
 #import "std:sort"
 #import "std:strings"
 #import "std:lang/parser"
-encoder :: #import "std:arch/amd64"
+#import "std:arch"
 #import "amd64"
 #import "arm64"
 #import "../buildcache"
@@ -34,8 +34,8 @@ PARALLEL_WORKER_LOW_WATERMARK :: 2 * 1024 * 1024
 PROCEDURE_ALIGNMENT :: 16
 
 Foreign_Stub_Kind :: enum u8 {
-	Ud2 = 0, // 2-byte `ud2` (standalone ELF64 / PE32+ / Modus)
-	Jmp_Rel32_Int3 = 1, // 6-byte `jmp rel32; int3` (ELF64 .o / COFF .obj / Workspace)
+	Trap, // A freestanding image cannot resolve imports.
+	Import, // The writer fills a slot without moving the following procedures.
 }
 
 Proc_Emit_Task :: struct {
@@ -121,7 +121,6 @@ layout_error :: proc(program: ^checker.Program, symbol: u32, limit: Layout_Limit
 	return false
 }
 
-@(private = "file")
 procedure_failed :: proc(report: ^Procedure_Report) -> bool {
 	return report.storage != .None || report.layout != .None || report.displacement != 0 ||
 	report.lowering.reason != .None || report.legalization.refused || report.allocation.rule != .None
@@ -140,8 +139,9 @@ Codegen_Worker_State :: struct {
 	init_ok:      bool,
 }
 
-align_proc_entry :: proc(buf: ^encoder.Byte_Buffer) {
-	_ = buffer_align(buf, PROCEDURE_ALIGNMENT, 0, encoder.OPCODE_INT3)
+align_proc_entry :: proc(buffer: ^arch.Byte_Buffer, architecture: Architecture) {
+	padding := arm64.PROCEDURE_PADDING if architecture == .arm64 else amd64.PROCEDURE_PADDING
+	_        = buffer_align(buffer, PROCEDURE_ALIGNMENT, 0, padding)
 }
 
 cg_release_ssa_arena :: proc(cg: ^Codegen) {
@@ -207,7 +207,7 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 	a := &w.worker_arena
 	cg_raw, ok0      := memory.arena_allocate_bytes(a, size_of(Codegen), align_of(Codegen))
 	initial_capacity := min(PARALLEL_WORKER_CODE_CAP, code_bytes)
-	code_buf, ok1    := encoder.buffer_make(u32(initial_capacity), memory.arena_allocator(a))
+	code_buf, ok1    := arch.buffer_make(u32(initial_capacity), memory.arena_allocator(a))
 	p_bytes, ok2     := memory.arena_allocate_bytes_uninitialized(a, PARALLEL_WORKER_PATCH_CAP * size_of(Patch), align_of(Patch))
 	ro_bytes, ok3    := memory.arena_allocate_bytes_uninitialized(a, PARALLEL_WORKER_RODATA_OP_CAP * size_of(Rodata_Op), align_of(Rodata_Op))
 	if !ok0 || !ok1 || !ok2 || !ok3 {
@@ -285,7 +285,7 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 			}
 		}
 
-		align_proc_entry(&wcg.code)
+		align_proc_entry(&wcg.code, wcg.machine.architecture)
 		if wcg.code.overflowed {
 			wcg.code.overflowed       = false
 			task.retry_on_main_thread = true
@@ -338,17 +338,13 @@ codegen_worker_entry :: proc(raw: rawptr) {
 
 emit_foreign_stub :: proc(cg: ^Codegen, sym: ^checker.Symbol_Info, stub_kind: Foreign_Stub_Kind) {
 	sym.code_offset = cg.code.length
-	// A machine with no selection writes no stub: its build stops before the writer (`arm64.reach_procedure`).
-	if cg.machine.architecture != .amd64 {
-		sym.code_size = 0
-		return
-	}
-	if stub_kind == .Ud2 {
-		encoder.emit_ud2(&cg.code)
-	} else {
-		encoder.emit_u8(&cg.code, encoder.OPCODE_JMP_REL32) // jmp rel32
-		encoder.emit_u32(&cg.code, 0)
-		encoder.emit_u8(&cg.code, encoder.OPCODE_INT3) // int3
+	switch cg.machine.architecture {
+	case .amd64:
+		amd64.emit_foreign_stub(&cg.code, stub_kind)
+	case .arm64:
+		if cg.target == .Darwin do arm64.emit_foreign_stub(&cg.code)
+	case .wasm64p32:
+		cg.report.legalization = legalization_refuse(nil, cg.machine, ir.NO_VALUE)
 	}
 	sym.code_size = cg.code.length - sym.code_offset
 }
@@ -379,6 +375,10 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	if p.progress != nil do p.progress.procedures_generated.add(1, .Relaxed)
 	sym := &p.symbols[sym_id]
 	if sym.is_asm {
+		if cg.machine.architecture != .amd64 {
+			cg.report.legalization = legalization_refuse(nil, cg.machine, ir.NO_VALUE)
+			return
+		}
 		mark := procedure_mark(cg)
 		amd64.emit_asm_procedure(cg, sym_id)
 		if procedure_failed(&cg.report) || codegen_buffers_failed(cg) do discard_procedure(cg, sym_id, mark)
@@ -392,13 +392,25 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	case .amd64:
 		_ = amd64.ssa_emit_procedure(cg, sym_id)
 	case .arm64:
-		// No selection writes its code: each procedure reaches the verifier of its allocation, then the build stops
-		// (src/md/infrastructure/backends.md, "Landing 3 as planned: the reach").
-		_ = arm64.reach_procedure(cg, sym_id)
+		_ = arm64.emit_procedure(cg, sym_id)
 	case .wasm64p32:
 		// WebAssembly emits its modules outside the native worker pool.
 		cg.report.legalization = legalization_refuse(nil, cg.machine, ir.NO_VALUE)
 	}
+}
+
+// Several folded IR operations can name one instruction. Keep distinct source positions in emission order.
+record_source_place :: proc(cg: ^Codegen, function: ^ir.Ir_Function, value: ir.Value_Id, code_start: u32) #no_bounds_check {
+	if code_start == cg.code.length do return
+	place := function.source_places[value]
+	if !place.valid do return
+	rows := &cg.source_places
+	if rows.count > 0 {
+		previous := &rows.data[rows.count - 1]
+		if previous.code_offset == int(code_start) && previous.file == place.file && previous.offset == place.offset do return
+	}
+	row := checker.Workspace_Source_Place {symbol = cg.proc_symbol, code_offset = int(code_start), file = place.file, offset = place.offset}
+	if collections.array_append(rows, row) != .None do cg.failed = true
 }
 
 // Legalization and the release passes share one measured phase on each native target.
@@ -532,7 +544,7 @@ emit_procedures_serial :: proc(
 		// `include_foreign_in_proc_syms` only lists the stubs with the procedures, for the names of a disassembly.
 		if !reachable[sid] || s.alias_target != 0 do continue
 		if s.kind == .Proc && s.checked {
-			align_proc_entry(&cg.code)
+			align_proc_entry(&cg.code, cg.machine.architecture)
 			result: buildcache.Procedure_Result
 			start, first_patch := cg.code.length, cg.patch_count
 			if cache != nil do cg.procedure_result = &result
@@ -706,7 +718,10 @@ procedure_buffers_kept :: proc(cg: ^Codegen, symbol: u32) -> bool {
 // A failed procedure has no final counts. Checking its vectorization assertion can hide the original error.
 report_procedure :: proc(cg: ^Codegen, symbol: u32, report: ^Procedure_Report) -> bool {
 	if !procedure_failed(report) do return explanation_report(cg.program, symbol, report.explanation)
-	if report.displacement != 0 do return displacement_refused(cg.program, "a branch", report.displacement)
+	if report.displacement != 0 {
+		if cg.machine.architecture == .arm64 do return arm64.branch_refused(cg.program, report.displacement)
+		return displacement_refused(cg.program, "a branch", report.displacement)
+	}
 	if report.layout != .None do return layout_error(cg.program, symbol, report.layout)
 	if report.lowering.reason == .Storage do return ir_storage_error(cg.program, symbol, .Lowering)
 	if report.storage != .None do return ir_storage_error(cg.program, symbol, report.storage)
@@ -745,7 +760,7 @@ prepare_procedure_merge :: proc(cg: ^Codegen, tasks: []Proc_Emit_Task, results: 
 	// Reservation is optional. On failure keep the current buffer for ordinary incremental growth.
 	if !cg.code.overflowed && code_capacity > int(cg.code.capacity) && code_capacity <= int(CODEGEN_INVALID_U32) {
 		code := cg.code
-		if encoder.buffer_reserve(&code, u32(code_capacity) - code.length, code.location) do cg.code = code
+		if arch.buffer_reserve(&code, u32(code_capacity) - code.length, code.location) do cg.code = code
 	}
 	if results != nil do output = buildcache.procedure_cache_begin(cache, cg.arena, plan)
 	return output, remap_count
@@ -958,7 +973,7 @@ emit_all_procedures :: proc(
 				if profile != nil && int(sid) < len(program.procedure_spans) {
 					profile_procedure_span(program, int(sid), program.procedure_spans[sid], retried = true)
 				}
-				align_proc_entry(&cg.code)
+				align_proc_entry(&cg.code, cg.machine.architecture)
 				emit_procedure_traced(cg, sid, 0)
 				if !procedure_buffers_kept(cg, sid) do return false
 				if !report_procedure(cg, sid, &cg.report) {
@@ -972,7 +987,7 @@ emit_all_procedures :: proc(
 				}
 				wcg := workers[task.worker_index].worker_cg
 				if sid == cg.startup_symbol do cg.data_size = wcg.data_size
-				align_proc_entry(&cg.code)
+				align_proc_entry(&cg.code, cg.machine.architecture)
 				merged_start := cg.code.length
 				s.code_offset = merged_start
 				s.code_size   = task.code_len
@@ -990,7 +1005,7 @@ emit_all_procedures :: proc(
 
 				if task.code_len > 0 {
 					code := wcg.code.data[task.code_start:task.code_start + task.code_len]
-					encoder.buffer_append_bytes(&cg.code, code)
+					arch.buffer_append_bytes(&cg.code, code)
 					index := task_index - 1
 					if save_procedure_cache && procedure_results[index].valid && !cg.code.overflowed {
 						buildcache.procedure_cache_collect(&procedure_output, procedure_results[index].key, u32(index), task.code_len, task.patch_count)

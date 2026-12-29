@@ -32,6 +32,86 @@ TYPE_INFO\ _SOURCE :: #load("prelude/type_info.fm")
 COMPILER\  _SOURCE :: #load("api/workspace.fm")
 COMPILER_SNAPSHOT_SOURCE :: #load("../../library/devenv/build/profile/snapshot/snapshot.fm")
 
+// Embed the system declarations so base:runtime needs neither a std: collection nor an allocator.
+@(private = "file")
+DARWIN_MEMORY_SOURCE :: #load("../../library/sys/darwin/memory_darwin.fm")
+
+@(private = "file")
+RUNTIME_HEAP_SOURCE :: `
+#if target.OS == .Windows {
+	#foreign _ {
+		VirtualAlloc :: proc "win64" (address: rawptr, size: uint, alloc_type: u32, protect: u32) -> rawptr ---
+		VirtualFree  :: proc "win64" (address: rawptr, size: uint, free_type: u32) -> i32 ---
+	}
+	// winnt.h: reserve and commit writable pages, then release the whole reservation.
+	@(private) MEM_COMMIT :: u32(0x1000)
+	@(private) MEM_RESERVE :: u32(0x2000)
+	@(private) MEM_RELEASE :: u32(0x8000)
+	@(private) PAGE_READWRITE :: u32(0x04)
+}
+
+#if target.OS == .Linux {
+	// Linux asm-generic/unistd.h (arm64) and arch/x86/entry/syscalls/syscall_64.tbl.
+	SYS_MMAP   :: uintptr(222) if target.ARCH == .arm64 else uintptr(9)
+	SYS_MUNMAP :: uintptr(215) if target.ARCH == .arm64 else uintptr(11)
+	// Linux asm-generic/mman-common.h and asm-generic/mman.h: private writable zero pages.
+	@(private) PROT_READ :: uintptr(1)
+	@(private) PROT_WRITE :: uintptr(2)
+	@(private) MAP_PRIVATE :: uintptr(0x02)
+	@(private) MAP_ANONYMOUS :: uintptr(0x20)
+	// Linux include/linux/err.h: a failed syscall returns a negated errno.
+	@(private) MAX_ERRNO :: uintptr(4095)
+}
+
+#if target.OS == .Linux || target.OS == .Darwin {
+	// Store the mapping length before the payload. Keep the 16-byte alignment of the hosted heap.
+	@(private) HEADER_BYTES :: 16
+}
+
+heap_alloc :: proc "contextless" (size: int, zero_memory := true) -> rawptr {
+	// Fresh anonymous pages are zero even when the caller permits uninitialized memory.
+	#if target.OS == .Linux || target.OS == .Darwin {
+		if size < 0 || size > max(int) - HEADER_BYTES do return nil
+		total := uint(size + HEADER_BYTES)
+		address: rawptr
+		#if target.OS == .Darwin {
+			address = mmap(nil, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+			if uintptr(address) == MAP_FAILED do return nil
+		} else {
+			// MAP_ANONYMOUS ignores the descriptor. Pass -1 as an unsigned syscall argument.
+			mapped := intrinsics.syscall(SYS_MMAP, 0, uintptr(total), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, ~uintptr(0), 0)
+			if mapped >= ~uintptr(0) - MAX_ERRNO + 1 do return nil
+			address = rawptr(mapped)
+		}
+		(^uint)(address)^ = total
+		return rawptr(uintptr(address) + HEADER_BYTES)
+	} else #if target.OS == .Windows {
+		if size < 0 do return nil
+		return VirtualAlloc(nil, uint(max(size, 1)), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+	} else {
+		intrinsics.trap()
+		return nil
+	}
+}
+
+heap_free :: proc "contextless" (pointer: rawptr) {
+	if pointer == nil do return
+	#if target.OS == .Linux || target.OS == .Darwin {
+		start := uintptr(pointer) - HEADER_BYTES
+		total := (^uint)(start)^
+		#if target.OS == .Darwin {
+			_ = munmap(rawptr(start), total)
+		} else {
+			_ = intrinsics.syscall(SYS_MUNMAP, start, uintptr(total))
+		}
+	} else #if target.OS == .Windows {
+		_ = VirtualFree(pointer, 0, MEM_RELEASE)
+	} else {
+		intrinsics.trap()
+	}
+}
+`
+
 // The target of the build for `std:lang/build_tags`: Linux on amd64 when the command line names none.
 build_target_of :: proc(program: ^Program) -> build_tags.Target {
 	result := build_tags.Target {system = program.target_os, architecture = program.target_arch}
@@ -1882,7 +1962,7 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 	root_identity    := module_load_identity(program, norm_root, disk_base) or_return
 	_ = module_find_or_add(program, norm_root, root_output_path, program.root_collection, false, false, root_identity)
 	// Finish the program's import graph first. Only modules added after it belong exclusively to the runtime.
-	hosted         := program.target_os == "Windows" || program.target_os == "Linux" || len(program.target_os) == 0
+	hosted         := program.target_os == "Windows" || program.target_os == "Linux" || program.target_os == "Darwin" || len(program.target_os) == 0
 	implicit_start := u32(U32_MAX)
 
 	max_workers := int(program.thread_count)
@@ -2167,6 +2247,8 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 							host_os_val = "target.Os.Windows"
 						} else #if target.OS == .Linux {
 							host_os_val = "target.Os.Linux"
+						} else #if target.OS == .Darwin {
+							host_os_val = "target.Os.Darwin"
 						}
 					}
 					cb  := strings.builder_make(0, memory.arena_allocator(program.arena))
@@ -2183,9 +2265,19 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 					rb  := strings.builder_make(0, memory.arena_allocator(program.arena))
 					_, _ = strings.builder_write_string(&rb, "#module runtime\n#import \"base:intrinsics\"\n#import \"base:target\"\nBASE_CONTRACT :: ")
 					_, _ = strings.builder_write_u64(&rb, COMPILER_BASE_CONTRACT)
-					_, _ = strings.builder_write_string(&rb, "\n#if target.OS == .Windows {\n#foreign _ {\n\tVirtualAlloc :: proc \"win64\" (address: rawptr, size: uint, alloc_type: u32, protect: u32) -> rawptr ---\n\tVirtualFree  :: proc \"win64\" (address: rawptr, size: uint, free_type: u32) -> i32 ---\n}\n}\n#if target.OS == .Linux {\n\tSYS_MMAP   :: uintptr(222) if target.ARCH == .arm64 else uintptr(9)\n\tSYS_MUNMAP :: uintptr(215) if target.ARCH == .arm64 else uintptr(11)\n}\nheap_alloc :: proc \"contextless\" (size: int, zero_memory := true) -> rawptr {\n\tresult: rawptr\n\t#if target.OS == .Linux {\n\t\tif size < 0 || uintptr(size) > ~uintptr(0) - 16 do return nil\n\t\ttotal := uintptr(size) + 16\n\t\taddress := intrinsics.syscall(SYS_MMAP, 0, total, 3, 0x22, ~uintptr(0), 0)\n\t\tif address < ~uintptr(4095) {\n\t\t\t(^uintptr)(address)^ = total\n\t\t\tresult = rawptr(address + 16)\n\t\t}\n\t} else #if target.OS == .Windows {\n\t\tif size >= 0 {\n\t\t\talloc_size := uint(size) if size > 0 else uint(1)\n\t\t\tresult = VirtualAlloc(nil, alloc_size, 0x3000, 0x04)\n\t\t}\n\t} else {\n\t\tintrinsics.trap()\n\t}\n\treturn result\n}\nheap_free :: proc \"contextless\" (pointer: rawptr) {\n\t#if target.OS == .Linux {\n\t\tif pointer != nil {\n\t\t\tstart := uintptr(pointer) - 16\n\t\t\t_ = intrinsics.syscall(SYS_MUNMAP, start, (^uintptr)(start)^)\n\t\t}\n\t} else #if target.OS == .Windows {\n\t\tif pointer != nil {\n\t\t\t_ = VirtualFree(pointer, 0, 0x8000)\n\t\t}\n\t} else {\n\t\tintrinsics.trap()\n\t}\n}\n"
-					)
+					_, _ = strings.builder_write_string(&rb, RUNTIME_HEAP_SOURCE)
 					if !load_synthetic_file(program, "base:runtime/runtime.fm", strings.to_string(&rb), mod_id) do return false
+					if program.target_os == "Darwin" {
+						// Keep the embedded bindings private to runtime. The public system module owns the ABI.
+						module_name, declarations, found := strings.cut(string(DARWIN_MEMORY_SOURCE), "\n")
+						assert(found && strings.trim_space(module_name) == "#module darwin")
+						bindings, failure := strings.concatenate([]string {"#+private\n#module runtime\n", declarations}, memory.arena_allocator(program.arena))
+						if failure != .None {
+							storage_error(program, NO_FILE, 0, "the loader cannot store the Darwin memory declarations", "E5004")
+							return false
+						}
+						if !load_synthetic_file(program, "base:runtime/memory_darwin.fm", bindings, mod_id) do return false
+					}
 				} else if wave_mod_dir_err[mi] {
 					module_folder_error(program, mod_id)
 					return false

@@ -1,0 +1,132 @@
+#module darwin_runtime
+
+#import "base:runtime"
+#import "base:target"
+#import "std:memory"
+#import "std:os"
+#import "std:sys/c"
+#import "std:sys/darwin"
+#import "std:sys/dynlib"
+
+// Exercise the base heap without context. The payload must stay aligned after its mapping header.
+check_base_heap :: proc "contextless" (page_bytes: int) -> bool {
+	// Match the minimum alignment of std:sys/allocators for a 128-bit value.
+	heap_alignment :: 16
+	if runtime.heap_alloc(-1) != nil || runtime.heap_alloc(max(int)) != nil do return false
+	runtime.heap_free(nil)
+	empty := runtime.heap_alloc(0)
+	if empty == nil || uintptr(empty) % heap_alignment != 0 do return false
+	defer runtime.heap_free(empty)
+
+	// A nonmultiple of the page size checks both the first page and the final partial page.
+	size  := page_bytes + 1
+	bytes := ([^]u8)(runtime.heap_alloc(size))
+	if bytes == nil do return false
+	defer runtime.heap_free(bytes)
+	if uintptr(bytes) % heap_alignment != 0 do return false
+
+	for index in 0..<size do if bytes[index] != 0 do return false
+
+	// Two live mappings must keep their contents when the other one changes.
+	other := ([^]u8)(runtime.heap_alloc(size, zero_memory = false))
+	if other == nil do return false
+	defer runtime.heap_free(other)
+	if uintptr(other) % heap_alignment != 0 do return false
+	bytes[0]        = 1
+	bytes[size - 1] = 2
+	other[0]        = 3
+	other[size - 1] = 4
+	return bytes[0] == 1 && bytes[size - 1] == 2 && other[0] == 3 && other[size - 1] == 4
+}
+
+main :: proc() -> int {
+	assert(target.OS == .Darwin && target.ARCH == .arm64)
+	assert(c.char(-1) < 0 && c.wchar_t(-1) < 0)
+	assert(os.pid() == int(darwin.getpid()) && os.current_thread_id() != 0)
+	assert(os.processor_count() > 0 && os.monotonic_nanoseconds() > 0 && os.thread_cpu_nanoseconds() >= 0)
+	assert(len(os.args) > 0)
+	arguments, argument_error := os.command_line_arguments(context.temp_allocator)
+	assert(argument_error == .None && len(arguments) == len(os.args))
+
+	for argument, index in arguments do assert(argument == os.args[index])
+
+	path, path_error := os.executable_path(context.temp_allocator)
+	assert(path_error == .None && len(path) > 0 && path[0] == '/')
+
+	key :: "FORMULA_DARWIN_RUNTIME_TEST"
+	assert(os.set_env(key, "") == .None)
+	empty, found := os.lookup_env(key)
+	assert(found && empty == "")
+	assert(os.set_env(key, "a=b") == .None)
+	entries, environment_error := os.environ_list(context.temp_allocator)
+	assert(environment_error == .None)
+	assert(os.unset_env(key) == .None)
+	listed := false
+
+	for entry in entries do if entry == "FORMULA_DARWIN_RUNTIME_TEST=a=b" do listed = true
+
+	_, remains := os.lookup_env(key)
+	assert(listed && !remains)
+
+	library, loaded := dynlib.load_library("/usr/lib/libSystem.B.dylib")
+	assert(loaded)
+	address, resolved := dynlib.symbol_address(library, "getpid")
+	assert(resolved && address != nil)
+	assert(dynlib.unload_library(library))
+
+	// Apple Silicon uses 16 KiB VM pages. Compiler tables can commit 4 KiB at a time.
+	host_page\  _bytes :: 16 * 1024
+	table_page\ _bytes :: 4 * 1024
+	// Distinct bytes prove resets and commits preserve the contents that must remain.
+	arena_marker :: u8(42)
+	discard\      _marker :: u8(99)
+	region_first\ _marker :: u8(11)
+	region_page\  _marker :: u8(12)
+	// Two host pages let the second page be decommitted and recommitted.
+	region_pages :: 2
+	// Two pages past the retained table create dirty pages that discard zeroes.
+	discard_pages :: 2
+	page := int(darwin.getpagesize())
+	assert(page == host_page_bytes)
+	if !check_base_heap(page) do return 1
+	assert(context.allocator.procedure == os.heap_allocator().procedure)
+	assert(context.temp_allocator.procedure == os.temp_allocator().procedure)
+	os.temp_allocator_reset_thread()
+	// Force a new allocation after the thread-local scratch arena resets.
+	scratch_bytes :: 256 * 1024
+	scratch, failure := memory.allocate_bytes(scratch_bytes, allocator = context.temp_allocator)
+	assert(failure == .None && len(scratch) == scratch_bytes)
+	scratch[len(scratch) - 1] = 1
+	os.temp_allocator_destroy_thread()
+
+	// Match the driver reservation without touching every page.
+	capacity :: 4 * 1024 * 1024 * 1024
+	arena, reserved := os.arena_reserve(capacity)
+	assert(reserved && len(arena.buffer) == capacity)
+	defer os.arena_release(arena)
+	first, ok := memory.arena_allocate_bytes(&arena, table_page_bytes)
+	assert(ok)
+	first[0] = arena_marker
+	mark    := memory.arena_mark(&arena)
+	bytes, allocated := memory.arena_allocate_bytes(&arena, discard_pages * page)
+	assert(allocated)
+	bytes[page] = discard_marker
+	memory.arena_reset(&arena, mark)
+	arena = os.arena_discard(arena)
+	assert(first[0] == arena_marker && arena.touched == page && arena.buffer[page + table_page_bytes] == 0)
+
+	region, error := os.vmem_reserve(uint(region_pages * page))
+	assert(error == .None)
+	defer os.vmem_release(&region)
+	assert(os.vmem_commit(&region, 0, table_page_bytes) == .None)
+	region.bytes[0] = region_first_marker
+	assert(os.vmem_commit(&region, table_page_bytes, uint(page)) == .None)
+	region.bytes[page] = region_page_marker
+	assert(os.vmem_decommit(&region, table_page_bytes, table_page_bytes) == .Invalid_Argument)
+	assert(os.vmem_protect(&region, uint(page), uint(page), {.Read}) == .None)
+	assert(region.bytes[0] == region_first_marker && region.bytes[page] == region_page_marker)
+	assert(os.vmem_decommit(&region, uint(page), uint(page)) == .None)
+	assert(os.vmem_commit(&region, uint(page), uint(page)) == .None)
+	assert(region.bytes[0] == region_first_marker && region.bytes[page] == 0)
+	return 0
+}

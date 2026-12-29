@@ -1,0 +1,137 @@
+#+build !linux !windows
+#module sync
+
+#import "base:intrinsics"
+#import "std:temporal"
+
+// 3-state futex mutex: 0 = unlocked, 1 = locked (no waiters), 2 = locked (waiters).
+// Fast path is one uncontended atomic CAS with zero kernel calls; contended
+// threads park via `futex_wait` (Modus `Word_Wait` when hooked).
+Mutex :: struct {
+	state: Atomic(u32),
+}
+
+// Acquires mutex. Uncontended path is one atomic CAS; contended path sleeps
+// via `futex_wait` after a brief spin.
+@(contract = "blocking")
+mutex_lock :: proc "contextless" (mutex: ^Mutex) {
+	if mutex == nil do return
+	_, acquired := mutex.state.compare_exchange(0, 1, .Acquire, .Relaxed)
+	if acquired do return
+
+	// Allow a short critical section to finish before entering the kernel.
+	SPIN_LIMIT :: 16
+
+	for _ in 0..<SPIN_LIMIT {
+		if mutex.state.load(.Relaxed) == 0 {
+			_, ok := mutex.state.compare_exchange(0, 1, .Acquire, .Relaxed)
+			if ok do return
+		}
+		intrinsics.cpu_relax()
+	}
+
+	for {
+		old := mutex.state.exchange(2, .Acquire)
+		if old == 0 do return
+		futex_wait(&mutex.state, 2)
+	}
+}
+
+// Attempts to acquire mutex once without blocking, returning true on success.
+mutex_try_lock :: proc "contextless" (mutex: ^Mutex) -> bool {
+	if mutex == nil do return false
+	_, acquired := mutex.state.compare_exchange(0, 1, .Acquire, .Relaxed)
+	return acquired
+}
+
+// Releases mutex and wakes a parked waiter if any were sleeping.
+mutex_unlock :: proc "contextless" (mutex: ^Mutex) {
+	if mutex == nil do return
+	old := mutex.state.exchange(0, .Release)
+	if old == 2 {
+		futex_signal(&mutex.state)
+	}
+}
+
+// Condition variable backed by a sequence futex.
+// The zero value is ready for immediate use.
+Cond :: struct {
+	sequence: Atomic(u32),
+}
+
+// Releases mutex, sleeps until cond advances, and re-acquires mutex.
+@(contract = "blocking")
+cond_wait :: proc "contextless" (cond: ^Cond, mutex: ^Mutex) {
+	if cond == nil || mutex == nil do return
+	observed := cond.sequence.load(.Acquire)
+	mutex_unlock(mutex)
+
+	for cond.sequence.load(.Acquire) == observed {
+		futex_wait(&cond.sequence, observed)
+	}
+
+	mutex_lock(mutex)
+}
+
+// Call with the mutex held. The wait releases it and acquires it again before returning.
+// A nonpositive duration skips the timed wait. Check the predicate again after every wake.
+@(contract = "blocking")
+cond_wait_with_timeout :: proc "contextless" (cond: ^Cond, mutex: ^Mutex, duration: temporal.Duration) -> bool {
+	if cond == nil || mutex == nil do return false
+	observed := cond.sequence.load(.Acquire)
+	mutex_unlock(mutex)
+	signalled := futex_wait_with_timeout(&cond.sequence, observed, duration)
+	if !signalled {
+		signalled = cond.sequence.load(.Acquire) != observed
+	}
+	mutex_lock(mutex)
+	return signalled
+}
+
+// Advances cond and wakes one waiting caller.
+cond_signal :: proc "contextless" (cond: ^Cond) {
+	if cond == nil do return
+	_ = cond.sequence.add(1, .Release)
+	futex_signal(&cond.sequence)
+}
+
+// Advances cond and wakes all waiting callers.
+cond_broadcast :: proc "contextless" (cond: ^Cond) {
+	if cond == nil do return
+	_ = cond.sequence.add(1, .Release)
+	futex_broadcast(&cond.sequence)
+}
+
+// Counting semaphore backed by `futex_wait` / `futex_signal`.
+// The zero value has count 0 and is ready for immediate use.
+Sema :: struct {
+	count: Atomic(u32),
+}
+
+// Decrements sema, sleeping via `futex_wait` while its count is zero.
+@(contract = "blocking")
+sema_wait :: proc "contextless" (sema: ^Sema) {
+	if sema == nil do return
+
+	for {
+		current := sema.count.load(.Acquire)
+		if current > 0 {
+			_, acquired := sema.count.compare_exchange(current, current - 1, .Acquire, .Relaxed)
+			if acquired do return
+			continue
+		}
+		futex_wait(&sema.count, 0)
+	}
+}
+
+// Add permits and wake waiters. Ignore nil and nonpositive counts.
+// Keep the total within the range of u32 for portable use.
+sema_post :: proc "contextless" (sema: ^Sema, count: int = 1) {
+	if sema == nil || count <= 0 do return
+	_ = sema.count.add(u32(count), .Release)
+	if count == 1 {
+		futex_signal(&sema.count)
+	} else {
+		futex_broadcast(&sema.count)
+	}
+}

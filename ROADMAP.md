@@ -4,6 +4,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
+- **Run Formula on Apple Silicon.** Verify the [Darwin arm64 compiler](src/md/infrastructure/darwin.md) by rebuilding it on a Mac. Check Metal output against known pixels.
 - **0.24: freeze the language.** Document ownership, lifetimes, aliasing and concurrency in the [language reference](site/guide/index.html). Classify each disputed case as defined, target-specific, rejected or undefined and test each guarantee.
 - **0.24: make compiler failures reproducible.** Run [differential fuzzing](src/md/infrastructure/fuzzing.md) continuously and retain minimized regressions for every compiler fix. Require two million distinct completed seeds, stress tests for malformed and deeply nested inputs, and no open wrong-code or internal compiler errors.
 - **Verify the release self-build.** Measure the [median throughput](src/md/infrastructure/speed_budget.md#release-self-build-gate) on an idle host. Require more than one million lines per second.
@@ -41,7 +42,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 - **The counter of a loop beside its pointer adds 1** in the loop of `bitfield_packet` (one of its 115 instructions for each packet). Waits for a loop where it measures more.
 
 - **Native execution of compile-time code**: `#run` runs in an interpreter of the IR, and opt-in `--impure` builds a build program as a program of the host and runs it ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md)). Compiling `#run` to machine code in the compiler process waits for a measure that shows the interpreter above 10% of a Modus build.
-- **ARM64**: the module contract of Modus names it as a second target. Waits for a decision of the owner after the x86-64 switch; the stub of [src/md/infrastructure/backends.md](src/md/infrastructure/backends.md) keeps the shared stages ready for it.
 - **A debug backend in one pass** (the form of TPDE, 2025) or **copy-and-patch stencils**: contradicts [src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md), "Refused forms". Waits for a measure showing code generation above half of a 16-thread Modus debug build.
 - **The checker writes the IR** (the form of SemIR of Carbon): waited for a measure showing lowering above 15% of a debug build. The measure of 602dc1e gives 27% (`perf record`, one thread, a debug build of `src/driver`); the decision waits for the owner.
 - **Align the hot loops on 32 or 64 bytes**: each loop header starts on 16 bytes, and the cycles of a loop depend on where its code falls past that. `scan_json` of `json_scan` keeps its bytes and runs 5.5% more cycles when it starts 48 bytes earlier (2026-12-11). Waits for a measure over `benchmarks/` of the padding in bytes against the cycles, at each alignment.

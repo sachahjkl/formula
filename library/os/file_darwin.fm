@@ -1,0 +1,189 @@
+#module os
+
+#import "std:io"
+#import "std:sync"
+#import "std:sys/darwin"
+
+// Converts a positive Darwin errno or a POSIX function result to an OS error.
+darwin_error :: proc "contextless" (value: i32) -> Error {
+	switch value {
+	case 0: return .None
+	case darwin.ENOENT, darwin.ESRCH, darwin.ECHILD: return .Not_Found
+	case darwin.EPERM, darwin.EACCES, darwin.EROFS: return .Permission_Denied
+	case darwin.ENOMEM: return .Out_Of_Memory
+	case darwin.EEXIST: return .Already_Exists
+	case darwin.ENOTDIR: return .Invalid_Dir
+	case darwin.EISDIR, darwin.EBADF: return .Invalid_File
+	case darwin.EINVAL, darwin.ENAMETOOLONG: return .Invalid_Argument
+	case darwin.EPIPE: return .Broken_Pipe
+	case darwin.ENOTSUP, darwin.ENOSYS, darwin.EOPNOTSUPP: return .Unsupported
+	case darwin.ETIMEDOUT: return .Timeout
+	}
+	return .IO_Error
+}
+
+@(private)
+darwin_result :: proc(status: i32) -> Error {
+	if status < 0 do return darwin_error(darwin.__error()^)
+	return .None
+}
+
+@(private)
+@(contract = "blocking")
+@(contract = "filesystem")
+platform_file_open :: proc(path: string, flags: File_Flags, perm: Permissions) -> (file: File, err: Error) {
+	buffer: [darwin.PATH_MAX]u8
+	name, failure := darwin_path(path, &buffer)
+	if failure != .None do return {}, failure
+	options := darwin.O_RDONLY
+	if .Write in flags do options = darwin.O_RDWR if .Read in flags else darwin.O_WRONLY
+	if .Create in flags do options |= darwin.O_CREAT
+	if .Trunc in flags do options |= darwin.O_TRUNC
+	if .Append in flags do options |= darwin.O_APPEND
+	if .Excl in flags do options |= darwin.O_EXCL
+	if .Non_Blocking in flags do options |= darwin.O_NONBLOCK
+	if !(.Inheritable in flags) || .Close_On_Exec in flags do options |= darwin.O_CLOEXEC
+
+	for {
+		descriptor := darwin.open(name, options, i32(transmute(u32) perm))
+		if descriptor >= 0 do return File { descriptor = descriptor, kind = .Handle }
+		code := darwin.__error()^
+		if code != darwin.EINTR do return {}, darwin_error(code)
+	}
+}
+
+@(private)
+@(contract = "blocking")
+@(contract = "filesystem")
+platform_file_close :: proc(file: File) -> Error {
+	return darwin_result(darwin.close(file.descriptor))
+}
+
+// Tries an exclusive advisory lock. The last close releases the lock.
+try_lock_exclusive :: proc(file: File) -> bool {
+	if file.kind != .Handle do return false
+
+	for {
+		if darwin.flock(file.descriptor, darwin.LOCK_EX | darwin.LOCK_NB) == 0 do return true
+		if darwin.__error()^ != darwin.EINTR do return false
+	}
+}
+
+// Darwin rejects counts above INT_MAX. A negative offset selects the current position.
+@(private)
+@(contract = "blocking")
+@(contract = "filesystem")
+darwin_transfer :: proc(file: File, data: []u8, offset: i64, writing: bool) -> (total: int, err: Error) {
+	for total < len(data) {
+		size := min(len(data) - total, darwin.MAX_TRANSFER_BYTES)
+		count: int
+		if offset < 0 {
+			if writing {
+				count = darwin.write(file.descriptor, &data[total], size)
+			} else {
+				count = darwin.read(file.descriptor, &data[total], size)
+			}
+		} else if writing {
+			count = darwin.pwrite(file.descriptor, &data[total], size, offset + i64(total))
+		} else {
+			count = darwin.pread(file.descriptor, &data[total], size, offset)
+		}
+		if count < 0 {
+			code := darwin.__error()^
+			if code == darwin.EINTR do continue
+			return total, darwin_error(code)
+		}
+		if count == 0 do return total, .IO_Error if writing else .EOF
+		total += count
+		// Another read can block even after a successful short read from a pipe.
+		if !writing do break
+	}
+
+	return total
+}
+
+@(private)
+platform_file_read :: proc(file: File, buffer: []u8) -> (n: int, err: Error) {
+	return darwin_transfer(file, buffer, -1, false)
+}
+
+@(private)
+platform_file_write :: proc(file: File, data: []u8) -> (n: int, err: Error) {
+	return darwin_transfer(file, data, -1, true)
+}
+
+@(private)
+platform_file_read_at :: proc(file: File, buffer: []u8, offset: i64) -> (n: int, err: Error) {
+	return darwin_transfer(file, buffer, offset, false)
+}
+
+@(private)
+platform_file_write_at :: proc(file: File, data: []u8, offset: i64) -> (n: int, err: Error) {
+	return darwin_transfer(file, data, offset, true)
+}
+
+@(private)
+@(contract = "blocking")
+@(contract = "filesystem")
+platform_file_seek :: proc(file: File, offset: i64, whence: io.Seek_From) -> (position: i64, err: Error) {
+	position = darwin.lseek(file.descriptor, offset, i32(whence))
+	if position < 0 do return 0, darwin_error(darwin.__error()^)
+	return position
+}
+
+@(private)
+platform_file_flush :: proc(file: File) -> Error {
+	// File descriptors have no user-space buffer.
+	if file.descriptor < 0 do return .Invalid_File
+	return .None
+}
+
+@(private)
+@(contract = "blocking")
+@(contract = "filesystem")
+platform_file_sync :: proc(file: File) -> Error {
+	for darwin.fsync(file.descriptor) < 0 {
+		code := darwin.__error()^
+		if code != darwin.EINTR do return darwin_error(code)
+	}
+
+	return .None
+}
+
+@(private)
+@(contract = "blocking")
+@(contract = "filesystem")
+platform_file_truncate :: proc(file: File, length: i64) -> Error {
+	for darwin.ftruncate(file.descriptor, length) < 0 {
+		code := darwin.__error()^
+		if code != darwin.EINTR do return darwin_error(code)
+	}
+
+	return .None
+}
+
+@(private)
+platform_file_fd :: proc "contextless" (file: File) -> uintptr {
+	if file.kind == .Closed || file.kind == .Null || file.descriptor < 0 do return ~uintptr(0)
+	return uintptr(file.descriptor)
+}
+
+@(private)
+platform_pipe :: proc() -> (read_file: File, write_file: File, err: Error) {
+	// Darwin has no pipe2. Exclude spawn until both descriptors have FD_CLOEXEC.
+	sync.rw_mutex_lock(&darwin_spawn_mutex)
+	defer sync.rw_mutex_unlock(&darwin_spawn_mutex)
+	descriptors: [2]i32
+	if darwin.pipe(&descriptors) < 0 do return {}, {}, darwin_error(darwin.__error()^)
+
+	for descriptor in descriptors {
+		if darwin.fcntl(descriptor, darwin.F_SETFD, darwin.FD_CLOEXEC) < 0 {
+			failure := darwin_error(darwin.__error()^)
+			_        = darwin.close(descriptors[0])
+			_        = darwin.close(descriptors[1])
+			return {}, {}, failure
+		}
+	}
+
+	return File {descriptor = descriptors[0], kind = .Handle}, File {descriptor = descriptors[1], kind = .Handle}
+}

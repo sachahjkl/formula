@@ -28,6 +28,10 @@ Formula bootstraps from plain-text hexadecimal seeds to a self-hosted native com
 
 ## Current zero-C bootstrap chain
 
+The seed has no deployment flag. Its synthetic `base:target` uses the supported floors for Linux and Windows.
+The host can reach version guards through `std:os.process_start`, including Linux `close_range`, before self-hosting.
+Keep those floors consistent with `std:sys/linux`, `std:sys/windows` and `checker.program_glibc_minimum`.
+
 Check procedure bodies of at least 32 tokens across the library, compiler and project tools.
 Compare source tokens, not lines or procedure names. Keep literals and references
 to other procedures significant. Name both locations so the author can choose the

@@ -43,8 +43,8 @@ Put flags after the command name. Run `formula <command> --help` for the full li
 
 - `-O` (or `--release`): enables release optimization passes.
 - `--no-simd`: disables implicit SIMD and XMM instructions.
-- `--target linux|windows|modus|freestanding-wasm64p32`: selects the target. `linux-arm64` stops after register allocation verification.
-- `--os-minimum <version>`: the oldest system that the program supports (`target.OS_MINIMUM`): Windows `10.0.<build>`, 10.0.17763 by default, or Linux `<major>.<minor>`, 4.18 by default.
+- `--target linux|windows|darwin|modus|freestanding-wasm64p32`: selects the target. `darwin` and `darwin-arm64` select Apple Silicon. `linux-arm64` stops after register allocation verification.
+- `--os-minimum <version>`: sets `target.OS_MINIMUM`. The defaults are Windows `10.0.17763`, Linux `4.18` and macOS `13.0`. On macOS, use `<major>.<minor>` or `<major>.<minor>.<patch>`.
 - `--collection name=folder`: binds `#import "name:path"`.
 - `--define NAME=value` (or `-D NAME=value`): defines a `#config(NAME, default)` constant.
 - `-o <path>` (or `--out <path>`): sets the output file or build output directory.
@@ -52,6 +52,7 @@ Put flags after the command name. Run `formula <command> --help` for the full li
 ### Build a library or a WebAssembly module
 
 Use `formula build src --emit obj` to produce an object for an external linker.
+For Apple Silicon, add `--target darwin` to write a Mach-O object. See [the Mac test steps](darwin.md).
 Without `main`, the object includes the concrete procedures and globals of the root module.
 Calling a procedure named `entry` has no special effect on initialization.
 

@@ -1,0 +1,264 @@
+#module arm64
+
+encoding :: #import "std:arch/arm64"
+#import "std:collections"
+#import "std:memory"
+#import "../../backend"
+#import "../../ir"
+
+Branch :: struct {
+	place:  u32,
+	target: ir.Block_Id,
+}
+
+Flow :: struct {
+	offsets:  []u32,
+	branches: collections.Array(Branch),
+}
+
+@(private)
+jump :: proc(emitter: ^Emitter, flow: ^Flow, target: ir.Block_Id) {
+	record := Branch {emitter.cg.code.length, target}
+	if collections.array_append(&flow.branches, record) != .None {
+		_ = backend.storage_refuse(emitter.cg, .Selection)
+		return
+	}
+	word(emitter, encoding.NOP)
+}
+
+resolve_branches :: proc(emitter: ^Emitter, flow: ^Flow) -> bool {
+	for branch in collections.array_to_slice(&flow.branches) {
+		destination  := emitter.cg.code.length if branch.target == ir.NO_BLOCK else flow.offsets[branch.target]
+		displacement := i64(destination) - i64(branch.place)
+		if !encoding.branch_fits(displacement) {
+			emitter.cg.report.displacement = displacement
+			return false
+		}
+		patch_word(emitter, branch.place, encoding.branch(false, displacement))
+	}
+
+	return true
+}
+
+@(private)
+same_home :: proc(emitter: ^Emitter, left, right: ir.Value_Id) -> bool {
+	if left == right do return true
+	#partial switch emitter.function.ops[right] {
+	case .Slot, .Constant, .Global_Address, .Rodata_Address, .Procedure_Address:
+		return false
+	}
+	allocation := emitter.allocation
+	if allocation.value_reg[left] != allocation.value_reg[right] do return false
+	return allocation.value_reg[left] != backend.SPILLED || allocation.value_slot[left] == allocation.value_slot[right]
+}
+
+@(private)
+Phi_Copy :: struct {
+	input, output: ir.Value_Id,
+}
+
+// The allocator has split each critical edge. Stage multiple moves before changing any home.
+// The staging area also breaks cycles that cross a spill slot shared by different register classes.
+@(private)
+phi_copies :: proc(emitter: ^Emitter, from, to: ir.Block_Id) {
+	function     := emitter.function
+	predecessors := &function.block_predecessors[to]
+	index        := u32(0)
+
+	for index < predecessors.count && predecessors.items[index] != from do index += 1
+
+	if index == predecessors.count do return
+	list := &function.block_instructions[to]
+	// Most edges have only a few copies. Keep their staging array on the stack up to this capacity.
+	PHI_INLINE_CAPACITY :: 16
+	local: [PHI_INLINE_CAPACITY]Phi_Copy = ---
+	copies := local[:]
+	mark   := memory.arena_mark(function.arena)
+	defer memory.arena_reset(function.arena, mark)
+	count := 0
+
+	for position in u32(0)..<list.count {
+		output := list.items[position]
+		if function.ops[output] != .Phi do continue
+		arguments := function.operand_c[output]
+		if arguments == ir.IR_NO_INDEX || index >= function.extra.items[arguments] do continue
+		input := ir.ir_operand(function, ir.Value_Id(function.extra.items[arguments + 1 + index]))
+		if input == ir.NO_VALUE || same_home(emitter, output, input) do continue
+		if count == len(copies) {
+			grown, ok := memory.arena_allocate_slice_uninitialized(function.arena, Phi_Copy, int(list.count))
+			if !ok {
+				_ = backend.storage_refuse(emitter.cg, .Selection)
+				return
+			}
+			copy(grown[:count], copies[:count])
+			copies = grown
+		}
+		copies[count] = {.input, .output}
+		count        += 1
+	}
+
+	if count == 0 do return
+	if count == 1 {
+		item := copies[0]
+		if ir.ir_type_in_float_register(function.types[item.output]) {
+			store_float(emitter, item.output, float_value(emitter, item.input, V28))
+		} else {
+			store_integer(emitter, item.output, integer_value(emitter, item.input, X14))
+		}
+		return
+	}
+	// A slot must hold a full NEON register, even if the other moves are scalars.
+	STAGING_BYTES :: 16
+	if count > int(max(i32)) / STAGING_BYTES {
+		_ = backend.allocation_refuse(emitter.cg, .Stack_Frame)
+		return
+	}
+	bytes := u32(count) * STAGING_BYTES
+	backend.stack_scratch(emitter.cg, bytes)
+	reserve_stack(emitter, bytes)
+
+	for item, slot in copies[:count] {
+		kind := function.types[item.output]
+		if ir.ir_type_in_float_register(kind) {
+			register := float_value(emitter, item.input, V28)
+			access(emitter, memory_operation(kind, true), register, SP, i64(slot * STAGING_BYTES))
+		} else {
+			register := integer_value(emitter, item.input, X14)
+			access(emitter, .STRX, register, SP, i64(slot * STAGING_BYTES))
+		}
+	}
+
+	for item, slot in copies[:count] {
+		kind := function.types[item.output]
+		if ir.ir_type_in_float_register(kind) {
+			access(emitter, memory_operation(kind, false), V28, SP, i64(slot * STAGING_BYTES))
+			store_float(emitter, item.output, V28)
+		} else {
+			access(emitter, .LDRX, X14, SP, i64(slot * STAGING_BYTES))
+			store_integer(emitter, item.output, X14)
+		}
+	}
+
+	address(emitter, SP, SP, i64(bytes))
+}
+
+// Each table entry is an unconditional branch. Text stays indivisible in both Mach-O formats.
+@(private)
+emit_switch :: proc(emitter: ^Emitter, flow: ^Flow, value: ir.Value_Id) {
+	// Each table entry is a four-byte branch, so the index is scaled by four (LSL #2).
+	JUMP_TABLE_ENTRY_SHIFT :: u32(2)
+	// UBFM with immr=width-shift and imms=width-1-shift is the A64 alias of LSL #shift.
+	UBFM_LSL_ROTATE :: GENERAL_BITS - JUMP_TABLE_ENTRY_SHIFT
+	UBFM_LSL_MASK :: GENERAL_TOP_BIT - JUMP_TABLE_ENTRY_SHIFT
+	// A64 branch offsets count from the branch instruction. Two words (+8) skip the default jump.
+	SKIP_DEFAULT_JUMP_BYTES :: i64(2 * encoding.INSTRUCTION_BYTES)
+	// ADR counts from its own PC. The table starts three words after the ADR instruction.
+	TABLE_ADR_OFFSET :: i64(3 * encoding.INSTRUCTION_BYTES)
+
+	function := emitter.function
+	index    := ir.ir_operand(function, ir.Value_Id(function.operand_a[value]))
+	input    := integer_value(emitter, index, X14)
+	width    := ir.ir_type_bits(function.types[index])
+	if width < GENERAL_BITS {
+		word(emitter, encoding.bitfield(.UBFM, true, X14, input, 0, width - 1))
+		input = X14
+	}
+	list  := function.operand_c[value]
+	count := function.extra.items[list]
+	integer_constant(emitter, X15, u64(count))
+	word(emitter, encoding.cmp(true, input, X15))
+	word(emitter, encoding.branch_condition(.LO, SKIP_DEFAULT_JUMP_BYTES))
+	jump(emitter, flow, ir.Block_Id(function.operand_b[value]))
+	word(emitter, encoding.bitfield(.UBFM, true, X14, input, UBFM_LSL_ROTATE, UBFM_LSL_MASK))
+	word(emitter, encoding.adr(X15, TABLE_ADR_OFFSET))
+	word(emitter, encoding.arithmetic_register(.ADD, true, X15, X15, X14))
+	word(emitter, encoding.branch_register(.BR, X15))
+
+	for entry in u32(0)..<count do jump(emitter, flow, ir.Block_Id(function.extra.items[list + 1 + entry]))
+}
+
+emit_control :: proc(emitter: ^Emitter, flow: ^Flow, value: ir.Value_Id, block, next: ir.Block_Id) {
+	// The conditional skip branches over the single-word jump to the other block.
+	SKIP_JUMP_BYTES :: i64(2 * encoding.INSTRUCTION_BYTES)
+
+	function := emitter.function
+	#partial switch function.ops[value] {
+	case .Jump:
+		target := ir.Block_Id(function.operand_a[value])
+		phi_copies(emitter, block, target)
+		if target != next do jump(emitter, flow, target)
+	case .Branch:
+		// Only the skip uses a short conditional displacement. Both destinations can be far away.
+		condition := integer_value(emitter, ir.Value_Id(function.operand_a[value]), X14)
+		yes       := ir.Block_Id(function.operand_b[value])
+		no        := ir.Block_Id(function.operand_c[value])
+		if yes == next {
+			word(emitter, encoding.compare_branch(true, true, condition, SKIP_JUMP_BYTES))
+			jump(emitter, flow, no)
+		} else {
+			word(emitter, encoding.compare_branch(false, true, condition, SKIP_JUMP_BYTES))
+			jump(emitter, flow, yes)
+			if no != next do jump(emitter, flow, no)
+		}
+	case .Switch:
+		emit_switch(emitter, flow, value)
+	case .Return:
+		emit_result(emitter, value)
+		if next != ir.NO_BLOCK do jump(emitter, flow, ir.NO_BLOCK)
+	}
+}
+
+// A failed check cannot return to its caller. Its call can use the argument registers without spilling live values.
+emit_check :: proc(emitter: ^Emitter, value: ir.Value_Id) {
+	// BRK #1 is the check-failure syndrome used when the handler returns.
+	CHECK_BRK_SYNDROME :: 1
+	// AAPCS64 argument registers of the failure handlers: bounds gets index, length, slice flag
+	// and place; the generic trap gets message, length and place. x0 and x1 are shared names.
+	BOUNDS_INDEX\  _REGISTER :: X0
+	BOUNDS_LENGTH\ _REGISTER :: X1
+	BOUNDS_SLICE\  _REGISTER :: 2
+	BOUNDS_PLACE\  _REGISTER :: 3
+	TRAP_MESSAGE\  _REGISTER :: X0
+	TRAP_LENGTH\   _REGISTER :: X1
+	TRAP_LOCATION\ _REGISTER :: 2
+
+	function  := emitter.function
+	cg        := emitter.cg
+	program   := cg.program
+	bounds    := function.ops[value] == .Bounds
+	operand   := ir.Value_Id(function.operand_a[value])
+	condition := u32(0)
+	if bounds {
+		index  := integer_value(emitter, operand, X14)
+		length := integer_value(emitter, ir.Value_Id(function.operand_b[value]), X15)
+		word(emitter, encoding.cmp(true, index, length))
+		condition = cg.code.length
+		word(emitter, encoding.NOP)
+		move_integer(emitter, X14, index)
+		move_integer(emitter, X15, length)
+	}
+	defaults := function.flags[value] & ir.FLAG_CHECK_DEFAULT_CONTEXT != 0
+	reports  := !defaults || (program.context_default_handler && cg.has_ctx_runtime)
+	handler  := program.bounds_failed_symbol if bounds else program.trap_failed_symbol
+	if operand != ir.NO_VALUE && reports && handler != 0 && (int(handler) >= len(cg.reachable) || cg.reachable[handler]) {
+		place    := function.constants[value]
+		location := backend.rodata_add_check_place(cg, ir.trap_place_file(place), function.operand_c[value], ir.trap_place_procedure(place))
+		if bounds {
+			move_integer(emitter, BOUNDS_INDEX_REGISTER, X14)
+			move_integer(emitter, BOUNDS_LENGTH_REGISTER, X15)
+			integer_constant(emitter, BOUNDS_SLICE_REGISTER, u64(function.flags[value] & ir.FLAG_BOUNDS_SLICE != 0))
+			image_address(emitter, BOUNDS_PLACE_REGISTER, backend.rodata_patch_target(cg), location)
+		} else {
+			message := ir.ir_operand(function, operand)
+			text    := function.strings[function.operand_a[message]].text
+			image_address(emitter, TRAP_MESSAGE_REGISTER, backend.rodata_patch_target(cg), backend.rodata_add_string(cg, text))
+			integer_constant(emitter, TRAP_LENGTH_REGISTER, u64(len(text)))
+			image_address(emitter, TRAP_LOCATION_REGISTER, backend.rodata_patch_target(cg), location)
+		}
+		if defaults do image_address(emitter, X28, .Data, cg.ctx_def_data_off)
+		backend.stack_call(cg, handler, 0)
+		direct_call(emitter, handler)
+	}
+	word(emitter, encoding.brk(CHECK_BRK_SYNDROME))
+	if bounds do patch_word(emitter, condition, encoding.branch_condition(.LO, i64(cg.code.length) - i64(condition)))
+}

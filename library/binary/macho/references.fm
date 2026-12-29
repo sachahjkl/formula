@@ -1,0 +1,159 @@
+#module macho
+
+#import "std:arch/arm64"
+#import "std:binary/image"
+codec :: #import "std:bytes"
+#import "std:memory"
+
+// IP0 is the linker scratch register in AAPCS64, section 6.1.1.
+@(private)
+IP0 :: u8(16)
+
+@(private)
+address :: proc(layout: ^Layout, program: image.Image, target: int) -> (int, Section_Number) {
+	if target < program.rodata_start do return layout.text.address + target, .Text
+	return layout.data.address + target - program.rodata_start, .Data
+}
+
+@(private)
+stubs_write :: proc(file: []u8, layout: ^Layout, program: image.Image, text: []u64) -> bool {
+	for item, index in program.foreign {
+		number := image.symbol_find(layout.names, item.name) or_return
+		at     := layout.text.offset + item.place
+		if layout.executable {
+			source        := layout.text.address + item.place
+			target        := layout.data.address + layout.pointers + POINTER_SIZE * number
+			pages, offset := arm64.page_delta(i64(source), i64(target)) or_return
+			if !arm64.scaled_fits(.LDRX, i64(offset)) do return false
+			codec.unchecked_put_u32_le(file[at:], arm64.adrp(IP0, pages))
+			codec.unchecked_put_u32_le(file[at + INSTRUCTION_SIZE:], arm64.access_scaled(.LDRX, IP0, IP0, i64(offset)))
+			codec.unchecked_put_u32_le(file[at + PAIR_SIZE:], arm64.branch_register(.BR, IP0))
+		} else {
+			codec.unchecked_put_u32_le(file[at:], arm64.branch(false, 0))
+			codec.unchecked_put_u32_le(file[at + INSTRUCTION_SIZE:], arm64.NOP)
+			codec.unchecked_put_u32_le(file[at + PAIR_SIZE:], arm64.NOP)
+			relocation(text, index, item.place, layout.locals + layout.globals + number, .Branch26)
+		}
+	}
+
+	return true
+}
+
+@(private)
+page_pair :: proc(file: []u8, layout: ^Layout, text: []u64, index, synthetic, place, destination: int, thread: bool) -> bool {
+	at       := layout.text.offset + place
+	register := arm64.page_address_register(codec.unchecked_get_u32_le(file[at:]), codec.unchecked_get_u32_le(file[at + INSTRUCTION_SIZE:])) or_return
+	pages: i64
+	offset: u32
+	if layout.executable {
+		pages, offset = arm64.page_delta(i64(layout.text.address + place), i64(destination)) or_return
+	} else {
+		relocation(text, index, place, synthetic, .Tlv_Load_Page21 if thread else .Page21)
+		relocation(text, index + 1, place + INSTRUCTION_SIZE, synthetic, .Tlv_Load_Pageoff12 if thread else .Pageoff12)
+	}
+	codec.unchecked_put_u32_le(file[at:], arm64.adrp(register, pages))
+	// A TLVP relocation requires LDR. The linker can relax the load to ADD for a local definition.
+	low := arm64.access_scaled(.LDRX, register, register, 0) if thread && !layout.executable else arm64.arithmetic_immediate(.ADD, true, register, register, offset, false)
+	codec.unchecked_put_u32_le(file[at + INSTRUCTION_SIZE:], low)
+	return true
+}
+
+@(private)
+jump_entry :: proc(file: []u8, layout: ^Layout, data: []u64, index, synthetic, offset, target: int) -> bool {
+	at     := layout.data.offset + offset
+	source := layout.data.address + offset
+	destination := layout.text.address + target
+	if layout.executable {
+		distance := destination - source
+		if distance != int(i32(distance)) do return false
+		word(file, at, distance)
+	} else {
+		word(file, at, 0)
+		symbol(file, layout, synthetic, TARGET_STRING_INDEX, .Data, source, N_SECT)
+		symbol(file, layout, synthetic + 1, TARGET_STRING_INDEX, .Text, destination, N_SECT)
+		relocation(data, index, offset, synthetic, .Subtractor)
+		relocation(data, index + 1, offset, synthetic + 1, .Unsigned)
+	}
+	return true
+}
+
+@(private)
+references_write :: proc(file: []u8, layout: ^Layout, program: image.Image, text, data, descriptors: []u64) -> bool {
+	if !stubs_write(file, layout, program, text) do return false
+	synthetic  := 0
+	code_index := len(program.foreign)
+	data_index := 0
+	references := program.code_references
+
+	for index := 0; index < len(references); index += REFERENCE_WIDTH {
+		place  := int(references[index])
+		kind   := references[index + 1]
+		target := int(references[index + 2])
+		if kind == JUMP_TABLE_ENTRY {
+			if !jump_entry(file, layout, data, data_index, synthetic, place - program.rodata_start, target) do return false
+			data_index += DIFFERENCE_RELOCATIONS
+			synthetic  += DIFFERENCE_RELOCATIONS
+			continue
+		}
+		thread := kind == image.ARM64_THREAD_ADDRESS
+		destination: int
+		section_number: Section_Number
+		if thread {
+			destination    = layout.descriptors.address + target * TLV_DESCRIPTOR_SIZE
+			section_number = .Descriptors
+		} else {
+			destination, section_number = address(layout, program, target)
+		}
+		if !page_pair(file, layout, text, code_index, synthetic, place, destination, thread) do return false
+		if !layout.executable do symbol(file, layout, synthetic, TARGET_STRING_INDEX, section_number, destination, N_SECT)
+		synthetic  += 1
+		code_index += PAGE_RELOCATIONS
+	}
+
+	for position in program.rebases {
+		offset := int(position) - program.rodata_start
+		at     := layout.data.offset + offset
+		target := codec.unchecked_get_u64_le(program.bytes[int(position):])
+		destination, section_number := address(layout, program, int(target))
+		if layout.executable {
+			wide(file, at, destination)
+		} else {
+			wide(file, at, 0)
+			symbol(file, layout, synthetic, TARGET_STRING_INDEX, section_number, destination, N_SECT)
+			relocation(data, data_index, offset, synthetic, .Unsigned, .Pointer)
+			synthetic  += 1
+			data_index += 1
+		}
+	}
+
+	if layout.executable do return dynamic_write(file, layout, program)
+
+	for item, index in program.thread_locals {
+		bootstrap := image.symbol_find(layout.names, BOOTSTRAP) or_return
+		symbol(file, layout, synthetic, TARGET_STRING_INDEX, .Storage, layout.storage.address + item.place, N_SECT)
+		first := index * DESCRIPTOR_RELOCATIONS
+		relocation(descriptors, first, index * TLV_DESCRIPTOR_SIZE, layout.locals + layout.globals + bootstrap, .Unsigned, .Pointer)
+		relocation(descriptors, first + 1, index * TLV_DESCRIPTOR_SIZE + TLV_OFFSET_FIELD, synthetic, .Unsigned, .Pointer)
+		synthetic += 1
+	}
+
+	return synthetic == layout.synthetic && code_index == len(text) && data_index == len(data)
+}
+
+@(private)
+write_contents :: proc(file: []u8, layout: ^Layout, program: image.Image, allocator: Allocator) -> bool {
+	entries, failure := memory.make_slice(u64, layout.text.count + layout.data.count + layout.descriptors.count, allocator)
+	if failure != .None do return false
+	defer memory.free_slice(entries, allocator)
+	text        := entries[:layout.text.count]
+	data        := entries[layout.text.count:][:layout.data.count]
+	descriptors := entries[layout.text.count + layout.data.count:]
+	symbols_write(file, layout, program)
+	if !references_write(file, layout, program, text, data, descriptors) do return false
+	if !relocations_write(file, text, layout.text, allocator) ||
+	!relocations_write(file, data, layout.data, allocator) ||
+	!relocations_write(file, descriptors, layout.descriptors, allocator) do return false
+	if !header_write(file, layout, program) do return false
+	if layout.executable do sign(file, layout)
+	return true
+}

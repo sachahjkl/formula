@@ -18,6 +18,9 @@ You can build it from a [plain-text hexadecimal seed](https://github.com/sachahj
 
 Download the [Linux x86-64 archive](https://github.com/sachahjkl/formula/releases/latest/download/formula-linux-amd64.tar.gz)
 or the [Windows x86-64 archive](https://github.com/sachahjkl/formula/releases/latest/download/formula-windows-amd64.zip).
+
+For a Mac with Apple Silicon, use the [Darwin test archive and verification steps](docs/darwin.md).
+The archive includes the compiler, its source, the standard library and an offscreen Metal example.
 Extract it and put the directory that contains `formula` on your `PATH`.
 With Nix, run `nix shell github:sachahjkl/formula`.
 
@@ -144,14 +147,14 @@ On either system, omit `--smoke` to keep the window open.
 
 - **Memory.** Pass an allocator to a procedure or set it in the implicit context. Use slices to borrow contiguous data.
 - **Compile-time execution.** Use `#run` to compute values and `#insert` to generate source. A [build program](https://github.com/sachahjkl/formula/blob/master/tools/formulatool/build.fm) can compile another module and inspect its [build result](https://formula.modus.systems/ref/base/compiler/).
-- **Code generation.** The [checker](src/checker/) and [SSA optimizer](src/ir/) feed the [backends](src/backend/). The compiler emits Linux ELF, Windows PE, Modus modules and freestanding WebAssembly. See [target support](src/md/infrastructure/backends.md).
+- **Code generation.** The [checker](src/checker/) and [SSA optimizer](src/ir/) feed the [backends](src/backend/). The compiler emits Linux ELF, Windows PE, macOS Mach-O, Modus modules and freestanding WebAssembly. See [target support](src/md/infrastructure/backends.md).
 - **Reproducibility.** The test suite compares compiler output across worker counts. The bootstrap checks that two successive builds of the compiler produce identical bytes in each mode.
 
 ## Library and performance
 
 <!-- formulatool readme -->
 
-The [standard library](https://formula.modus.systems/ref/) contains **174 modules**.
+The [standard library](https://formula.modus.systems/ref/) contains **180 modules**.
 
 On 2026-12-16, Formula 0.21.0 (`2a5cff8`) used **1.050×** the user CPU cycles of C across **32 programs**.
 This is the geometric mean of the per-program ratios, using the best of 5 runs on Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz with clang version 18.1.8.

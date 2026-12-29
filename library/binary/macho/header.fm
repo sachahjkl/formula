@@ -1,0 +1,215 @@
+#module macho
+
+#import "std:binary/image"
+#import "std:memory"
+#import "std:crypto/sha256"
+
+@(private)
+path_command_size :: proc(fixed: int, path: string) -> int {
+	// The zero terminator is part of the command. Each following command starts on a pointer boundary.
+	return memory.align_forward(fixed + len(path) + 1, POINTER_SIZE)
+}
+
+@(private)
+plan_header :: proc(layout: ^Layout, thread_count: int) -> int {
+	sections := int(Section_Number.Storage) if thread_count > 0 else int(Section_Number.Data)
+	// Every file has one segment, the build version and both symbol tables.
+	COMMON_COMMANDS :: 4
+	layout.commands     = COMMON_COMMANDS
+	layout.command_size = size_of(Segment_Command_64) + size_of(Section_64) * sections + size_of(Build_Version_Command) +
+	size_of(Symbol_Table_Command) + size_of(Dynamic_Symbol_Command)
+	if layout.executable {
+		// Split the object segment into __PAGEZERO, __TEXT, __DATA and __LINKEDIT.
+		EXTRA_SEGMENTS :: 3
+		// dyld info, interpreter path, main entry, UUID and signature.
+		LOADER_COMMANDS :: 5
+		layout.commands     += EXTRA_SEGMENTS + LOADER_COMMANDS + len(layout.libraries)
+		layout.command_size += EXTRA_SEGMENTS * size_of(Segment_Command_64) + size_of(Dyld_Info_Command) +
+		path_command_size(size_of(Dylinker_Command), DYLINKER) + size_of(Entry_Point_Command) +
+		size_of(Uuid_Command) + size_of(Linkedit_Data_Command)
+
+		for path in layout.libraries do layout.command_size += path_command_size(size_of(Dylib_Command), path)
+	}
+	return memory.align_forward(size_of(Mach_Header_64) + layout.command_size, 1 << TEXT_ALIGNMENT_SHIFT)
+}
+
+@(private)
+command :: proc(file: []u8, at, kind, size: int) {
+	word(file, at + offset_of(Load_Command, kind), kind)
+	word(file, at + offset_of(Load_Command, size), size)
+}
+
+@(private)
+segment :: proc(file: []u8, at: int, name: string, address, extent, offset, size, protection, sections: int) -> int {
+	command(file, at, LC_SEGMENT_64, size_of(Segment_Command_64) + size_of(Section_64) * sections)
+	name_at(file, at + offset_of(Segment_Command_64, name), name)
+	wide(file, at + offset_of(Segment_Command_64, address), address)
+	wide(file, at + offset_of(Segment_Command_64, extent), extent)
+	wide(file, at + offset_of(Segment_Command_64, offset), offset)
+	wide(file, at + offset_of(Segment_Command_64, size), size)
+	word(file, at + offset_of(Segment_Command_64, max_protection), protection)
+	word(file, at + offset_of(Segment_Command_64, initial_protection), protection)
+	word(file, at + offset_of(Segment_Command_64, sections), sections)
+	return at + size_of(Segment_Command_64)
+}
+
+@(private)
+section :: proc(file: []u8, at: int, name, owner: string, item: Section, flags: int) -> int {
+	name_at(file, at + offset_of(Section_64, name), name)
+	name_at(file, at + offset_of(Section_64, segment), owner)
+	wide(file, at + offset_of(Section_64, address), item.address)
+	wide(file, at + offset_of(Section_64, size), item.size)
+	word(file, at + offset_of(Section_64, offset), item.offset)
+	word(file, at + offset_of(Section_64, alignment), item.alignment)
+	if item.count != 0 {
+		word(file, at + offset_of(Section_64, relocation_offset), item.relocation_offset)
+		word(file, at + offset_of(Section_64, relocations), item.count)
+	}
+	word(file, at + offset_of(Section_64, flags), flags)
+	return at + size_of(Section_64)
+}
+
+@(private)
+segments_write :: proc(file: []u8, layout: ^Layout) -> int {
+	sections := int(Section_Number.Storage) if layout.storage.size > 0 else int(Section_Number.Data)
+	at       := size_of(Mach_Header_64)
+	if layout.executable {
+		at = segment(file, at, "__PAGEZERO", 0, PAGE_ZERO_SIZE, 0, 0, VM_PROT_NONE, 0)
+		at = segment(file, at, "__TEXT", PAGE_ZERO_SIZE, layout.data.offset, 0, layout.data.offset, VM_PROT_READ | VM_PROT_EXECUTE, 1)
+	} else {
+		at = segment(file, at, "", 0, layout.virtual_link, layout.text.offset, layout.link - layout.text.offset, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE, sections)
+	}
+	at = section(file, at, "__text", "__TEXT", layout.text, S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)
+	if layout.executable {
+		at = segment(file, at, "__DATA", layout.data.address, layout.virtual_link - layout.data.address, layout.data.offset, layout.link - layout.data.offset, VM_PROT_READ | VM_PROT_WRITE, sections - 1)
+	}
+	at = section(file, at, "__data", "__DATA", layout.data, S_REGULAR)
+	if layout.storage.size != 0 {
+		at = section(file, at, "__thread_vars", "__DATA", layout.descriptors, S_THREAD_LOCAL_VARIABLES)
+		at = section(file, at, "__thread_bss", "__DATA", layout.storage, S_THREAD_LOCAL_ZEROFILL)
+	}
+	if layout.executable {
+		size := layout.size - layout.link
+		at    = segment(file, at, "__LINKEDIT", layout.virtual_link, memory.align_forward(size, SEGMENT_ALIGNMENT), layout.link, size, VM_PROT_READ, 0)
+	}
+	return at
+}
+
+@(private)
+loader_commands :: proc(file: []u8, layout: ^Layout, start: int) -> int {
+	at := start
+	command(file, at, LC_DYLD_INFO_ONLY, size_of(Dyld_Info_Command))
+	if layout.bind > layout.rebase {
+		word(file, at + offset_of(Dyld_Info_Command, rebase), layout.rebase)
+		word(file, at + offset_of(Dyld_Info_Command, rebase_size), layout.bind - layout.rebase)
+	}
+	if layout.symbols > layout.bind {
+		word(file, at + offset_of(Dyld_Info_Command, bind), layout.bind)
+		word(file, at + offset_of(Dyld_Info_Command, bind_size), layout.symbols - layout.bind)
+	}
+	at   += size_of(Dyld_Info_Command)
+	size := path_command_size(size_of(Dylinker_Command), DYLINKER)
+	command(file, at, LC_LOAD_DYLINKER, size)
+	word(file, at + offset_of(Dylinker_Command, name), size_of(Dylinker_Command))
+	name_at(file, at + size_of(Dylinker_Command), DYLINKER)
+	at += size
+
+	// Use the reproducible dylib timestamp of ld64. Require the baseline compatibility version 1.0.0.
+	DYLIB_TIMESTAMP :: 2
+	DYLIB_VERSION_MAJOR :: 1
+	version := packed_version(DYLIB_VERSION_MAJOR, 0, 0)
+
+	for path in layout.libraries {
+		size = path_command_size(size_of(Dylib_Command), path)
+		command(file, at, LC_LOAD_DYLIB, size)
+		word(file, at + offset_of(Dylib_Command, name), size_of(Dylib_Command))
+		word(file, at + offset_of(Dylib_Command, timestamp), DYLIB_TIMESTAMP)
+		word(file, at + offset_of(Dylib_Command, current), version)
+		word(file, at + offset_of(Dylib_Command, compatible), version)
+		name_at(file, at + size_of(Dylib_Command), path)
+		at += size
+	}
+
+	return at
+}
+
+@(private)
+packed_version :: proc(major, minor, patch: int) -> int {
+	// In loader.h the major fills the high halfword and the minor and patch each use a byte.
+	MINOR_SHIFT :: 8
+	MAJOR_SHIFT :: 2 * MINOR_SHIFT
+	return major << MAJOR_SHIFT | minor << MINOR_SHIFT | patch
+}
+
+@(private)
+identifier_write :: proc(file: []u8, offset, limit: int) {
+	// Hash with a zero UUID so two builds of the same image have the same identifier.
+	digest     := sha256.hash_bytes(file[:limit])
+	identifier := file[offset:][:UUID_BYTES]
+	copy(identifier, digest[:UUID_BYTES])
+	// RFC 9562, sections 4.1 and 4.2: set the version nibble and the two variant bits.
+	VERSION_BYTE :: 6
+	VARIANT_BYTE :: 8
+	VERSION_SHIFT :: 4
+	VARIANT_SHIFT :: 6
+	VARIANT_RFC :: 2
+	// Like ld64, mark a content-derived identifier with the name-based version.
+	NAME_VERSION :: 5
+	identifier[VERSION_BYTE] = (identifier[VERSION_BYTE] & ((1 << VERSION_SHIFT) - 1)) | (NAME_VERSION << VERSION_SHIFT)
+	identifier[VARIANT_BYTE] = (identifier[VARIANT_BYTE] & ((1 << VARIANT_SHIFT) - 1)) | (VARIANT_RFC << VARIANT_SHIFT)
+}
+
+@(private)
+header_write :: proc(file: []u8, layout: ^Layout, program: image.Image) -> bool {
+	flags := 0
+	if layout.executable {
+		flags = MH_PIE | MH_TWOLEVEL | MH_DYLDLINK | MH_NOUNDEFS
+		if layout.storage.size != 0 do flags |= MH_HAS_TLV_DESCRIPTORS
+	}
+	word(file, offset_of(Mach_Header_64, magic), MH_MAGIC_64)
+	word(file, offset_of(Mach_Header_64, cpu), CPU_TYPE_ARM | CPU_ARCH_ABI64)
+	word(file, offset_of(Mach_Header_64, subtype), CPU_SUBTYPE_ARM64_ALL)
+	word(file, offset_of(Mach_Header_64, file_type), MH_EXECUTE if layout.executable else MH_OBJECT)
+	word(file, offset_of(Mach_Header_64, commands), layout.commands)
+	word(file, offset_of(Mach_Header_64, command_size), layout.command_size)
+	word(file, offset_of(Mach_Header_64, flags), flags)
+	at         := segments_write(file, layout)
+	identifier := 0
+	if layout.executable {
+		at = loader_commands(file, layout, at)
+		command(file, at, LC_MAIN, size_of(Entry_Point_Command))
+		wide(file, at + offset_of(Entry_Point_Command, entry), layout.text.offset + program.entry)
+		at += size_of(Entry_Point_Command)
+		command(file, at, LC_UUID, size_of(Uuid_Command))
+		identifier = at + offset_of(Uuid_Command, identifier)
+		at        += size_of(Uuid_Command)
+	}
+	command(file, at, LC_BUILD_VERSION, size_of(Build_Version_Command))
+	word(file, at + offset_of(Build_Version_Command, platform), PLATFORM_MACOS)
+	word(file, at + offset_of(Build_Version_Command, minimum), layout.version)
+	word(file, at + offset_of(Build_Version_Command, sdk), layout.version)
+	at += size_of(Build_Version_Command)
+	command(file, at, LC_SYMTAB, size_of(Symbol_Table_Command))
+	word(file, at + offset_of(Symbol_Table_Command, symbols), layout.symbols)
+	word(file, at + offset_of(Symbol_Table_Command, count), layout.locals + layout.globals + len(layout.imports))
+	word(file, at + offset_of(Symbol_Table_Command, strings), layout.strings)
+	word(file, at + offset_of(Symbol_Table_Command, string_size), layout.string_size)
+	at += size_of(Symbol_Table_Command)
+	command(file, at, LC_DYSYMTAB, size_of(Dynamic_Symbol_Command))
+	word(file, at + offset_of(Dynamic_Symbol_Command, locals), layout.locals)
+	word(file, at + offset_of(Dynamic_Symbol_Command, first_global), layout.locals)
+	word(file, at + offset_of(Dynamic_Symbol_Command, globals), layout.globals)
+	word(file, at + offset_of(Dynamic_Symbol_Command, first_import), layout.locals + layout.globals)
+	word(file, at + offset_of(Dynamic_Symbol_Command, imports), len(layout.imports))
+	at += size_of(Dynamic_Symbol_Command)
+	if layout.executable {
+		// Keep this command last so signing tools can remove or replace it in place.
+		command(file, at, LC_CODE_SIGNATURE, size_of(Linkedit_Data_Command))
+		word(file, at + offset_of(Linkedit_Data_Command, offset), layout.signature)
+		word(file, at + offset_of(Linkedit_Data_Command, size), layout.size - layout.signature)
+		at += size_of(Linkedit_Data_Command)
+	}
+	if at != size_of(Mach_Header_64) + layout.command_size do return false
+	if layout.executable do identifier_write(file, identifier, layout.signature)
+	return true
+}

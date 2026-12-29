@@ -1,0 +1,195 @@
+#module arm64
+
+encoding :: #import "std:arch/arm64"
+#import "../../ir"
+
+@(private)
+memory_operation :: proc(kind: ir.Ir_Type, store: bool) -> encoding.Access {
+	switch kind {
+	case .Signed_8, .Unsigned_8: return .STRB if store else .LDRB
+	case .Signed_16, .Unsigned_16: return .STRH if store else .LDRH
+	case .Signed_32, .Unsigned_32: return .STRW if store else .LDRW
+	case .Float_32: return .STRS if store else .LDRS
+	case .Float_64: return .STRD if store else .LDRD
+	case .Vector_128: return .STRQ if store else .LDRQ
+	case .Integer_64, .Void, .Vector_256, .Vector_512:
+		return .STRX if store else .LDRX
+	}
+	return .LDRX
+}
+
+// Keep the base in x14 and leave x16 available for a store value.
+@(private)
+memory_base :: proc(emitter: ^Emitter, value: ir.Value_Id) -> (base: u8, offset: i64) {
+	function := emitter.function
+	pointer  := ir.ir_operand(function, ir.Value_Id(function.operand_a[value]))
+	offset    = function.constants[value]
+	if function.ops[pointer] == .Slot && function.flags[pointer] & ir.FLAG_SLOT_STATIC == 0 {
+		base    = X29
+		offset += i64(emitter.allocation.value_slot[pointer])
+	} else {
+		base = integer_value(emitter, pointer, X14)
+	}
+	index := ir.Value_Id(function.operand_c[value])
+	if index != ir.NO_VALUE {
+		register := integer_value(emitter, index, X15)
+		shift    := u32((function.flags[value] >> ir.ADDRESS_SCALE_SHIFT) & ir.ADDRESS_SCALE_MASK)
+		if shift != 0 {
+			// A64 LSL by shift is UBFM with immr=64-shift and imms=63-shift.
+			word(emitter, encoding.bitfield(.UBFM, true, X15, register, GENERAL_BITS - shift, GENERAL_TOP_BIT - shift))
+			register = X15
+		}
+		word(emitter, encoding.arithmetic_register(.ADD, true, X14, base, register))
+		base = X14
+	}
+	return
+}
+
+emit_memory :: proc(emitter: ^Emitter, value: ir.Value_Id) {
+	// One LDRQ or STRQ moves a full 128-bit vector; larger blocks use the copy helpers.
+	MAX_SINGLE_ACCESS_BYTES :: 16
+
+	function := emitter.function
+	store    := function.ops[value] == .Store || function.ops[value] == .Vector_Store
+	operand  := value
+	if store do operand = ir.ir_operand(function, ir.Value_Id(function.operand_b[value]))
+	kind := function.types[operand]
+	if kind == .Void || ir.ir_type_size(kind) > MAX_SINGLE_ACCESS_BYTES {
+		refuse(emitter)
+		return
+	}
+	base, offset := memory_base(emitter, value)
+	floating     := ir.ir_type_in_float_register(kind)
+	register     := u8(V28) if floating else u8(X16)
+	if store {
+		if floating do register = float_value(emitter, operand, V28)
+		else do register = integer_value(emitter, operand, X16)
+	}
+	if function.flags[value] & ir.FLAG_ATOMIC != 0 {
+		if offset != 0 {
+			address(emitter, X14, base, offset)
+			base = X14
+		}
+		operation := encoding.Atomic.STLR if store else encoding.Atomic.LDAR
+		word(emitter, encoding.atomic(operation, ir.ir_type_size(kind), register, base))
+	} else {
+		access(emitter, memory_operation(kind, store), register, base, offset)
+	}
+	if !store {
+		if floating do store_float(emitter, value, register)
+		else do store_integer(emitter, value, register)
+	}
+}
+
+// A constant copy never reads padding beyond the source. Register 31 denotes zero for a fill.
+copy_bytes :: proc(emitter: ^Emitter, destination, source: u8, size: u32) {
+	// One 64-bit word is eight bytes. The word loop shifts by its log2 and leaves the low bits as tail.
+	WORD_BYTES :: u32(size_of(u64))
+	WORD_SHIFT :: 3
+	// Up to eight words unroll inline; larger copies enter the word loop.
+	INLINE_COPY_WORDS :: 8
+	INLINE_COPY_LIMIT_BYTES :: INLINE_COPY_WORDS * WORD_BYTES
+	// Tail thresholds choose 32-bit transfers below one word, 16-bit below half a word, and
+	// 8-bit below two bytes.
+	TAIL_WORD_LIMIT_BYTES :: WORD_BYTES / 2
+	TAIL_HALF_LIMIT_BYTES :: WORD_BYTES / 4
+
+	if size == 0 do return
+	zero      := source == ZR
+	data      := u8(ZR) if zero else u8(X17)
+	remaining := size
+	output    := destination
+	input     := source
+	if size > INLINE_COPY_LIMIT_BYTES {
+		move_integer(emitter, X12, destination)
+		if !zero do move_integer(emitter, X15, source)
+		move_integer(emitter, X14, X12)
+		integer_constant(emitter, X16, u64(size >> WORD_SHIFT))
+		start := emitter.cg.code.length
+		if !zero {
+			access(emitter, .LDRX, X17, X15, 0)
+			address(emitter, X15, X15, i64(WORD_BYTES))
+		}
+		access(emitter, .STRX, data, X14, 0)
+		address(emitter, X14, X14, i64(WORD_BYTES))
+		word(emitter, encoding.arithmetic_immediate(.SUBS, true, X16, X16, 1, false))
+		word(emitter, encoding.branch_condition(.NE, i64(start) - i64(emitter.cg.code.length)))
+		remaining = size & (WORD_BYTES - 1)
+		output    = X14
+		input     = X15
+	}
+	offset := i64(0)
+
+	for remaining != 0 {
+		kind := ir.Ir_Type.Integer_64
+		if remaining < WORD_BYTES do kind = .Unsigned_32
+		if remaining < TAIL_WORD_LIMIT_BYTES do kind = .Unsigned_16
+		if remaining < TAIL_HALF_LIMIT_BYTES do kind = .Unsigned_8
+		if !zero do access(emitter, memory_operation(kind, false), data, input, offset)
+		access(emitter, memory_operation(kind, true), data, output, offset)
+		width     := ir.ir_type_size(kind)
+		remaining -= width
+		offset    += i64(width)
+	}
+}
+
+// A move can overlap in either direction. A fill does not read the previous contents.
+@(private)
+dynamic_copy :: proc(emitter: ^Emitter, zero: bool) {
+	// Byte-by-byte copies advance one byte in either direction per iteration.
+	BYTE_STEP :: 1
+
+	empty := emitter.cg.code.length
+	word(emitter, encoding.NOP)
+	forward := u32(0)
+	finish  := u32(0)
+	if !zero {
+		word(emitter, encoding.cmp(true, X14, X15))
+		forward = emitter.cg.code.length
+		word(emitter, encoding.NOP)
+		word(emitter, encoding.arithmetic_register(.ADD, true, X14, X14, X16))
+		word(emitter, encoding.arithmetic_register(.ADD, true, X15, X15, X16))
+		start := emitter.cg.code.length
+		address(emitter, X14, X14, -BYTE_STEP)
+		address(emitter, X15, X15, -BYTE_STEP)
+		access(emitter, .LDRB, X17, X15, 0)
+		access(emitter, .STRB, X17, X14, 0)
+		word(emitter, encoding.arithmetic_immediate(.SUBS, true, X16, X16, 1, false))
+		word(emitter, encoding.branch_condition(.NE, i64(start) - i64(emitter.cg.code.length)))
+		finish = emitter.cg.code.length
+		word(emitter, encoding.NOP)
+		patch_word(emitter, forward, encoding.branch_condition(.LS, i64(emitter.cg.code.length) - i64(forward)))
+	}
+	start := emitter.cg.code.length
+	if !zero {
+		access(emitter, .LDRB, X17, X15, 0)
+		address(emitter, X15, X15, BYTE_STEP)
+	}
+	data := u8(ZR) if zero else u8(X17)
+	access(emitter, .STRB, data, X14, 0)
+	address(emitter, X14, X14, BYTE_STEP)
+	word(emitter, encoding.arithmetic_immediate(.SUBS, true, X16, X16, 1, false))
+	word(emitter, encoding.branch_condition(.NE, i64(start) - i64(emitter.cg.code.length)))
+	end := i64(emitter.cg.code.length)
+	if !zero do patch_word(emitter, finish, encoding.branch(false, end - i64(finish)))
+	patch_word(emitter, empty, encoding.compare_branch(false, true, X16, end - i64(empty)))
+}
+
+emit_block_memory :: proc(emitter: ^Emitter, value: ir.Value_Id) {
+	function    := emitter.function
+	operation   := function.ops[value]
+	zero        := operation == .Zero || operation == .Fill_Zero
+	destination := integer_value(emitter, ir.Value_Id(function.operand_a[value]), X14)
+	move_integer(emitter, X14, destination)
+	if !zero {
+		source := integer_value(emitter, ir.Value_Id(function.operand_b[value]), X15)
+		move_integer(emitter, X15, source)
+	}
+	if operation == .Copy || operation == .Zero {
+		copy_bytes(emitter, X14, ZR if zero else X15, function.operand_c[value])
+		return
+	}
+	count := function.operand_b[value] if zero else function.operand_c[value]
+	move_integer(emitter, X16, integer_value(emitter, ir.Value_Id(count), X16))
+	dynamic_copy(emitter, zero)
+}

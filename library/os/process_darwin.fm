@@ -1,0 +1,338 @@
+#module os
+
+#import "std:collections"
+#import "std:memory"
+#import "std:strings"
+#import "std:sync"
+#import "std:sys/darwin"
+#import "std:temporal"
+
+// Darwin has no pipe2. Exclude the interval between pipe and F_SETFD while the kernel copies descriptors.
+@(private)
+darwin_spawn_mutex: sync.RW_Mutex
+
+@(private)
+darwin_process_vector :: proc(entries: []string, allocator: Allocator) -> ([]cstring, Error) {
+	pointers, allocation_error := memory.make_slice(cstring, len(entries) + 1, allocator)
+	if allocation_error != .None do return nil, allocator_error_to_os_error(allocation_error)
+
+	for entry, index in entries {
+		if strings.index_byte(entry, 0) >= 0 do return nil, .Invalid_Argument
+		pointers[index], allocation_error = strings.clone_to_cstring(entry, allocator)
+		if allocation_error != .None do return nil, allocator_error_to_os_error(allocation_error)
+	}
+
+	pointers[len(entries)] = nil
+	return pointers
+}
+
+@(private)
+darwin_child_environment :: proc(desc: Process_Desc, allocator: Allocator) -> (environment: []cstring, search_path: string, err: Error) {
+	inherited, read_error := environ_list(allocator)
+	if read_error != .None do return nil, "", read_error
+	entries, allocation_error := memory.make_slice(string, len(inherited) + len(desc.env), allocator)
+	if allocation_error != .None do return nil, "", allocator_error_to_os_error(allocation_error)
+	count := 0
+
+	keep: for entry in inherited {
+		separator := strings.index_byte(entry, '=')
+		if separator > 0 {
+			for name in desc.unset_env {
+				if entry[:separator] == name do continue keep
+			}
+		}
+		entries[count] = entry
+		count         += 1
+	}
+
+	assign: for entry in desc.env {
+		prefix := entry[:strings.index_byte(entry, '=') + 1]
+
+		for index in 0..<count {
+			if strings.has_prefix(entries[index], prefix) {
+				entries[index] = entry
+				continue assign
+			}
+		}
+
+		entries[count] = entry
+		count         += 1
+	}
+
+	search_path = "/usr/local/bin:/usr/bin:/bin"
+
+	for entry in entries[:count] {
+		path_prefix :: "PATH="
+		if strings.has_prefix(entry, path_prefix) {
+			search_path = entry[len(path_prefix):]
+			break
+		}
+	}
+
+	environment, err = darwin_process_vector(entries[:count], allocator)
+	return environment, search_path, err
+}
+
+@(private)
+darwin_spawn :: proc(desc: Process_Desc, actions: ^rawptr, attributes: ^rawptr, allocator: Allocator) -> (identifier: i32, err: Error) {
+	arguments, argument_error := darwin_process_vector(desc.command, allocator)
+	if argument_error != .None do return 0, argument_error
+	environment, search_path, environment_error := darwin_child_environment(desc, allocator)
+	if environment_error != .None do return 0, environment_error
+
+	// Resolve each relative candidate after the child's chdir action. posix_spawnp reads the parent's PATH.
+	executable := desc.command[0]
+	direct     := strings.index_byte(executable, '/') >= 0
+	if direct do search_path = ""
+	denied := false
+
+	for {
+		separator := strings.index_byte(search_path, ':')
+		directory := search_path
+		if separator >= 0 do directory = search_path[:separator]
+		candidate := arguments[0]
+		if len(directory) > 0 {
+			text, join_error := strings.concatenate([]string {directory, "/", executable}, allocator)
+			if join_error != .None do return 0, allocator_error_to_os_error(join_error)
+			path, path_error := strings.clone_to_cstring(text, allocator)
+			if path_error != .None do return 0, allocator_error_to_os_error(path_error)
+			candidate = path
+		}
+		sync.rw_mutex_shared_lock(&darwin_spawn_mutex)
+		result := darwin.posix_spawn(&identifier, candidate, actions, attributes, raw_data(arguments), raw_data(environment))
+		sync.rw_mutex_shared_unlock(&darwin_spawn_mutex)
+		if result == 0 do return identifier
+		if direct do return 0, darwin_error(result)
+		if result == darwin.EACCES {
+			denied = true
+		} else if result != darwin.ENOENT && result != darwin.ENOTDIR {
+			return 0, darwin_error(result)
+		}
+		if separator < 0 do break
+		search_path = search_path[separator + 1:]
+	}
+
+	if denied do return 0, .Permission_Denied
+	return 0, .Not_Found
+}
+
+@(private)
+@(contract = "blocking")
+platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err: Error) {
+	if desc.kill_with_parent do return {}, .Unsupported
+	exclusive := desc.inherit_file.kind == .Handle
+	if exclusive && (desc.inherit_file.descriptor < darwin.STANDARD_STREAM_COUNT || darwin.fcntl(desc.inherit_file.descriptor, darwin.F_GETFD) < 0) do return {}, .Invalid_File
+	// Keep the argument and environment vectors together for typical compiler invocations.
+	spawn_chunk_bytes :: 64 * 1024
+	arena := memory.growing_arena_make(heap_allocator(), spawn_chunk_bytes)
+	defer memory.growing_arena_destroy(&arena)
+	allocator := memory.growing_arena_allocator(&arena)
+	attributes, actions: rawptr
+	result := darwin.posix_spawnattr_init(&attributes)
+	if result != 0 do return {}, darwin_error(result)
+	defer _ = darwin.posix_spawnattr_destroy(&attributes)
+	result = darwin.posix_spawn_file_actions_init(&actions)
+	if result != 0 do return {}, darwin_error(result)
+	defer _ = darwin.posix_spawn_file_actions_destroy(&actions)
+	flags: i16
+	if desc.kill_tree {
+		flags |= darwin.POSIX_SPAWN_SETPGROUP
+		result = darwin.posix_spawnattr_setpgroup(&attributes, 0)
+		if result != 0 do return {}, darwin_error(result)
+	}
+	if exclusive {
+		flags |= darwin.POSIX_SPAWN_CLOEXEC_DEFAULT
+		result = darwin.posix_spawn_file_actions_addinherit_np(&actions, desc.inherit_file.descriptor)
+		if result != 0 do return {}, darwin_error(result)
+	}
+	result = darwin.posix_spawnattr_setflags(&attributes, flags)
+	if result != 0 do return {}, darwin_error(result)
+	if len(desc.working_dir) > 0 {
+		if strings.index_byte(desc.working_dir, 0) >= 0 do return {}, .Invalid_Argument
+		directory, directory_error := strings.clone_to_cstring(desc.working_dir, allocator)
+		if directory_error != .None do return {}, allocator_error_to_os_error(directory_error)
+		result = darwin.posix_spawn_file_actions_addchdir_np(&actions, directory)
+		if result != 0 do return {}, darwin_error(result)
+	}
+
+	streams := [darwin.STANDARD_STREAM_COUNT]File {desc.stdin, desc.stdout, desc.stderr}
+	copies  := [darwin.STANDARD_STREAM_COUNT]i32 {-1, -1, -1}
+	defer {
+		for descriptor in copies {
+			if descriptor >= 0 do _ = darwin.close(descriptor)
+		}
+	}
+
+	for stream, index in streams {
+		destination := i32(index)
+		if stream.kind == .Closed {
+			if !exclusive || darwin.fcntl(destination, darwin.F_GETFD) < 0 do continue
+			result = darwin.posix_spawn_file_actions_addinherit_np(&actions, destination)
+		} else if stream.kind == .Null {
+			mode  := darwin.O_RDONLY if index == 0 else darwin.O_WRONLY
+			result = darwin.posix_spawn_file_actions_addopen(&actions, destination, "/dev/null", mode, 0)
+		} else {
+			source := stream.descriptor
+			if source < 0 do return {}, .Invalid_File
+			if source == destination {
+				result = darwin.posix_spawn_file_actions_addinherit_np(&actions, destination)
+			} else {
+				// A swap of stdout and stderr must read both original descriptors.
+				if source < darwin.STANDARD_STREAM_COUNT {
+					copies[index] = darwin.fcntl(source, darwin.F_DUPFD_CLOEXEC, i32(darwin.STANDARD_STREAM_COUNT))
+					if copies[index] < 0 do return {}, darwin_error(darwin.__error()^)
+					source = copies[index]
+				}
+				result = darwin.posix_spawn_file_actions_adddup2(&actions, source, destination)
+			}
+		}
+		if result != 0 do return {}, darwin_error(result)
+	}
+
+	identifier, spawn_error := darwin_spawn(desc, &actions, &attributes, allocator)
+	if spawn_error != .None do return {}, spawn_error
+	return Process {pid = identifier, running = true, kill_tree = desc.kill_tree}
+}
+
+@(private)
+@(contract = "blocking")
+platform_process_wait :: proc(child: ^Process, timeout: temporal.Duration) -> (state: Process_State, err: Error) {
+	if child.pid <= 0 do return {}, .Invalid_Argument
+	options := darwin.WEXITED
+	// Keep the group leader's identifier reserved until close, even after it exits.
+	if child.kill_tree do options |= darwin.WNOWAIT
+	if timeout >= 0 do options |= darwin.WNOHANG
+	started := monotonic_nanoseconds()
+
+	for {
+		information: darwin.Signal_Info
+		if darwin.waitid(darwin.P_PID, u32(child.pid), &information, options) < 0 {
+			reason := darwin.__error()^
+			if reason != darwin.EINTR do return {}, darwin_error(reason)
+			if timeout < 0 do continue
+		} else if information.pid != 0 {
+			code := int(information.status)
+			// Match the shell convention: a signal produces exit status 128 plus its number.
+			signal_exit_base :: 128
+			if information.code != darwin.CLD_EXITED do code += signal_exit_base
+			child.exit_code = code
+			child.running   = false
+			child.exited    = true
+			return Process_State {pid = int(child.pid), exited = true, exit_code = code, success = code == 0}
+		}
+		now       := monotonic_nanoseconds()
+		remaining := i64(timeout) - (now - started)
+		if started < 0 || now < 0 || remaining <= 0 do return Process_State { pid = int(child.pid) }, .Timeout
+		// Cap the wait at one millisecond without sleeping past the caller's deadline.
+		delay := [2]i64 {0, min(remaining, i64(temporal.Millisecond))}
+		_      = darwin.nanosleep(&delay, nil)
+	}
+}
+
+@(private)
+platform_process_kill :: proc(child: ^Process) -> Error {
+	if child.pid <= 0 do return .Invalid_Argument
+	target := -child.pid if child.kill_tree else child.pid
+	if darwin.kill(target, darwin.SIGKILL) == 0 do return .None
+	reason := darwin.__error()^
+	if reason == darwin.ESRCH && child.kill_tree do return .None
+	return darwin_error(reason)
+}
+
+@(private)
+darwin_reap_child :: proc "c" (data: rawptr) {
+	identifier := i32(uintptr(data))
+
+	for darwin.waitpid(identifier, nil, 0) < 0 {
+		if darwin.__error()^ != darwin.EINTR do break
+	}
+}
+
+@(private)
+@(contract = "blocking")
+platform_process_close :: proc(child: ^Process) -> Error {
+	if child.pid <= 0 do return .Invalid_Argument
+	if !child.kill_tree && child.exited do return .None
+	if child.kill_tree {
+		if kill_error := platform_process_kill(child); kill_error != .None do return kill_error
+	}
+	options := i32(0) if child.kill_tree else darwin.WNOHANG
+
+	for {
+		result := darwin.waitpid(child.pid, nil, options)
+		if result > 0 do return .None
+		if result == 0 {
+			// Closing a live child releases ownership without waiting for it or leaving a zombie.
+			queue := darwin.dispatch_get_global_queue(darwin.DISPATCH_QUEUE_PRIORITY_DEFAULT, 0)
+			darwin.dispatch_async_f(queue, rawptr(uintptr(child.pid)), darwin_reap_child)
+			return .None
+		}
+		reason := darwin.__error()^
+		if reason != darwin.EINTR do return darwin_error(reason)
+	}
+}
+
+@(private)
+@(contract = "blocking")
+platform_drain_pipes :: proc(out_read: File, err_read: File, stdout: ^collections.Array(u8), stderr: ^collections.Array(u8)) -> Error {
+	pipes := [2]darwin.Poll_Descriptor {
+		{descriptor = out_read.descriptor, events = darwin.POLLIN},
+		{descriptor = err_read.descriptor, events = darwin.POLLIN},
+	}
+	outputs := [2]^collections.Array(u8) {stdout, stderr}
+
+	for pipe in pipes {
+		flags := darwin.fcntl(pipe.descriptor, darwin.F_GETFL)
+		if flags < 0 || darwin.fcntl(pipe.descriptor, darwin.F_SETFL, flags | darwin.O_NONBLOCK) < 0 do return darwin_error(darwin.__error()^)
+	}
+
+	// Bound stack use while draining both pipes with the same buffer.
+	read_buffer_bytes :: 16 * 1024
+	buffer: [read_buffer_bytes]u8
+
+	for pipes[0].descriptor >= 0 || pipes[1].descriptor >= 0 {
+		if darwin.poll(raw_data(pipes[:]), u32(len(pipes)), -1) < 0 {
+			reason := darwin.__error()^
+			if reason == darwin.EINTR do continue
+			return darwin_error(reason)
+		}
+
+		// Read one chunk per ready stream. A busy writer must never starve the other pipe.
+		for pipe, index in pipes {
+			if pipe.descriptor < 0 || pipe.returned_events == 0 do continue
+			count := darwin.read(pipe.descriptor, raw_data(buffer[:]), len(buffer))
+			if count == 0 {
+				pipes[index].descriptor = -1
+			} else if count < 0 {
+				reason := darwin.__error()^
+				if reason != darwin.EINTR && reason != darwin.EAGAIN do return darwin_error(reason)
+			} else if append_error := collections.append_slice(outputs[index], buffer[:count]); append_error != .None {
+				return allocator_error_to_os_error(append_error)
+			}
+		}
+	}
+
+	return .None
+}
+
+@(private)
+platform_process_open :: proc(process_identifier: int) -> (proc_handle: Process, err: Error) {
+	_ = process_identifier
+	return Process {}, .Unsupported
+}
+
+@(private)
+platform_process_list :: proc(allocator: Allocator, location: Source_Place) -> (pids: []int, err: Error) {
+	_ = allocator
+	_ = location
+	return nil, .Unsupported
+}
+
+@(private)
+platform_process_info_by_pid :: proc(process_id: int, selection: Process_Info_Fields, allocator: Allocator, location: Source_Place) -> (info: Process_Info, err: Error) {
+	_ = process_id
+	_ = selection
+	_ = allocator
+	_ = location
+	return {}, .Unsupported
+}

@@ -1,0 +1,199 @@
+#module arm64
+
+#import "std:memory"
+#import "../../backend"
+#import "../../checker"
+#import "../../ir"
+
+Value_Kind :: enum u8 { Empty, Integer, Float, Homogeneous, Indirect }
+Extension :: enum u8 { None, Sign, Zero }
+Location_Kind :: enum u8 { Empty, General, Float, Stack }
+
+// Only size bytes belong to the object. A register or stack slot can include padding.
+// An indirect value describes the original object and transports one pointer.
+Value_Layout :: struct {
+	kind:      Value_Kind,
+	size:      u32,
+	alignment: u32,
+	transport_size:      u32,
+	transport_alignment: u32,
+	member_size:         u32,
+	member_count:        u32,
+	extension: Extension,
+	// A relative slice must retain the base address of the IR argument slot.
+	borrowed: bool,
+}
+
+Argument_Cursor :: struct {
+	integer_used:   u32,
+	float\ _used:   u32,
+	stack\ _bytes:  u32,
+	copy\  _bytes:  u32,
+	copy_alignment: u32,
+	overflow:       bool,
+}
+
+Argument_Location :: struct {
+	value: Value_Layout,
+	kind:  Location_Kind,
+	first_register: u8,
+	register_count: u8,
+	stack_offset:   u32,
+	// Relative to a separate area aligned to the final copy_alignment.
+	copy_offset: u32,
+}
+
+@(private = "file")
+indirect_layout :: proc(size, alignment: u32) -> Value_Layout {
+	return {kind = .Indirect, .size, .alignment, transport_size = GENERAL_BYTES, transport_alignment = GENERAL_BYTES, member_size = GENERAL_BYTES, member_count = 1}
+}
+
+// A homogeneous aggregate has no gaps. A raw union overlays alternatives of the same base type.
+@(private = "file")
+homogeneous_base :: proc(program: ^checker.Program, type_id: checker.Type_Id) -> (width: u32, vector: bool) {
+	info := &program.types[checker.type_unwrap_distinct(program, type_id)]
+	// AAPCS64 limits both homogeneous floating-point and vector aggregates to four members.
+	MAX_MEMBERS :: 4
+	if info.size == 0 || info.size > MAX_MEMBERS * VECTOR_BYTES do return 0, false
+	#partial switch info.kind {
+	case .Float:
+		return info.size, false
+	case .Simd:
+		// A short vector occupies a D register or a Q register.
+		if info.size == size_of(u64) || info.size == VECTOR_BYTES do return info.size, true
+	case .Array:
+		if info.array_length > MAX_MEMBERS do return 0, false
+		width, vector = homogeneous_base(program, info.element_type)
+	case .Struct, .Tuple:
+		end      := u32(0)
+		previous := checker.TYPE_INVALID
+
+		for index in u32(0)..<info.field_count {
+			field := &program.fields[info.first_field + index]
+			size  := program.types[field.type_id].size
+			if size == 0 do continue
+			if info.is_raw_union {
+				if size > end do end = size
+				if field.type_id == previous do continue
+			} else {
+				if field.offset != end do return 0, false
+				end += size
+			}
+			previous         = field.type_id
+			part, is_vector := homogeneous_base(program, field.type_id)
+			if part == 0 || (width != 0 && (width != part || vector != is_vector)) do return 0, false
+			width, vector = part, is_vector
+		}
+
+		if end != info.size do return 0, false
+	}
+	if width == 0 || info.size > width * MAX_MEMBERS || info.size % width != 0 do return 0, false
+	return width, vector
+}
+
+classify_value :: proc(program: ^checker.Program, type_id: checker.Type_Id) -> Value_Layout {
+	size := backend.type_size_safe(program, type_id)
+	if type_id == checker.TYPE_INVALID || type_id == checker.TYPE_VOID do return {}
+	info      := &program.types[checker.type_unwrap_distinct(program, type_id)]
+	alignment := info.align
+	if size == 0 do return { .alignment }
+	value := Value_Layout {kind = .Integer, .size, .alignment, transport_size = size, transport_alignment = alignment, member_size = size, member_count = 1}
+	if info.kind == .Rel_Pointer {
+		// The relative offset exists only in storage. The IR passes an absolute pointer.
+		value.transport_size      = GENERAL_BYTES
+		value.transport_alignment = GENERAL_BYTES
+		value.member_size         = GENERAL_BYTES
+		return value
+	}
+	if info.kind == .Rel_Slice && program.target_os == "Darwin" {
+		value = indirect_layout(size, alignment)
+		value.borrowed = true
+		return value
+	}
+	if backend.is_scalar_type(program, type_id) {
+		if checker.type_is_float(program, type_id) {
+			value.kind = .Float
+		} else if size < size_of(u32) {
+			// Apple requires the caller to extend narrow integers to a W register.
+			value.extension = .Sign if checker.type_is_signed(program, type_id) else .Zero
+		}
+		return value
+	}
+	width, _ := homogeneous_base(program, type_id)
+	if width != 0 {
+		value.kind         = .Float if info.kind == .Simd else .Homogeneous
+		value.member_size  = width
+		value.member_count = size / width
+		value.transport_alignment = width
+		return value
+	}
+	// Each general argument takes at most two registers. The final register can contain padding.
+	PAIR_BYTES :: 2 * GENERAL_BYTES
+	if size > PAIR_BYTES do return indirect_layout(size, alignment)
+	value.member_count        = (size + GENERAL_BYTES - 1) / GENERAL_BYTES
+	value.member_size         = GENERAL_BYTES
+	value.transport_size      = GENERAL_BYTES * value.member_count
+	value.transport_alignment = PAIR_BYTES if alignment >= PAIR_BYTES else GENERAL_BYTES
+	return value
+}
+
+// Multiple Formula results share the caller's tuple even when it fits in registers.
+classify_result :: proc(program: ^checker.Program, procedure_type: checker.Type_Id) -> Value_Layout {
+	results := program.types[checker.type_unwrap_distinct(program, procedure_type)].kind_data.procedure_returns
+	if results.count > 1 {
+		info := &program.types[results.type_id]
+		return indirect_layout(info.size, info.align)
+	}
+	return classify_value(program, results.type_id)
+}
+
+@(private = "file")
+reserve_area :: proc(cursor: ^Argument_Cursor, used: ^u32, size, alignment: u32) -> u32 {
+	start := memory.align_forward(int(used^), int(alignment))
+	end   := start + int(size)
+	if end > int(max(u32)) {
+		cursor.overflow = true
+		return 0
+	}
+	used^ = u32(end)
+	return u32(start)
+}
+
+// Darwin allows a pair at an odd register. A group that cannot fit closes its bank.
+place_argument :: proc(cursor: ^Argument_Cursor, value: Value_Layout) -> Argument_Location {
+	location := Argument_Location {.value}
+	if value.kind == .Empty || cursor.overflow do return location
+	if value.kind == .Indirect && !value.borrowed {
+		location.copy_offset = reserve_area(cursor, &cursor.copy_bytes, value.size, value.alignment)
+		if value.alignment > cursor.copy_alignment do cursor.copy_alignment = value.alignment
+	}
+	floating := value.kind == .Float || value.kind == .Homogeneous
+	used     := &cursor.float_used if floating else &cursor.integer_used
+	if used^ + value.member_count <= ARGUMENT_REGISTERS {
+		location.kind = .Float if floating else .General
+		location.first_register = u8(used^)
+		location.register_count = u8(value.member_count)
+		used^ += value.member_count
+	} else {
+		used^         = ARGUMENT_REGISTERS
+		location.kind = .Stack
+		location.stack_offset = reserve_area(cursor, &cursor.stack_bytes, value.transport_size, value.transport_alignment)
+	}
+	return location
+}
+
+// The lowerer promotes anonymous scalars to Integer_64 or Float_64 before the call.
+place_variadic :: proc(cursor: ^Argument_Cursor, kind: ir.Ir_Type) -> Argument_Location {
+	if cursor.overflow || kind == .Void || ir.ir_type_is_vector(kind) {
+		cursor.overflow = true
+		return {}
+	}
+	size  := ir.ir_type_size(kind)
+	value := Value_Layout {kind = .Integer, .size, alignment = size, transport_size = GENERAL_BYTES, transport_alignment = GENERAL_BYTES, member_size = GENERAL_BYTES, member_count = 1}
+	if ir.ir_type_is_float(kind) {
+		value.kind = .Float
+	} else if size < GENERAL_BYTES {
+		value.extension = .Sign if ir.ir_type_is_signed_integer(kind) else .Zero
+	}
+	return {.value, kind = .Stack, stack_offset = reserve_area(cursor, &cursor.stack_bytes, value.transport_size, value.transport_alignment)}
+}

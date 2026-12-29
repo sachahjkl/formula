@@ -5,7 +5,7 @@ Status: **Decided on 2026-12-09 (the choices of the owner in a session on the ta
 ## Purpose
 
 - **The machine is in one place.** A `Machine` table, and the legalization and the selection of each backend, know the instruction set. The lowering emits generic operations and reads no machine fact. The passes that must know the machine, the register allocation, the stack slots and the writers read the table and name no instruction.
-- **An arm64 stub keeps it so.** An arm64 build runs each shared stage for real and stops at the selection with `Not_Implemented`. A shared stage that depends on x86 fails that build.
+- **Two arm64 checks exercise this boundary.** Linux checks the shared stages through allocation. [Darwin](darwin.md) exercises the selector and the Mach-O writer.
 - **The compiler is a library.** Its modules form a collection that other programs import. The name of the collection and its documentation state that it changes with each release.
 
 ## Before step 2
@@ -78,7 +78,9 @@ The verifier counts all operands, including repeated uses of one value. A value 
 - **For each architecture**, in `formula:backend/amd64`, `formula:backend/arm64` and `formula:backend/wasm`: the legalization, the selection and the data of its `Machine`.
 - **A fixed sequence of registers for one operation belongs to the selection; a form through memory belongs to the legalization.** The table names an operation native when the selection computes it in registers, with no slot and no branch: in one instruction, or in a fixed sequence, as the product of 32-bit lanes on amd64 below x86-64-v3 ("The product of 32-bit lanes on amd64"). The legalization writes the forms that need slots, blocks or values for the shared passes to clean: the lanes, two halves, a loop. Reason: the vectorizer runs after the legalization and writes only what the table names native, so an operation that the legalization rewrites never reaches the loops of the vectorizer; and the shared passes have nothing to clean in a sequence of registers.
 - Refused: **the linear scan as a shared stage of the pipeline.** It would give WASM registers that it does not have, and the shape of the seam would follow two register machines.
-- **The encoders** are library code with no knowledge of the compiler: `std:arch/amd64`, then `std:arch/arm64`. `asm.fm`, the assembler of `#asm` procedures, goes with the amd64 encoder.
+- **The encoders** are library code with no knowledge of the compiler. `std:arch` owns the common `Byte_Buffer`.
+  `std:arch/amd64` and `std:arch/arm64` own the instruction formats. Branch validation belongs with each instruction set.
+  The assembler of `#asm` procedures goes with the amd64 encoder.
 - **The writers** (`std:binary/*`) take the machine type from the table and map the neutral patch kinds through the relocations of the architecture.
 
 ### x86 intrinsics need a scope that only amd64 builds
@@ -120,12 +122,11 @@ The verifier counts all operands, including repeated uses of one value. A value 
 - **One rule, one copy: `std:lang/build_tags`.** The loader, the runner of tests and `formulatool modus-tests` read the tags with it. A tool that picks the files of a module picks the ones that the compiler loads: `modus_tests` collects the `@(test)` procedures of the test files whose name tags and `#+build` lines hold for its runs (`build_tags.name_is_test`, `tests/modus_collect_test_procs.fm`), and its staging omits the same test files.
 - **No file of this repository or of modus had a name that the new rules refuse**, and none was a test file by `_test_unix` or `_test_other` (checked on 2026-12-09 over 2,830 files).
 
-### The arm64 stub
+### The arm64 selector
 
-- **`formula:backend/arm64` has a complete `Machine`**: x0 to x28, v0 to v31, and x8 for the address of an indirect result. Its `emit` returns `.Not_Implemented`. The driver prints "arm64: instruction selection is not implemented" and exits with a code of its own.
-- **`src/checker/abi*.fm` gets an AAPCS64 descriptor** ([calling_conventions.md](../features/calling_conventions.md)). If the form of the descriptor cannot state homogeneous float aggregates or the x8 rule, the form grows now: the stub exists to find such gaps.
-- **`--impure` on a host that is not amd64** returns `Not_Implemented` too.
-- **The real arm64 backend** stays in the `## Maybe` section of the roadmap until the owner decides it.
+- **Apple Silicon is the first execution target.** The [Darwin port](darwin.md) continues from the verified allocation. Linux keeps the reach test.
+- **Call placement depends on the system.** The [AAPCS64 descriptor](../features/calling_conventions.md) covers homogeneous float aggregates and the indirect result in x8. Darwin also packs stack arguments and places unnamed C arguments on the stack.
+- **`--impure` runs on the host.** A child workspace selects its own machine before checking the source.
 
 ### Enforcement
 
@@ -167,7 +168,7 @@ base:compiler                                                       workspaces, 
 
 ### The command line and the x86 code of modus
 
-- **`--target <os>-<arch>`** names the whole target: `linux-amd64`, `windows-amd64`, `linux-arm64`, as `-target:linux_arm64` of Odin. `--target <os>` alone keeps the architecture of the host, or the only architecture of that system (`modus` is `modus-amd64`). `--cpu` stays apart.
+- **`--target <os>-<arch>`** names the whole target. The short form selects a working output: arm64 for Darwin, amd64 for Linux, Windows and Modus. `--cpu` stays apart.
 - Reason: `--target wasm64p32` today already names an architecture, not a system. One value for the whole target makes it regular; two flags would leave that value an exception.
 - Refused: **`--arch` next to `--target <os>`.** It keeps the meaning of `--target` of today, but the value `wasm64p32` stays an architecture in the flag of the system.
 - **The kernel files of modus that call `x86_*` take the suffix `_amd64.fm`.** They are x86 by nature, the rule of the project already puts platform code in files with a system suffix, and the scope check of the checker stays trivial.
@@ -497,7 +498,7 @@ Decided on 2026-12-11, in the night mode of the owner, who reviews what lands. E
 
 ### The values of `--target`
 
-- **A value names a system, or a system and an architecture**: `linux`, `windows`, `modus`, `linux-amd64`, `linux-arm64`, `windows-amd64`, `modus-amd64` and `freestanding-wasm64p32` (`commands.Target`, written as `std:command_line` writes a member: `linux_arm64` is `linux-arm64`). A system alone takes the architecture of the host when the system has it, else its only one: `windows` and `modus` are amd64, and `linux` is amd64 on the hosts that run formula today.
+- **A value names a system, or a system and an architecture**: `linux`, `windows`, `darwin`, `modus`, `linux-amd64`, `linux-arm64`, `windows-amd64`, `darwin-arm64`, `modus-amd64` and `freestanding-wasm64p32`. Keep the short names independent of the host. A cross-build must select the same machine on every host.
 - **`wasm64p32` alone is no value any more.** It named an architecture in the place of a system, the exception that this step removes. The target of WebAssembly is `freestanding-wasm64p32`, as its programs build with `TARGET_OS` `Freestanding`. Refused: keeping `wasm64p32` as a second spelling, which keeps the exception; and `freestanding` alone, which would take amd64, a target with no output.
 - **The settings of a build hold the system and the architecture apart**: `Compile_Settings.target` (`backend.Target_OS`) and `Compile_Settings.architecture` (`backend.Architecture`). The architecture picks the machine (`settings_machine`) and the architecture of the program (`target.ARCH`, the tags of file names and `#+build`); the key of the cache holds it through the machine. The WASM output keeps `Target_OS.Wasm64p32` until step 6 of [one_ir.md](one_ir.md) moves it to the IR.
 - **A report of an internal error names the target as the command line writes it**: `--target linux-amd64`.
@@ -505,7 +506,7 @@ Decided on 2026-12-11, in the night mode of the owner, who reviews what lands. E
 ### The stub
 
 - **The machine of arm64** (`formula:backend/arm64`, `machine_make`): the general registers x0 to x28 for the allocator (x29 the frame, x30 the link, x31 the stack), v0 to v31, x8 for the address of an indirect result, x16 and x17 the scratch of the selection, x28 the register of the context. Vectors of 16 bytes (NEON), whose native operations the table names: the add, the subtract and the compares of each integer lane but 64-bit products, the four float operations. `REGISTER_LIMIT` grows from 16 to 32, as arm64 has more than 16 registers in each class.
-- **The exit code 3 is the code of a stage that the target lacks.** A build for arm64 runs each stage before the selection with no error, then prints ``error: the instruction selection of `arm64` is not implemented`` and exits with 3 (`EXIT_CODE_NOT_IMPLEMENTED`). 1 stays the code of an error of the program, 2 the code of an error of the command line. `--impure` builds for the host, which is amd64 on each host of formula today.
+- **Exit code 3 identifies an incomplete target.** A build for `linux-arm64` stops after allocation verification. A program error returns 1. A command line error returns 2.
 
 ### The landings
 
@@ -567,7 +568,7 @@ Decided on 2026-12-11 (night mode).
   Each entry in `ARM64_REACH_EXCLUDED` must run in both modes and produce its listed diagnostic without E7096.
   A refusal requires exit 1 and a complete JSON event stream. The final error count must match the error diagnostics.
   An internal error or a command error invalidates the refusal.
-- **A workspace for arm64 is an error** (`compile_image`): it has no code to run, so a `#run` that compiles one fails with ``the instruction selection of `arm64` is not implemented, so a workspace has no code``. The image of an executable or of an object stops after its procedures, as no code exists to place.
+- **A workspace for `linux-arm64` reports E7051** (`compile_image`). A build program needs an image. The Linux arm64 reach test supplies only verified allocations.
 - **The verifier fits amd64 too.** On 2026-12-11 it ran after each allocation of amd64 over `src/driver` and each file of `tests/` and `tests/language`, in debug and release, and found no fault. It does not run there: the tests run the programs.
 - **The test of the verifier** (`tests/allocation_verify.fm`) builds a function of IR, allocates it for arm64 and checks that the verifier accepts it. Then it gives one value the register of another live value, a value across a call a register that the call destroys, and a value a register of the other class, and checks that the verifier names each fault.
 

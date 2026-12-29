@@ -1,0 +1,330 @@
+#module arm64
+
+encoding :: #import "std:arch/arm64"
+#import "std:memory"
+#import "../../backend"
+#import "../../checker"
+#import "../../ir"
+
+// A home holds a complete transport unit. Only the final destination of a call
+// can have less space than the last register of a small aggregate.
+@(private = "file")
+member_access :: proc(layout: Value_Layout, load: bool) -> encoding.Access {
+	width := layout.member_size
+	if layout.kind == .Float || layout.kind == .Homogeneous {
+		if width == size_of(f32) do return .LDRS if load else .STRS
+		if width == size_of(f64) do return .LDRD if load else .STRD
+		return .LDRQ if load else .STRQ
+	}
+	if width == 1 {
+		if !load do return .STRB
+		return .LDRSBW if layout.extension == .Sign else .LDRB
+	}
+	if width == 2 {
+		if !load do return .STRH
+		return .LDRSHW if layout.extension == .Sign else .LDRH
+	}
+	if width == 4 do return .LDRW if load else .STRW
+	return .LDRX if load else .STRX
+}
+
+@(private = "file")
+transfer_members :: proc(emitter: ^Emitter, layout: Value_Layout, first, base: u8, offset: i64, load: bool, exact: bool = false) {
+	operation := member_access(layout, load)
+
+	for index in u32(0)..<layout.member_count {
+		register := first + u8(index)
+		start    := index * layout.member_size
+		position := offset + i64(start)
+		if exact && layout.kind == .Integer && layout.size - start < layout.member_size {
+			// A packed destination can end at a page boundary. Store only its live bytes.
+			remaining := layout.size - start
+
+			for remaining != 0 {
+				width := u32(4) if remaining >= 4 else (u32(2) if remaining >= 2 else u32(1))
+				store := encoding.Access.STRW if width == 4 else (.STRH if width == 2 else .STRB)
+				access(emitter, store, register, base, position)
+				remaining -= width
+				position  += i64(width)
+				if remaining != 0 {
+					// UBFM ending at the high bit is LSR. Discard the bytes just stored.
+					word(emitter, encoding.bitfield(.UBFM, true, X17, register, width * BITS_PER_BYTE, GENERAL_TOP_BIT))
+					register = X17
+				}
+			}
+		} else {
+			access(emitter, operation, register, base, position)
+		}
+	}
+}
+
+prepare_parameters :: proc(emitter: ^Emitter, frame: ^backend.Frame_Layout) -> bool {
+	cg        := emitter.cg
+	program   := cg.program
+	function  := emitter.function
+	signature := &program.types[checker.type_unwrap_distinct(program, function.proc_type)]
+	count     := int(signature.field_count)
+	allocator := memory.arena_allocator(&cg.ssa_arena)
+	locations, location_error := memory.make_slice(Argument_Location, count, allocator)
+	offsets, offset_error     := memory.make_slice(i32, count, allocator)
+	if location_error != .None || offset_error != .None do return backend.storage_refuse(cg, .Selection)
+	emitter.parameter_locations = locations
+	emitter.parameter_offsets   = offsets
+	emitter.result_layout       = classify_result(program, function.proc_type)
+	result := emitter.result_layout
+	if result.kind == .Indirect {
+		// register_allocate reserves the first frame slot for the indirect result address.
+		emitter.result_offset = -size_of(uintptr)
+	} else if function.return_slot != ir.NO_VALUE {
+		emitter.result_offset = backend.frame_slot(frame, max(result.transport_size, u32(1)), max(result.transport_alignment, u32(1))) or { return backend.allocation_refuse(cg, frame.limit) }
+	}
+
+	cursor: Argument_Cursor
+
+	for index in u32(0)..<signature.field_count {
+		layout   := classify_value(program, program.fields[signature.first_field + index].type_id)
+		location := place_argument(&cursor, layout)
+		if cursor.overflow || cursor.stack_bytes > u32(max(i32)) - FRAME_RECORD_BYTES do return backend.allocation_refuse(cg, .Stack_Frame)
+		locations[index] = location
+		if location.kind == .Stack {
+			offsets[index] = i32(location.stack_offset + FRAME_RECORD_BYTES)
+		} else {
+			offsets[index] = backend.frame_slot(frame, max(layout.transport_size, u32(1)), max(layout.transport_alignment, u32(1))) or { return backend.allocation_refuse(cg, frame.limit) }
+		}
+	}
+
+	return true
+}
+
+// No allocated destination can overwrite a later parameter before this pass finishes.
+save_parameters :: proc(emitter: ^Emitter) {
+	if emitter.result_layout.kind == .Indirect do access(emitter, .STRX, X8, X29, i64(emitter.result_offset))
+
+	for location, index in emitter.parameter_locations {
+		if location.register_count == 0 do continue
+		transfer_members(emitter, location.value, location.first_register, X29, i64(emitter.parameter_offsets[index]), false)
+	}
+}
+
+emit_parameter :: proc(emitter: ^Emitter, value: ir.Value_Id) {
+	function := emitter.function
+	flags    := function.flags[value]
+	if flags & ir.FLAG_PARAM_SRET != 0 {
+		if emitter.result_layout.kind == .Indirect {
+			access(emitter, .LDRX, X14, X29, i64(emitter.result_offset))
+		} else {
+			address(emitter, X14, X29, i64(emitter.result_offset))
+		}
+		store_integer(emitter, value, X14)
+		return
+	}
+	index := function.operand_a[value]
+	if int(index) >= len(emitter.parameter_locations) { refuse(emitter); return }
+	layout := emitter.parameter_locations[index].value
+	offset := i64(emitter.parameter_offsets[index])
+	if flags & ir.FLAG_PARAM_IN_MEMORY != 0 && layout.kind != .Indirect {
+		address(emitter, X14, X29, offset)
+	} else if ir.ir_type_is_float(function.types[value]) {
+		access(emitter, member_access(layout, true), V28, X29, offset)
+		store_float(emitter, value, V28)
+		return
+	} else {
+		access(emitter, member_access(layout, true), X14, X29, offset)
+	}
+	store_integer(emitter, value, X14)
+}
+
+emit_result :: proc(emitter: ^Emitter, value: ir.Value_Id) {
+	function := emitter.function
+	layout   := emitter.result_layout
+	if layout.kind == .Indirect || layout.kind == .Empty do return
+	if function.return_slot != ir.NO_VALUE {
+		transfer_members(emitter, layout, 0, X29, i64(emitter.result_offset), true)
+		return
+	}
+	source := ir.Value_Id(function.operand_a[value])
+	if source == ir.NO_VALUE { refuse(emitter); return }
+	if layout.kind == .Float {
+		register := float_value(emitter, source, V28)
+		if register != V0 do word(emitter, encoding.float_unary(.FMOV, layout.member_size == size_of(f64), V0, register))
+	} else {
+		register := integer_value(emitter, source, X14)
+		if layout.extension == .None {
+			move_integer(emitter, X0, register)
+		} else {
+			operation := encoding.Bitfield.SBFM if layout.extension == .Sign else encoding.Bitfield.UBFM
+			// Sign-extend or zero-extend through the high bit of the result.
+			word(emitter, encoding.bitfield(operation, false, X0, register, 0, layout.member_size * BITS_PER_BYTE - 1))
+		}
+	}
+}
+
+@(private = "file")
+Staged_Argument :: struct {
+	location:  Argument_Location,
+	operand:   ir.Value_Id,
+	offset:    i64,
+	in_memory: bool,
+}
+
+// SP is aligned to 16. For a stronger alignment, round the base of the copy area
+// inside its reserved slack. The ABI stack arguments must stay at SP.
+@(private = "file")
+stage_argument :: proc(emitter: ^Emitter, argument: Staged_Argument, copy_base: i64, alignment: u32) {
+	location := argument.location
+	layout   := location.value
+	if layout.kind == .Empty do return
+	if argument.in_memory && !layout.borrowed {
+		source := integer_value(emitter, argument.operand, X15)
+		move_integer(emitter, X15, source)
+		if layout.kind == .Indirect {
+			address(emitter, X14, SP, copy_base)
+			if alignment > STACK_ALIGNMENT {
+				// Negating a power of two clears the low bits below the required alignment.
+				integer_constant(emitter, X16, u64(0) - u64(alignment))
+				word(emitter, encoding.binary(.AND, true, X14, X14, X16))
+			}
+			// Align the base once. A later copy can have a smaller alignment.
+			address(emitter, X14, X14, i64(location.copy_offset))
+			access(emitter, .STRX, X14, SP, argument.offset)
+		} else {
+			address(emitter, X14, SP, argument.offset)
+		}
+		copy_bytes(emitter, X14, X15, layout.size)
+	} else if layout.kind == .Float {
+		source := float_value(emitter, argument.operand, V28)
+		access(emitter, member_access(layout, false), source, SP, argument.offset)
+	} else {
+		source := integer_value(emitter, argument.operand, X14)
+		access(emitter, member_access(layout, false), source, SP, argument.offset)
+	}
+}
+
+emit_call :: proc(emitter: ^Emitter, value: ir.Value_Id) {
+	cg       := emitter.cg
+	program  := cg.program
+	function := emitter.function
+	list     := function.operand_c[value]
+	start    := list + 1
+	count    := function.extra.items[list]
+	symbol   := function.operand_a[value]
+	procedure_type := checker.TYPE_INVALID
+	target         := ir.NO_VALUE
+	if function.flags[value] & ir.FLAG_CALL_INDIRECT != 0 {
+		if count == 0 { refuse(emitter); return }
+		target         = ir.ir_operand(function, ir.Value_Id(function.extra.items[start]))
+		start         += 1
+		count         -= 1
+		procedure_type = checker.Type_Id(function.constants[value])
+		// No direct callee is known until the target resolves to a procedure address.
+		symbol = 0
+		if function.ops[target] == .Procedure_Address {
+			symbol = function.operand_a[target]
+			target = ir.NO_VALUE
+		}
+	} else {
+		procedure_type = program.symbols[symbol].type_id
+	}
+	procedure_type = checker.type_unwrap_distinct(program, procedure_type)
+	signature     := &program.types[procedure_type]
+	descriptor    := descriptor_for_proc_type(program, procedure_type)
+	if descriptor.architecture != .Aarch64 || descriptor.aggregate_rule != .Aapcs64 { refuse(emitter); return }
+	fixed := signature.field_count
+	if signature.is_c_vararg {
+		if fixed == 0 || descriptor.variadic_arguments_rule != .Darwin_Stack { refuse(emitter); return }
+		// The last parameter marks the variadic tail and occupies no slot.
+		fixed -= 1
+	}
+	if count < fixed || (count > fixed && !signature.is_c_vararg) { refuse(emitter); return }
+	result      := classify_result(program, procedure_type)
+	destination := ir.Value_Id(function.operand_b[value])
+	if result.kind == .Indirect && destination == ir.NO_VALUE { refuse(emitter); return }
+
+	mark := memory.arena_mark(&cg.ssa_arena)
+	defer memory.arena_reset(&cg.ssa_arena, mark)
+	arguments, failure := memory.make_slice(Staged_Argument, int(count), memory.arena_allocator(&cg.ssa_arena))
+	if failure != .None {
+		_ = backend.storage_refuse(cg, .Selection)
+		return
+	}
+	cursor: Argument_Cursor
+
+	for index in u32(0)..<count {
+		argument        := &arguments[index]
+		argument.operand = ir.ir_operand(function, ir.Value_Id(function.extra.items[start + index]))
+		if index < fixed {
+			type_id := program.fields[signature.first_field + index].type_id
+			argument.in_memory = !ir.type_is_register_value(program, type_id)
+			argument.location  = place_argument(&cursor, classify_value(program, type_id))
+		} else {
+			kind := function.types[argument.operand]
+			if kind != .Integer_64 && kind != .Float_64 { refuse(emitter); return }
+			argument.location = place_variadic(&cursor, kind)
+		}
+	}
+
+	// The rounded copy base can move down by up to alignment - 16 bytes.
+	alignment := max(cursor.copy_alignment, u32(STACK_ALIGNMENT))
+	copy_base := memory.align_forward(int(cursor.stack_bytes), STACK_ALIGNMENT) + int(alignment) - STACK_ALIGNMENT
+	used      := copy_base + int(cursor.copy_bytes)
+
+	for index in u32(0)..<count {
+		argument := &arguments[index]
+		location := argument.location
+		if location.register_count == 0 {
+			argument.offset = i64(location.stack_offset)
+		} else {
+			used = memory.align_forward(used, int(location.value.transport_alignment))
+			argument.offset = i64(used)
+			used += int(location.value.transport_size)
+		}
+	}
+
+	// Indirect calls and results each need one saved pointer outside the argument area.
+	used = memory.align_forward(used, GENERAL_BYTES)
+	target_offset := i64(used)
+	if target != ir.NO_VALUE do used += GENERAL_BYTES
+	result_offset := i64(used)
+	if destination != ir.NO_VALUE do used += GENERAL_BYTES
+	bytes := memory.align_forward(used, STACK_ALIGNMENT)
+	// Stack frame offsets in the allocator are signed 32-bit values.
+	if cursor.overflow || bytes > int(max(i32)) {
+		_ = backend.allocation_refuse(cg, .Stack_Frame)
+		return
+	}
+	backend.stack_call(cg, symbol, u32(bytes))
+	reserve_stack(emitter, u32(bytes))
+
+	// A target or destination can occupy any argument register, including x8.
+	if target != ir.NO_VALUE do access(emitter, .STRX, integer_value(emitter, target, X14), SP, target_offset)
+	if destination != ir.NO_VALUE do access(emitter, .STRX, integer_value(emitter, destination, X14), SP, result_offset)
+
+	for argument in arguments do stage_argument(emitter, argument, i64(copy_base), alignment)
+
+	for argument in arguments {
+		location := argument.location
+		if location.register_count != 0 do transfer_members(emitter, location.value, location.first_register, SP, argument.offset, true)
+	}
+
+	if result.kind == .Indirect do access(emitter, .LDRX, X8, SP, result_offset)
+	if target == ir.NO_VALUE {
+		direct_call(emitter, symbol)
+	} else {
+		access(emitter, .LDRX, X16, SP, target_offset)
+		word(emitter, encoding.branch_register(.BLR, X16))
+	}
+
+	if destination != ir.NO_VALUE {
+		if result.kind != .Indirect && result.kind != .Empty {
+			access(emitter, .LDRX, X14, SP, result_offset)
+			transfer_members(emitter, result, 0, X14, 0, false, exact = true)
+		}
+	} else if function.types[value] != .Void {
+		if ir.ir_type_is_float(function.types[value]) {
+			store_float(emitter, value, V0)
+		} else {
+			store_integer(emitter, value, X0)
+		}
+	}
+	address(emitter, SP, SP, i64(bytes))
+}

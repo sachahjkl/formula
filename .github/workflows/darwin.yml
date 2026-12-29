@@ -1,0 +1,193 @@
+name: Darwin arm64
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+# The two builds must see the same sources and use the same output name.
+env:
+  TARGET: darwin-arm64
+  PROGRAMS: atomics calls files host process runtime scalars threads vectors
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sachahjkl/deployment-actions/.github/actions/setup-nix@5bd383e49d4d0c8e0ee557821bfac0a71528a980
+      - name: Bootstrap the Linux compiler without a C compiler
+        run: |
+          nix develop -c bash -c '
+            set -euo pipefail
+            sh bootstrap/linux/bootstrap.sh build/bootstrap
+            ./build/bootstrap/stages/bootstrap --threads 1 build src/driver -o build/formula-debug
+            ./build/formula-debug build src/driver -o build/formula --release
+          '
+      - name: Compare Darwin compilers built with one and sixteen workers
+        run: |
+          mkdir -p build/darwin/tests
+          ./build/formula --version > build/darwin/version.txt
+          test -s build/darwin/version.txt
+          ./build/formula --threads 1 build src/driver --target "$TARGET" --cache never -o build/darwin/formula
+          mv build/darwin/formula build/one-worker
+          ./build/formula --threads 16 build src/driver --target "$TARGET" --cache never -o build/darwin/formula
+          cmp build/one-worker build/darwin/formula
+      - name: Cross-compile the programs and the C library object
+        run: |
+          for name in $PROGRAMS entry join_darwin metal_darwin; do
+            ./build/formula --threads 2 build "tests/darwin/$name.fm" --target "$TARGET" --cache never -o "build/darwin/tests/$name"
+          done
+          ./build/formula --threads 2 build examples/hello/src --target "$TARGET" --cache never -o build/darwin/tests/hello
+          ./build/formula --threads 2 build examples/metal --target "$TARGET" --cache never -o build/darwin/tests/metal
+          ./build/formula --threads 2 build tests/darwin/interop.fm --target "$TARGET" --cache never --emit obj -o build/darwin/interop.o
+      - name: Package the compiler, the standard library and the tests
+        run: |
+          tar -czf build/formula-darwin-arm64.tar.gz \
+            LICENSE docs/darwin.md library src examples/hello examples/metal tests/darwin \
+            -C build/darwin formula version.txt tests interop.o
+          sha256sum build/formula-darwin-arm64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwin-arm64
+          path: build/formula-darwin-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  apple:
+    needs: linux
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: darwin-arm64
+      - name: Unpack the portable compiler
+        id: unpack
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          tar -xzf formula-darwin-arm64.tar.gz
+          mkdir build
+      - name: Verify architecture, signatures and framework dependencies
+        run: |
+          for image in formula tests/*; do
+            test -f "$image" || continue
+            test -x "$image"
+            test "$(xcrun lipo -archs "$image")" = arm64
+            codesign --verify --strict --verbose=2 "$image"
+          done
+          test "$(xcrun lipo -archs interop.o)" = arm64
+          xcrun otool -hv interop.o
+          xcrun otool -L formula
+          for image in tests/metal tests/metal_darwin; do
+            xcrun otool -L "$image" | grep -F 'CoreGraphics.framework/'
+          done
+      - name: Run the portable compiler and the standalone tests
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          failed=0
+          ./formula --version | cmp version.txt - || failed=1
+          for name in $PROGRAMS; do
+            echo "Running $name"
+            "./tests/$name" || { echo "::error::$name exited with status $?"; failed=1; }
+          done
+          exit "$failed"
+      - name: Preserve a joinable thread after a rejected self-join
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: /usr/bin/perl -e 'alarm 15; exec @ARGV or die $!' ./tests/join_darwin
+      - name: Check arguments, output streams and exit statuses
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: |
+          status=0
+          ./tests/entry 'two words' '' 'é' > build/stdout 2> build/stderr || status=$?
+          test "$status" -eq 37
+          printf 'arguments accepted\n' | cmp build/stdout -
+          printf 'returning 37\n' | cmp build/stderr -
+          status=0
+          ./tests/hello > build/stdout 2> build/stderr || status=$?
+          test "$status" -eq 7
+          printf 'hello from formula\n' | cmp build/stdout -
+          test ! -s build/stderr
+      - name: Link a C caller with the Formula object
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: |
+          xcrun clang -arch arm64 -Wall -Werror interop.o -x c - -o build/interop <<'C'
+          #include <stdint.h>
+          #include <unistd.h>
+          typedef struct { double first, second; } Pair;
+          typedef struct { int64_t sum, difference, process; } Report;
+          extern Report formula_report(Pair, int8_t, uint16_t);
+
+          int main(void) {
+              // Exercise signed and unsigned extension alongside a homogeneous floating-point aggregate.
+              const Pair pair = {17.5, 4.5};
+              const int8_t offset = -3;
+              const uint16_t scale = 50000;
+              Report report = formula_report(pair, offset, scale);
+              return report.sum != (int64_t)(pair.first + pair.second) + offset ||
+                     report.difference != (int64_t)(pair.first - pair.second) * scale ||
+                     report.process != getpid();
+          }
+          C
+          codesign --verify --strict build/interop
+          ./build/interop
+      - name: Check Metal pixels and the CoreGraphics example
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: |
+          for name in metal_darwin metal; do
+            status=0
+            "./tests/$name" || status=$?
+            case "$status" in
+              0) echo "$name: passed" ;;
+              77)
+                xcrun swift -e 'import Metal; import Darwin; exit(MTLCopyAllDevices().isEmpty ? 0 : 1)'
+                echo "::notice::$name skipped: no Metal device"
+                ;;
+              *) echo "::error::$name exited with status $status"; exit "$status" ;;
+            esac
+          done
+      - name: Find the library outside the source directory and run a named procedure
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: |
+          cd build
+          unset FORMULA_ROOT
+          ../formula --threads 2 run ../tests/darwin/calls.fm narrow -- -120 5888 > result
+          # narrow adds the high byte of 0x1700 to the negative signed argument.
+          printf '%s\n' -97 | cmp result -
+      - name: Run the native process tests
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        timeout-minutes: 4
+        run: ./formula --threads 2 test tests/darwin/process.fm --cache never
+      - name: Replace the running compiler and compare it with the Linux cross-build
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          ln formula build/cross
+          for workers in 1 16; do
+            ./formula --threads "$workers" build src/driver --target "$TARGET" --cache never -o formula
+            test ! build/cross -ef formula
+            codesign --verify --strict formula
+            cmp build/cross formula
+            ./formula --version | cmp version.txt -
+          done
+      - name: Collect native crash reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-crash-reports
+          path: ~/Library/Logs/DiagnosticReports/*.ips
+          if-no-files-found: ignore
+          retention-days: 3

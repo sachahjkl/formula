@@ -1,0 +1,121 @@
+#module darwin_threads
+
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:temporal"
+#import "std:threads"
+
+// Request an alignment greater than the one dyld guarantees for its allocation.
+LINE_BYTES :: 64
+// Distinct per-thread values prove each thread has its own zero-filled copies.
+MAIN\ _MARKER :: 42
+WORKER_MARKER :: 17
+RAW\  _MARKER :: 9
+MAIN_LINE :: -1
+USED_LINE :: 1
+// Each worker allocates through both temporary allocators and records distinct bytes.
+ALLOCATION_BYTES :: 128
+SCRATCH_MARKER :: u8(23)
+LOCAL\ _MARKER :: u8(31)
+// The raw worker publishes this value through the futex.
+PUBLISHED :: u32(1)
+// Bound every cross-thread wait so a broken wake does not hang the test.
+WAIT_LIMIT :: 5 * temporal.Second
+Cache_Line :: struct #align(LINE_BYTES) {
+	value: int,
+}
+
+@(thread_local)
+line: Cache_Line
+
+@(thread_local)
+marker: int
+
+State :: struct {
+	mutex:      sync.Mutex,
+	condition:  sync.Cond,
+	ready:      sync.Sema,
+	released:   bool,
+	identifier: int,
+	valid:      bool,
+}
+
+worker :: proc(data: rawptr) {
+	state := (^State)(data)
+	state.identifier = sync.current_thread_id()
+	fresh     := marker == 0 && line.value == 0 && uintptr(&line) % LINE_BYTES == 0
+	line.value = USED_LINE
+	marker     = WORKER_MARKER
+	scratch, failure     := memory.allocate_bytes(ALLOCATION_BYTES, allocator = context.temp_allocator)
+	local, local_failure := memory.allocate_bytes(ALLOCATION_BYTES, allocator = os.temp_allocator())
+	valid := fresh && failure == .None && local_failure == .None && context.allocator.procedure == os.page_allocator().procedure
+	if valid {
+		scratch[0] = SCRATCH_MARKER
+		local[0]   = LOCAL_MARKER
+	}
+
+	sync.mutex_lock(&state.mutex)
+	defer sync.mutex_unlock(&state.mutex)
+	sync.sema_post(&state.ready)
+	start := temporal.monotonic_now()
+
+	for !state.released {
+		remaining := WAIT_LIMIT - temporal.monotonic_since(start)
+		if remaining <= 0 do return
+		if !sync.cond_wait_with_timeout(&state.condition, &state.mutex, remaining) do return
+	}
+
+	state.valid = valid && line.value == USED_LINE && marker == WORKER_MARKER && scratch[0] == SCRATCH_MARKER && local[0] == LOCAL_MARKER
+}
+
+raw_worker :: proc "contextless" (data: rawptr) {
+	word := (^sync.Futex)(data)
+	if marker != 0 || line.value != 0 || uintptr(&line) % LINE_BYTES != 0 do return
+	line.value = USED_LINE
+	marker     = RAW_MARKER
+	word.store(PUBLISHED, .Release)
+	sync.futex_broadcast(word)
+}
+
+main :: proc() -> int {
+	if temporal.instant_now() <= 0 || temporal.monotonic_now() <= 0 do return 8
+	if uintptr(&line) % LINE_BYTES != 0 do return 12
+	line.value = MAIN_LINE
+	marker     = MAIN_MARKER
+	published: sync.Futex
+	handle, started := threads.thread_spawn(raw_worker, &published)
+	if !started do return 9
+	start := temporal.monotonic_now()
+
+	for published.load(.Acquire) == 0 {
+		remaining := WAIT_LIMIT - temporal.monotonic_since(start)
+		if remaining <= 0 || !sync.futex_wait_with_timeout(&published, 0, remaining) {
+			_ = threads.thread_join(&handle)
+			return 11
+		}
+	}
+
+	joined := threads.thread_join(&handle)
+	if !joined || published.load(.Acquire) != PUBLISHED || marker != MAIN_MARKER do return 10
+	state: State
+	inherited := context
+	inherited.allocator = os.page_allocator()
+	thread := threads.create_and_start_with_data(&state, worker, init_context = inherited, name = "formula-worker")
+	if thread == nil do return 1
+	defer threads.destroy(thread)
+
+	if !sync.sema_wait_with_timeout(&state.ready, WAIT_LIMIT) do return 2
+	sync.mutex_lock(&state.mutex)
+	state.released = true
+	sync.cond_signal(&state.condition)
+	sync.mutex_unlock(&state.mutex)
+	threads.join(thread)
+	if !state.valid || marker != MAIN_MARKER || line.value != MAIN_LINE do return 3
+	if state.identifier == 0 || state.identifier == sync.current_thread_id() do return 4
+	if sync.sema_wait_with_timeout(&state.ready, 0) do return 5
+	word: sync.Futex
+	if !sync.futex_wait_with_timeout(&word, 1, 0) do return 6
+	if sync.futex_wait_with_timeout(&word, 0, temporal.Millisecond) do return 7
+	return 0
+}

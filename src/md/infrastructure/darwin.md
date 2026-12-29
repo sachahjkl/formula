@@ -1,0 +1,104 @@
+# Darwin on Apple Silicon
+
+The first consumers are the compiler and the quad renderer. Both must run from a Linux cross-build.
+The compiler on the Mac must then build the next compiler without a C compiler, a system linker or an SDK.
+Use macOS 13 as the floor. This is the oldest environment supported by the AIR generator for the existing Bento shaders.
+
+## Code and calls
+
+`darwin` resolves to `darwin-arm64` on every host. Host services and the target of a build are separate choices.
+The source loader uses `Darwin` and `arm64` for built-ins, suffixes and tags. A captured graph keeps the same target.
+A child workspace that changes its system to Darwin must also select arm64, even when the parent builds for amd64.
+On a system change, use the new system's deployment floor. Preserve a version override only within the same system.
+Use the same destination for file selection, the machine table and the image writer.
+The short system names select a target that writes an executable. Keep `linux-arm64` explicit for allocation tests.
+The parent still runs the build program. The child's `output_layout` owns the hosted entry and the thread descriptors.
+`macho.write` and `macho.write_object` use that layout. Deriving it from a procedure named `main` loses the C entry.
+Both inputs follow the existing checker, lowering, optimization, allocation and verification path.
+Linux arm64 keeps its reach test until it has a Linux entry and writer.
+
+`std:arch/arm64` encodes instructions. `src/backend/arm64` selects them after allocation.
+Use the fields of the [A64 instruction formats](https://developer.arm.com/documentation/ddi0602/latest/) in the encoder.
+Each operation selects its own fields. Keep the fixed bits of a format in one place.
+Give every non-obvious value a name and a reason. Keep a single-use constant local to its procedure.
+Shared constants belong to the module that defines their meaning. This applies to test inputs and expected results too.
+Full instruction words from an independent assembler belong in tests. A change to a field must leave unrelated fields intact.
+The Mach-O writer asks the encoder to read and rebuild address pairs. It owns relocation records and symbol order.
+The encoder has no knowledge of the file format, the platform or the compiler.
+`std:arch` owns the code buffer. Its allocator, overflow state, little-endian writes and patch bounds are common to both encoders.
+The code buffer treats an instruction as bytes. The two encoders own their instruction fields and branch ranges.
+Keep x18 for the system, a valid frame chain in x29, and SP aligned to 16 bytes.
+The implicit Formula context travels in x28. Preserve the caller's value across a context change.
+Copy all sources on an edge before overwriting a source that another copy needs.
+The same constraint applies to argument registers. Every implicit call must respect the allocator's live values.
+Check the range of a branch or address before encoding it. Reject an unsupported operation before publishing the image.
+
+An atomic access remains observable to all IR passes. A second flag distinguishes it from ordinary volatile memory.
+An aligned atomic load uses acquire and an aligned atomic store uses release, even for a relaxed request.
+When a floating conversion overflows the unsigned 64-bit range, keep the same high bit as the native amd64 conversion.
+The A64 conversion alone saturates and loses this distinction.
+The existing sequential store fence stays explicit. A volatile access can be unaligned and must keep its ordinary addressing mode.
+Darwin's thread resolver preserves every SIMD register and all general registers except x0, x16, x17 and LR.
+Save the live operands before the call. The frame record already owns LR.
+
+Use one layout for both ends of a call. An address in the IR can represent an aggregate passed in registers.
+Materialize its exact bytes. An indirect result uses x8, including the tuple of multiple Formula results.
+The AAPCS64 rules for homogeneous aggregates apply to the Darwin selector and the Linux verifier.
+A homogeneous aggregate can contain up to four floats or short vectors of the same kind and size.
+Classify the full aggregate before applying the two-register size limit for integer results.
+Follow [Apple's arm64 ABI](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms)
+for narrow integer extension, homogeneous aggregates, stack packing and unnamed C arguments.
+Objective-C sends use the exact fixed prototype of the method. A variadic declaration changes the argument locations.
+
+## One image, two Mach-O files
+
+`compile_image` owns reachability, deterministic procedure order, worker logs and offsets in the flat image.
+Keep the text indivisible. Resolve branches within it after merging worker buffers.
+Each foreign procedure owns a 12-byte stub in the text. Calls and function pointers name the same stub.
+The object writer branches from it to an undefined symbol. The executable writer binds a pointer through dyld.
+An install name names a dylib or a framework. A symbol in the image lacks the Mach-O leading underscore.
+
+Use `image.Image` for both files. The hosted entry at `entry` has the C signature of `_main`.
+The compiler supplies this entry. It preserves the incoming arguments, installs the context, initializes `os.args` when needed,
+calls the Formula entry and returns the status or zero. An object without an entry has `entry == -1`.
+Keep 64-bit pointers as image offsets until the writer applies `rebases`.
+The existing reference triples carry the position of an `ADRP` and its following `ADD` as one reference.
+`ARM64_ADDRESS` identifies a target byte offset in the image. `ARM64_THREAD_ADDRESS` identifies a thread descriptor by index.
+Both instructions must use the same general register. Reject a malformed pair before applying the relocation.
+The writer accounts for the final position of each section.
+This keeps the architecture's pages of 4 KiB separate from Darwin's segment alignment of 16 KiB.
+
+`std:binary/macho` produces a relocatable object for the system linker and a position-independent executable for dyld.
+The object is an independent interoperability check. Linking it with Apple tools is optional for normal builds.
+End an object at the end of its string table. Only an executable needs alignment before its signature.
+Put the signature command last, as the Apple linker does. Finalize every load command before hashing the executable pages.
+Describe on-disk fields with fixed-width records. Derive their offsets and sizes from the records.
+Write each field in the file byte order. The embedded signature uses big-endian fields inside a little-endian image.
+Only a stub needs a separate pointer slot. Bind the thread resolver directly into each descriptor.
+Use Mach-O thread descriptors and per-thread zero-filled storage. A global shared by threads cannot implement a temporary arena.
+Dyld allocates the block with `malloc`. Section alignment alone cannot guarantee alignment above 16 bytes in every copy.
+Reserve extra space inside each over-aligned slot. Round the address returned by the resolver inside that space.
+The descriptor names the start of the slot, so the object and the executable use the same address calculation.
+
+## Host and graphics
+
+Use libSystem for Darwin services. Keep its ABI details in the system layer.
+Temporary directories protect executable publication and test runs. Their names need random bytes before either operation can start.
+Use libSystem's `arc4random_buf` for nonempty buffers. It fills the full buffer without a separate seed or allocator.
+Reserve and protect memory in host pages. Compiler table sizes and file format alignments have their own units.
+Preserve the file publication rule: replace a path only after the new image is complete.
+Run temporary executables through `std:os` so they inherit the process environment and open streams on each host.
+Use `std:format` to print a procedure result. This keeps system calls and number formatting out of the generated harness.
+On Darwin, output from the formatter and the failure handler must work before the caller installs a context or an allocator.
+
+Compile the existing `quad.bento` entry points to AIR libraries. Load the libraries through Metal without a shader compiler on the user's Mac.
+Use the GPU of the main display when available. On a headless Mac request the default Metal device.
+This keeps the [required CoreGraphics dependency](https://developer.apple.com/documentation/metal/mtlcreatesystemdefaultdevice()) in command line programs.
+The two stages read the same command buffer at index zero. Blend premultiplied color into a BGRA8 target.
+Test a frame off screen and compare pixels after command completion. A host without a device is an explicit skip unique to the GPU test.
+
+Check cross-builds with independent object readers. On Apple Silicon verify the signature before execution,
+run the hosted programs, link a Formula object with Apple tools and rebuild the compiler.
+Compare bytes across worker counts. A successful cross-build alone establishes neither execution nor GPU support.
+The [Mac test archive](../../../docs/darwin.md) keeps the compiler next to its library and source.
+Run a build outside that directory with `FORMULA_ROOT` unset to detect accidental use of the checkout.

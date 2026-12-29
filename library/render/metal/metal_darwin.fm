@@ -1,0 +1,225 @@
+#module metal
+
+#import "std:memory"
+#import "std:render/device"
+#import "std:sys/darwin"
+api :: #import "std:sys/darwin/metal"
+
+// Returns a .Metal descriptor without opening a device. Pass it to `render.init` with the same backend.
+// On success, release the renderer with `render.destroy`.
+// Call `render.write_bgra8` on a worker thread. It waits for the GPU before reading the texture.
+driver :: proc() -> device.Driver {
+	return {backend = .Metal, open = open, close = close, submit = submit}
+}
+
+// CoreGraphics supplies the display GPU. Metal also requires the framework for its default device on headless hosts.
+@(private)
+create_device :: proc() -> rawptr {
+	display := api.CGMainDisplayID()
+	if display != 0 {
+		gpu := api.CGDirectDisplayCopyCurrentMetalDevice(display)
+		if gpu != nil do return gpu
+	}
+	return api.MTLCreateSystemDefaultDevice()
+}
+
+// Reports whether Metal can open a device for the main display or use a default device.
+// This probe does not create a render pipeline or allocate a texture.
+available :: proc() -> bool {
+	pool := api.objc_autoreleasePoolPush()
+	defer api.objc_autoreleasePoolPop(pool)
+	gpu := create_device()
+	if gpu == nil do return false
+	api.objc_release(gpu)
+	return true
+}
+
+@(private)
+Renderer :: struct {
+	allocator: Allocator,
+	gpu, queue, pipeline, texture: rawptr,
+	width, height: int,
+	failed:        bool,
+}
+
+@(private)
+selector :: api.sel_registerName
+
+// Apple's Metal feature set tables limit 2D textures to 16,384 pixels per axis on Apple Silicon.
+@(private)
+MAX_TEXTURE_DIMENSION :: 16384
+
+@(private)
+native_string :: proc(text: cstring) -> rawptr {
+	return api.string_utf8(api.objc_getClass("NSString"), selector("stringWithUTF8String:"), text)
+}
+
+@(private)
+descriptor :: proc(name: cstring) -> rawptr {
+	return api.object(api.NSClassFromString(native_string(name)), selector("new"))
+}
+
+@(private)
+attachment :: proc(description: rawptr) -> rawptr {
+	colors := api.object(description, selector("colorAttachments"))
+	return api.at_index(colors, selector("objectAtIndexedSubscript:"), 0)
+}
+
+@(private)
+function :: proc(gpu: rawptr, bytes: string, name: cstring) -> rawptr {
+	// The default dispatch destructor copies the bytes. The library owns its code after creation.
+	data := api.dispatch_data_create(raw_data(bytes), uint(len(bytes)), nil, nil)
+	if data == nil do return nil
+	defer api.dispatch_release(data)
+	error: rawptr
+	library := api.create(gpu, selector("newLibraryWithData:error:"), data, &error)
+	if library == nil do return nil
+	defer api.objc_release(library)
+	return api.with_object(library, selector("newFunctionWithName:"), native_string(name))
+}
+
+@(private)
+new_pipeline :: proc(gpu: rawptr) -> rawptr {
+	vertex := function(gpu, string(#load("../shaders/quad.vert.metallib")), "vs_main")
+	if vertex == nil do return nil
+	defer api.objc_release(vertex)
+	fragment := function(gpu, string(#load("../shaders/quad.frag.metallib")), "ps_main")
+	if fragment == nil do return nil
+	defer api.objc_release(fragment)
+	pipeline := descriptor("MTLRenderPipelineDescriptor")
+	if pipeline == nil do return nil
+	defer api.objc_release(pipeline)
+	api.set_object(pipeline, selector("setVertexFunction:"), vertex)
+	api.set_object(pipeline, selector("setFragmentFunction:"), fragment)
+	color := attachment(pipeline)
+	if color == nil do return nil
+	api.set_unsigned(color, selector("setPixelFormat:"), api.MTLPixelFormatBGRA8Unorm)
+	api.set_bool(color, selector("setBlendingEnabled:"), true)
+	api.set_unsigned(color, selector("setSourceRGBBlendFactor:"), api.MTLBlendFactorOne)
+	api.set_unsigned(color, selector("setSourceAlphaBlendFactor:"), api.MTLBlendFactorOne)
+	api.set_unsigned(color, selector("setDestinationRGBBlendFactor:"), api.MTLBlendFactorOneMinusSourceAlpha)
+	api.set_unsigned(color, selector("setDestinationAlphaBlendFactor:"), api.MTLBlendFactorOneMinusSourceAlpha)
+	error: rawptr
+	return api.create(gpu, selector("newRenderPipelineStateWithDescriptor:error:"), pipeline, &error)
+}
+
+@(private)
+new_texture :: proc(gpu: rawptr, width, height: int) -> rawptr {
+	texture := descriptor("MTLTextureDescriptor")
+	if texture == nil do return nil
+	defer api.objc_release(texture)
+	api.set_unsigned(texture, selector("setPixelFormat:"), api.MTLPixelFormatBGRA8Unorm)
+	api.set_unsigned(texture, selector("setWidth:"), uint(width))
+	api.set_unsigned(texture, selector("setHeight:"), uint(height))
+	api.set_unsigned(texture, selector("setStorageMode:"), api.MTLStorageModeShared)
+	api.set_unsigned(texture, selector("setUsage:"), api.MTLTextureUsageRenderTarget)
+	return api.with_object(gpu, selector("newTextureWithDescriptor:"), texture)
+}
+
+@(private)
+open :: proc(width, height, workers: int, allocator: Allocator) -> rawptr {
+	if width <= 0 || height <= 0 || width > MAX_TEXTURE_DIMENSION || height > MAX_TEXTURE_DIMENSION do return nil
+	pool := api.objc_autoreleasePoolPush()
+	defer api.objc_autoreleasePoolPop(pool)
+	renderer    := memory.new(Renderer, allocator) or { return nil }
+	renderer^    = {allocator = allocator, width = width, height = height}
+	renderer.gpu = create_device()
+	if renderer.gpu != nil {
+		renderer.queue    = api.object(renderer.gpu, selector("newCommandQueue"))
+		renderer.pipeline = new_pipeline(renderer.gpu)
+		renderer.texture  = new_texture(renderer.gpu, width, height)
+		if renderer.queue != nil && renderer.pipeline != nil && renderer.texture != nil do return renderer
+	}
+	close(renderer)
+	return nil
+}
+
+@(private)
+close :: proc(handle: rawptr) {
+	renderer := (^Renderer)(handle)
+	api.objc_release(renderer.texture)
+	api.objc_release(renderer.pipeline)
+	api.objc_release(renderer.queue)
+	api.objc_release(renderer.gpu)
+	memory.free_ptr(renderer, renderer.allocator)
+}
+
+@(private)
+completed :: proc(command: rawptr) -> bool {
+	// Bound both elapsed time and the number of polls if the system clock fails.
+	timeout_nanoseconds :: 5_000_000_000
+	poll_microseconds :: 1000
+	nanoseconds_per_microsecond :: 1000
+	max_polls :: timeout_nanoseconds / (poll_microseconds * nanoseconds_per_microsecond)
+	status := selector("status")
+	start  := darwin.clock_gettime_nsec_np(darwin.CLOCK_MONOTONIC)
+
+	for _ in 0..<max_polls {
+		state := api.status(command, status)
+		if state == api.MTLCommandBufferStatusCompleted do return true
+		if state == api.MTLCommandBufferStatusError do return false
+		if darwin.clock_gettime_nsec_np(darwin.CLOCK_MONOTONIC) - start >= timeout_nanoseconds do return false
+		_ = api.usleep(poll_microseconds)
+	}
+
+	return false
+}
+
+@(private)
+submit :: proc(handle: rawptr, frame: device.Frame, output: []u8, stride: int) -> bool {
+	renderer := (^Renderer)(handle)
+	row      := renderer.width * api.BGRA8_BYTES_PER_PIXEL
+	if renderer.failed || stride < row || len(output) < row || (len(output) - row) / stride < renderer.height - 1 do return false
+	pool := api.objc_autoreleasePoolPush()
+	defer api.objc_autoreleasePoolPop(pool)
+	pass := descriptor("MTLRenderPassDescriptor")
+	if pass == nil do return false
+	defer api.objc_release(pass)
+	color := attachment(pass)
+	if color == nil do return false
+	api.set_object(color, selector("setTexture:"), renderer.texture)
+	api.set_unsigned(color, selector("setLoadAction:"), api.MTLLoadActionClear)
+	api.set_unsigned(color, selector("setStoreAction:"), api.MTLStoreActionStore)
+	api.set_color(color, selector("setClearColor:"), {f64(frame.clear[0]), f64(frame.clear[1]), f64(frame.clear[2]), f64(frame.clear[3])})
+
+	// A standard command buffer retains the texture and upload even if the wait times out.
+	words := api.buffer(renderer.gpu, selector("newBufferWithBytes:length:options:"), raw_data(frame.words), uint(len(frame.words) * size_of(u32)), api.MTLResourceStorageModeShared)
+	if words == nil do return false
+	defer api.objc_release(words)
+	command := api.object(renderer.queue, selector("commandBuffer"))
+	if command == nil do return false
+	encoder := api.with_object(command, selector("renderCommandEncoderWithDescriptor:"), pass)
+	if encoder == nil do return false
+	if frame.count > 0 {
+		// quad.bento reads the same command buffer in both stages and emits two triangles per quad.
+		command_slot :: 0
+		vertices_per_quad :: 6
+		api.set_object(encoder, selector("setRenderPipelineState:"), renderer.pipeline)
+		api.bind(encoder, selector("setVertexBuffer:offset:atIndex:"), words, 0, command_slot)
+		api.bind(encoder, selector("setFragmentBuffer:offset:atIndex:"), words, 0, command_slot)
+		api.draw(encoder, selector("drawPrimitives:vertexStart:vertexCount:"), api.MTLPrimitiveTypeTriangle, 0, uint(frame.count * vertices_per_quad))
+	}
+	api.send(encoder, selector("endEncoding"))
+	api.send(command, selector("commit"))
+	if !completed(command) {
+		renderer.failed = true
+		return false
+	}
+
+	read   := selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+	region := api.Region {0, 0, 0, uint(renderer.width), uint(renderer.height), 1}
+	// MTLTexture.getBytes requires a row shorter than INT32_MAX pixels, even for a single row.
+	STRIDE_LIMIT :: int(max(i32)) * api.BGRA8_BYTES_PER_PIXEL
+	if stride < STRIDE_LIMIT && stride % api.BGRA8_BYTES_PER_PIXEL == 0 {
+		api.get_bytes(renderer.texture, read, raw_data(output), uint(stride), region, 0)
+	} else {
+		// Metal requires whole pixels per row. The caller can supply arbitrary byte padding.
+		region.height = 1
+
+		for y in 0..<renderer.height {
+			region.y = uint(y)
+			api.get_bytes(renderer.texture, read, &output[y * stride], uint(row), region, 0)
+		}
+	}
+	return true
+}

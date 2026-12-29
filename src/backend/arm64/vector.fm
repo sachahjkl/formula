@@ -1,0 +1,222 @@
+#module arm64
+
+encoding :: #import "std:arch/arm64"
+#import "../../ir"
+
+@(private = "file")
+vector_source :: proc(emitter: ^Emitter, operand: ir.Value_Id, scratch: u8) -> u8 {
+	function := emitter.function
+	if function.types[ir.ir_operand(function, operand)] != .Vector_128 {
+		refuse(emitter)
+		return scratch
+	}
+	return float_value(emitter, operand, scratch)
+}
+
+// The selector owns V31. A destructive operation must preserve both allocated sources.
+@(private = "file")
+vector_binary :: proc(emitter: ^Emitter, operation: ir.Vector_Op, lane: ir.Ir_Type, left, right: u8) {
+	double := lane == .Float_64
+	if ir.ir_type_is_float(lane) {
+		switch operation {
+		case .Add: word(emitter, encoding.neon_float(.FADD, double, V31, left, right))
+		case .Subtract: word(emitter, encoding.neon_float(.FSUB, double, V31, left, right))
+		case .Multiply: word(emitter, encoding.neon_float(.FMUL, double, V31, left, right))
+		case .Divide: word(emitter, encoding.neon_float(.FDIV, double, V31, left, right))
+		case .Float_Min, .Float_Max:
+			// A tie or unordered comparison takes the right operand, including its sign and NaN payload.
+			if operation == .Float_Min do word(emitter, encoding.neon_float(.FCMGT, double, V31, right, left))
+			else do word(emitter, encoding.neon_float(.FCMGT, double, V31, left, right))
+			word(emitter, encoding.neon_bits(.BSL, V31, left, right))
+		case: refuse(emitter)
+		}
+		return
+	}
+	// NEON integer multiply has no 64-bit lane form.
+	LONG_LANE_BYTES :: u32(size_of(u64))
+	size := ir.ir_type_size(lane)
+	if !encoding.neon_lane_fits(size, 0) || (operation == .Multiply && size == LONG_LANE_BYTES) {
+		refuse(emitter)
+		return
+	}
+	switch operation {
+	case .Add: word(emitter, encoding.neon_integer(.ADD, size, V31, left, right))
+	case .Subtract: word(emitter, encoding.neon_integer(.SUB, size, V31, left, right))
+	case .Multiply: word(emitter, encoding.neon_integer(.MUL, size, V31, left, right))
+	case .Equal: word(emitter, encoding.neon_integer(.CMEQ, size, V31, left, right))
+	case .Bit_And: word(emitter, encoding.neon_bits(.AND, V31, left, right))
+	case .Bit_Or: word(emitter, encoding.neon_bits(.ORR, V31, left, right))
+	case .Bit_Xor: word(emitter, encoding.neon_bits(.EOR, V31, left, right))
+	case .And_Not: word(emitter, encoding.neon_bits(.BIC, V31, right, left))
+	case: refuse(emitter)
+	}
+}
+
+@(private = "file")
+vector_mask :: proc(emitter: ^Emitter, value: ir.Value_Id, source: u8, size: u32) {
+	// Each 64-bit half has eight byte lanes and contributes one low byte of mask bits.
+	HALVES :: u32(2)
+	HALF\      _BYTES :: u32(size_of(u64))
+	BYTE_LANE\ _BYTES :: u32(size_of(u8))
+	MERGED_LANE_BYTES :: u32(size_of(u16))
+	UPPER_HALF_BYTE_LANE :: HALF_BYTES
+	LOWER_BYTE\    _LANE :: 1
+	// An 8-byte lane has one sign bit per half; wider halves start with one copied bit.
+	INITIAL_BITS :: u32(1)
+
+	if !encoding.neon_lane_fits(size, 0) {
+		refuse(emitter)
+		return
+	}
+	// Each wider lane joins two groups of sign bits at its low end. The remaining copies
+	// stay above the group. In each 64-bit half the low byte holds all the useful bits.
+	word(emitter, encoding.neon_shift(.USHR, size, V31, source, size * BITS_PER_BYTE - 1))
+	bits := INITIAL_BITS
+
+	for width := size; width < HALF_BYTES; width *= HALVES {
+		word(emitter, encoding.neon_shift(.USRA, width * HALVES, V31, V31, width * BITS_PER_BYTE - bits))
+		bits *= HALVES
+	}
+
+	// Copy the upper half's low byte next to the lower half's low byte to form a 16-bit lane.
+	word(emitter, encoding.neon_insert_lane(BYTE_LANE_BYTES, V31, V31, LOWER_BYTE_LANE, UPPER_HALF_BYTE_LANE))
+	if bits < HALF_BYTES do word(emitter, encoding.neon_shift(.USRA, MERGED_LANE_BYTES, V31, V31, HALF_BYTES - bits))
+	word(emitter, encoding.neon_extract(true, MERGED_LANE_BYTES, X14, V31, 0))
+	if bits < HALF_BYTES do word(emitter, encoding.bitfield(.UBFM, false, X14, X14, 0, HALVES * bits - 1))
+	store_integer(emitter, value, X14)
+}
+
+@(private = "file")
+vector_fma :: proc(emitter: ^Emitter, value: ir.Value_Id, first, second, third: ir.Value_Id) {
+	function := emitter.function
+	lane     := ir.Ir_Type(function.constants[value])
+	mode     := function.flags[value]
+	if !ir.ir_type_is_float(lane) || (mode != ir.FMA_ADD && mode != ir.FMA_SUB && mode != ir.FNMA_ADD) {
+		refuse(emitter)
+		return
+	}
+	double := lane == .Float_64
+	left   := vector_source(emitter, first, V28)
+	right  := vector_source(emitter, second, V29)
+	addend := vector_source(emitter, third, V31)
+	// FMLS subtracts the product from the accumulator. For a*b-c, negate the addend instead.
+	if mode == ir.FMA_SUB do word(emitter, encoding.neon_negate(double, V31, addend))
+	else if addend != V31 do word(emitter, encoding.move_vector(V31, addend))
+	operation := encoding.Neon_Float.FMLS if mode == ir.FNMA_ADD else encoding.Neon_Float.FMLA
+	word(emitter, encoding.neon_float(operation, double, V31, left, right))
+}
+
+emit_vector :: proc(emitter: ^Emitter, value: ir.Value_Id) {
+	// A 128-bit vector holds four 32-bit words, and each word is four bytes.
+	WORD_LANE_BYTES :: u32(size_of(u32))
+	WORD_LANES :: VECTOR_BYTES / WORD_LANE_BYTES
+	WORD_BITS :: WORD_LANE_BYTES * BITS_PER_BYTE
+	// A four-lane permutation packs four 2-bit selectors into one byte.
+	PERMUTE_SELECTOR_BITS :: u32(2)
+	PERMUTE_SELECTOR_MASK :: (u32(1) << PERMUTE_SELECTOR_BITS) - 1
+	PERMUTE_CONTROL_LIMIT :: u32(1) << (WORD_LANES * PERMUTE_SELECTOR_BITS)
+	// A64 branch offsets count from the branch itself. Two words skip the one-word move.
+	SKIP_MOVE_BYTES :: 2 * encoding.INSTRUCTION_BYTES
+
+	function  := emitter.function
+	operation := function.ops[value]
+	kind      := function.types[value]
+	first     := ir.Value_Id(function.operand_a[value])
+	second    := ir.Value_Id(function.operand_b[value])
+	control   := function.operand_c[value]
+	if operation == .Vector_Extract || operation == .Vector_Mask {
+		if kind == .Void || ir.ir_type_is_vector(kind) {
+			refuse(emitter)
+			return
+		}
+		source := vector_source(emitter, first, V28)
+		if operation == .Vector_Mask {
+			vector_mask(emitter, value, source, ir.ir_type_size(ir.Ir_Type(control)))
+			return
+		}
+		size := ir.ir_type_size(kind)
+		if !encoding.neon_lane_fits(size, control) {
+			refuse(emitter)
+			return
+		}
+		if ir.ir_type_is_float(kind) {
+			word(emitter, encoding.neon_extract(false, size, V31, source, control))
+			store_float(emitter, value, V31)
+		} else {
+			word(emitter, encoding.neon_extract(true, size, X14, source, control))
+			store_integer(emitter, value, X14)
+		}
+		return
+	}
+	if kind != .Vector_128 {
+		refuse(emitter)
+		return
+	}
+	#partial switch operation {
+	case .Vector_Value:
+		left  := vector_source(emitter, first, V28)
+		right := vector_source(emitter, second, V29)
+		vector_binary(emitter, ir.Vector_Op(function.flags[value]), ir.Ir_Type(control), left, right)
+	case .Vector_Broadcast:
+		lane := ir.Ir_Type(control)
+		size := ir.ir_type_size(lane)
+		if !encoding.neon_lane_fits(size, 0) {
+			refuse(emitter)
+			return
+		}
+		if ir.ir_type_is_float(lane) {
+			source := float_value(emitter, first, V28)
+			word(emitter, encoding.neon_duplicate(false, size, V31, source))
+		} else {
+			source := integer_value(emitter, first, X14)
+			word(emitter, encoding.neon_duplicate(true, size, V31, source))
+		}
+	case .Vector_Pair:
+		left  := float_value(emitter, first, V28)
+		right := float_value(emitter, second, V29)
+		word(emitter, encoding.neon_pair(V31, left, right))
+	case .Vector_Pack_Words:
+		for index in u32(0)..<WORD_LANES {
+			operand := ir.Value_Id(function.extra.items[control + 1 + index])
+			source  := integer_value(emitter, operand, X14)
+			word(emitter, encoding.neon_insert_integer(WORD_LANE_BYTES, V31, source, index))
+		}
+	case .Vector_Permute_Words:
+		if control >= PERMUTE_CONTROL_LIMIT {
+			refuse(emitter)
+			return
+		}
+		source := vector_source(emitter, first, V28)
+
+		for index in u32(0)..<WORD_LANES {
+			from := (control >> (PERMUTE_SELECTOR_BITS * index)) & PERMUTE_SELECTOR_MASK
+			word(emitter, encoding.neon_insert_lane(WORD_LANE_BYTES, V31, source, index, from))
+		}
+	case .Vector_Rotate_Words:
+		if control == 0 || control >= WORD_BITS {
+			refuse(emitter)
+			return
+		}
+		source := vector_source(emitter, first, V28)
+		word(emitter, encoding.neon_shift(.USHR, WORD_LANE_BYTES, V31, source, control))
+		word(emitter, encoding.neon_shift(.SLI, WORD_LANE_BYTES, V31, source, WORD_BITS - control))
+	case .Fma: vector_fma(emitter, value, first, second, ir.Value_Id(control))
+	case .Select:
+		condition := integer_value(emitter, first, X14)
+		yes       := vector_source(emitter, second, V28)
+		no        := vector_source(emitter, ir.Value_Id(control), V29)
+		word(emitter, encoding.move_vector(V31, no))
+		word(emitter, encoding.compare_branch(false, false, condition, SKIP_MOVE_BYTES))
+		word(emitter, encoding.move_vector(V31, yes))
+	case .Bit_Not:
+		source := vector_source(emitter, first, V28)
+		word(emitter, encoding.neon_not(V31, source))
+	case .Bitcast:
+		store_float(emitter, value, vector_source(emitter, first, V28))
+		return
+	case:
+		refuse(emitter)
+		return
+	}
+	store_float(emitter, value, V31)
+}

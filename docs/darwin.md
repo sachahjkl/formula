@@ -1,0 +1,92 @@
+# Try Formula on Apple Silicon
+
+Use an Apple Silicon Mac with macOS 13 or later. These steps check a development build.
+The compiler writes Mach-O executables and objects directly. It needs no SDK or external linker for these steps.
+
+## Check the archive
+
+Open the [Darwin arm64 workflow](https://github.com/sachahjkl/formula/actions/workflows/darwin.yml).
+Select a run on `master`. Download its `darwin-arm64` artifact and extract the ZIP file.
+Compare the archive hash with the value in the Linux packaging step.
+
+```sh
+shasum -a 256 formula-darwin-arm64.tar.gz
+mkdir formula-mac
+tar -xzf formula-darwin-arm64.tar.gz -C formula-mac
+cd formula-mac
+uname -m
+sw_vers -productVersion
+codesign --verify --strict --verbose=2 ./formula
+./formula --version
+```
+
+`uname -m` must print `arm64`. The compiler version must match `version.txt`.
+The ad hoc signature checks the file contents. It does not certify the publisher.
+If macOS blocks execution, check the download source and the archive hash before approving the executable.
+
+## Compile a program
+
+Keep `library` and `src` next to `formula`. Clear `FORMULA_ROOT` to use the copy in the archive.
+
+```sh
+unset FORMULA_ROOT
+./formula build examples/hello/src -o hello
+./hello
+echo $?
+./formula run tests/darwin/calls.fm narrow -- -120 5888
+./formula test tests/darwin/process.fm --cache never
+```
+
+`hello` prints `hello from formula` and exits with status `7`.
+The named procedure prints `-97`. The process tests check argument passing, streams, working directories and timeouts.
+
+## Check the GPU
+
+Run both programs. Check each status immediately after the command.
+
+```sh
+./tests/metal_darwin
+echo $?
+./formula build examples/metal -o metal
+./metal
+echo $?
+```
+
+Both programs run without a window. The first checks clipping, blending, row padding and a second clear.
+The example checks the pixels in a CoreGraphics bitmap.
+Both use the vertex and fragment libraries compiled from `library/render/shaders/quad.bento`.
+
+| Status | Meaning |
+|---|---|
+| `0` | The GPU returned the expected pixels. |
+| `77` | No Metal device was available. The pixel check did not run. |
+| Other | The program failed. Record the program name, status and diagnostic output. |
+
+## Rebuild the compiler
+
+Use a separate directory for each build. Compare both outputs with the compiler in the archive.
+
+```sh
+mkdir one many
+./formula --threads 1 build src/driver -o one/formula --cache never
+./formula --threads 16 build src/driver -o many/formula --cache never
+codesign --verify --strict one/formula
+cmp formula one/formula
+cmp one/formula many/formula
+```
+
+Each successful `cmp` prints nothing and exits with status `0`.
+If a command fails, include the workflow run, macOS version, exact command and first diagnostic in the report.
+
+## Cross-compile from another host
+
+In the repository, use `--target darwin` or `--target darwin-arm64`.
+The deployment target defaults to `13.0`. To raise it, pass `--os-minimum` with a major, minor and optional patch number.
+
+```sh
+./build/formula build examples/metal --target darwin -o build/metal
+./build/formula build tests/darwin/interop.fm --target darwin --emit obj -o build/interop.o
+```
+
+The object exports `formula_report` for a C caller. The [native workflow](../.github/workflows/darwin.yml) links the caller with Clang.
+On Darwin, `std:os` does not yet support `kill_with_parent`, `process_open`, `process_list` or `process_info_by_pid`.

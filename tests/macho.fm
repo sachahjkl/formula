@@ -1,0 +1,587 @@
+#module macho_test
+
+#import "std:arch/arm64"
+#import "std:binary/image"
+#import "std:binary/macho"
+codec :: #import "std:bytes"
+#import "std:crypto/sha256"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+
+// Independent instruction oracles: LLVM 21 llvm-mc -triple=arm64-apple-macos13 -show-encoding.
+// mov w0, #42 returns the sample program's status.
+RETURN_STATUS :: u32(0x52800540)
+// add x3, x3, #1 addresses the second byte on the destination page.
+ADD_DATA_OFFSET :: u32(0x91000463)
+// ldr x16, [x16, #16] reads the first import after the initialized data.
+LOAD_FIRST_IMPORT :: u32(0xf9400a10)
+// br x16 transfers control without replacing the caller's return address.
+BRANCH_TO_IMPORT :: u32(0xd61f0200)
+
+// The immediate encoded by RETURN_STATUS. Keep it separate from the independent oracle word.
+SAMPLE_STATUS :: 42
+// One A64 instruction word is four bytes.
+INSTRUCTION_BYTES :: size_of(u32)
+// status_code emits MOVZ and RET, two instructions.
+STATUS_CODE_BYTES :: 2 * INSTRUCTION_BYTES
+// A 64-bit Mach-O pointer and image rebase occupy eight bytes.
+POINTER_BYTES :: size_of(u64)
+// A jump-table entry is one 32-bit code displacement in the constants.
+JUMP_TABLE_ENTRY_BYTES :: size_of(u32)
+// image.Image.code_references stores place, kind and target as three words.
+CODE_REFERENCE_WORDS :: 3
+
+// image.Image.code_references: kind 3 names a jump-table entry whose target is a code place.
+JUMP_TABLE_REFERENCE :: u32(3)
+// image.Image.entry: -1 marks an object image without an entry point.
+NO_IMAGE_ENTRY :: -1
+
+// Apple XNU mach-o/loader.h: __PAGEZERO occupies the first 4 GiB on arm64.
+TEXT_BASE :: u64(1) << 32
+// Apple XNU mach-o/loader.h: arm64 segments align to 16 KiB.
+SEGMENT_ALIGNMENT :: 16 * 1024
+// The executable places __DATA after the aligned __TEXT segment.
+DATA_OFFSET :: SEGMENT_ALIGNMENT
+
+// Apple XNU mach-o/loader.h: field offsets in the 64-bit Mach-O header and load commands.
+MACH_HEADER_BYTES :: 32
+MACH_FILE_TYPE\     _OFFSET :: 12
+LOAD_COMMAND_COUNT\ _OFFSET :: 16
+LOAD_COMMAND_SIZE\  _OFFSET :: 4
+LINKEDIT_DATA_OFFSET\ _FIELD :: 8
+ENTRY_OFFSET_FIELD :: 8
+BUILD_VERSION_MINOS\  _FIELD :: 12
+DYLIB_NAME_FIELD :: 24
+DYSYMTAB_LOCAL_COUNT\   _FIELD :: 12
+DYSYMTAB_GLOBAL_COUNT\  _FIELD :: 20
+DYSYMTAB_UNDEFINED_COUNT_FIELD :: 28
+
+// Apple XNU mach-o/loader.h: LC_BUILD_VERSION stores major in 16 bits and minor and patch in 8 bits each.
+packed_build_version :: proc(major, minor, patch: u64) -> u32 {
+	return u32(major << 16 | minor << 8 | patch)
+}
+
+// base:target: target.Os_Version stores major, minor and patch in 16, 16 and 32 bits.
+encoded_os_version :: proc(major, minor, patch: u64) -> u64 {
+	return major << 48 | minor << 32 | patch
+}
+
+// The default deployment target of a Mach-O image without os_minimum.
+MACOS_FLOOR_MAJOR :: u64(13)
+
+// Apple XNU osfmk/kern/cs_blobs.h: CodeDirectory v0x20400 field offsets, all big-endian.
+DIRECTORY_MAGIC :: u32(0xfade0c02)
+CODE_DIRECTORY_HEADER_BYTES :: 88
+CODE_DIRECTORY_LENGTH\   _OFFSET :: 4
+CODE_DIRECTORY_VERSION\  _OFFSET :: 8
+CODE_DIRECTORY_FLAGS\    _OFFSET :: 12
+CODE_DIRECTORY_HASH\     _OFFSET :: 16
+CODE_DIRECTORY_IDENTIFIER_OFFSET :: 20
+CODE_DIRECTORY_SPECIAL_SLOTS\  _OFFSET :: 24
+CODE_DIRECTORY_CODE_SLOTS\     _OFFSET :: 28
+CODE_DIRECTORY_CODE_LIMIT\     _OFFSET :: 32
+CODE_DIRECTORY_HASH_SIZE\      _OFFSET :: 36
+CODE_DIRECTORY_HASH_TYPE\      _OFFSET :: 37
+CODE_DIRECTORY_PAGE_SHIFT\     _OFFSET :: 39
+CODE_DIRECTORY_EXEC_SEG_BASE\  _OFFSET :: 64
+CODE_DIRECTORY_EXEC_SEG_LIMIT\ _OFFSET :: 72
+CODE_DIRECTORY_EXEC_SEG_FLAGS\ _OFFSET :: 80
+// Apple XNU cs_blobs.h: the writer's signing identifier follows the fixed header.
+CODE_DIRECTORY_IDENTIFIER :: "formula"
+// Apple XNU cs_blobs.h: an embedded signature superblob has a 12-byte header and 8-byte index entries.
+EMBEDDED_SIGNATURE_BLOB_INDEX_OFFSET :: 16
+// cs_blobs.h: SHA-256 code pages have a 4 KiB page size, log2 12.
+CODE_PAGE_SHIFT :: 12
+CODE_PAGE_BYTES :: 1 << CODE_PAGE_SHIFT
+// FIPS 180-4: SHA-256 produces 32 bytes.
+SHA256_DIGEST_BYTES :: sha256.DIGEST_SIZE
+
+status_code :: proc(source: []u8) {
+	codec.unchecked_put_u32_le(source, arm64.move_wide(.MOVZ, false, 0, SAMPLE_STATUS, 0))
+	codec.unchecked_put_u32_le(source[INSTRUCTION_BYTES:], arm64.branch_register(.RET, 30))
+}
+
+command :: proc(file: []u8, kind: u32) -> int {
+	at := MACH_HEADER_BYTES
+
+	for _ in 0..<int(codec.unchecked_get_u32_le(file[LOAD_COMMAND_COUNT_OFFSET:])) {
+		if codec.unchecked_get_u32_le(file[at:]) == kind do return at
+		at += int(codec.unchecked_get_u32_le(file[at + LOAD_COMMAND_SIZE_OFFSET:]))
+	}
+
+	return 0
+}
+
+@(test)
+test_macho_files :: proc(t: ^testing.T) {
+	// The image fixture puts each section on a 4 KiB image page.
+	IMAGE_PAGE_BYTES :: 4 * 1024
+	// The first two A64 pairs are followed by three import stubs and the status routine.
+	FIRST_CODE\  _PAIR :: 0
+	SECOND_CODE\ _PAIR :: FIRST_CODE_PAIR + 2 * INSTRUCTION_BYTES
+	FIRST_STUB :: SECOND_CODE_PAIR + 2 * INSTRUCTION_BYTES
+	STUB_BYTES :: image.ARM64_STUB_BYTES
+	SECOND\ _STUB :: FIRST_STUB + STUB_BYTES
+	THIRD\  _STUB :: SECOND_STUB + STUB_BYTES
+	ENTRY_POINT :: THIRD_STUB + STUB_BYTES
+	CODE_BYTES :: ENTRY_POINT + STATUS_CODE_BYTES
+	RODATA_START :: IMAGE_PAGE_BYTES
+	RODATA_BYTES :: POINTER_BYTES + JUMP_TABLE_ENTRY_BYTES
+	DATA_START :: 2 * IMAGE_PAGE_BYTES
+	DATA\ _BYTES :: 2 * POINTER_BYTES
+	SOURCE_BYTES :: DATA_START + DATA_BYTES
+	// The thread template has two pointer-sized slots and an eight-byte alignment.
+	THREAD_LOCAL_PLACE :: POINTER_BYTES
+	THREAD_LOCAL\  _BYTES :: POINTER_BYTES
+	THREAD_TEMPLATE_BYTES :: 2 * POINTER_BYTES
+	THREAD_ALIGN :: POINTER_BYTES
+	// Stale immediates replace both page and offset of the first pair.
+	STALE_PAGE_DELTA :: -1
+	STALE_PAGE_OFFSET :: u32(4095)
+	// The ADD target is the second byte of the data section.
+	DATA_SECOND_BYTE :: DATA_START + 1
+	// The jump table follows the 8-byte rebased pointer in the constants.
+	JUMP_TABLE_PLACE :: RODATA_START + POINTER_BYTES
+	FIRST_THREAD_DESCRIPTOR :: 0
+	// The object imports puts, CFRelease and the thread-local bootstrap symbol.
+	IMPORT_COUNT :: 3
+	// Apple XNU loader.h: mach_header_64.sizeofcmds ends the load command area.
+	COMMAND_BYTES_FIELD :: 20
+	// The bind stream in dyld_info_command excludes the names in the symbol table.
+	BIND_OFFSET_FIELD :: 16
+	BIND_SIZE\ _FIELD :: 20
+	// The third instruction pair starts at the last instruction, too late for two instructions.
+	TRUNCATED_PAIR_PLACE :: CODE_BYTES - INSTRUCTION_BYTES
+	THREAD_REFERENCE_TARGET_WORD :: CODE_REFERENCE_WORDS + 2
+
+	source: [SOURCE_BYTES]u8
+	// Both old immediates must disappear when the writer places the data.
+	codec.unchecked_put_u32_le(source[FIRST_CODE_PAIR:], arm64.adrp(3, STALE_PAGE_DELTA))
+	codec.unchecked_put_u32_le(source[FIRST_CODE_PAIR + INSTRUCTION_BYTES:], arm64.arithmetic_immediate(.ADD, true, 3, 3, STALE_PAGE_OFFSET, false))
+	codec.unchecked_put_u32_le(source[SECOND_CODE_PAIR:], arm64.adrp(0, 0))
+	codec.unchecked_put_u32_le(source[SECOND_CODE_PAIR + INSTRUCTION_BYTES:], arm64.arithmetic_immediate(.ADD, true, 0, 0, 0, false))
+	status_code(source[ENTRY_POINT:])
+	codec.unchecked_put_u64_le(source[RODATA_START:], ENTRY_POINT)
+	codec.unchecked_put_u64_le(source[DATA_START:], RODATA_START)
+	foreign := image.Foreign.[
+		{name = "puts", place = FIRST_STUB},
+		{name = "puts", place = SECOND_STUB, library = "/usr/lib/libSystem.B.dylib"},
+		{name = "CFRelease", place = THIRD_STUB, library = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"},
+	]
+	procedures := image.Procedure.[
+		{name = "main", place = FIRST_CODE_PAIR, size = 2 * INSTRUCTION_BYTES, object_entry = true},
+		{name = "visible", place = ENTRY_POINT, size = STATUS_CODE_BYTES, exported = true},
+	]
+	thread := image.Thread_Local.[{name = "temporary", place = THREAD_LOCAL_PLACE, size = THREAD_LOCAL_BYTES}]
+	references := u32.[
+		FIRST_CODE_PAIR, image.ARM64_ADDRESS, DATA_SECOND_BYTE,
+		SECOND_CODE_PAIR, image.ARM64_THREAD_ADDRESS, FIRST_THREAD_DESCRIPTOR,
+		JUMP_TABLE_PLACE, JUMP_TABLE_REFERENCE, ENTRY_POINT,
+	]
+	rebases := u32.[RODATA_START, DATA_START]
+	program := image.Image {
+		bytes         = source[:],
+		code_size     = CODE_BYTES,
+		rodata_start  = RODATA_START,
+		rodata_size   = RODATA_BYTES,
+		data_start    = DATA_START,
+		data_size     = DATA_BYTES,
+		entry         = ENTRY_POINT,
+		foreign       = foreign[:],
+		procedures    = procedures[:],
+		thread_locals = thread[:],
+		thread_local_size  = THREAD_TEMPLATE_BYTES,
+		thread_local_align = THREAD_ALIGN,
+		code_references    = references[:],
+		rebases = rebases[:],
+	}
+	allocator         := os.heap_allocator()
+	object, object_ok := macho.object_file(program, allocator)
+	if !testing.expect(t, object_ok, "Mach-O object") do return
+	defer memory.free_slice(object, allocator)
+	executable, executable_ok := macho.executable_file(program, allocator)
+	if !testing.expect(t, executable_ok, "Mach-O executable") do return
+	defer memory.free_slice(executable, allocator)
+	testing.expect_value(t, codec.unchecked_get_u32_le(object[MACH_FILE_TYPE_OFFSET:]), u32(macho.MH_OBJECT))
+	testing.expect_value(t, codec.unchecked_get_u32_le(executable[MACH_FILE_TYPE_OFFSET:]), u32(macho.MH_EXECUTE))
+	testing.expect_value(t, codec.unchecked_get_u32_le(object[command(object, macho.LC_DYSYMTAB) + DYSYMTAB_UNDEFINED_COUNT_FIELD:]), u32(IMPORT_COUNT))
+	testing.expect_value(t, codec.unchecked_get_u32_le(executable[command(executable, macho.LC_BUILD_VERSION) + BUILD_VERSION_MINOS_FIELD:]), packed_build_version(MACOS_FLOOR_MAJOR, 0, 0))
+	entry := int(codec.unchecked_get_u64_le(executable[command(executable, macho.LC_MAIN) + ENTRY_OFFSET_FIELD:]))
+	text  := entry - program.entry
+	testing.expect_value(t, codec.unchecked_get_u32_le(executable[entry:]), RETURN_STATUS)
+	testing.expect_value(t, codec.unchecked_get_u64_le(executable[DATA_OFFSET:]), TEXT_BASE + u64(entry))
+	DATA_START_OFFSET_IN_SEGMENT :: DATA_START - RODATA_START
+	testing.expect_value(t, codec.unchecked_get_u64_le(executable[DATA_OFFSET + DATA_START_OFFSET_IN_SEGMENT:]), TEXT_BASE + DATA_OFFSET)
+	testing.expect_value(t, codec.unchecked_get_u32_le(executable[text + INSTRUCTION_BYTES:]), ADD_DATA_OFFSET)
+
+	for item in foreign[:2] {
+		testing.expect_value(t, codec.unchecked_get_u32_le(executable[text + item.place + INSTRUCTION_BYTES:]), LOAD_FIRST_IMPORT)
+		testing.expect_value(t, codec.unchecked_get_u32_le(executable[text + item.place + 2 * INSTRUCTION_BYTES:]), BRANCH_TO_IMPORT)
+	}
+
+	library   := command(executable, macho.LC_LOAD_DYLIB)
+	framework := library + int(codec.unchecked_get_u32_le(executable[library + LOAD_COMMAND_SIZE_OFFSET:]))
+	testing.expect_value(t, codec.unchecked_get_u32_le(executable[framework:]), u32(macho.LC_LOAD_DYLIB))
+	testing.expect_value(t, string(executable[framework + DYLIB_NAME_FIELD:][:len(foreign[2].library)]), foreign[2].library)
+	info      := command(executable, macho.LC_DYLD_INFO_ONLY)
+	bind      := int(codec.unchecked_get_u32_le(executable[info + BIND_OFFSET_FIELD:]))
+	bind_size := int(codec.unchecked_get_u32_le(executable[info + BIND_SIZE_FIELD:]))
+	// The resolver goes directly into each descriptor. No stub calls it.
+	testing.expect_value(t, strings.count(string(executable[bind:][:bind_size]), "__tlv_bootstrap"), len(thread))
+	sign_command := command(executable, macho.LC_CODE_SIGNATURE)
+	command_end  := MACH_HEADER_BYTES + int(codec.unchecked_get_u32_le(executable[COMMAND_BYTES_FIELD:]))
+	testing.expect_value(t, sign_command + int(codec.unchecked_get_u32_le(executable[sign_command + LOAD_COMMAND_SIZE_OFFSET:])), command_end)
+	signature       := int(codec.unchecked_get_u32_le(executable[sign_command + LINKEDIT_DATA_OFFSET_FIELD:]))
+	directory_start := signature + int(codec.unchecked_get_u32_be(executable[signature + EMBEDDED_SIGNATURE_BLOB_INDEX_OFFSET:]))
+	directory       := executable[directory_start:]
+	directory_bytes := int(codec.unchecked_get_u32_be(directory[CODE_DIRECTORY_LENGTH_OFFSET:]))
+	hashes := int(codec.unchecked_get_u32_be(directory[CODE_DIRECTORY_HASH_OFFSET:]))
+	blocks := (signature + CODE_PAGE_BYTES - 1) / CODE_PAGE_BYTES
+	testing.expect_value(t, codec.unchecked_get_u32_be(directory), DIRECTORY_MAGIC)
+	testing.expect_value(t, directory_bytes, len(executable) - directory_start)
+	testing.expect_value(t, codec.unchecked_get_u32_be(directory[CODE_DIRECTORY_VERSION_OFFSET:]), u32(macho.CS_SUPPORTSEXECSEG))
+	testing.expect_value(t, codec.unchecked_get_u32_be(directory[CODE_DIRECTORY_FLAGS_OFFSET:]), u32(macho.CS_ADHOC | macho.CS_LINKER_SIGNED))
+	identifier_offset := int(codec.unchecked_get_u32_be(directory[CODE_DIRECTORY_IDENTIFIER_OFFSET:]))
+	testing.expect_value(t, identifier_offset, CODE_DIRECTORY_HEADER_BYTES)
+	testing.expect_value(t, string(directory[identifier_offset:][:len(CODE_DIRECTORY_IDENTIFIER)]), CODE_DIRECTORY_IDENTIFIER)
+	testing.expect_value(t, codec.unchecked_get_u32_be(directory[CODE_DIRECTORY_SPECIAL_SLOTS_OFFSET:]), u32(0))
+	testing.expect_value(t, int(codec.unchecked_get_u32_be(directory[CODE_DIRECTORY_CODE_SLOTS_OFFSET:])), blocks)
+	testing.expect_value(t, codec.unchecked_get_u32_be(directory[CODE_DIRECTORY_CODE_LIMIT_OFFSET:]), u32(signature))
+	testing.expect_value(t, u32(directory[CODE_DIRECTORY_HASH_SIZE_OFFSET]), u32(SHA256_DIGEST_BYTES))
+	testing.expect_value(t, u32(directory[CODE_DIRECTORY_HASH_TYPE_OFFSET]), u32(macho.CS_HASHTYPE_SHA256))
+	testing.expect_value(t, u32(directory[CODE_DIRECTORY_PAGE_SHIFT_OFFSET]), u32(CODE_PAGE_SHIFT))
+	testing.expect_value(t, codec.unchecked_get_u64_be(directory[CODE_DIRECTORY_EXEC_SEG_BASE_OFFSET:]), u64(0))
+	testing.expect_value(t, codec.unchecked_get_u64_be(directory[CODE_DIRECTORY_EXEC_SEG_LIMIT_OFFSET:]), u64(DATA_OFFSET))
+	testing.expect_value(t, codec.unchecked_get_u64_be(directory[CODE_DIRECTORY_EXEC_SEG_FLAGS_OFFSET:]), u64(macho.CS_EXECSEG_MAIN_BINARY))
+	testing.expect(t, hashes >= identifier_offset + len(CODE_DIRECTORY_IDENTIFIER) + 1 && hashes + blocks * SHA256_DIGEST_BYTES == directory_bytes, "CodeDirectory hashes follow the identifier and fill the directory.")
+
+	for index in 0..<blocks {
+		digest := sha256.hash_bytes(executable[CODE_PAGE_BYTES * index:min(signature, CODE_PAGE_BYTES * (index + 1))])
+		testing.expect_value(t, string(directory[hashes + index * SHA256_DIGEST_BYTES:][:SHA256_DIGEST_BYTES]), string(digest[:]))
+	}
+
+	if path, found := os.lookup_env("FORMULA_MACHO_OBJECT"); found {
+		testing.expect_value(t, os.write_entire_file(path, object), os.Error.None)
+	}
+	if path, found := os.lookup_env("FORMULA_MACHO_EXECUTABLE"); found {
+		testing.expect_value(t, os.write_entire_file(path, executable), os.Error.None)
+	}
+	references[THREAD_REFERENCE_TARGET_WORD] = 1
+	_, bad := macho.object_file(program, allocator)
+	testing.expect(t, !bad, "Reject an unknown thread descriptor.")
+	references[THREAD_REFERENCE_TARGET_WORD] = FIRST_THREAD_DESCRIPTOR
+	references[FIRST_CODE_PAIR] = TRUNCATED_PAIR_PLACE
+	_, truncated := macho.executable_file(program, allocator)
+	testing.expect(t, !truncated, "Reject an incomplete instruction pair.")
+}
+
+@(test)
+test_macho_without_imports :: proc(t: ^testing.T) {
+	source: [STATUS_CODE_BYTES]u8
+	status_code(source[:])
+	program        := image.Image {bytes = source[:], code_size = STATUS_CODE_BYTES, rodata_start = STATUS_CODE_BYTES, data_start = STATUS_CODE_BYTES, entry = 0}
+	allocator      := os.heap_allocator()
+	executable, ok := macho.executable_file(program, allocator)
+	if !testing.expect(t, ok, "A program can return a status without imports.") do return
+	defer memory.free_slice(executable, allocator)
+	testing.expect(t, command(executable, macho.LC_LOAD_DYLIB) > 0, "The program still loads libSystem.")
+	program.entry = NO_IMAGE_ENTRY
+	object, made := macho.object_file(program, allocator)
+	if !testing.expect(t, made, "A library needs no entry.") do return
+	defer memory.free_slice(object, allocator)
+	testing.expect_value(t, command(object, macho.LC_CODE_SIGNATURE), 0)
+	// Apple checks that the string table of an object ends exactly at EOF.
+	// Field offsets are symtab_command.stroff and strsize in mach-o/loader.h.
+	STRING_OFFSET_FIELD :: 16
+	STRING_SIZE\ _FIELD :: 20
+	table := command(object, macho.LC_SYMTAB)
+	start := int(codec.unchecked_get_u32_le(object[table + STRING_OFFSET_FIELD:]))
+	size  := int(codec.unchecked_get_u32_le(object[table + STRING_SIZE_FIELD:]))
+	testing.expect_value(t, start + size, len(object))
+}
+
+@(test)
+test_macho_procedure_symbols :: proc(t: ^testing.T) {
+	// A bulk symbol table checks that repeated exported names become locals without truncating counts.
+	PROCEDURE_COUNT :: 15000
+	// The first duplicate export stays global, next to the object entry symbol.
+	EXPECTED_GLOBAL\ _SYMBOLS :: 2
+	EXPECTED_LOCAL\  _SYMBOLS :: PROCEDURE_COUNT - 1
+	RELEASE_MAJOR :: u64(14)
+	RELEASE_MINOR :: u64(2)
+	RELEASE_PATCH :: u64(3)
+
+	allocator := os.heap_allocator()
+	procedures, failure := memory.make_slice(image.Procedure, PROCEDURE_COUNT, allocator)
+	if !testing.expect(t, failure == .None, "Allocate procedure symbols.") do return
+	defer memory.free_slice(procedures, allocator)
+
+	for _, index in procedures do procedures[index] = { name = "empty", exported = true }
+
+	source: [STATUS_CODE_BYTES]u8
+	status_code(source[:])
+	program := image.Image {
+		bytes        = source[:],
+		code_size    = STATUS_CODE_BYTES,
+		rodata_start = STATUS_CODE_BYTES,
+		data_start   = STATUS_CODE_BYTES,
+		entry        = 0,
+		procedures   = procedures,
+		os_minimum   = encoded_os_version(RELEASE_MAJOR, RELEASE_MINOR, RELEASE_PATCH),
+	}
+	object, made := macho.object_file(program, allocator)
+	if !testing.expect(t, made, "Empty procedures retain their symbols at address zero.") do return
+	defer memory.free_slice(object, allocator)
+	table := command(object, macho.LC_DYSYMTAB)
+	testing.expect_value(t, codec.unchecked_get_u32_le(object[table + DYSYMTAB_LOCAL_COUNT_FIELD:]), u32(EXPECTED_LOCAL_SYMBOLS))
+	testing.expect_value(t, codec.unchecked_get_u32_le(object[table + DYSYMTAB_GLOBAL_COUNT_FIELD:]), u32(EXPECTED_GLOBAL_SYMBOLS))
+	testing.expect_value(t, codec.unchecked_get_u32_le(object[command(object, macho.LC_BUILD_VERSION) + BUILD_VERSION_MINOS_FIELD:]), packed_build_version(RELEASE_MAJOR, RELEASE_MINOR, RELEASE_PATCH))
+}
+
+// Both entry points must reject the same invalid image without publishing partial output.
+reject :: proc(t: ^testing.T, program: image.Image, reason: string) {
+	allocator         := os.heap_allocator()
+	object, object_ok := macho.object_file(program, allocator)
+	defer memory.free_slice(object, allocator)
+	executable, executable_ok := macho.executable_file(program, allocator)
+	defer memory.free_slice(executable, allocator)
+	testing.expect(t, !object_ok && len(object) == 0 && !executable_ok && len(executable) == 0, reason)
+}
+
+@(test)
+test_macho_address_pairs :: proc(t: ^testing.T) {
+	CODE_BYTES :: 4 * INSTRUCTION_BYTES
+	RODATA_START :: CODE_BYTES
+	DATA\ _START :: RODATA_START + POINTER_BYTES
+	DATA\ _BYTES :: POINTER_BYTES
+	SOURCE_BYTES :: DATA_START + DATA_BYTES
+	ENTRY_POINT :: 2 * INSTRUCTION_BYTES
+	PAGE\  _REGISTER :: u8(3)
+	OTHER\ _REGISTER :: u8(4)
+	SHIFTED_OFFSET :: u32(1)
+	LAST_REGISTER :: u8(31)
+
+	source: [SOURCE_BYTES]u8
+	references := u32.[0, image.ARM64_ADDRESS, DATA_START]
+	program    := image.Image {bytes = source[:], code_size = CODE_BYTES, rodata_start = RODATA_START, data_start = DATA_START, data_size = DATA_BYTES, entry = ENTRY_POINT, code_references = references[:]}
+	status_code(source[ENTRY_POINT:])
+	codec.unchecked_put_u32_le(source[:], arm64.adrp(PAGE_REGISTER, 0))
+	invalid := u32.[
+		arm64.arithmetic_immediate(.ADD, true, OTHER_REGISTER, PAGE_REGISTER, 0, false),
+		arm64.arithmetic_immediate(.ADD, true, PAGE_REGISTER, OTHER_REGISTER, 0, false),
+		arm64.arithmetic_immediate(.ADD, true, PAGE_REGISTER, PAGE_REGISTER, SHIFTED_OFFSET, true),
+		arm64.arithmetic_immediate(.ADD, false, PAGE_REGISTER, PAGE_REGISTER, 0, false),
+		arm64.arithmetic_immediate(.SUB, true, PAGE_REGISTER, PAGE_REGISTER, 0, false),
+		arm64.access_scaled(.LDRX, PAGE_REGISTER, PAGE_REGISTER, 0),
+	]
+
+	for instruction in invalid {
+		codec.unchecked_put_u32_le(source[INSTRUCTION_BYTES:], instruction)
+		reject(t, program, "The second instruction must add an unshifted offset to the same X register.")
+	}
+
+	codec.unchecked_put_u32_le(source[:], arm64.NOP)
+	codec.unchecked_put_u32_le(source[INSTRUCTION_BYTES:], arm64.arithmetic_immediate(.ADD, true, PAGE_REGISTER, PAGE_REGISTER, 0, false))
+	reject(t, program, "A page reference starts with ADRP.")
+	codec.unchecked_put_u32_le(source[:], arm64.adrp(LAST_REGISTER, 0))
+	codec.unchecked_put_u32_le(source[INSTRUCTION_BYTES:], arm64.arithmetic_immediate(.ADD, true, LAST_REGISTER, LAST_REGISTER, 0, false))
+	reject(t, program, "Register 31 cannot hold the page address.")
+}
+
+@(test)
+test_macho_invalid_references :: proc(t: ^testing.T) {
+	CODE_BYTES :: 4 * INSTRUCTION_BYTES
+	ENTRY_POINT :: 2 * INSTRUCTION_BYTES
+	// An eight-byte padding leaves a gap between the code and constants that targets must reject.
+	RODATA_START :: CODE_BYTES + POINTER_BYTES
+	RODATA_BYTES :: POINTER_BYTES + JUMP_TABLE_ENTRY_BYTES
+	RODATA_END :: RODATA_START + RODATA_BYTES
+	// Align data to the next 16-byte boundary, leaving test padding after the constants.
+	DATA_ALIGNMENT :: 16
+	DATA_START :: (RODATA_END + DATA_ALIGNMENT - 1) &~ (DATA_ALIGNMENT - 1)
+	DATA_BYTES :: 2 * POINTER_BYTES
+	DATA_END :: DATA_START + DATA_BYTES
+	SOURCE_BYTES :: DATA_END
+	FIRST_PAIR_PLACE :: 0
+	PAGE_REGISTER :: u8(3)
+	UNKNOWN_REFERENCE_KIND :: u32(0)
+	INCOMPLETE_REFERENCE_WORDS :: CODE_REFERENCE_WORDS - 1
+	AFTER\       _CODE :: CODE_BYTES
+	PADDING_AFTER_CODE :: CODE_BYTES + INSTRUCTION_BYTES
+	LAST_PADDING_BYTE :: DATA_START - 1
+	MISALIGNED_PAIR\ _PLACE :: 1
+	TRUNCATED_PAIR\  _PLACE :: CODE_BYTES - INSTRUCTION_BYTES
+	UNALIGNED_JUMP_TARGET :: 1
+	RODATA_LATE_POINTER :: RODATA_START + POINTER_BYTES
+	PADDING\ _PLACE :: RODATA_END + INSTRUCTION_BYTES
+	DATA_TAIL_PLACE :: DATA_END - INSTRUCTION_BYTES
+	FIRST_TARGET_BEYOND_U32 :: u64(1) << 32
+
+	source: [SOURCE_BYTES]u8
+	codec.unchecked_put_u32_le(source[:], arm64.adrp(PAGE_REGISTER, 0))
+	codec.unchecked_put_u32_le(source[INSTRUCTION_BYTES:], arm64.arithmetic_immediate(.ADD, true, PAGE_REGISTER, PAGE_REGISTER, 0, false))
+	status_code(source[ENTRY_POINT:])
+	references := u32.[FIRST_PAIR_PLACE, image.ARM64_ADDRESS, DATA_START, FIRST_PAIR_PLACE, image.ARM64_ADDRESS, DATA_START]
+	program    := image.Image {bytes = source[:], code_size = CODE_BYTES, rodata_start = RODATA_START, rodata_size = RODATA_BYTES, data_start = DATA_START, data_size = DATA_BYTES, entry = ENTRY_POINT, code_references = references[:]}
+	reject(t, program, "Two relocations cannot rewrite the same instructions.")
+	program.code_references = references[:INCOMPLETE_REFERENCE_WORDS]
+	reject(t, program, "Each reference requires three words.")
+	program.code_references = references[:CODE_REFERENCE_WORDS]
+
+	for target in u32.[AFTER_CODE, PADDING_AFTER_CODE, RODATA_END, LAST_PADDING_BYTE, DATA_END, max(u32)] {
+		references[2] = target
+		reject(t, program, "Addresses must name bytes outside section padding and inside the image.")
+	}
+
+	references[2] = DATA_START
+	references[1] = UNKNOWN_REFERENCE_KIND
+	reject(t, program, "Unknown reference kind.")
+	references[1] = image.ARM64_ADDRESS
+	references[0] = MISALIGNED_PAIR_PLACE
+	reject(t, program, "Misaligned instruction pair.")
+	references[0] = TRUNCATED_PAIR_PLACE
+	reject(t, program, "Incomplete instruction pair.")
+	references[0] = RODATA_START
+	references[1] = JUMP_TABLE_REFERENCE
+	references[2] = UNALIGNED_JUMP_TARGET
+	reject(t, program, "A jump target must be an instruction boundary.")
+	references[2] = CODE_BYTES
+	reject(t, program, "A jump cannot target the end of the code.")
+	references[2] = ENTRY_POINT
+	references[0] = RODATA_END
+	reject(t, program, "A jump table must fit in the constants.")
+	references[0]   = RODATA_START
+	places         := u32.[RODATA_START, DATA_START]
+	program.rebases = places[:]
+	reject(t, program, "A rebase cannot overlap a jump table entry.")
+	program.code_references = nil
+	places[0] = DATA_START
+	reject(t, program, "Rebases must be distinct.")
+	places[1] = RODATA_START
+	reject(t, program, "Rebases must be sorted.")
+	program.rebases = places[:1]
+
+	for place in u32.[FIRST_PAIR_PLACE, RODATA_LATE_POINTER, RODATA_END, PADDING_PLACE, DATA_TAIL_PLACE, max(u32)] {
+		places[0] = place
+		reject(t, program, "A rebase must fit entirely inside one data range.")
+	}
+
+	places[0] = RODATA_START
+
+	for target in u64.[CODE_BYTES, RODATA_END, DATA_END, FIRST_TARGET_BEYOND_U32, max(u64)] {
+		codec.unchecked_put_u64_le(source[RODATA_START:], target)
+		reject(t, program, "No rebase can target padding or truncate a pointer.")
+	}
+}
+
+@(test)
+test_macho_invalid_layout :: proc(t: ^testing.T) {
+	CODE_BYTES :: 8 * INSTRUCTION_BYTES
+	RODATA_START :: CODE_BYTES
+	RODATA_BYTES :: POINTER_BYTES
+	// One pointer-sized gap separates the constants from the data.
+	DATA_START :: RODATA_START + 2 * POINTER_BYTES
+	DATA\ _BYTES :: 2 * POINTER_BYTES
+	SOURCE_BYTES :: DATA_START + DATA_BYTES
+	BASE_ENTRY_POINT :: 0
+	INVALID_NEGATIVE_ENTRY :: NO_IMAGE_ENTRY - 1
+	MISALIGNED\     _ENTRY :: 1
+	ENTRY_AT_END :: CODE_BYTES
+	NEGATIVE_BYTE_COUNT :: -1
+	// An odd byte count is invalid for code and larger than either data section.
+	INVALID_SIZE :: CODE_BYTES + 1
+	OVERLAPPING_RODATA_START :: CODE_BYTES - INSTRUCTION_BYTES
+	OVERLAPPING_DATA\ _START :: RODATA_START + INSTRUCTION_BYTES
+	BELOW_FLOOR_MAJOR :: u64(12)
+	MINOR_FIELD_OVERFLOW :: u64(256)
+	PATCH_FIELD_OVERFLOW :: u64(256)
+	THREAD_FIRST_PLACE :: 0
+	THREAD_SLOT_BYTES :: POINTER_BYTES
+	THREAD_OVERLAP_PLACE :: INSTRUCTION_BYTES
+	THREAD_TEMPLATE_BYTES :: 2 * POINTER_BYTES
+	THREAD_TAIL_PLACE :: THREAD_TEMPLATE_BYTES - INSTRUCTION_BYTES
+	NEGATIVE_ALIGNMENT :: -1
+	ZERO\   _ALIGNMENT :: 0
+	NON_POWER_OF_TWO_ALIGNMENT :: 3
+	OVERSIZED\      _ALIGNMENT :: 2 * SEGMENT_ALIGNMENT
+	FIRST_STUB\    _PLACE :: POINTER_BYTES
+	SECOND_STUB\   _PLACE :: 2 * POINTER_BYTES
+	MISALIGNED_STUB_PLACE :: 2 * INSTRUCTION_BYTES + 1
+	LATE_STUB\     _PLACE :: CODE_BYTES - 2 * INSTRUCTION_BYTES
+
+	source: [SOURCE_BYTES]u8
+	status_code(source[:])
+	base := image.Image {bytes = source[:], code_size = CODE_BYTES, rodata_start = RODATA_START, rodata_size = RODATA_BYTES, data_start = DATA_START, data_size = DATA_BYTES, entry = BASE_ENTRY_POINT}
+
+	for entry in int.[INVALID_NEGATIVE_ENTRY, MISALIGNED_ENTRY, ENTRY_AT_END, max(int)] {
+		program      := base
+		program.entry = entry
+		reject(t, program, "The entry must name a complete instruction.")
+	}
+
+	program        := base
+	program.entry   = NO_IMAGE_ENTRY
+	executable, ok := macho.executable_file(program, os.heap_allocator())
+	defer memory.free_slice(executable, os.heap_allocator())
+	testing.expect(t, !ok && len(executable) == 0, "An executable requires an entry.")
+
+	for size in int.[NEGATIVE_BYTE_COUNT, INVALID_SIZE, max(int)] {
+		program = base
+		program.code_size = size
+		reject(t, program, "Invalid code size.")
+		program = base
+		program.rodata_size = size
+		reject(t, program, "Invalid constant size.")
+		program = base
+		program.data_size = size
+		reject(t, program, "Invalid data size.")
+	}
+
+	program = base
+	program.rodata_start = OVERLAPPING_RODATA_START
+	reject(t, program, "The constants overlap the code.")
+	program = base
+	program.data_start = OVERLAPPING_DATA_START
+	reject(t, program, "The globals overlap the constants.")
+
+	for version in u64.[
+		encoded_os_version(BELOW_FLOOR_MAJOR, 0, 0),
+		encoded_os_version(MACOS_FLOOR_MAJOR, MINOR_FIELD_OVERFLOW, 0),
+		encoded_os_version(MACOS_FLOOR_MAJOR, 0, PATCH_FIELD_OVERFLOW),
+	] {
+		program = base
+		program.os_minimum = version
+		reject(t, program, "The deployment version must fit the macOS version fields.")
+	}
+
+	thread := image.Thread_Local.[
+		{name = "temporary", place = THREAD_FIRST_PLACE, size = THREAD_SLOT_BYTES},
+		{name = "other", place = THREAD_OVERLAP_PLACE, size = THREAD_SLOT_BYTES},
+	]
+	program = base
+	program.thread_locals      = thread[:]
+	program.thread_local_align = POINTER_BYTES
+	program.thread_local_size  = THREAD_TEMPLATE_BYTES
+	reject(t, program, "Thread variables cannot overlap.")
+	thread[1].place = THREAD_TAIL_PLACE
+	reject(t, program, "Thread variables must fit their template.")
+	thread[1].place = THREAD_SLOT_BYTES
+
+	for alignment in int.[NEGATIVE_ALIGNMENT, ZERO_ALIGNMENT, NON_POWER_OF_TWO_ALIGNMENT, OVERSIZED_ALIGNMENT] {
+		program.thread_local_align = alignment
+		reject(t, program, "Invalid thread block alignment.")
+	}
+
+	foreign        := image.Foreign.[{name = "puts", place = FIRST_STUB_PLACE}, {name = "puts", place = SECOND_STUB_PLACE}]
+	program         = base
+	program.foreign = foreign[:]
+	reject(t, program, "Foreign stubs cannot overlap.")
+	program.foreign = foreign[:1]
+
+	for place in int.[-INSTRUCTION_BYTES, BASE_ENTRY_POINT, MISALIGNED_STUB_PLACE, LATE_STUB_PLACE, max(int)] {
+		foreign[0].place = place
+		reject(t, program, "A foreign stub needs three aligned instructions outside the entry.")
+	}
+}

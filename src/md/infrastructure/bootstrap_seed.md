@@ -257,6 +257,21 @@ Classify each integer expression while checking its children. Each check replace
 An operator reads only its two checked operands. Rescanning each left prefix makes even a flat addition chain quadratic.
 Reject an unrepresentable result. Only explicit conversions can turn an integer into a pointer or a bit set.
 
+### Instruction bit fields in the seed
+
+The bootstrap compiles the same A64 instruction formats as the self-hosted compiler.
+Keep the named `bit_field` declarations in `std:arch/arm64`, including procedure-local formats.
+The seed needs only unsigned byte and 32-bit backing integers. Both fit in one scalar register.
+The backing type determines the size and alignment. The fields never have byte addresses.
+
+Assign bits from low to high in declaration order. Each name in a group consumes the full declared width.
+Check the member type and width before advancing the bit offset. Reject a layout that exceeds its backing integer.
+Start a named literal at zero, then mask each supplied member before inserting it.
+This keeps omitted bits clear and confines a negative displacement to its field.
+Read a member from the scalar value, including the result of an equal-size `transmute`.
+Extend signed members from the declared bit width. Reject field writes and address-taking in the seed.
+The full compiler keeps its wider set of forms.
+
 ### Integers that span two words
 
 The bootstrap uses `i128` for timestamps, array lengths and dimension checks. The interpreter divides a pair of words as `u128`.

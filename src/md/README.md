@@ -10,8 +10,9 @@ Formula has two inputs to the same checker. For `.fm` files, the compiler runs t
 For a verified syntax graph, it installs the captured syntax directly.
 Both inputs use the same [lowering and IR](infrastructure/one_ir.md).
 
-The self-hosted compiler targets amd64 and WebAssembly. See [outputs](infrastructure/outputs.md) for executable, object and module formats.
+The self-hosted compiler targets amd64, arm64 and WebAssembly. See [outputs](infrastructure/outputs.md) for executable, object and module formats.
 The experimental Linux arm64 target stops after register allocation verification.
+The [Darwin arm64 port](infrastructure/darwin.md) uses the same IR and targets Apple Silicon and Metal.
 The [bootstrap chain](infrastructure/bootstrap_seed.md) starts from hexadecimal text and needs no installed compiler.
 
 ## The numbers that drive the design
@@ -122,6 +123,7 @@ The [bootstrap chain](infrastructure/bootstrap_seed.md) starts from hexadecimal 
 - [infrastructure/ir_vectors.md](infrastructure/ir_vectors.md): `#simd` vectors in the IR: one `Vector_128` for each lane type, one vector operation that the legalization of the machine computes lane by lane where it has no instruction, lane forms through a slot for the other builtins and the operators, and a vector with no IR type in memory
 - [infrastructure/one_ir.md](infrastructure/one_ir.md): shared lowering for native code, WebAssembly, `#run` and `#modify`, with measurements from the transition.
 - [infrastructure/backends.md](infrastructure/backends.md): target selection, machine constraints, legalization, register allocation and the boundary between the compiler and library.
+- [infrastructure/darwin.md](infrastructure/darwin.md): Apple arm64 calling convention, native Mach-O images, hosted startup and Metal validation.
 - [infrastructure/units.md](infrastructure/units.md): the typecheck by units from the checker of today: the stable numbering of types and procedures, pending tables joined by key, waves, missing names as waits, and the layers
 - [infrastructure/state_machines.md](infrastructure/state_machines.md): the tables of transitions of the unit, the workspace, the wave, the windows of modification, a run of the interpreter and the arenas
 - [infrastructure/optimizer_cost.md](infrastructure/optimizer_cost.md): transformation costs, register pressure, loop choices, checker proofs and machine dependencies

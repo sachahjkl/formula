@@ -1,0 +1,266 @@
+#module arm64
+
+encoding :: #import "std:arch/arm64"
+#import "../../ir"
+
+@(private = "file")
+scalar_compare :: proc(emitter: ^Emitter, value, first, second: ir.Value_Id) {
+	function := emitter.function
+	kind     := function.types[first]
+	floating := ir.ir_type_is_float(kind)
+	signed   := function.flags[value] & ir.FLAG_SIGNED != 0
+	if floating {
+		left  := float_value(emitter, first, V28)
+		right := float_value(emitter, second, V29)
+		word(emitter, encoding.fcmp(kind == .Float_64, left, right))
+	} else {
+		left  := integer_value(emitter, first, X14)
+		right := integer_value(emitter, second, X15)
+		word(emitter, encoding.cmp(true, left, right))
+	}
+	// Unordered FCMP sets C and V. LO, LS, GT and GE all reject that combination.
+	condition: encoding.Condition
+	#partial switch function.ops[value] {
+	case .Equal: condition = .EQ
+	case .Not_Equal: condition = .NE
+	case .Less: condition = .LT if signed && !floating else .LO
+	case .Less_Equal: condition = .LE if signed && !floating else .LS
+	case .Greater: condition = .GT if signed || floating else .HI
+	case .Greater_Equal: condition = .GE if signed || floating else .HS
+	}
+	word(emitter, encoding.cset(true, X17, condition))
+	store_integer(emitter, value, X17)
+}
+
+@(private = "file")
+scalar_convert :: proc(emitter: ^Emitter, value, first: ir.Value_Id) {
+	function := emitter.function
+	source   := function.types[first]
+	target   := function.types[value]
+	bitcast  := function.ops[value] == .Bitcast
+	signed   := function.flags[value] & ir.FLAG_SIGNED != 0
+	if !ir.ir_type_is_float(source) {
+		input := integer_value(emitter, first, X14)
+		if !bitcast && !signed && ir.ir_type_is_signed_integer(source) {
+			word(emitter, encoding.bitfield(.UBFM, true, X14, input, 0, ir.ir_type_bits(source) - 1))
+			input = X14
+		}
+		if !ir.ir_type_is_float(target) {
+			store_integer(emitter, value, input)
+			return
+		}
+		if bitcast {
+			word(emitter, encoding.float_move(true, target == .Float_64, V31, input))
+		} else {
+			operation := encoding.Conversion.SCVTF if signed else encoding.Conversion.UCVTF
+			word(emitter, encoding.convert(operation, true, target == .Float_64, V31, input))
+		}
+		store_float(emitter, value, V31)
+		return
+	}
+	input  := float_value(emitter, first, V28)
+	double := source == .Float_64
+	if ir.ir_type_is_float(target) {
+		if source == target {
+			store_float(emitter, value, input)
+		} else {
+			word(emitter, encoding.float_unary(.FCVT, !double, V31, input))
+			store_float(emitter, value, V31)
+		}
+		return
+	}
+	if bitcast {
+		word(emitter, encoding.float_move(false, double, X17, input))
+	} else {
+		// Match the native signed truncation before narrowing. FCVTZS saturates on overflow
+		// and returns zero for NaN. Both positive overflow and NaN need the signed minimum.
+		word(emitter, encoding.convert(.FCVTZS, true, double, X17, input))
+		// The first integer above max(i64) is an exact power of two in either IEEE format.
+		SIGNED_LIMIT :: u64(1) << GENERAL_TOP_BIT
+		limit := transmute(u64) f64(SIGNED_LIMIT) if double else u64(transmute(u32) f32(SIGNED_LIMIT))
+		integer_constant(emitter, X15, limit)
+		word(emitter, encoding.float_move(true, double, V29, X15))
+		word(emitter, encoding.fcmp(double, input, V29))
+		integer_constant(emitter, X16, SIGNED_LIMIT)
+		word(emitter, encoding.csel(true, X17, X17, X16, .LO))
+		if target == .Integer_64 && function.flags[value] & ir.FLAG_DST_SIGNED == 0 {
+			// Keep negative inputs on the signed path. The unsigned upper half ends at 2^64.
+			word(emitter, encoding.convert(.FCVTZU, true, double, X16, input))
+			word(emitter, encoding.csel(true, X17, X16, X17, .GE))
+			word(emitter, encoding.float_binary(.FADD, double, V29, V29, V29))
+			word(emitter, encoding.fcmp(double, input, V29))
+			// The signed conversion of input - 2^63 overflows at 2^64. Its result has only the sign bit set.
+			integer_constant(emitter, X16, SIGNED_LIMIT)
+			word(emitter, encoding.csel(true, X17, X16, X17, .GE))
+		}
+	}
+	store_integer(emitter, value, X17)
+}
+
+@(private = "file")
+scalar_float :: proc(emitter: ^Emitter, value, first, second: ir.Value_Id) {
+	function  := emitter.function
+	operation := function.ops[value]
+	double    := function.types[value] == .Float_64
+	left      := float_value(emitter, first, V28)
+	if operation == .Negate || operation == .Sqrt {
+		unary := encoding.Float_Unary.FNEG if operation == .Negate else encoding.Float_Unary.FSQRT
+		word(emitter, encoding.float_unary(unary, double, V31, left))
+		store_float(emitter, value, V31)
+		return
+	}
+	right := float_value(emitter, second, V29)
+	#partial switch operation {
+	case .Float_Min, .Float_Max:
+		// The second operand wins on equality (including signed zeros) and on NaN.
+		condition := encoding.Condition.LO if operation == .Float_Min else encoding.Condition.GT
+		word(emitter, encoding.fcmp(double, left, right))
+		word(emitter, encoding.fcsel(double, V31, left, right, condition))
+	case .Fma:
+		addend := float_value(emitter, ir.Value_Id(function.operand_c[value]), V30)
+		if function.flags[value] == ir.FMA_SUB {
+			word(emitter, encoding.float_unary(.FNEG, double, V30, addend))
+			addend = V30
+		} else if function.flags[value] == ir.FNMA_ADD {
+			word(emitter, encoding.float_unary(.FNEG, double, V28, left))
+			left = V28
+		}
+		word(emitter, encoding.fmadd(double, V31, left, right, addend))
+	case:
+		binary: encoding.Float_Binary
+		#partial switch operation {
+		case .Add: binary = .FADD
+		case .Subtract: binary = .FSUB
+		case .Multiply: binary = .FMUL
+		case .Divide: binary = .FDIV
+		case: refuse(emitter); return
+		}
+		word(emitter, encoding.float_binary(binary, double, V31, left, right))
+	}
+	store_float(emitter, value, V31)
+}
+
+@(private = "file")
+scalar_bits :: proc(emitter: ^Emitter, value: ir.Value_Id, source: u8) {
+	input     := source
+	function  := emitter.function
+	width     := function.operand_c[value]
+	operation := function.ops[value]
+	if operation == .Byte_Swap {
+		// REV works on a W or X register. A narrower value needs a logical right shift after REV.
+		WORD_BITS :: size_of(u32) * BITS_PER_BYTE
+		word(emitter, encoding.unary(.REV, width == GENERAL_BITS, X17, input))
+		if width < WORD_BITS do word(emitter, encoding.bitfield(.UBFM, false, X17, X17, WORD_BITS - width, WORD_BITS - 1))
+	} else if operation == .Count_Ones {
+		if width < GENERAL_BITS {
+			word(emitter, encoding.bitfield(.UBFM, true, X14, input, 0, width - 1))
+			input = X14
+		}
+		word(emitter, encoding.float_move(true, true, V31, input))
+		word(emitter, encoding.cnt_8b(V31, V31))
+		word(emitter, encoding.addv_8b(V31, V31))
+		word(emitter, encoding.float_move(false, false, X17, V31))
+	} else {
+		// Put the significant bits at the bottom before CLZ. Zero then gives exactly width.
+		if operation == .Count_Trailing_Zeros {
+			word(emitter, encoding.unary(.RBIT, true, X17, input))
+			if width < GENERAL_BITS do word(emitter, encoding.bitfield(.UBFM, true, X17, X17, GENERAL_BITS - width, GENERAL_TOP_BIT))
+			input = X17
+		} else if width < GENERAL_BITS {
+			word(emitter, encoding.bitfield(.UBFM, true, X17, input, 0, width - 1))
+			input = X17
+		}
+		word(emitter, encoding.unary(.CLZ, true, X17, input))
+		if width < GENERAL_BITS do word(emitter, encoding.arithmetic_immediate(.SUB, true, X17, X17, GENERAL_BITS - width, false))
+	}
+	store_integer(emitter, value, X17)
+}
+
+emit_scalar :: proc(emitter: ^Emitter, value: ir.Value_Id) {
+	function  := emitter.function
+	operation := function.ops[value]
+	kind      := function.types[value]
+	first     := ir.ir_operand(function, ir.Value_Id(function.operand_a[value]))
+	second    := ir.Value_Id(function.operand_b[value])
+	third     := function.operand_c[value]
+	signed    := function.flags[value] & ir.FLAG_SIGNED != 0
+	#partial switch operation {
+	case .Convert, .Bitcast:
+		scalar_convert(emitter, value, first)
+		return
+	case .Equal, .Not_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal:
+		scalar_compare(emitter, value, first, second)
+		return
+	case .Select:
+		test := integer_value(emitter, first, X14)
+		if ir.ir_type_is_float(kind) {
+			left  := float_value(emitter, second, V28)
+			right := float_value(emitter, ir.Value_Id(third), V29)
+			word(emitter, encoding.cmp(true, test, ZR))
+			word(emitter, encoding.fcsel(kind == .Float_64, V31, left, right, .NE))
+			store_float(emitter, value, V31)
+		} else {
+			left  := integer_value(emitter, second, X15)
+			right := integer_value(emitter, ir.Value_Id(third), X16)
+			word(emitter, encoding.cmp(true, test, ZR))
+			word(emitter, encoding.csel(true, X17, left, right, .NE))
+			store_integer(emitter, value, X17)
+		}
+		return
+	}
+	if ir.ir_type_is_float(kind) {
+		scalar_float(emitter, value, first, second)
+		return
+	}
+	left := integer_value(emitter, first, X14)
+	#partial switch operation {
+	case .Byte_Swap, .Count_Leading_Zeros, .Count_Trailing_Zeros, .Count_Ones:
+		scalar_bits(emitter, value, left)
+		return
+	case .Negate:
+		word(emitter, encoding.arithmetic_register(.SUB, true, X17, ZR, left))
+	case .Bit_Not:
+		word(emitter, encoding.binary(.ORN, true, X17, ZR, left))
+	case:
+		right := integer_value(emitter, second, X15)
+		#partial switch operation {
+		case .Add, .Subtract:
+			arithmetic := encoding.Arithmetic.ADD if operation == .Add else encoding.Arithmetic.SUB
+			word(emitter, encoding.arithmetic_register(arithmetic, true, X17, left, right))
+		case .Multiply: word(emitter, encoding.binary(.MUL, true, X17, left, right))
+		case .Mul_High: word(emitter, encoding.multiply_high(false, X17, left, right))
+		case .Add_Carry:
+			other := integer_value(emitter, ir.Value_Id(third), X16)
+			word(emitter, encoding.cmp(true, right, other))
+			word(emitter, encoding.cset(true, X17, .LO))
+			word(emitter, encoding.arithmetic_register(.ADD, true, X17, left, X17))
+		case .Divide, .Remainder:
+			// Lowering guards division by zero and signed overflow.
+			division := encoding.Binary.SDIV if signed else encoding.Binary.UDIV
+			word(emitter, encoding.binary(division, true, X17, left, right))
+			if operation == .Remainder do word(emitter, encoding.multiply_add(true, true, X17, X17, right, left))
+		case .Bit_And: word(emitter, encoding.binary(.AND, true, X17, left, right))
+		case .Bit_Or: word(emitter, encoding.binary(.ORR, true, X17, left, right))
+		case .Bit_Xor: word(emitter, encoding.binary(.EOR, true, X17, left, right))
+		case .And_Not: word(emitter, encoding.binary(.BIC, true, X17, right, left))
+		case .Rotate: word(emitter, encoding.binary(.RORV, third == GENERAL_BITS, X17, left, right))
+		case .Shift_Left, .Shift_Right:
+			shift := encoding.Binary.LSLV
+			if operation == .Shift_Right do shift = .ASRV if signed else .LSRV
+			word(emitter, encoding.binary(shift, true, X17, left, right))
+			if function.flags[value] & ir.FLAG_SHIFT_IN_RANGE == 0 {
+				// Variable shifts mask the count. The IR fills every bit for a large count.
+				fill := u8(ZR)
+				if shift == .ASRV {
+					// Extend the sign bit across the whole register for an oversized arithmetic shift.
+					word(emitter, encoding.bitfield(.SBFM, true, X16, left, GENERAL_TOP_BIT, GENERAL_TOP_BIT))
+					fill = X16
+				}
+				word(emitter, encoding.arithmetic_immediate(.SUBS, true, ZR, right, third, false))
+				word(emitter, encoding.csel(true, X17, X17, fill, .LO))
+			}
+		case: refuse(emitter); return
+		}
+	}
+	store_integer(emitter, value, X17)
+}
