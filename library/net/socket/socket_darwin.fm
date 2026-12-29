@@ -1,0 +1,396 @@
+#module socket
+
+#import "std:os"
+#import "std:sys/darwin"
+#import "std:temporal"
+net :: #import "std:net/address"
+
+// Bound and listening TCP server socket.
+Tcp_Listener :: struct {
+	handle: Socket_Handle,
+	// XNU ignores SO_RCVTIMEO on accept. The descriptor stays non-blocking even when the caller waits.
+	nonblocking: bool,
+}
+
+@(private)
+darwin_encode_address :: proc "contextless" (endpoint: net.Socket_Address, storage: ^darwin.Sockaddr_Storage) -> darwin.Socklen {
+	switch address in endpoint.address {
+	case net.Ip4:
+		(^darwin.Sockaddr_In)(storage)^ = {
+			sin_len    = size_of(darwin.Sockaddr_In),
+			sin_family = u8(darwin.AF_INET),
+			sin_port   = u16be(endpoint.port),
+			sin_addr   = address,
+		}
+		return size_of(darwin.Sockaddr_In)
+	case net.Ip6:
+		(^darwin.Sockaddr_In6)(storage)^ = {
+			sin6_len    = size_of(darwin.Sockaddr_In6),
+			sin6_family = u8(darwin.AF_INET6),
+			sin6_port   = u16be(endpoint.port),
+			sin6_addr   = address,
+		}
+		return size_of(darwin.Sockaddr_In6)
+	case nil:
+		return 0
+	}
+	return 0
+}
+
+@(private)
+darwin_decode_address :: proc "contextless" (storage: ^darwin.Sockaddr_Storage, length: darwin.Socklen) -> (net.Socket_Address, Socket_Error) {
+	if u32(storage.ss_len) != length do return {}, .Invalid_Address
+	if storage.ss_family == u8(darwin.AF_INET) && length == size_of(darwin.Sockaddr_In) {
+		address := (^darwin.Sockaddr_In)(storage)
+		return {address = net.Ip4(address.sin_addr), port = u16(address.sin_port)}, .None
+	}
+	if storage.ss_family == u8(darwin.AF_INET6) && length == size_of(darwin.Sockaddr_In6) {
+		address := (^darwin.Sockaddr_In6)(storage)
+		return {address = net.Ip6(address.sin6_addr), port = u16(address.sin6_port)}, .None
+	}
+	return {}, .Invalid_Address
+}
+
+@(private)
+darwin_descriptor_mode :: proc "contextless" (descriptor: i32, nonblocking: bool) -> Socket_Error {
+	flags := darwin.fcntl(descriptor, darwin.F_GETFL)
+	if flags < 0 do return .Io_Error
+	updated := (flags | darwin.O_NONBLOCK) if nonblocking else (flags & ~darwin.O_NONBLOCK)
+	if updated != flags && darwin.fcntl(descriptor, darwin.F_SETFL, updated) < 0 do return .Io_Error
+	return .None
+}
+
+@(private)
+darwin_set_flag :: proc "contextless" (descriptor, level, option: i32, enabled: bool) -> Socket_Error {
+	flag := i32(enabled)
+	if darwin.setsockopt(descriptor, level, option, &flag, size_of(i32)) < 0 do return .Io_Error
+	return .None
+}
+
+@(private)
+darwin_adopt_socket :: proc "contextless" (descriptor: i32, nonblocking: bool) -> (Socket_Handle, Socket_Error) {
+	if descriptor < 0 do return {}, .Io_Error
+	if darwin.fcntl(descriptor, darwin.F_SETFD, darwin.FD_CLOEXEC) < 0 ||
+	darwin_set_flag(descriptor, darwin.SOL_SOCKET, darwin.SO_NOSIGPIPE, true) != .None ||
+	darwin_descriptor_mode(descriptor, nonblocking) != .None {
+		_ = darwin.close(descriptor)
+		return {}, .Io_Error
+	}
+	return {raw = uintptr(descriptor), open = true}, .None
+}
+
+@(private)
+handle_local_address :: proc "contextless" (handle: Socket_Handle) -> (net.Socket_Address, Socket_Error) {
+	if !handle.open do return {}, .Closed
+	storage: darwin.Sockaddr_Storage
+	length := darwin.Socklen(size_of(darwin.Sockaddr_Storage))
+	if darwin.getsockname(i32(handle.raw), &storage, &length) < 0 do return {}, .Io_Error
+	return darwin_decode_address(&storage, length)
+}
+
+@(private)
+handle_set_option_duration :: proc "contextless" (handle: Socket_Handle, option: Socket_Option, value: temporal.Duration) -> Socket_Error {
+	if !handle.open do return .Closed
+	if option != .Receive_Timeout && option != .Send_Timeout do return .Invalid_Address
+	duration := max(i64(value), 0)
+	value_native := darwin.Socket_Timeval {
+		tv_sec  = duration / i64(temporal.Second),
+		tv_usec = i32(duration % i64(temporal.Second) / i64(temporal.Microsecond)),
+	}
+	// A zero timeval disables the timeout. Round a positive sub-microsecond duration up.
+	if duration > 0 && value_native.tv_sec == 0 && value_native.tv_usec == 0 do value_native.tv_usec = 1
+	name := darwin.SO_RCVTIMEO if option == .Receive_Timeout else darwin.SO_SNDTIMEO
+	if darwin.setsockopt(i32(handle.raw), darwin.SOL_SOCKET, name, &value_native, size_of(darwin.Socket_Timeval)) < 0 do return .Io_Error
+	return .None
+}
+
+@(private)
+handle_set_option_bool :: proc "contextless" (handle: Socket_Handle, option: Socket_Option, value: bool) -> Socket_Error {
+	if !handle.open do return .Closed
+	switch option {
+	case .Reuse_Address:
+		return darwin_set_flag(i32(handle.raw), darwin.SOL_SOCKET, darwin.SO_REUSEADDR, value)
+	case .TCP_Nodelay:
+		return darwin_set_flag(i32(handle.raw), darwin.IPPROTO_TCP, darwin.TCP_NODELAY, value)
+	case .Non_Blocking, .Receive_Timeout, .Send_Timeout:
+		return .Invalid_Address
+	}
+	return .Invalid_Address
+}
+
+@(private)
+handle_set_nonblocking :: proc "contextless" (handle: Socket_Handle, nonblocking: bool) -> Socket_Error {
+	if !handle.open do return .Closed
+	return darwin_descriptor_mode(i32(handle.raw), nonblocking)
+}
+
+@(private)
+handle_close :: proc "contextless" (handle: ^Socket_Handle) {
+	if handle == nil || !handle.open do return
+	_       = darwin.close(i32(handle.raw))
+	handle^ = {}
+}
+
+@(private)
+darwin_timeout_remaining :: proc "contextless" (timeout: temporal.Duration, started: i64) -> temporal.Duration {
+	return temporal.Duration(max(i64(timeout) - (os.monotonic_nanoseconds() - started), 0))
+}
+
+@(private)
+darwin_wait :: proc "contextless" (descriptor: i32, events: i16, timeout: temporal.Duration, started: i64) -> (i16, Socket_Error) {
+	pending := [1]darwin.Poll_Descriptor {{descriptor = descriptor, events = events}}
+
+	for {
+		remaining := timeout
+		if timeout > 0 do remaining = darwin_timeout_remaining(timeout, started)
+		milliseconds := duration_to_poll_milliseconds(remaining)
+		count        := darwin.poll(raw_data(pending[:]), len(pending), milliseconds)
+		if count > 0 {
+			returned := pending[0].returned_events
+			if returned & darwin.POLLNVAL != 0 do return 0, .Closed
+			return returned, .None
+		}
+		if count < 0 && darwin.__error()^ != darwin.EINTR do return 0, .Io_Error
+		if timeout == 0 || (timeout > 0 && darwin_timeout_remaining(timeout, started) == 0) do return 0, .None
+	}
+}
+
+// Binds and listens for TCP connections. Port zero selects an ephemeral port.
+@(require_results)
+tcp_listen :: proc "contextless" (address: net.Socket_Address, backlog: i32 = DEFAULT_BACKLOG) -> (listener: Tcp_Listener, err: Socket_Error) {
+	storage: darwin.Sockaddr_Storage
+	length := darwin_encode_address(address, &storage)
+	if length == 0 do return {}, .Invalid_Address
+	handle, failure := darwin_adopt_socket(darwin.socket(i32(storage.ss_family), darwin.SOCK_STREAM, darwin.IPPROTO_TCP), true)
+	if failure != .None do return {}, failure
+	defer if failure != .None do handle_close(&handle)
+	failure = darwin_set_flag(i32(handle.raw), darwin.SOL_SOCKET, darwin.SO_REUSEADDR, true)
+	if failure != .None do return {}, failure
+	if darwin.bind(i32(handle.raw), &storage, length) < 0 {
+		failure = .Bind_Failed
+		return {}, failure
+	}
+	if darwin.listen(i32(handle.raw), backlog) < 0 {
+		failure = .Listen_Failed
+		return {}, failure
+	}
+	return {handle = handle}, .None
+}
+
+@(private)
+darwin_accept :: proc "contextless" (listener: Tcp_Listener, nonblocking: bool) -> (Tcp_Stream, net.Socket_Address, Socket_Error) {
+	if !listener.handle.open do return {}, {}, .Closed
+	descriptor := i32(listener.handle.raw)
+	immediate  := nonblocking || listener.nonblocking
+
+	// Negative poll durations wait indefinitely. A zero native timeval disables the timeout.
+	timeout := -temporal.Nanosecond
+	started := i64(0)
+	if !immediate {
+		value: darwin.Socket_Timeval
+		length := darwin.Socklen(size_of(darwin.Socket_Timeval))
+		if darwin.getsockopt(descriptor, darwin.SOL_SOCKET, darwin.SO_RCVTIMEO, &value, &length) < 0 do return {}, {}, .Io_Error
+		if value.tv_sec > 0 || value.tv_usec > 0 {
+			timeout = temporal.duration_add_saturating(temporal.from_seconds(value.tv_sec), temporal.from_microseconds(i64(value.tv_usec)))
+			started = os.monotonic_nanoseconds()
+		}
+	}
+
+	for {
+		storage: darwin.Sockaddr_Storage
+		length := darwin.Socklen(size_of(darwin.Sockaddr_Storage))
+		client := darwin.accept(descriptor, &storage, &length)
+		if client >= 0 {
+			// XNU inherits O_NONBLOCK from the listener. Restore the API's requested mode.
+			handle, failure := darwin_adopt_socket(client, nonblocking)
+			if failure != .None do return {}, {}, failure
+			peer, address_error := darwin_decode_address(&storage, length)
+			if address_error != .None {
+				handle_close(&handle)
+				return {}, {}, address_error
+			}
+			return {handle = handle}, peer, .None
+		}
+		code := darwin.__error()^
+		if code == darwin.ETIMEDOUT do return {}, {}, .Timed_Out
+		if code != darwin.EAGAIN && code != darwin.EINTR do return {}, {}, .Accept_Failed
+		if immediate {
+			if code == darwin.EINTR do continue
+			return {}, {}, .Would_Block if nonblocking else .Timed_Out
+		}
+		if timeout > 0 && darwin_timeout_remaining(timeout, started) == 0 do return {}, {}, .Timed_Out
+		events, failure := darwin_wait(descriptor, darwin.POLLIN, timeout, started)
+		if failure != .None do return {}, {}, failure
+		if events == 0 do return {}, {}, .Timed_Out
+		if events & darwin.POLLIN == 0 do return {}, {}, .Accept_Failed
+	}
+}
+
+// Accepts a queued TCP connection and reports its peer address.
+@(require_results)
+tcp_accept :: proc "contextless" (listener: Tcp_Listener) -> (stream: Tcp_Stream, peer: net.Socket_Address, err: Socket_Error) {
+	return darwin_accept(listener, false)
+}
+
+// Accepts without waiting. The returned TCP stream is non-blocking.
+@(require_results)
+tcp_accept_nonblocking :: proc "contextless" (listener: Tcp_Listener) -> (stream: Tcp_Stream, peer: net.Socket_Address, err: Socket_Error) {
+	return darwin_accept(listener, true)
+}
+
+// Opens an outbound TCP connection to address.
+@(require_results)
+tcp_connect :: proc "contextless" (address: net.Socket_Address) -> (stream: Tcp_Stream, err: Socket_Error) {
+	storage: darwin.Sockaddr_Storage
+	length := darwin_encode_address(address, &storage)
+	if length == 0 do return {}, .Invalid_Address
+	handle, failure := darwin_adopt_socket(darwin.socket(i32(storage.ss_family), darwin.SOCK_STREAM, darwin.IPPROTO_TCP), false)
+	if failure != .None do return {}, failure
+	descriptor := i32(handle.raw)
+	if darwin.connect(descriptor, &storage, length) == 0 do return { handle = handle }, .None
+	defer handle_close(&handle)
+	if darwin.__error()^ != darwin.EINTR do return {}, .Connect_Failed
+
+	// An interrupted connect can still complete. Check the original attempt.
+	_, failure = darwin_wait(descriptor, darwin.POLLOUT, -temporal.Nanosecond, 0)
+	if failure != .None do return {}, .Connect_Failed
+	code: i32
+	option_length := darwin.Socklen(size_of(i32))
+	if darwin.getsockopt(descriptor, darwin.SOL_SOCKET, darwin.SO_ERROR, &code, &option_length) < 0 || code != 0 {
+		return {}, .Connect_Failed
+	}
+	connected := handle
+	handle     = {}
+	return {handle = connected}, .None
+}
+
+@(private)
+darwin_io_error :: proc "contextless" (code: i32, flags: i32) -> Socket_Error {
+	switch code {
+	case darwin.EAGAIN:
+		return .Would_Block if flags & darwin.MSG_DONTWAIT != 0 else .Timed_Out
+	case darwin.ETIMEDOUT:
+		return .Timed_Out
+	case darwin.EPIPE, darwin.ECONNRESET, darwin.ENOTCONN, darwin.EBADF:
+		return .Closed
+	}
+	return .Io_Error
+}
+
+@(private)
+darwin_receive :: proc "contextless" (descriptor: i32, buffer: []u8, flags: i32, address: rawptr, length: ^darwin.Socklen) -> (int, Socket_Error) {
+	for {
+		count := darwin.recvfrom(descriptor, raw_data(buffer), uint(len(buffer)), flags, address, length)
+		if count >= 0 do return count, .None
+		code := darwin.__error()^
+		if code != darwin.EINTR do return 0, darwin_io_error(code, flags)
+	}
+}
+
+@(private)
+darwin_send :: proc "contextless" (descriptor: i32, data: []u8, flags: i32, address: rawptr, length: darwin.Socklen) -> (int, Socket_Error) {
+	for {
+		count := darwin.sendto(descriptor, raw_data(data), uint(len(data)), flags, address, length)
+		if count >= 0 do return count, .None
+		code := darwin.__error()^
+		if code != darwin.EINTR do return 0, darwin_io_error(code, flags)
+	}
+}
+
+@(private)
+darwin_tcp_read :: proc "contextless" (stream: Tcp_Stream, buffer: []u8, flags: i32) -> (int, Socket_Error) {
+	if !stream.handle.open do return 0, .Closed
+	if len(buffer) == 0 do return 0, .None
+	count, failure := darwin_receive(i32(stream.handle.raw), buffer[:min(len(buffer), darwin.MAX_TRANSFER_BYTES)], flags, nil, nil)
+	if count == 0 && failure == .None do return 0, .Closed
+	return count, failure
+}
+
+@(private)
+darwin_tcp_write :: proc "contextless" (stream: Tcp_Stream, data: []u8, flags: i32) -> (int, Socket_Error) {
+	if !stream.handle.open do return 0, .Closed
+	if len(data) == 0 do return 0, .None
+	return darwin_send(i32(stream.handle.raw), data[:min(len(data), darwin.MAX_TRANSFER_BYTES)], flags, nil, 0)
+}
+
+// Reads up to len(buffer) bytes. Returns .Closed at EOF or .Timed_Out after a receive timeout.
+@(require_results)
+tcp_read :: proc "contextless" (stream: Tcp_Stream, buffer: []u8) -> (bytes_read: int, err: Socket_Error) {
+	return darwin_tcp_read(stream, buffer, 0)
+}
+
+// Writes up to len(data) bytes without raising SIGPIPE.
+@(require_results)
+tcp_write :: proc "contextless" (stream: Tcp_Stream, data: []u8) -> (bytes_written: int, err: Socket_Error) {
+	return darwin_tcp_write(stream, data, 0)
+}
+
+// Reads without waiting. Returns .Would_Block if no data or EOF is available.
+@(require_results)
+tcp_read_nonblocking :: proc "contextless" (stream: Tcp_Stream, buffer: []u8) -> (bytes_read: int, err: Socket_Error) {
+	return darwin_tcp_read(stream, buffer, darwin.MSG_DONTWAIT)
+}
+
+// Writes without waiting. Returns .Would_Block if the send buffer is full.
+@(require_results)
+tcp_write_nonblocking :: proc "contextless" (stream: Tcp_Stream, data: []u8) -> (bytes_written: int, err: Socket_Error) {
+	return darwin_tcp_write(stream, data, darwin.MSG_DONTWAIT)
+}
+
+// Shuts down the receive half, send half, or both halves of a connected stream.
+shutdown :: proc "contextless" (stream: Tcp_Stream, manner: Shutdown_Manner) -> Socket_Error {
+	if !stream.handle.open do return .Closed
+	direction := darwin.SHUT_RDWR
+	if manner == .Receive do direction = darwin.SHUT_RD
+	if manner == .Send do direction = darwin.SHUT_WR
+	if darwin.shutdown(i32(stream.handle.raw), direction) < 0 do return darwin_io_error(darwin.__error()^, 0)
+	return .None
+}
+
+// Binds a UDP socket. Port zero selects an ephemeral port.
+@(require_results)
+udp_bind :: proc "contextless" (address: net.Socket_Address) -> (sock: Udp_Socket, err: Socket_Error) {
+	storage: darwin.Sockaddr_Storage
+	length := darwin_encode_address(address, &storage)
+	if length == 0 do return {}, .Invalid_Address
+	handle, failure := darwin_adopt_socket(darwin.socket(i32(storage.ss_family), darwin.SOCK_DGRAM, darwin.IPPROTO_UDP), false)
+	if failure != .None do return {}, failure
+	if darwin.bind(i32(handle.raw), &storage, length) < 0 {
+		handle_close(&handle)
+		return {}, .Bind_Failed
+	}
+	return {handle = handle}, .None
+}
+
+// Sends one UDP datagram to destination, including a datagram with no payload.
+@(require_results)
+udp_send_to :: proc "contextless" (sock: Udp_Socket, data: []u8, destination: net.Socket_Address) -> (bytes_sent: int, err: Socket_Error) {
+	if !sock.handle.open do return 0, .Closed
+	storage: darwin.Sockaddr_Storage
+	length := darwin_encode_address(destination, &storage)
+	if length == 0 do return 0, .Invalid_Address
+	return darwin_send(i32(sock.handle.raw), data, 0, &storage, length)
+}
+
+// Receives one UDP datagram and reports its sender.
+@(require_results)
+udp_recv_from :: proc "contextless" (sock: Udp_Socket, buffer: []u8) -> (bytes_read: int, peer: net.Socket_Address, err: Socket_Error) {
+	if !sock.handle.open do return 0, {}, .Closed
+	storage: darwin.Sockaddr_Storage
+	length         := darwin.Socklen(size_of(darwin.Sockaddr_Storage))
+	count, failure := darwin_receive(i32(sock.handle.raw), buffer[:min(len(buffer), darwin.MAX_TRANSFER_BYTES)], 0, &storage, &length)
+	if failure != .None do return 0, {}, failure
+	sender, address_error := darwin_decode_address(&storage, length)
+	return count, sender, address_error
+}
+
+// Waits for data, EOF, or a pending socket error. A negative timeout waits indefinitely.
+// A zero timeout only checks current readiness.
+@(require_results)
+poll_readable_handle :: proc "contextless" (handle: Socket_Handle, timeout: temporal.Duration) -> (ready: bool, err: Socket_Error) {
+	if !handle.open do return false, .Closed
+	started := i64(0)
+	if timeout > 0 do started = os.monotonic_nanoseconds()
+	events, failure := darwin_wait(i32(handle.raw), darwin.POLLIN, timeout, started)
+	return events & (darwin.POLLIN | darwin.POLLHUP | darwin.POLLERR) != 0, failure
+}
