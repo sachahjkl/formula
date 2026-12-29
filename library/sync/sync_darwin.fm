@@ -13,14 +13,36 @@ futex_wait :: proc "contextless" (futex: ^Futex, expected: u32) {
 	_ = darwin.__ulock_wait2(COMPARE, futex, u64(expected), 0, 0)
 }
 
-// A zero kernel timeout means infinity. Check the word before rejecting an expired wait.
+// Return true if the word differs or the kernel reports a possible wake.
+// Return false for nil, expiry, or a wait error without an observed change.
+// A nonpositive duration only checks the word. Recheck the predicate after a wake.
 @(contract = "blocking")
 futex_wait_with_timeout :: proc "contextless" (futex: ^Futex, expected: u32, duration: temporal.Duration) -> bool {
 	if futex == nil do return false
 	if futex.load(.Acquire) != expected do return true
 	if duration <= 0 do return false
-	status := darwin.__ulock_wait2(COMPARE, futex, u64(expected), u64(duration), 0)
-	return status != -darwin.ETIMEDOUT
+	start := temporal.Monotonic_Instant(darwin.clock_gettime_nsec_np(darwin.CLOCK_MONOTONIC))
+	return futex_wait_with_budget(futex, expected, start, duration)
+}
+
+@(private = "file", contract = "blocking")
+futex_wait_with_budget :: proc "contextless" (futex: ^Futex, expected: u32, start: temporal.Monotonic_Instant, duration: temporal.Duration) -> bool {
+	// One immediate retry covers a transient fault without spinning on persistent errors.
+	retry_available := true
+
+	for {
+		now     := temporal.Monotonic_Instant(darwin.clock_gettime_nsec_np(darwin.CLOCK_MONOTONIC))
+		elapsed := temporal.monotonic_elapsed(start, now)
+		if futex.load(.Acquire) != expected do return true
+		// A zero kernel timeout would wait forever.
+		if elapsed >= duration do return false
+		status := darwin.__ulock_wait2(COMPARE, futex, u64(expected), u64(duration - elapsed), 0)
+		if status >= 0 do return true
+		if !retry_available || (status != -darwin.EINTR && status != -darwin.EFAULT) do break
+		retry_available = false
+	}
+
+	return futex.load(.Acquire) != expected
 }
 
 // Wake one waiter on this process-private word.
@@ -35,22 +57,24 @@ futex_broadcast :: proc "contextless" (futex: ^Futex) {
 	_ = darwin.__ulock_wake(COMPARE | darwin.ULF_WAKE_ALL, futex, 0)
 }
 
-// Keep the original time budget when another waiter takes the permit.
+// Return true only if this call consumes a permit.
+// Check for a permit before waiting and after the wait ends, even at expiry.
 @(contract = "blocking")
 sema_wait_with_timeout :: proc(sema: ^Sema, duration: temporal.Duration) -> bool {
 	if sema == nil do return false
-	start := temporal.monotonic_now()
+	can_wait := duration > 0
+	start: temporal.Monotonic_Instant
+	if can_wait do start = temporal.monotonic_now()
 
 	for {
 		current := sema.count.load(.Acquire)
 		if current > 0 {
 			_, acquired := sema.count.compare_exchange(current, current - 1, .Acquire, .Relaxed)
 			if acquired do return true
+			continue
 		}
-		if duration <= 0 do return false
-		elapsed := temporal.monotonic_since(start)
-		if elapsed >= duration do return false
-		if current == 0 && !futex_wait_with_timeout(&sema.count, 0, duration - elapsed) do return false
+		if !can_wait do return false
+		can_wait = futex_wait_with_budget(&sema.count, 0, start, duration)
 	}
 }
 

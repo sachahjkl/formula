@@ -21,6 +21,7 @@ codesign --verify --strict --verbose=2 ./formula
 ```
 
 `uname -m` must print `arm64`. The compiler version must match `version.txt`.
+The part after `+` identifies the Git revision in `revision.txt`.
 The ad hoc signature checks the file contents. It does not certify the publisher.
 If macOS blocks execution, check the download source and the archive hash before approving the executable.
 
@@ -35,10 +36,15 @@ unset FORMULA_ROOT
 echo $?
 ./formula run tests/darwin/calls.fm narrow -- -120 5888
 ./formula test tests/darwin/process.fm --cache never
+./formula test tests/darwin/publication_darwin.fm --cache never
+./formula test tests/sync_wait_contract.fm --cache never
 ```
 
 `hello` prints `hello from formula` and exits with status `7`.
 The named procedure prints `-97`. The process tests check argument passing, streams, working directories and timeouts.
+The publication test renames an open directory and checks where new files appear.
+It also checks that an exclusive rename preserves an existing file.
+The synchronization tests check expired waits and available semaphore permits.
 
 ## Check the GPU
 
@@ -68,8 +74,9 @@ Use a separate directory for each build. Compare both outputs with the compiler 
 
 ```sh
 mkdir one many
-./formula --threads 1 build src/driver -o one/formula --cache never
-./formula --threads 16 build src/driver -o many/formula --cache never
+revision=$(cat revision.txt)
+./formula --threads 1 build src/driver --define "FORMULA_COMMIT=$revision" -o one/formula --cache never
+./formula --threads 16 build src/driver --define "FORMULA_COMMIT=$revision" -o many/formula --cache never
 codesign --verify --strict one/formula
 cmp formula one/formula
 cmp one/formula many/formula

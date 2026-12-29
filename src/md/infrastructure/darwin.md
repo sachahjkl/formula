@@ -103,9 +103,25 @@ On Darwin, output from the formatter and the failure handler must work before th
 Trame replaces documents by descriptor, checks private directories and handles broken pipes. Wren maps files and reads modification times.
 Expose the common Unix operations in `std:sys/posix`. Keep Darwin declarations and the layout of system records in `std:sys/darwin`.
 Use one file status record for libSystem, POSIX and the compiler. A copy can lose the inode, the birth time or bits of the mode.
-Darwin has a 16-bit `mode_t`. Promote the mode to an integer only for the variadic argument of `open`.
+Darwin has a 16-bit `mode_t`. Promote the mode to C `int` for the variadic argument of `open` or `openat`.
 Keep Darwin's own flag bits and errno values. Read errno on the calling thread immediately after a failed call.
 Use the public `sigaction` layout. The kernel's private trampoline field has no place in the record passed to libSystem.
+
+Classeur publishes files relative to open directories. Moving a directory must not redirect an operation to its former path.
+The caller supplies child names and owns the directory descriptors. Reject absolute paths and `..` before calling libSystem.
+Use `O_NOFOLLOW_ANY` to refuse symbolic links in any component. Use `AT_SYMLINK_NOFOLLOW` to inspect the link itself.
+With `RENAME_EXCL`, publication cannot overwrite an existing destination.
+Successful `fdopendir` transfers the descriptor to the stream. Close it with `closedir`. On failure the caller still owns it.
+See the [XNU headers](https://github.com/apple-oss-distributions/xnu/tree/main/bsd/sys) and the [libc directory interface](https://github.com/apple-oss-distributions/Libc/blob/main/include/dirent.h).
+
+Timed waits use `__ulock_wait2`. macOS 13 lacks `os_sync_wait_on_address`.
+With `ULF_NO_ERRNO`, [XNU](https://github.com/apple-oss-distributions/xnu/blob/xnu-8792.81.2/bsd/kern/sys_ulock.c) returns a waiter count on success and a negative errno on failure.
+Like [libplatform](https://github.com/apple-oss-distributions/libplatform/blob/main/src/os/lock.c) and [libpthread](https://github.com/apple-oss-distributions/libpthread/blob/main/src/pthread_cond.c), treat interrupts and copy-in faults as transient.
+Allow one retry per wait to recover from a transient error without spinning on persistent errors.
+Check the word again before retrying and on failure. A negative status alone cannot report a wake.
+Keep one monotonic time budget across retries and stolen semaphore permits. A zero kernel timeout waits forever.
+On the last check, consume an available permit even at expiry.
+Read the condition sequence with the mutex held again, so a signal during reacquisition is observable.
 
 For `kill_tree`, keep the group leader waitable until close. Its identifier must stay reserved while descendants can receive a signal.
 An exited leader does not imply an empty group. Always signal the group before reaping the leader.
@@ -129,4 +145,6 @@ Check cross-builds with independent object readers. On Apple Silicon verify the 
 run the hosted programs, link a Formula object with Apple tools and rebuild the compiler.
 Compare bytes across worker counts. A successful cross-build alone establishes neither execution nor GPU support.
 The [Mac test archive](../../../docs/darwin.md) keeps the compiler next to its library and source.
+Pass the complete Git revision as `FORMULA_COMMIT` on both hosts. Keep that input in `revision.txt` for local rebuilds.
+This identifies the tested development build even after a user extracts the archive outside the checkout.
 Run a build outside that directory with `FORMULA_ROOT` unset to detect accidental use of the checkout.
