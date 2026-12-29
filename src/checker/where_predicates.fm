@@ -1,0 +1,239 @@
+#module checker
+
+#import "std:memory"
+#import "std:lang/parser"
+#import "std:slice"
+
+Where_Run :: struct {
+	clause, node, symbol: u32,
+	type_id: Type_Id,
+	next:    ^Where_Run,
+}
+
+Where_Call :: struct {
+	site:   Modify_Site,
+	types:  []Type_Id,
+	flags:  []bool,
+	values: []i64,
+	cursor: ^^Where_Run,
+}
+
+// The syntax walk has the same order on retry. Only a new suffix needs storage.
+@(private = "file")
+prepare_where_runs :: proc(body: ^Body_Checker, call: ^Where_Call, clause: u32, annotations: []Probe_Annotation) -> bool {
+	p      := body.program
+	source := p.files[body.file_index]
+
+	for entry in annotations {
+		if source.ast.nodes[entry.node].kind != .Expr_Run do continue
+		if call.cursor == nil {
+			decision := reserve_modify_decision(p, predicate_site(call.site), call.types, call.flags, call.values) or_return
+			if deciding_constraint(p) && p.group_constraint.site == call.site && decision.runs == nil {
+				p.group_constraint.effects.pending_predicate = decision
+			}
+			call.cursor = &decision.runs
+		}
+		run := call.cursor^
+		if run == nil || run.node != entry.node || run.clause != clause {
+			allocated     := false
+			run, allocated = memory.arena_allocate(p.arena, Where_Run)
+			if !allocated {
+				storage_error(p, body.file_index, source.ast.nodes[entry.node].token, "the checker cannot save a where predicate run", "E5004")
+				return false
+			}
+			run^         = {.clause, node = entry.node, next = call.cursor^}
+			call.cursor^ = run
+		}
+		call.cursor = &run.next
+		if body.where_runs == nil do body.where_runs = run
+		source.node_symbols[entry.node] = run.symbol
+		source.node_types[entry.node]   = run.type_id
+	}
+
+	return true
+}
+
+@(private)
+Partial_Where_Inputs :: struct {
+	scope:    ^Nested_Scope,
+	bindings: []Poly_Binding,
+}
+
+// The signature is still provisional. Only a parameter named in the predicate needs a local binding.
+@(private = "file")
+bind_where_parameters :: proc(body: ^Body_Checker, first: u32, mask: []bool, annotations: []Probe_Annotation, partial: ^Partial_Where_Inputs = nil) -> bool {
+	p     := body.program
+	file  := body.file_index
+	nodes := p.files[file].ast.nodes
+	index := u32(0)
+
+	for parameter := first; parameter != parser.NO_NODE; parameter = nodes[parameter].next {
+		field := nodes[parameter]
+		slot  := index
+		index += 1
+		if parameter_marked(mask, slot) || field.token == 0 || (field.a != parser.NO_NODE && field.token == nodes[field.a].token) do continue
+		if partial != nil && field.flags & parser.NODE_FLAG_OPTIONAL_BAKE == 0 do continue
+		name := node_tok_text(p, file, field.token)
+
+		for entry in annotations {
+			node := nodes[entry.node]
+			if node.kind != .Expr_Ident || node_tok_text(p, file, node.token) != name do continue
+			type := TYPE_INVALID
+			if field.a == parser.NO_NODE {
+				type = infer_default_param_type(p, file, field.b)
+			} else if partial != nil {
+				// Predicate names can shadow aliases that the parameter declaration uses.
+				type = resolve_poly_parameter(p, file, field.a, partial.scope, partial.bindings)
+			} else {
+				type = resolve_type_node(p, file, field.a)
+			}
+			if _, ready := body_add_local(body, name, type, true, slot); !ready do return false
+			break
+		}
+	}
+
+	return true
+}
+
+where_value :: proc(p: ^Program, file: File_Id, node: u32) -> (bool, bool) {
+	value := eval_const_typed(p, file, node)
+	return value.value != 0 || constant_high(value) != 0, value.ok
+}
+
+// Unavailable bindings hide outer names, but supply no value to the constant folder.
+@(private)
+specialization_where_match :: proc(p: ^Program, file: File_Id, first: u32, parameters: []u32, mask: []bool, names: []string,
+	first_binding: u32, bindings_unchanged: bool, partial: ^Partial_Where_Inputs) -> Group_Match {
+	if first == parser.NO_NODE do return .Accepted
+	source := p.files[file]
+	token  := source.ast.nodes[first].token
+	saved  := save_compile_bindings(p)
+	defer restore_compile_bindings(p, &saved)
+
+	for name in names {
+		binding := local_reference(p, nil, name)
+		if bindings_unchanged && binding.kind == .Poly && binding.index >= int(first_binding) do continue
+		if !push_poly_binding(p, file, token, { .name }) do return .Unresolved
+	}
+
+	for parameter in parameters {
+		field := source.ast.nodes[parameter]
+		if field.token == 0 || (field.a != parser.NO_NODE && field.token == source.ast.nodes[field.a].token) do continue
+		name := node_tok_text(p, file, field.token)
+		if !slice.contains(names, name) && !push_poly_binding(p, file, token, { .name }) do return .Unresolved
+	}
+
+	storage := allocate_probe_checker(p, file, token)
+	if storage == nil do return .Unresolved
+	defer release_probe_checker(p, storage)
+	body := &storage.body
+	defer p.active_bc = saved.active_body
+	previous := p.probing_declaration_condition
+	failed   := p.probe_failed_binding
+	p.probing_declaration_condition = true
+	defer {
+		p.probing_declaration_condition = previous
+		p.probe_failed_binding = failed
+	}
+	match: Group_Match = .Accepted
+
+	for clause := first; clause != parser.NO_NODE; clause = source.ast.nodes[clause].next {
+		body_checker_init(body, p, file, source.module_index)
+		body_ensure_root_scope(body)
+		body.where_predicate   = true
+		body.partial_predicate = true
+		p.active_bc = body
+		suppressed := suppress_begin(p)
+		buffer: [16]Probe_Annotation = ---
+		annotations := walk_stack_make(buffer)
+		ready       := probe_annotations_ready(p, file, clause, source.ast.nodes[clause].token, &annotations)
+		if ready && bindings_unchanged && len(parameters) != 0 {
+			ready = bind_where_parameters(body, parameters[0], mask, annotations.items[:annotations.count], partial)
+		}
+		value, folded := false, false
+		if ready do value, folded = where_value(p, file, clause)
+		restore_probe_annotations(source, &annotations)
+		clean := suppress_end(p, suppressed)
+		if clean && !folded && body.predicate_reads_runtime do return .Rejected
+		if !clean || !folded || body.predicate_key_pending || body.reported_dependency_failures != 0 {
+			match = .Unresolved
+		} else if !value do return .Rejected
+	}
+
+	return match
+}
+
+// A template can serve several keys. Discard its temporary type and symbol decisions after each fold.
+check_where_clauses :: proc(p: ^Program, file: File_Id, first: u32, parameters := parser.NO_NODE, mask: []bool = nil, scope: ^Nested_Scope = nil,
+	group: ^Group_Constraint = nil, call: ^Where_Call = nil) -> Group_Match {
+	if first == parser.NO_NODE || (group != nil && group.phase == .Apply) do return .Accepted
+	if group != nil && group.phase == .Inspect && group.concrete &&
+	completed_modify_decision(p, predicate_site(group.site), call.types, call.flags, call.values) != nil do return .Accepted
+	// A selected expansion has no procedure cache entry to carry a predicate past a later wait.
+	if group != nil && group.phase == .Decide && group.concrete {
+		decision, reserved := reserve_modify_decision(p, predicate_site(group.site), call.types, call.flags, call.values)
+		if !reserved do return .Unresolved
+		if decision.complete do return .Accepted
+		group.effects.pending_predicate = decision
+	}
+	check: Constraint_Check
+	begin_constraint(p, group, &check)
+	defer end_constraint(p, &check)
+	source  := p.files[file]
+	storage := allocate_probe_checker(p, file, source.ast.nodes[first].token)
+	if storage == nil do return .Unresolved
+	defer release_probe_checker(p, storage)
+	body      := &storage.body
+	outer     := p.active_bc
+	computed  := p.computed_binding
+	signature := p.signature_parameters
+	record    := p.current_record
+	enum_type := p.current_enum_type
+	p.computed_binding     = nil
+	p.signature_parameters = nil
+	p.current_record       = TYPE_INVALID
+	p.current_enum_type    = TYPE_INVALID
+	defer {
+		p.active_bc        = outer
+		p.computed_binding = computed
+		p.signature_parameters = signature
+		p.current_record       = record
+		p.current_enum_type    = enum_type
+	}
+
+	for clause := first; clause != parser.NO_NODE; clause = source.ast.nodes[clause].next {
+		buffer: [16]Probe_Annotation = ---
+		annotations := walk_stack_make(buffer)
+		defer restore_probe_annotations(source, &annotations)
+		if !probe_annotations_ready(p, file, clause, source.ast.nodes[clause].token, &annotations) do return .Unresolved
+		body_checker_init(body, p, file, source.module_index)
+		body_ensure_root_scope(body)
+		p.active_bc = body
+		if scope != nil && !nested_scope_bind_constants(body, scope) do return .Unresolved
+		if !bind_where_parameters(body, parameters, mask, annotations.items[:annotations.count]) do return .Unresolved
+		body.where_predicate = true
+		if group == nil && call != nil && call.site.template != 0 && !prepare_where_runs(body, call, clause, annotations.items[:annotations.count]) do return .Unresolved
+		errors       := p.error_count
+		cycles       := p.cycle_count
+		holds, known := where_value(p, file, clause)
+
+		// The caller can discover the wait after this predicate returns unknown.
+		for run := body.where_runs; run != nil && run.clause == clause; run = run.next {
+			if !node_sym_is_comptime(source.node_symbols[run.node]) do continue
+			run.symbol  = source.node_symbols[run.node]
+			run.type_id = source.node_types[run.node]
+		}
+
+		// A failed fold can hide an unresolved dependency. The caller owns the constraint diagnostic.
+		if !known && p.waiting_mode && !p.waiting_hit && p.error_count == errors && p.cycle_count == cycles &&
+		!p.table_full && !p.parallel_abort && !declaration_type_blocked(p) {
+			_, _ = probe_expression(p, file, body, clause, source.ast.nodes[clause].token, {kind = .Predicate})
+		}
+		if projection_interrupted(p, errors, cycles) || procedure_body_waiting(p) ||
+		(p.group_constraint != nil && p.group_constraint.deferred) do return .Unresolved
+		if !known || !holds do return .Rejected
+	}
+
+	retain_constraint_declarations(p, group)
+	return .Accepted
+}

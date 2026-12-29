@@ -1,0 +1,1076 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+// A nil set denotes the single empty stack. A mixed set has an explicit empty head.
+Closure_History :: struct {
+	action: ^Closure_Defer,
+	older, alternative: ^Closure_History,
+}
+
+Closure_Restore :: struct {
+	index: int,
+	value: Closure_Value,
+	next:  ^Closure_Restore,
+}
+
+Closure_State :: struct {
+	previous: ^Closure_Restore,
+	decision: ^Closure_Decision,
+	history:  ^Closure_History,
+	path:     u32,
+	bindings, pending: []Closure_Value,
+	entered:  []bool,
+	sites:    []Closure_Proof,
+	operands: Closure_Replay_Operands,
+	next:     ^Closure_State,
+}
+
+Closure_States :: struct {
+	first: ^Closure_State,
+}
+
+Closure_History_Buffers :: struct {
+	arena: ^memory.Growing_Arena,
+	free:  ^Closure_State,
+}
+
+// An exit can belong to an enclosing arena. Never lend its storage to a shorter replay.
+@(private = "file")
+closure_history_release :: proc(bc: ^Body_Checker, state: ^Closure_State) {
+	buffers := bc.closure_run.buffers
+	if buffers.arena != bc.closure_scratch do return
+	state.next   = buffers.free
+	buffers.free = state
+}
+
+@(private = "file")
+closure_history_release_all :: proc(bc: ^Body_Checker, states: Closure_States) {
+	state := states.first
+
+	for state != nil {
+		next := state.next
+		closure_history_release(bc, state)
+		state = next
+	}
+}
+
+closure_history_needed :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, repeating: bool, plan: ^Closure_Conditions) -> bool {
+	choice, cleanup := false, false
+
+	for step in steps {
+		choice  |= step.kind == .If
+		cleanup |= step.cleanup_body
+		if step.action != nil || (choice && cleanup) {
+			plan^ = closure_conditions(bc, steps)
+			return true
+		}
+	}
+
+	if !choice || repeating || bc.closure_iteration != nil do return false
+
+	for index := 0; index < len(steps); {
+		step := steps[index]
+		if step.repeated || step.kind == .Iteration || step.kind == .Switch {
+			index += int(closure_defer_step_span(step))
+			continue
+		}
+		index += 1
+		if step.kind != .If_Arm do continue
+		local, expected := closure_history_test(bc, step)
+		if expected == .Unknown || closure_local(bc, local).condition != .Unknown do continue
+		if len(plan.last) == 0 do plan^ = closure_conditions(bc, steps)
+		if closure_transfer_refused(bc) || plan.last[local - bc.closure_frame.first] > index do return true
+	}
+
+	return false
+}
+
+@(private = "file")
+closure_history_head :: proc(bc: ^Body_Checker, action: ^Closure_Defer, older, alternative: ^Closure_History) -> ^Closure_History {
+	// A return from an inserted body can carry this prefix past the iteration arena.
+	head, ready := memory.growing_arena_allocate(&bc.closure_run.solver.work, Closure_History)
+	if !ready {
+		closure_call_failure(bc)
+		return nil
+	}
+	head^ = {.action, .older, .alternative}
+	return head
+}
+
+@(private = "file")
+closure_history_union :: proc(bc: ^Body_Checker, left, right: ^Closure_History) -> ^Closure_History {
+	if left == right do return left
+	result := left
+	if result == nil do result = closure_history_head(bc, nil, nil, nil)
+	empty: Closure_History
+	item := right if right != nil else &empty
+
+	for item != nil && !closure_transfer_refused(bc) {
+		found := false
+
+		for other := result; other != nil; other = other.alternative {
+			if item.action == other.action && item.older == other.older {
+				found = true
+				break
+			}
+		}
+
+		if !found do result = closure_history_head(bc, item.action, item.older, result)
+		item = item.alternative
+	}
+
+	return result
+}
+
+@(private = "file")
+closure_history_local :: proc(bc: ^Body_Checker, index: int) -> u32 {
+	frame := bc.closure_frame
+	if index < len(frame.locals) do return frame.first + u32(index)
+	return closure_cell_base(bc.program) + u32(index - len(frame.locals))
+}
+
+// Copy pending operands from every enclosing return. An inserted body can bypass its iterator.
+@(private = "file")
+closure_history_pending :: proc(run: ^Closure_Run, slots: []Closure_Value, restore: bool) {
+	offset    := 0
+	values    := run.pending
+	expansion := run.expansion
+
+	for {
+		for &value in values {
+			if restore do value = slots[offset]
+			else do slots[offset] = value
+			offset += 1
+		}
+
+		if expansion == nil do break
+		values    = expansion.pending
+		expansion = expansion.parent
+	}
+}
+
+@(private = "file")
+closure_history_save :: proc(bc: ^Body_Checker, caller: ^Closure_State = nil, retain := false) -> ^Closure_State {
+	if closure_transfer_refused(bc) do return nil
+	state, ready := closure_transfer_allocate(bc, Closure_State)
+	if !ready {
+		closure_call_failure(bc)
+		return nil
+	}
+	run      := bc.closure_run
+	frame    := bc.closure_frame
+	observed := frame.observed
+	frame.observed = nil
+	defer frame.observed = observed
+	allocator := memory.growing_arena_allocator(bc.closure_scratch)
+	state^ = {path = run.path, history = run.history,
+		operands = {values = {.allocator}, snapshots = {.allocator}, targets = {.allocator}, read_paths = {.allocator}}}
+	// A continuation can still borrow pending results and operands from the consumed state.
+	buffers := run.buffers
+	if buffers.arena == bc.closure_scratch && buffers.free != nil {
+		previous      := buffers.free
+		buffers.free   = previous.next
+		state.entered  = previous.entered
+		state.bindings = previous.bindings
+	} else {
+		state.entered  = closure_call_slice(bc, bool, len(frame.locals))
+		state.bindings = closure_call_slice(bc, Closure_Value, len(frame.locals) + len(frame.cells))
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	for &active, index in state.entered do active = index < len(run.entered) && run.entered[index]
+
+	for &value, index in state.bindings {
+		local := closure_history_local(bc, index)
+		value  = closure_iteration_value(bc, local)
+		value.condition = closure_local(bc, local).condition
+		if retain do value.storage = closure_retain_captures(bc, value.storage, replay = true)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	operands := Closure_Replay_Operands {values = bc.closure_values, snapshots = bc.closure_snapshots,
+		targets = bc.closure_targets, read_paths = run.read_paths}
+	if caller != nil {
+		// An expansion writes shared bindings. Its private expressions die at the call boundary.
+		state.pending = caller.pending
+		state.sites   = caller.sites
+		operands      = caller.operands
+	} else {
+		count := len(run.pending)
+
+		for target := run.expansion; target != nil; target = target.parent do count += len(target.pending)
+
+		state.pending = closure_call_slice(bc, Closure_Value, count)
+		state.sites   = closure_call_slice(bc, Closure_Proof, len(run.sites))
+		if closure_transfer_refused(bc) do return nil
+		closure_history_pending(run, state.pending, false)
+
+		for site, index in run.sites do state.sites[index] = site
+	}
+	if !closure_copy_map(bc, operands.values, &state.operands.values) ||
+	!closure_copy_map(bc, operands.snapshots, &state.operands.snapshots) ||
+	!closure_copy_map(bc, operands.targets, &state.operands.targets) ||
+	!closure_copy_map(bc, operands.read_paths, &state.operands.read_paths) do return nil
+	return state
+}
+
+@(private = "file")
+closure_history_restore :: proc(bc: ^Body_Checker, state: ^Closure_State) {
+	if closure_transfer_refused(bc) do return
+	run := bc.closure_run
+	closure_stop_replay(bc, false)
+	run.path       = state.path
+	run.history    = state.history
+	run.entered    = state.entered
+	frame         := bc.closure_frame
+	observed      := frame.observed
+	frame.observed = nil
+	defer frame.observed = observed
+
+	for value, index in state.bindings {
+		local := closure_history_local(bc, index)
+		closure_local(bc, local).condition = value.condition
+		previous := closure_iteration_value(bc, local)
+		if previous.holds != value.holds || previous.storage != value.storage do closure_write(bc, local, value.holds, nil, value.storage)
+	}
+
+	closure_history_pending(run, state.pending, true)
+
+	for site, index in state.sites do run.sites[index] = site
+
+	collections.map_clear(&bc.closure_values)
+	collections.map_clear(&bc.closure_snapshots)
+	collections.map_clear(&bc.closure_targets)
+	collections.map_clear(&run.read_paths)
+	if !closure_copy_map(bc, state.operands.values, &bc.closure_values) ||
+	!closure_copy_map(bc, state.operands.snapshots, &bc.closure_snapshots) ||
+	!closure_copy_map(bc, state.operands.targets, &bc.closure_targets) ||
+	!closure_copy_map(bc, state.operands.read_paths, &run.read_paths) do return
+}
+
+@(private = "file")
+closure_history_value_equal :: proc(left, right: Closure_Value) -> bool {
+	return left.condition == right.condition && left.holds == right.holds && left.pending_read == right.pending_read &&
+	closure_copies_equal(left.storage, right.storage) && closure_copies_equal(left.sources, right.sources)
+}
+
+@(private = "file")
+closure_history_same_path :: proc(run: ^Closure_Run, first, second: u32) -> bool {
+	left, right := first, second
+
+	for left != right {
+		if left == 0 || right == 0 do return false
+		before := run.control.items[left - 1]
+		after  := run.control.items[right - 1]
+		if before.callee != after.callee do return false
+		left, right = before.previous, after.previous
+	}
+
+	return true
+}
+
+@(private = "file")
+closure_history_flexible :: proc(kind: Type_Kind, entered: bool) -> bool {
+	return kind == .Closure if entered else kind == .Bool || kind == .Proc || closure_aggregate_kind(kind)
+}
+
+@(private = "file")
+closure_history_match :: proc(run: ^Closure_Run, left, right: ^Closure_State, flexible: []Type_Kind, changes: ^int) -> bool {
+	if left.previous != right.previous do return false
+	if !closure_history_same_path(run, left.path, right.path) || left.operands.targets.count != right.operands.targets.count ||
+	left.operands.values.count != right.operands.values.count || left.operands.snapshots.count != right.operands.snapshots.count ||
+	left.operands.read_paths.count != right.operands.read_paths.count do return false
+
+	for value, index in left.bindings {
+		// Only the arm that entered an expansion can read its private slots.
+		if index < len(left.entered) && left.entered[index] != right.entered[index] do continue
+		other := right.bindings[index]
+		if closure_history_value_equal(value, other) do continue
+		if index >= len(flexible) || !closure_history_flexible(flexible[index], left.entered[index]) do return false
+		changes^ += 1
+		if flexible[index] == .Closure do continue
+		if value.holds != other.holds || value.pending_read != other.pending_read ||
+		!closure_copies_equal(value.sources, other.sources) do return false
+		if flexible[index] == .Bool {
+			if !closure_copies_equal(value.storage, other.storage) do return false
+		} else if value.condition != other.condition || !closure_history_targets(value.storage, other.storage) ||
+		!closure_history_targets(other.storage, value.storage) do return false
+	}
+
+	for value, index in left.pending do if !closure_history_value_equal(value, right.pending[index]) do return false
+
+	for site, index in left.sites do if site != right.sites[index] do return false
+
+	for entry in left.operands.targets.entries {
+		if entry.state != .Occupied do continue
+		other, found := collections.map_get(&right.operands.targets, entry.key)
+		if !found || entry.value != other do return false
+	}
+
+	for entry in left.operands.values.entries {
+		if entry.state != .Occupied do continue
+		other, found := collections.map_get(&right.operands.values, entry.key)
+		if !found || !closure_history_value_equal(entry.value, other) do return false
+	}
+
+	for entry in left.operands.snapshots.entries {
+		if entry.state != .Occupied do continue
+		other, found := collections.map_get(&right.operands.snapshots, entry.key)
+		if !found || !closure_history_value_equal(entry.value, other) do return false
+	}
+
+	for entry in left.operands.read_paths.entries {
+		if entry.state != .Occupied do continue
+		other, found := collections.map_get(&right.operands.read_paths, entry.key)
+		if !found || !closure_history_same_path(run, entry.value, other) do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+closure_history_same_stack :: proc(first, second: ^Closure_History) -> bool {
+	// Both exits can register the same action after their private writes.
+	left, right := first, second
+
+	for left != right {
+		if left == nil || right == nil || left.action != right.action || left.alternative != right.alternative do return false
+		left, right = left.older, right.older
+	}
+
+	return true
+}
+
+@(private = "file")
+closure_history_add :: proc(bc: ^Body_Checker, states: ^Closure_States, state: ^Closure_State, flexible: []Type_Kind = nil) {
+	if state == nil || closure_transfer_refused(bc) do return
+
+	for other := states.first; other != nil; other = other.next {
+		changes := 0
+		if !closure_history_match(bc.closure_run, other, state, flexible, &changes) do continue
+		left, right    := closure_history_common(other.decision, state.decision)
+		needs_decision := changes != 0 || left != other.decision || right != state.decision
+		if needs_decision && (len(flexible) == 0 || !closure_history_same_stack(other.history, state.history)) do continue
+		history := closure_history_union(bc, other.history, state.history)
+		if closure_transfer_refused(bc) do return
+		if needs_decision {
+			closure_history_decision(bc, other, state, flexible, changes, left, right)
+			if closure_transfer_refused(bc) do return
+		}
+
+		for active, index in state.entered {
+			if !active || other.entered[index] do continue
+			other.entered[index]  = true
+			other.bindings[index] = state.bindings[index]
+		}
+
+		other.history = history
+		closure_history_release(bc, state)
+		return
+	}
+
+	state.next   = states.first
+	states.first = state
+}
+
+@(private = "file")
+closure_history_move :: proc(bc: ^Body_Checker, destination: ^Closure_States, source: Closure_States) {
+	state := source.first
+
+	for state != nil && !closure_transfer_refused(bc) {
+		next := state.next
+		closure_history_add(bc, destination, state)
+		state = next
+	}
+}
+
+closure_history_return :: proc(bc: ^Body_Checker, target: ^Closure_Expansion, first: u32) {
+	work := bc.closure_scratch
+	bc.closure_scratch = target.arena
+	defer bc.closure_scratch = work
+	retain := work != target.arena
+	state  := closure_history_save(bc, target.incoming, retain)
+	if state == nil do return
+	base := bc.closure_frame.first
+
+	for local in target.limit..<target.end do state.entered[local - base] = true
+
+	for argument in target.arguments {
+		state.entered[argument.local_id - base] = true
+		// Consume only this argument. Enclosing operands can still need their snapshots.
+		if argument.is_default || argument.arg_node == parser.NO_NODE do continue
+		key := Closure_Snapshot_Key {file = argument.arg_file, node = argument.arg_node}
+		_    = collections.map_remove(&state.operands.snapshots, key)
+	}
+
+	p       := bc.program
+	results := p.types[target.signature].kind_data.procedure_returns
+
+	for index in u32(0)..<results.count {
+		if !closure_value_type(p, p.fields[results.first_field + index].type_id) do continue
+		value := target.pending[first + index]
+		if retain do value.storage = closure_retain_captures(bc, value.storage, replay = true)
+		if closure_transfer_refused(bc) do return
+		if results.count == 1 {
+			key := u64(target.call.file) << 32 | u64(target.call.node)
+			if collections.map_set(&state.operands.values, key, value) != .None do closure_call_failure(bc)
+		} else {
+			key := target.call
+			key.projection = index + 1
+			if collections.map_set(&state.operands.snapshots, key, value) != .None do closure_call_failure(bc)
+		}
+	}
+
+	closure_history_add(bc, target.exits, state)
+}
+
+@(private = "file")
+closure_history_expansion :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, incoming: ^Closure_State,
+	exits: ^Closure_States, plan: Closure_Conditions) {
+	head := steps[0]
+	target: Closure_Expansion
+	if !closure_bind_expansion(bc, head, &target) {
+		closure_history_add(bc, exits, incoming)
+		return
+	}
+	run := bc.closure_run
+	run.expansion = &target
+	defer run.expansion = target.parent
+	target.exits    = exits
+	target.incoming = incoming
+	defer closure_history_release(bc, incoming)
+	states := closure_history_steps(bc, steps[1:], {first = closure_history_save(bc)}, nil, closure_conditions_at(plan, 1))
+	defer closure_history_release_all(bc, states)
+	if head.if_exit {
+		for state := states.first; state != nil && !closure_transfer_refused(bc); state = state.next {
+			closure_history_restore(bc, state)
+			closure_history_return(bc, &target, 0)
+		}
+	}
+}
+
+// A condition can itself register a cleanup. Only its misses evaluate the next condition.
+@(private = "file")
+closure_history_if :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, incoming: ^Closure_State,
+	exits: ^Closure_States, subject: ^Switch_Subject, plan: Closure_Conditions) {
+	head     := steps[0]
+	previous := incoming.previous
+	incoming.previous = nil
+	misses       := Closure_States {first = incoming}
+	first, index := 1, 1
+
+	for index < len(steps) && misses.first != nil && !closure_transfer_refused(bc) {
+		arm := steps[index]
+		if arm.kind != .If_Arm {
+			index += int(closure_defer_step_span(arm))
+			continue
+		}
+		conditions := closure_history_steps(bc, steps[first:index], misses, subject, closure_conditions_at(plan, first))
+		misses      = {}
+		taken: Closure_States
+		end   := index + int(arm.span)
+		state := conditions.first
+
+		for state != nil && !closure_transfer_refused(bc) {
+			next := state.next
+			closure_history_restore(bc, state)
+			truth := closure_branch_test(bc, arm)
+			if arm.unreachable_arm do truth = .False
+			selected := state
+			if truth == .Unknown {
+				local, expected := closure_history_test(bc, arm)
+				if expected != .Unknown && plan.last[local - bc.closure_frame.first] > plan.start + index + 1 {
+					closure_local(bc, local).condition = expected
+					state.bindings[local - bc.closure_frame.first].condition = completion_case_truth(.False, expected)
+				}
+				selected = closure_history_save(bc)
+				if selected == nil do return
+			}
+			if truth != .False {
+				if arm.node == head.node {
+					for change := previous; change != nil; change = change.next do selected.bindings[change.index] = change.value
+				}
+				closure_history_add(bc, &taken, selected)
+			}
+			if truth != .True do closure_history_add(bc, &misses, state)
+			state = next
+		}
+
+		normal := closure_history_steps(bc, steps[index + 1:end], taken, subject, closure_conditions_at(plan, index + 1))
+		if arm.if_exit do closure_history_move(bc, exits, normal)
+		else do closure_history_release_all(bc, normal)
+		first, index = end, end
+	}
+
+	if head.if_exit do closure_history_move(bc, exits, misses)
+	else do closure_history_release_all(bc, misses)
+}
+
+@(private = "file")
+closure_history_cleanup :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step, incoming: ^Closure_State,
+	exits: ^Closure_States, plan: Closure_Conditions) {
+	state := incoming
+	skipped, older: ^Closure_History
+	matched := false
+
+	for item := state.history; item != nil; item = item.alternative {
+		if item.action != step.action {
+			skipped = closure_history_head(bc, item.action, item.older, skipped)
+		} else {
+			if matched do older = closure_history_union(bc, older, item.older)
+			else do older = item.older
+			matched = true
+		}
+	}
+
+	if !matched {
+		closure_history_add(bc, exits, state)
+		return
+	}
+	if skipped != nil {
+		selected := closure_history_save(bc)
+		if selected == nil do return
+		state.history = skipped
+		closure_history_add(bc, exits, state)
+		state = selected
+	}
+	state.history = older
+	if step.kind == .Discard {
+		closure_history_add(bc, exits, state)
+		return
+	}
+	body  := &step.action.steps
+	steps := body.items[:body.count]
+	closure_history_scope(bc, steps, state, exits, nil, closure_conditions(bc, steps, plan), false, false)
+}
+
+// A normal statement cannot replace a return operand saved by its enclosing expression.
+@(private = "file")
+closure_history_scope :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, state: ^Closure_State,
+	exits: ^Closure_States, subject: ^Switch_Subject, plan: Closure_Conditions, repeating, statement: bool) {
+	operands, pending, sites := state.operands, state.pending, state.sites
+	normal := closure_history_steps(bc, steps, {first = state}, subject, plan, repeating, statement)
+
+	for result := normal.first; result != nil; result = result.next {
+		result.operands = operands
+		result.pending  = pending
+		result.sites    = sites
+	}
+
+	closure_history_move(bc, exits, normal)
+}
+
+@(private = "file")
+closure_history_boundary :: proc(step: Closure_Deferred_Step) -> bool {
+	return step.action != nil || step.kind == .If || (step.kind == .Call && step.span != 0)
+}
+
+Closure_Change_Target :: struct {
+	index:   int,
+	value:   Closure_Value,
+	removed: ^Closure_Copy,
+}
+
+// Only point headers for procedure entries can vary. Preserve captures, aliases and repeated spans.
+@(private = "file")
+closure_history_targets :: proc(fields, other: ^Closure_Copy) -> bool {
+	for field := fields; field != nil; field = field.next {
+		if closure_copy_present(other, field) do continue
+		if field.header == nil || field.span.repeat != nil do return false
+
+		for address := field.header; address != nil; address = address.next {
+			if address.entry == 0 || address.local != NO_INDEX_U32 do return false
+		}
+	}
+
+	return true
+}
+
+@(private = "file")
+closure_history_difference :: proc(bc: ^Body_Checker, fields, other: ^Closure_Copy) -> ^Closure_Copy {
+	result: ^Closure_Copy
+
+	for field := fields; field != nil; field = field.next {
+		if !closure_copy_present(other, field) do result = closure_copy_insert(bc, result, field^)
+	}
+
+	return result
+}
+
+Closure_Choice :: struct {
+	first, second: ^Closure_Decision,
+	changes:       []Closure_Change_Target,
+	positions:     ^Closure_Copy,
+}
+
+Closure_Decision :: struct {
+	choice: ^Closure_Choice,
+	next:   ^Closure_Decision,
+	length: int,
+}
+
+// Opening the same choice on two paths can leave distinct links to the same suffix.
+@(private = "file")
+closure_history_common :: proc(first_head, second_head: ^Closure_Decision) -> (^Closure_Decision, ^Closure_Decision) {
+	left, right := first_head, second_head
+	if left == right do return left, right
+	if left == nil || right == nil do return nil, nil
+
+	for left.length > right.length do left = left.next
+
+	for right.length > left.length do right = right.next
+
+	first, second := left, right
+
+	for left != right {
+		if left.choice != right.choice do first, second = left.next, right.next
+		left, right = left.next, right.next
+	}
+
+	return first, second
+}
+
+// Copy only the prefix. The arms and the common suffix are immutable.
+@(private = "file")
+closure_history_prefix :: proc(bc: ^Body_Checker, head, end, suffix: ^Closure_Decision) -> ^Closure_Decision {
+	if head == end do return suffix
+	count := head.length
+	if end != nil do count -= end.length
+	if suffix != nil do count += suffix.length
+	result: ^Closure_Decision
+	link := &result
+
+	for current := head; current != end; current = current.next {
+		copy, ready := closure_transfer_allocate(bc, Closure_Decision)
+		if !ready {
+			closure_call_failure(bc)
+			return nil
+		}
+		copy^       = current^
+		copy.length = count
+		count      -= 1
+		link^       = copy
+		link        = &copy.next
+	}
+
+	link^ = suffix
+	return result
+}
+
+// Every write splits the decisions it touches. A shared suffix therefore still owns disjoint positions.
+@(private = "file")
+closure_history_decision :: proc(bc: ^Body_Checker, other, state: ^Closure_State, flexible: []Type_Kind,
+	count: int, left, right: ^Closure_Decision) {
+	decision, ready   := closure_transfer_allocate(bc, Closure_Decision)
+	choice, allocated := closure_transfer_allocate(bc, Closure_Choice)
+	if !ready || !allocated {
+		closure_call_failure(bc)
+		return
+	}
+	decision^ = {.choice, next = left, length = 1}
+	if left != nil do decision.length += left.length
+	choice^ = {first = closure_history_prefix(bc, other.decision, left, nil),
+		second = closure_history_prefix(bc, state.decision, right, nil),
+		changes = closure_call_slice(bc, Closure_Change_Target, count)}
+	if closure_transfer_refused(bc) do return
+
+	for arm := choice.first; arm != nil; arm = arm.next {
+		choice.positions = closure_copy_union(bc, choice.positions, arm.choice.positions)
+	}
+
+	for arm := choice.second; arm != nil; arm = arm.next {
+		choice.positions = closure_copy_union(bc, choice.positions, arm.choice.positions)
+	}
+
+	used := 0
+
+	for kind, index in flexible {
+		if state.entered[index] != other.entered[index] ||
+		closure_history_value_equal(other.bindings[index], state.bindings[index]) do continue
+		change      := &choice.changes[used]
+		used        += 1
+		change.index = index
+		if kind == .Closure || kind == .Bool {
+			// Scalar bindings have no neighboring positions to preserve.
+			change.value     = state.bindings[index]
+			choice.positions = closure_copy_add(bc, choice.positions, u32(index))
+			continue
+		}
+		before, after       := other.bindings[index].storage, state.bindings[index].storage
+		change.removed       = closure_history_difference(bc, before, after)
+		change.value.storage = closure_history_difference(bc, after, before)
+
+		for field := change.removed; field != nil; field = field.next {
+			choice.positions = closure_copy_add(bc, choice.positions, u32(index), field.local)
+		}
+
+		for field := change.value.storage; field != nil; field = field.next {
+			choice.positions = closure_copy_add(bc, choice.positions, u32(index), field.local)
+		}
+	}
+
+	if !closure_transfer_refused(bc) do other.decision = decision
+}
+
+@(private = "file")
+closure_history_observed :: proc(choice: ^Closure_Choice, observed: []^Closure_Observation) -> bool {
+	for position := choice.positions; position != nil; position = position.next {
+		for access := observed[position.local]; access != nil; access = access.next {
+			if access.touched && position.offset == access.offset do return true
+		}
+	}
+
+	return false
+}
+
+// If control splits inside a statement, leave the entire statement to the scope replay.
+@(private = "file")
+closure_history_linear_end :: proc(steps: []Closure_Deferred_Step, first: int, repeating, statement, separate: bool) -> int {
+	end := first
+
+	for end < len(steps) {
+		length := int(steps[end].statement_span) if end != 0 || !statement else 0
+		// Rejoin alternatives after each assignment before opening choices for the next field.
+		if separate && end != first && (length != 0 || steps[first].statement_span != 0) do return end
+		if length > len(steps) - end || (end != first && steps[end].cleanup_body) do return end
+
+		for step in steps[end:end + max(length, 1)] {
+			if (!repeating && step.repeated) || closure_history_boundary(step) ||
+			step.kind == .Iteration || step.kind == .Switch || step.kind == .Jump || step.kind == .Switch_Jump ||
+			step.kind == .Return_Local || step.kind == .Return_Value || step.kind == .Return_End do return end
+		}
+
+		end += max(length, 1)
+	}
+
+	return end
+}
+
+// Sibling statements share the frame and scratch capacity. No intermediate operand crosses a boundary.
+@(private = "file")
+closure_history_linear :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, repeating, statement: bool, subject: ^Switch_Subject) {
+	index := 0
+
+	for index < len(steps) && !closure_transfer_refused(bc) && !closure_replay_stopped(bc) {
+		if steps[index].statement_span == 0 || (index == 0 && statement) {
+			first := index
+			index += 1
+
+			for index < len(steps) && steps[index].statement_span == 0 do index += 1
+
+			closure_replay_segment(bc, steps[first:index], repeating, false, subject)
+			continue
+		}
+		saved := closure_replay_begin(bc)
+		defer closure_replay_end(bc, saved)
+
+		for index < len(steps) && steps[index].statement_span != 0 && !closure_transfer_refused(bc) && !closure_replay_stopped(bc) {
+			end := index + int(steps[index].statement_span)
+			collections.map_clear(&bc.closure_values)
+			collections.map_clear(&bc.closure_snapshots)
+			collections.map_clear(&bc.closure_targets)
+			collections.map_clear(&bc.closure_run.read_paths)
+			closure_history_linear(bc, steps[index:end], repeating, true, subject)
+			index = end
+		}
+	}
+}
+
+Closure_Segment_Kind :: enum u8 { Linear, Replay, Statement, Branch, Expansion, Cleanup, Register }
+
+Closure_Segment :: struct {
+	steps:   []Closure_Deferred_Step,
+	kind:    Closure_Segment_Kind,
+	subject: ^Switch_Subject,
+	plan:    Closure_Conditions,
+	repeating, statement, remember: bool,
+}
+
+// A statement can own operands across a branch. Keep its entire span inside one scope.
+@(private = "file")
+closure_history_segment :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, index: int, subject: ^Switch_Subject,
+	plan: Closure_Conditions, repeating, statement, separate: bool) -> Closure_Segment {
+	head     := steps[index]
+	end      := closure_history_linear_end(steps, index, repeating, statement, separate)
+	kind     := Closure_Segment_Kind.Linear
+	remember := false
+	if end == index {
+		end += int(closure_defer_step_span(head))
+		if head.repeated && !repeating {
+			kind = .Replay
+
+			for end < len(steps) && steps[end].repeated do end += int(closure_defer_step_span(steps[end]))
+		} else if head.statement_span != 0 && (index != 0 || !statement) && int(head.statement_span) <= len(steps) - index {
+			kind = .Statement
+			end  = index + int(head.statement_span)
+		} else if head.kind == .If {
+			kind     = .Branch
+			remember = !head.if_fallback && end < len(steps) && steps[end].kind == .If && steps[end].restore_previous &&
+			steps[end].file == head.file && bc.program.files[head.file].ast.nodes[head.node].next == steps[end].node
+		} else if head.kind == .Call && head.span != 0 {
+			kind = .Expansion
+		} else if head.kind == .Cleanup || head.kind == .Discard {
+			kind = .Cleanup
+		} else if head.kind == .Register {
+			kind = .Register
+		} else {
+			kind = .Replay
+		}
+	}
+	return {steps = steps[index:end], .kind, .subject, plan = closure_conditions_at(plan, index),
+		.repeating, statement = index == 0 && statement, .remember}
+}
+
+// A matching adjacent test can exclude the preceding closure writes. No continuation owns the old frame.
+@(private = "file")
+closure_history_remember :: proc(bc: ^Body_Checker, prior: ^Closure_State, exits: Closure_States) {
+	for state := exits.first; state != nil; state = state.next {
+		for info, index in bc.closure_frame.locals {
+			if bc.program.types[info.type_id].kind != .Closure ||
+			closure_history_value_equal(prior.bindings[index], state.bindings[index]) do continue
+			change, ready := closure_transfer_allocate(bc, Closure_Restore)
+			if !ready {
+				closure_call_failure(bc)
+				return
+			}
+			change^        = {.index, value = prior.bindings[index], next = state.previous}
+			state.previous = change
+		}
+	}
+}
+
+@(private = "file")
+closure_history_apply :: proc(bc: ^Body_Checker, segment: ^Closure_Segment, state: ^Closure_State) -> (exits: Closure_States) {
+	steps := segment.steps
+	if segment.kind != .Statement {
+		closure_history_restore(bc, state)
+		if closure_transfer_refused(bc) do return
+	}
+	switch segment.kind {
+	case .Linear, .Replay:
+		if segment.kind == .Linear do closure_history_linear(bc, steps, segment.repeating, segment.statement, segment.subject)
+		else do closure_replay_segment(bc, steps, segment.repeating, false, segment.subject)
+		if !closure_replay_stopped(bc) do closure_history_add(bc, &exits, closure_history_save(bc))
+		closure_history_release(bc, state)
+	case .Branch:
+		prior: ^Closure_State
+		if segment.remember {
+			prior = closure_history_save(bc)
+			if prior == nil do return
+		}
+		closure_history_if(bc, steps, state, &exits, segment.subject, segment.plan)
+		if prior != nil {
+			if !closure_transfer_refused(bc) do closure_history_remember(bc, prior, exits)
+			closure_history_release(bc, prior)
+		}
+	case .Expansion:
+		closure_history_expansion(bc, steps, state, &exits, segment.plan)
+	case .Cleanup:
+		closure_history_cleanup(bc, steps[0], state, &exits, segment.plan)
+	case .Register:
+		state.history = closure_history_head(bc, steps[0].action, state.history, nil)
+		closure_history_add(bc, &exits, state)
+	case .Statement:
+		closure_history_scope(bc, steps, state, &exits, segment.subject, segment.plan, segment.repeating, true)
+	}
+	return
+}
+
+Closure_Continuation :: struct {
+	index:  int,
+	inputs: Closure_States,
+}
+
+@(private = "file")
+closure_history_continue :: proc(bc: ^Body_Checker, segment: ^Closure_Segment, inputs: Closure_States,
+	flexible: []Type_Kind, observed: []^Closure_Observation, index: int, pending: ^collections.Stack(Closure_Continuation)) -> Closure_States {
+	exits: Closure_States
+	frame := bc.closure_frame
+	state := inputs.first
+
+	for state != nil && !closure_transfer_refused(bc) {
+		next       := state.next
+		state.next  = nil
+		decision   := state.decision
+		entry_path := state.path
+		original   := decision
+		input      := state
+		if decision != nil {
+			closure_history_restore(bc, state)
+			input = closure_history_save(bc)
+			if input == nil do return {}
+			input.previous = state.previous
+
+			for &read in observed do read = nil
+
+			for group := decision; group != nil; group = group.next {
+				for position := group.choice.positions; position != nil; position = position.next {
+					access, ready := closure_transfer_allocate(bc, Closure_Observation)
+					if !ready {
+						closure_call_failure(bc)
+						return {}
+					}
+					access^ = {offset = position.offset, next = observed[position.local]}
+					observed[position.local] = access
+				}
+			}
+
+			frame.observed = observed
+		}
+		normal := closure_history_apply(bc, segment, input)
+		if original != nil do frame.observed = nil
+
+		// A stopped representative can still have a returning sibling.
+		for decision != nil && !closure_transfer_refused(bc) {
+			selected := decision
+
+			for selected != nil && !closure_history_observed(selected.choice, observed) do selected = selected.next
+
+			if selected == nil do break
+			remaining := closure_history_prefix(bc, decision, selected, selected.next)
+			closure_history_restore(bc, state)
+			alternative := closure_history_save(bc)
+			if alternative == nil do return {}
+
+			for change in selected.choice.changes {
+				value := &alternative.bindings[change.index]
+				if flexible[change.index] == .Closure || flexible[change.index] == .Bool {
+					value^ = change.value
+					continue
+				}
+				kept         := closure_history_difference(bc, value.storage, change.removed)
+				value.storage = closure_copy_union(bc, kept, change.value.storage)
+			}
+
+			alternative.previous = state.previous
+			alternative.decision = closure_history_prefix(bc, selected.choice.second, nil, remaining)
+			alternative.next     = next
+			next     = alternative
+			decision = closure_history_prefix(bc, selected.choice.first, nil, remaining)
+		}
+
+		if original != nil do closure_history_release(bc, state)
+		if original != decision && next != nil && normal.first != nil && normal.first.path != entry_path {
+			// A consumer can suspend this path before its siblings need their own suffix.
+			if !collections.stack_push(pending, Closure_Continuation { .index, inputs = { first = next } }) {
+				closure_call_failure(bc)
+				return {}
+			}
+			next = nil
+		}
+		result := normal.first
+
+		for result != nil && !closure_transfer_refused(bc) {
+			following      := result.next
+			result.decision = decision
+
+			// Expire assumptions on a skipped arm at the same boundary as on the taken arm.
+			for last, local in segment.plan.last {
+				if last > segment.plan.start && last <= segment.plan.start + len(segment.steps) do result.bindings[local].condition = .Unknown
+			}
+
+			closure_history_add(bc, &exits, result, flexible)
+			result = following
+		}
+
+		state = next
+	}
+
+	return exits
+}
+
+@(private = "file")
+closure_history_steps :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, inputs: Closure_States,
+	subject: ^Switch_Subject, plan: Closure_Conditions, repeating := false, statement := false, flexible: []Type_Kind = nil) -> Closure_States {
+	states := inputs
+	index  := 0
+	observed: []^Closure_Observation
+	if len(flexible) != 0 do observed = closure_call_slice(bc, ^Closure_Observation, len(flexible))
+	pending := collections.Stack(Closure_Continuation) {allocator = memory.growing_arena_allocator(bc.closure_scratch)}
+	finished: Closure_States
+
+	for !closure_transfer_refused(bc) {
+		if index == len(steps) || states.first == nil {
+			if pending.count == 0 && finished.first == nil do return states
+			closure_history_move(bc, &finished, states)
+			if pending.count == 0 do return finished
+			pending.count -= 1
+			task         := pending.items[pending.count]
+			states, index = task.inputs, task.index
+			continue
+		}
+		separate := false
+
+		for state := states.first; state != nil; state = state.next {
+			if state.decision != nil {
+				separate = true
+				break
+			}
+		}
+
+		segment := closure_history_segment(bc, steps, index, subject, plan, repeating, statement, separate)
+		states   = closure_history_continue(bc, &segment, states, flexible, observed, index, &pending)
+		index   += len(segment.steps)
+	}
+
+	return states
+}
+
+closure_history_replay :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, repeating: bool, subject: ^Switch_Subject,
+	plan: Closure_Conditions) {
+	run     := bc.closure_run
+	outer   := run.buffers
+	buffers := Closure_History_Buffers {arena = bc.closure_scratch}
+	if outer == nil || outer.arena != bc.closure_scratch do run.buffers = &buffers
+	defer run.buffers = outer
+	history := run.history
+	defer run.history = history
+	entered := run.entered
+	defer run.entered = entered
+	flexible: []Type_Kind
+	body: ^Closure_Body
+	if run.demand != nil do body = closure_body_of(bc.program, run.demand.symbol, owner = run.demand.owner)
+	if body != nil && len(steps) != 0 && len(body.steps) != 0 && &steps[0] == &body.steps[0] && len(steps) == len(body.steps) {
+		flexible = closure_call_slice(bc, Type_Kind, len(bc.closure_frame.locals))
+		if closure_transfer_refused(bc) do return
+		found := false
+
+		for &kind, index in flexible {
+			type_id := bc.closure_frame.locals[index].type_id
+			if !type_id_valid(bc.program, type_id) do continue
+			kind   = bc.program.types[type_unwrap_distinct(bc.program, type_id)].kind
+			found |= kind == .Closure || closure_history_flexible(kind, false)
+		}
+
+		if !found do flexible = nil
+	}
+	states := closure_history_steps(bc, steps, {first = closure_history_save(bc)}, subject, plan, repeating, false, flexible)
+	defer closure_history_release_all(bc, states)
+	if closure_transfer_refused(bc) do return
+	first := states.first
+	if first == nil {
+		closure_stop_replay(bc)
+		return
+	}
+	closure_history_restore(bc, first)
+
+	for state := first.next; state != nil && !closure_transfer_refused(bc); state = state.next {
+		if !closure_history_same_path(run, state.path, first.path) {
+			run.required = max(state.path, first.path)
+			return
+		}
+
+		for value, index in state.bindings {
+			local := closure_history_local(bc, index)
+			info  := closure_local(bc, local)
+			if info.condition != value.condition do info.condition = .Unknown
+			previous := closure_iteration_value(bc, local)
+			if previous.holds == value.holds && previous.storage == value.storage do continue
+			joined := closure_join_values(bc, previous, value, info.type_id)
+			closure_write(bc, local, joined.holds, nil, joined.storage)
+		}
+	}
+}

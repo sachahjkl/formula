@@ -68,7 +68,7 @@ lookup_keyword :: proc(s: string) -> Tok_Kind {
 
 lex_push_tok :: proc(c: ^Compiler, kind: Tok_Kind, has_nl: bool, off: u32, length: u32, line: u32, col: u32) {
 	if c.tok_count >= c.tok_cap {
-		fatal_error("token table overflow")
+		c.tokens = ([^]Token)(grow_table(&c.arena, rawptr(c.tokens), &c.tok_cap, size_of(Token), int(c.tok_count) + 1))
 	}
 	c.tokens[c.tok_count] = Token {
 		kind   = kind,
@@ -520,10 +520,10 @@ lex_file :: proc(c: ^Compiler, file_id: u32) -> bool {
 
 // ---- Literal decoders ----
 
-parse_int_lit :: proc(s: string) -> u64 {
-	p := raw_data(s)
-	n := len(s)
-	if n == 0 do return 0
+parse_int_lit :: proc(c: ^Compiler, file_id, token: u32) -> Wide_Integer {
+	s    := tok_text(c, file_id, token)
+	p    := raw_data(s)
+	n    := len(s)
 	base := u64(10)
 	i    := 0
 	if n >= 2 && p[0] == '0' {
@@ -538,16 +538,31 @@ parse_int_lit :: proc(s: string) -> u64 {
 			i    = 2
 		}
 	}
-	val := u64(0)
+	value: Wide_Integer
+	digits := false
 
 	for i < n {
 		ch := p[i]
 		i  += 1
 		if ch == '_' do continue
-		val = val * base + hex_val(ch)
+		digit := hex_val(ch)
+		if digit >= base {
+			err_at(c, file_id, token, "digit outside the base of the integer literal")
+			return Wide_Integer {}
+		}
+		digits    = true
+		carry    := integer_product_high(value.low, base)
+		value.low = value.low * base + digit
+		if value.low < digit do carry += 1
+		if value.high > (~u64(0) - carry) / base {
+			err_at(c, file_id, token, "integer literal exceeds the seed's u128 range")
+			return Wide_Integer {}
+		}
+		value.high = value.high * base + carry
 	}
 
-	return val
+	if !digits do err_at(c, file_id, token, "integer literal requires at least one digit")
+	return value
 }
 
 decode_escape :: proc(p: [^]u8, n: int, pos: ^int) -> u32 {
@@ -684,151 +699,161 @@ unquote_string :: proc(a: ^Arena, s: string) -> string {
 	return transmute(string)(out[:olen])
 }
 
-// Pure-integer decimal float literal to IEEE-754 binary64 bit pattern.
-// Exact for integers, powers of 2, simple decimals, and scientific notation.
-parse_float_f64_bits :: proc(s: string) -> u64 {
-	p   := raw_data(s)
-	n   := len(s)
-	i   := 0
-	neg := false
-	if i < n && p[i] == '-' {
-		neg = true
-		i  += 1
-	} else if i < n && p[i] == '+' {
-		i += 1
+// The bridge has no floating instructions. A decimal denominator needs at most
+// 10^1123 (800 digits with leading exponent -324), plus one normalization bit.
+Float_Natural :: struct {
+	words: [120]u32,
+	count: int,
+}
+
+FLOAT_INFINITY :: u64(0x7FF0_0000_0000_0000)
+FLOAT_SIGN :: u64(0x8000_0000_0000_0000)
+FLOAT_UNIT :: u64(0x0010_0000_0000_0000)
+
+float_scale :: proc(value: ^Float_Natural, factor, digit: u64) {
+	carry := digit
+
+	for index := 0; index < value.count; index += 1 {
+		carry += u64(value.words[index]) * factor
+		value.words[index] = u32(carry)
+		carry >>= 32
 	}
 
-	// Parse mantissa digits (up to 19 significant digits) and decimal exponent.
-	mant    := u64(0)
-	digits  := 0
-	dec_exp := i64(0)
-	in_frac := false
+	for carry != 0 {
+		value.words[value.count] = u32(carry)
+		value.count += 1
+		carry      >>= 32
+	}
+}
 
-	for i < n {
-		ch := p[i]
-		if ch == '_' {
-			i += 1
-			continue
+float_order :: proc(left, right: ^Float_Natural) -> int {
+	if left.count != right.count do return left.count - right.count
+
+	for index := left.count - 1; index >= 0; index -= 1 {
+		if left.words[index] < right.words[index] do return -1
+		if left.words[index] > right.words[index] do return 1
+	}
+
+	return 0
+}
+
+// Subtraction requires left >= right.
+float_combine :: proc(left, right: ^Float_Natural, subtract: bool) {
+	carry := i64(0)
+
+	for index := 0; index < left.count || index < right.count; index += 1 {
+		if index < left.count do carry += i64(u64(left.words[index]))
+		else do left.count += 1
+		if index < right.count {
+			part := i64(u64(right.words[index]))
+			if subtract do carry -= part
+			else do carry += part
 		}
+		left.words[index] = u32(carry)
+		carry >>= 32
+	}
+
+	if carry != 0 {
+		left.words[left.count] = u32(carry)
+		left.count += 1
+	}
+
+	for left.count > 0 && left.words[left.count - 1] == 0 do left.count -= 1
+}
+
+float_ratio_bits :: proc(top, bottom: ^Float_Natural, scale: int, tail: bool) -> u64 {
+	if top.count == 0 do return 0
+	exponent := scale
+
+	for float_order(top, bottom) >= 0 {
+		float_scale(bottom, 2, 0)
+		exponent += 1
+	}
+
+	for float_order(top, bottom) < 0 {
+		float_scale(top, 2, 0)
+		exponent -= 1
+	}
+
+	if exponent > 1023 do return FLOAT_INFINITY
+	if exponent < -1075 do return 0
+	precision := 53
+	if exponent < -1022 {
+		precision += exponent + 1022
+		exponent   = -1022
+	}
+	bits := u64(0)
+
+	for index := 0; index < precision; index += 1 {
+		bits <<= 1
+		if float_order(top, bottom) >= 0 {
+			float_combine(top, bottom, true)
+			bits += 1
+		}
+		float_scale(top, 2, 0)
+	}
+
+	half := float_order(top, bottom)
+	if half > 0 || (half == 0 && (tail || (bits & 1) != 0)) do bits += 1
+	// The leading bit and any rounding carry belong to the exponent.
+	return (u64(exponent + 1022) << 52) + bits
+}
+
+// The lexer leaves the sign to the unary operator.
+parse_float_f64_bits :: proc(s: string) -> u64 {
+	top: Float_Natural
+	bottom: Float_Natural
+	point  := false
+	digits := 0
+	power  := 0
+	tail   := false
+
+	for index := 0; index < len(s); index += 1 {
+		ch := s[index]
+		if ch == '_' do continue
 		if ch == '.' {
-			in_frac = true
-			i      += 1
+			point = true
 			continue
 		}
 		if ch == 'e' || ch == 'E' {
-			i    += 1
-			eneg := false
-			if i < n && p[i] == '-' {
-				eneg = true
-				i   += 1
-			} else if i < n && p[i] == '+' {
-				i += 1
-			}
-			ev := i64(0)
+			index    += 1
+			negative := index < len(s) && s[index] == '-'
+			if negative || (index < len(s) && s[index] == '+') do index += 1
+			exponent := 0
 
-			for i < n && (is_digit(p[i]) || p[i] == '_') {
-				if p[i] != '_' do ev = ev * 10 + i64(p[i] - '0')
-				i += 1
+			for index < len(s) {
+				if is_digit(s[index]) && exponent < len(s) + 400 do exponent = exponent * 10 + int(s[index] - '0')
+				index += 1
 			}
 
-			if eneg do dec_exp -= ev
-			else do dec_exp += ev
+			if negative do power -= exponent
+			else do power += exponent
 			break
 		}
-		if !is_digit(ch) do break
-		d := u64(ch - '0')
-		if mant == 0 && d == 0 {
-			if in_frac do dec_exp -= 1
-		} else if digits < 19 {
-			mant    = mant * 10 + d
+		if point do power -= 1
+		if digits == 0 && ch == '0' do continue
+		if digits < 800 {
+			float_scale(&top, 10, u64(ch - '0'))
 			digits += 1
-			if in_frac do dec_exp -= 1
 		} else {
-			if !in_frac do dec_exp += 1
+			power += 1
+			if ch != '0' do tail = true
 		}
-		i += 1
 	}
 
-	if mant == 0 {
-		if neg do return u64(1) << 63
-		return 0
+	if digits == 0 || digits + power < -323 do return 0
+	if digits + power > 309 do return FLOAT_INFINITY
+	float_scale(&bottom, 1, 1)
+
+	for power > 0 {
+		float_scale(&top, 10, 0)
+		power -= 1
 	}
 
-	// Normalize mantissa * 10^dec_exp into (sig * 2^bin_exp) using 128-bit emulation (hi:lo).
-	// Start with sig = mant, bin_exp = 0.
-	// Multiply by 10 (or divide by 10) while keeping MSB near bit 62.
-	bin_exp := i64(0)
-	hi      := u64(0)
-	lo      := mant
-
-	// Shift left so MSB is bit 62 of lo (hi = 0).
-	for (lo & (u64(1) << 62)) == 0 {
-		lo     <<= 1
-		bin_exp -= 1
+	for power < 0 {
+		float_scale(&bottom, 10, 0)
+		power += 1
 	}
 
-	for dec_exp > 0 {
-		// Multiply by 5, adjust bin_exp += 1 (since 10 = 5 * 2).
-		// lo has bit 62 set (< 2^63), so lo * 5 < 5 * 2^63 -> split into hi/lo.
-		a0      := lo & 0xFFFFFFFF
-		a1      := lo >> 32
-		p0      := a0 * 5
-		p1      := a1 * 5 + (p0 >> 32)
-		lo       = (p1 << 32) | (p0 & 0xFFFFFFFF)
-		hi       = p1 >> 32
-		bin_exp += 1
-
-		// Shift right until hi == 0 and bit 63 of lo == 0.
-		for hi != 0 || (lo & (u64(1) << 63)) != 0 {
-			lo       = (lo >> 1) | (hi << 63)
-			hi     >>= 1
-			bin_exp += 1
-		}
-
-		for (lo & (u64(1) << 62)) == 0 {
-			lo     <<= 1
-			bin_exp -= 1
-		}
-
-		dec_exp -= 1
-	}
-
-	for dec_exp < 0 {
-		// Divide by 5, adjust bin_exp -= 1.
-		// First shift left 1 so bit 63 is set for max precision.
-		lo     <<= 1
-		bin_exp -= 1
-		// Exact unsigned division lo / 5.
-		q := lo / 5
-		r := lo % 5
-		if r >= 3 do q += 1
-		lo       = q
-		bin_exp -= 1
-
-		for (lo & (u64(1) << 62)) == 0 {
-			lo     <<= 1
-			bin_exp -= 1
-		}
-
-		dec_exp += 1
-	}
-
-	// Now value ~= lo * 2^bin_exp with bit 62 of lo set (so 2^62 <= lo < 2^63).
-	// IEEE 754 binary64 has implicit 1 at bit 52 -> shift right by 10 with round-to-nearest.
-	round_bit := (lo >> 9) & 1
-	sig       := (lo >> 10) + round_bit
-	exp       := bin_exp + 62 + 1023
-	if sig >= (u64(1) << 53) {
-		sig >>= 1
-		exp  += 1
-	}
-	if exp <= 0 do return 0
-	if exp >= 2047 {
-		bits := u64(2047) << 52
-		if neg do bits |= u64(1) << 63
-		return bits
-	}
-	bits := (u64(exp) << 52) | (sig & ((u64(1) << 52) - 1))
-	if neg do bits |= u64(1) << 63
-	return bits
+	return float_ratio_bits(&top, &bottom, 0, tail)
 }

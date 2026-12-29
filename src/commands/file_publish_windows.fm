@@ -1,0 +1,122 @@
+#module commands
+
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:sys/windows"
+#import "std:text/strconv"
+#import "std:text/utf16"
+
+@(private)
+output_parent :: proc(name: string) -> string {
+	return path.parent(name)
+}
+
+@(private = "file")
+file_security :: proc(arena: ^memory.Arena, file: os.File) -> ([]u8, bool) {
+	requested := windows.OWNER_SECURITY_INFORMATION | windows.GROUP_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION
+	size: windows.DWORD
+	_ = windows.GetKernelObjectSecurity(file.handle, requested, nil, 0, &size)
+	if size == 0 do return nil, false
+	descriptor := memory.arena_allocate_bytes_uninitialized(arena, int(size), align_of(rawptr)) or_return
+	actual: windows.DWORD
+	if !bool(windows.GetKernelObjectSecurity(file.handle, requested, raw_data(descriptor), size, &actual)) || actual != size do return nil, false
+	return descriptor, true
+}
+
+@(private = "file")
+File_Access :: struct {
+	owner, group:       windows.PSID,
+	protected, present: bool,
+	dacl: rawptr,
+}
+
+@(private = "file")
+file_access :: proc(descriptor: rawptr) -> (access: File_Access, ok: bool) {
+	defaulted, present: windows.BOOL
+	control: windows.WORD
+	revision: windows.DWORD
+	if !bool(windows.GetSecurityDescriptorOwner(descriptor, &access.owner, &defaulted)) ||
+	!bool(windows.GetSecurityDescriptorGroup(descriptor, &access.group, &defaulted)) ||
+	!bool(windows.GetSecurityDescriptorControl(descriptor, &control, &revision)) ||
+	!bool(windows.GetSecurityDescriptorDacl(descriptor, &present, &access.dacl, &defaulted)) do return {}, false
+	access.protected = control & windows.SE_DACL_PROTECTED != 0
+	access.present   = bool(present)
+	return access, true
+}
+
+@(private = "file")
+same_sid :: proc(left, right: windows.PSID) -> bool {
+	if left == nil || right == nil do return left == right
+	return bool(windows.EqualSid(left, right))
+}
+
+// GetAce isolates the complete entry, including flags and any type-specific data.
+@(private = "file")
+access_entry :: proc(acl: rawptr, index: windows.DWORD) -> ([]u8, bool) {
+	entry: rawptr
+	if !bool(windows.GetAce(acl, index, &entry)) do return nil, false
+	header := (^windows.ACE_HEADER)(entry)
+	return ([^]u8)(entry)[:header.AceSize], true
+}
+
+// Compare valid Windows descriptors independently of field offsets and unused ACL storage.
+file_access_equal :: proc(original, applied: rawptr) -> bool {
+	left  := file_access(original) or_return
+	right := file_access(applied) or_return
+	if !same_sid(left.owner, right.owner) || !same_sid(left.group, right.group) ||
+	left.protected != right.protected || left.present != right.present do return false
+	if !left.present do return true
+	if left.dacl == nil || right.dacl == nil do return left.dacl == right.dacl
+	before, after: windows.ACL_SIZE_INFORMATION
+	if !bool(windows.GetAclInformation(left.dacl, &before, size_of(before), .AclSizeInformation)) ||
+	!bool(windows.GetAclInformation(right.dacl, &after, size_of(after), .AclSizeInformation)) ||
+	before.AceCount != after.AceCount do return false
+
+	for index in 0..<before.AceCount {
+		first  := access_entry(left.dacl, index) or_return
+		second := access_entry(right.dacl, index) or_return
+		if !memory.bytes_equal(first, second) do return false
+	}
+
+	return true
+}
+
+// Creating the replacement with the original descriptor avoids a period of wider access.
+@(private)
+stage_existing_file :: proc(arena: ^memory.Arena, original: os.File, staged: string) -> (file: os.File, reason: string) {
+	descriptor := file_security(arena, original) or { return {}, "cannot read the file permissions" }
+	scratch: utf16.Scratch
+	name := os.windows_path_encode(&scratch, staged, memory.arena_allocator(arena)) or { return {}, "cannot resolve the staging file name" }
+	defer utf16.scratch_release(&scratch)
+	attributes := windows.SECURITY_ATTRIBUTES {nLength = size_of(windows.SECURITY_ATTRIBUTES), lpSecurityDescriptor = raw_data(descriptor)}
+	handle     := windows.CreateFileW(name, windows.GENERIC_WRITE, 0, &attributes, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, nil)
+	if !windows.handle_valid(handle) do return {}, "cannot create the staging file with the original permissions"
+	file = {kind = .Handle, .handle}
+	// A directory can contribute inherited entries during creation.
+	applied, known := file_security(arena, file)
+	if !known || !file_access_equal(raw_data(descriptor), raw_data(applied)) {
+		_ = os.close(file)
+		_ = os.remove(staged)
+		return {}, "cannot preserve the file permissions"
+	}
+	return file, ""
+}
+
+// MoveFileExW can refuse a destination with an open handle, even with FILE_SHARE_DELETE.
+// Reserve its file index until the rename completes. A terminated process leaves no lock file.
+@(private)
+reserve_replacement :: proc(arena: ^memory.Arena, folder: string, before: File_Stamp) -> (os.File, bool) {
+	allocator := memory.arena_allocator(arena)
+	digits: [16]u8
+	index     := strconv.format_u64(digits, before.inode, 16) or_return
+	separator := "" if path.is_separator(folder[len(folder) - 1]) else "/"
+	name      := strings.concatenate({ folder, separator, ".formula-ir-", index, ".lock" }, allocator) or { return {}, false }
+	scratch: utf16.Scratch
+	wide := os.windows_path_encode(&scratch, name, allocator) or { return {}, false }
+	defer utf16.scratch_release(&scratch)
+	flags  := windows.FILE_FLAG_DELETE_ON_CLOSE | windows.FILE_ATTRIBUTE_TEMPORARY
+	handle := windows.file_open(wide, windows.GENERIC_WRITE, 0, windows.CREATE_NEW, flags) or_return
+	return {kind = .Handle, handle = windows.HANDLE(handle)}, true
+}

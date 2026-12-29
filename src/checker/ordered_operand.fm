@@ -1,0 +1,1044 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+@(private)
+Local_Type_Site :: struct {
+	file: File_Id,
+	node: u32,
+}
+
+@(private)
+check_local_nominal :: proc(bc: ^Body_Checker, node: u32, name: string) -> Type_Id {
+	p     := bc.program
+	n     := &p.files[bc.file_index].ast.nodes[node]
+	owner := bc
+	query := ordered_operand_request(bc, node)
+	if query != nil do owner = query.nominal_owner
+	else if p.checking_probe do owner = nil
+	key := Local_Type_Site {file = bc.file_index, .node}
+	tid: Type_Id
+	found: bool
+	if owner != nil && owner.ordered_nominals != nil {
+		_, tid, found = collections.remove_kv(owner.ordered_nominals, key)
+	}
+	if !found {
+		if !program_table_reserve(p, .Types, p.type_count, 1) do return TYPE_INVALID
+		mangled_name := local_type_mangled_name(bc, n.token, name)
+		if mangled_name == 0 do return TYPE_INVALID
+		allocated: bool
+		tid, allocated = type_add(p)
+		if !allocated do return TYPE_INVALID
+		kind := Type_Kind.Struct
+		if n.kind == .Decl_Enum do kind = .Enum
+		else if n.kind == .Decl_Union do kind = .Union
+		else if n.kind == .Decl_Bit_Field do kind = .Bit_Field
+		else if n.kind == .Decl_Distinct do kind = .Distinct
+		p.types[tid] = Type_Info {
+			.kind,
+			declaration = type_declaration_create(p, {
+					.name,
+					mangled_name_index = mangled_name,
+					module_index       = bc.module_index,
+					decl_file = bc.file_index,
+					decl_node = node,
+				}, n.token),
+		}
+	} else {
+		// Each check resolves members in its own scope, including defaults and generated fields.
+		info := &p.types[tid]
+		info.layout_done = false
+		info.declaration.defaults = nil
+		if info.kind == .Struct {
+			info.kind_data.record.fields_collected = false
+			info.kind_data.record.explicit_align   = 0
+		}
+	}
+	failures := body_failure_count(bc)
+	cycles   := p.cycle_count
+	refusals := p.refusal_count
+	ensure_type_layout(p, tid)
+	if query != nil && !query.completed && !p.types[tid].layout_done && ordered_operand_pending(query.input) &&
+	body_failure_count(bc) == failures && p.cycle_count == cycles && p.refusal_count == refusals && !p.waiting_hit &&
+	!p.table_full && !p.parallel_abort && !declaration_type_blocked(p) {
+		if !collections.stack_push(query.private_locals, Ordered_Operand_Local { symbol = TYPE_SYMBOL_BASE + u32(tid), input = query.input }) {
+			storage_error(p, bc.file_index, n.token, "the checker cannot store the deferred local type", "E5004")
+			return TYPE_INVALID
+		}
+		query.input = {}
+	}
+	if query == nil || owner == nil || !p.types[tid].layout_done || body_failure_count(bc) != failures ||
+	p.cycle_count != cycles || p.refusal_count != refusals || p.waiting_hit || p.table_full ||
+	p.parallel_abort || declaration_type_blocked(p) do return tid
+	if owner.ordered_nominals == nil {
+		table, ok := memory.arena_allocate(p.arena, collections.Map(Local_Type_Site, Type_Id))
+		if ok {
+			table^ = {allocator = memory.arena_allocator(p.arena)}
+			owner.ordered_nominals = table
+		}
+	}
+	if owner.ordered_nominals == nil || collections.map_set(owner.ordered_nominals, key, tid) != .None {
+		storage_error(p, bc.file_index, n.token, "the checker cannot store a local type declaration", "E5004")
+		return TYPE_INVALID
+	}
+	return tid
+}
+
+@(private)
+Ordered_Operand_Input :: struct {
+	key:       Run_Argument_Key,
+	source:    ^Source_File,
+	condition: u32 = parser.NO_NODE,
+	decision:  u32 = parser.NO_NODE,
+	default_call: u32 = parser.NO_NODE,
+	default_path: Default_Run_Path,
+	nested:       bool,
+	default_read: bool,
+}
+
+@(private)
+Default_Site :: struct {
+	source:        ^Source_File,
+	field\ _token: u32,
+	call\  _token: u32,
+}
+
+@(private)
+Default_Run_Path :: struct {
+	first, count: u32,
+	run_token:    u32,
+}
+
+@(private)
+Ordered_Default_Check :: struct {
+	query:     ^Operand_Type_Query,
+	validated: collections.Map(u32, bool),
+	active:    []Default_Use,
+}
+
+@(private)
+Ordered_Operand_Local :: struct {
+	file:   File_Id,
+	symbol: u32,
+	initializer, procedure: u32 = parser.NO_NODE,
+	input: Ordered_Operand_Input,
+}
+
+@(private)
+Lambda_Result_Request :: struct {
+	owner:       ^Operand_Type_Query,
+	call:        u32,
+	initializer: u32,
+	skipped:     ^Skipped_Choice,
+	replayed_input: bool,
+}
+
+@(private)
+ordered_operand_pending :: proc(input: Ordered_Operand_Input) -> bool #expand {
+	return input.key.node != parser.NO_NODE || input.condition != parser.NO_NODE || input.decision != parser.NO_NODE || input.default_call != parser.NO_NODE
+}
+
+@(private)
+Initializer_Operators :: struct {
+	forbidden_operator_token: u32 = NO_INDEX_U32,
+	needs_input: bool,
+	inside_run:  bool,
+}
+
+@(private)
+initializer_operator_query :: proc(body: ^Body_Checker) -> ^Initializer_Operators {
+	query := operand_type_probe(body)
+	if query == nil || query.initializer == nil || query.initializer.inside_run do return nil
+	#partial switch body.constant_check {
+	case .Initializer, .Computed_Element, .Skipped_Operand: return query.initializer
+	}
+	return nil
+}
+
+@(private)
+Operand_Type_Query :: struct {
+	numeric_context: bool,
+	numeric_scope:   ^Numeric_Peer_Scope,
+	operator_path:   ^Operator_Path,
+	discarded_input: bool,
+	expected:        Type_Id,
+	hint:        Operand_Hint,
+	result:      Type_Id,
+	initializer: ^Initializer_Operators,
+	parent:      ^Operand_Type_Query,
+	result_body: bool,
+	checker:     ^Body_Checker,
+	nominal_owner: ^Body_Checker,
+	scope:         Scope_Id,
+	scope_depth:   u32,
+	file:     File_Id,
+	fragment: File_Id = NO_FILE,
+	nodes:    []u32,
+	array:    Ordered_Array_Checkpoint,
+	defer_inference: bool,
+	input:  Ordered_Operand_Input,
+	replay: ^Ordered_Operand_Input,
+	private_locals: ^collections.Stack(Ordered_Operand_Local),
+	direct_argument_decision: ^bool,
+	next_slot, end_slot:      u32,
+	completed:  bool,
+	value:      u32,
+	value_file: File_Id = NO_FILE,
+	value_declaration: u32 = parser.NO_NODE,
+	branch:     Expression_Flags,
+	published:  bool,
+	suppressed: bool,
+	walk:       ^Constant_Walk,
+	first_type: u32,
+	retained_type_limit:  u32,
+	reading_input:        bool,
+	reading_required_run: bool,
+	default_call:         u32 = parser.NO_NODE,
+	default_sites:        ^collections.Stack(Default_Site),
+	last_procedure:       u32 = parser.NO_NODE,
+}
+
+@(private = "file")
+replaying_default_run :: proc(query: ^Operand_Type_Query) -> bool #expand {
+	return query.replay != nil && query.replay.default_call != parser.NO_NODE
+}
+
+// Replaying a required input can keep procedure bodies that the interpreter reached.
+@(private)
+retire_inquiry_procedures :: proc(p: ^Program, first: u32) {
+	for symbol in first..<p.symbol_count {
+		info := &p.symbols[symbol]
+		if info.procedure_inquiry == .Signature && !info.checked do procedure_retire(p, symbol)
+	}
+}
+
+@(private)
+keep_inquiry_procedures :: proc(p: ^Program, file: File_Id, annotations: []Probe_Annotation, first, end: u32, retain_signatures := false, retain_bakes := true) {
+	source := p.files[file]
+
+	for &entry in annotations {
+		baked := retain_signatures && retain_bakes && entry.kind == .Expr_Bake_Arguments
+		if !baked && (entry.kind != .Expr_Proc_Lit || source.ast.nodes[entry.node].flags & parser.NODE_FLAG_CLOSURE != 0) do continue
+		symbol := source.node_symbols[entry.node]
+		if symbol < first || symbol >= end do continue
+		info := &p.symbols[symbol]
+		if info.kind != .Proc do continue
+		if baked {
+			// A bake owns a clone. Its declaration node belongs to the clone's file.
+			if info.procedure_inquiry == .None do continue
+		} else if info.file_index != file || info.decl_node != entry.node do continue
+		// A template can own cached instances but never enters the body pass.
+		if info.removed && !(info.procedure_inquiry != .None && (retain_signatures || (info.is_polymorphic && !info.is_expand))) do continue
+		entry.symbol  = symbol
+		entry.type_id = info.type_id
+	}
+}
+
+@(private)
+operand_type_probe :: proc(bc: ^Body_Checker) -> ^Operand_Type_Query {
+	if bc == nil do return nil
+	query := bc.ordered_operand_type
+	if query == nil || query.checker != bc || (query.file != bc.file_index && query.fragment != bc.file_index) do return nil
+	return query
+}
+
+// The syntax index covers the original operand. A result check also owns its active insert.
+@(private)
+ordered_operand_request :: proc(bc: ^Body_Checker, node := parser.NO_NODE) -> ^Operand_Type_Query {
+	query := operand_type_probe(bc)
+	if query == nil do return nil
+	if node == parser.NO_NODE || query.initializer != nil || query.fragment == bc.file_index || probe_nodes_contain(query.nodes, node) do return query
+	return nil
+}
+
+@(private)
+ordered_procedure_selection :: proc(bc: ^Body_Checker, node: u32) -> bool {
+	if !bc.type_inquiry || bc.procedure_value_call != (Call_Target { file = bc.file_index, .node }) do return false
+	query := ordered_operand_request(bc, node)
+	return query != nil && query.initializer == nil
+}
+
+@(private)
+begin_operand_query :: proc(query: ^Operand_Type_Query, storage: ^Probe_Checker, token: u32,
+	annotations: []Probe_Annotation, nodes: ^collections.Stack(u32)) -> bool {
+	checker := &storage.body
+	p       := checker.program
+	if query.initializer == nil {
+		query.nodes = index_probe_nodes(p, checker.file_index, token, annotations, nodes) or_return
+		if checker.type_inquiry {
+			// A prior execution owns the signature. The inspection still saves and restores its annotations.
+			file := p.files[checker.file_index]
+
+			for &entry in annotations {
+				if entry.kind == .Expr_Insert || (query.result_body && entry.kind == .Stmt_Insert) {
+					file.node_symbols[entry.node] = entry.symbol
+					continue
+				}
+				if entry.kind == .Expr_Call && entry.type_id != TYPE_INVALID && .Unevaluated in entry.flags &&
+				entry.symbol != 0 && entry.symbol < p.symbol_count && p.symbols[entry.symbol].kind == .Proc &&
+				p.computed_binding == nil {
+					file.node_symbols[entry.node] = entry.symbol
+					file.node_types[entry.node]   = entry.type_id
+					continue
+				}
+				if entry.kind != .Expr_Bake_Arguments && (entry.kind != .Expr_Proc_Lit || query.replay != nil) do continue
+				if entry.symbol == 0 || entry.symbol >= p.symbol_count do continue
+				if p.symbols[entry.symbol].procedure_inquiry == .None do continue
+				file.node_symbols[entry.node] = entry.symbol
+				file.node_types[entry.node]   = entry.type_id
+			}
+		}
+	} else {
+		checker.constant_check      = .Initializer
+		checker.constant_truth_node = parser.NO_NODE
+	}
+	storage.ordered_locals = walk_stack_make(storage.ordered_buffer)
+	query.checker     = checker
+	query.scope       = checker.current_scope
+	query.scope_depth = checker.scope_depth
+	query.file        = checker.file_index
+	query.private_locals = &storage.ordered_locals
+	query.first_type     = p.type_count
+	checker.ordered_operand_type = query
+	// A conversion can supply a type without visiting the call whose decision is requested.
+	checker.infer_call_result   = query.replay == nil || query.replay.decision == parser.NO_NODE
+	checker.unevaluated_operand = true
+	return true
+}
+
+@(private)
+end_operand_query :: proc(query: ^Operand_Type_Query) {
+	collections.stack_release(query.private_locals)
+	query.checker = nil
+	query.scope   = NO_SCOPE
+	query.nodes   = nil
+	query.private_locals = nil
+	if u32(query.input.key.destination) >= query.first_type do query.input = {}
+	if u32(query.array.evidence.concrete_type) >= query.first_type do query.array = {}
+}
+
+@(private)
+check_ordered_value :: proc(query: ^Operand_Type_Query, node: u32) -> Type_Id {
+	if query.result_body {
+		body      := query.checker
+		p         := body.program
+		signature := body.proc_type
+		returns   := &p.types[signature].kind_data.procedure_returns
+		returns^   = {type_id = TYPE_VOID, metadata = returns.metadata}
+		recording: Closure_Defer_Recording
+		closure_record_body(body, &recording)
+		errors, cycles := p.error_count, p.cycle_count
+		check_stmt(body, node)
+		if ordered_operand_pending(query.input) || !procedure_body_complete(body, errors, cycles) do return TYPE_INVALID
+		declaration := p.files[body.file_index].ast.nodes[p.symbols[body.proc_symbol].decl_node]
+		check_procedure_return(p, body.file_index, declaration, signature)
+		return TYPE_VOID if p.error_count == errors else TYPE_INVALID
+	}
+	if query.defer_inference do return check_operand(query.checker, node, query.expected, defer_inference = true)
+	actual := check_operand_with_hint(query.checker, node, query.expected, hint = query.hint, settle_integer_width = true)
+	// A complete set of alternatives has no single type to put on the expression.
+	if query.operator_path != nil && query.operator_path.outcome == .Collected do return TYPE_VOID
+	return actual
+}
+
+// A specialization checks its own statements. Only the ordered replay executes an input.
+@(private)
+check_ordered_lambda_result :: proc(body: ^Body_Checker, declaration: parser.Ast_Node, request: ^Lambda_Result_Request) -> bool {
+	p    := body.program
+	file := body.file_index
+	site_buffer: [4]Default_Site = ---
+	sites := walk_stack_make(site_buffer)
+	defer collections.stack_release(&sites)
+	owner := request.owner
+
+	for {
+		sites.count    = 0
+		query         := Operand_Type_Query {result_body = true, parent = owner, nominal_owner = body, default_sites = &sites}
+		answer, ready := probe_expression(p, file, body, declaration.c, declaration.token, {kind = .Operand_Type, query = &query})
+		if !ready || p.table_full || p.parallel_abort || p.waiting_hit do return false
+		if answer != 0 do return true
+		if !ordered_operand_pending(query.input) do return false
+		if request.skipped != nil {
+			request.skipped.unknown_type = true
+			return false
+		}
+		if request.initializer != parser.NO_NODE {
+			// A later value read can run the call normally, in the body's written order.
+			if owner != nil && !ordered_operand_pending(owner.input) {
+				owner.input = {key = {node = request.initializer, source = ordered_fragment_source(owner),
+						local_initializer = true, infer_initializer = true}, nested = true}
+			}
+			return false
+		}
+		if p.checking_probe || p.no_project_execution {
+			if owner != nil && !ordered_operand_pending(owner.input) do request_ordered_decision(owner, request.call)
+			return false
+		}
+		if !settle_ordered_operand(body, declaration.c, declaration.token, &query) do return false
+		request.replayed_input = true
+	}
+}
+
+// A replay rebuilds the operand's scope. Only the requested input can execute.
+@(private)
+settle_ordered_operand :: proc(body: ^Body_Checker, operand, token: u32, request: ^Operand_Type_Query) -> bool {
+	p    := body.program
+	file := body.file_index
+	if !run_has_fixed_bindings(p, file, body) do return false
+	source := p.files[file]
+	input  := request.input
+	query: Operand_Type_Query
+
+	for {
+		// The origin of the demand does not identify an initializer during replay.
+		input.default_read = false
+		path := Operator_Path {result = operand}
+		query = {
+			expected = request.expected, hint = request.hint, defer_inference = request.defer_inference,
+			numeric_scope = request.numeric_scope, numeric_context = request.numeric_context,
+			replay = &input, suppressed = p.suppress_errors, walk = p.constant_walk,
+			last_procedure = request.last_procedure,
+			default_sites  = request.default_sites,
+			result_body    = request.result_body,
+			parent         = request.parent,
+			nominal_owner  = body,
+			operator_path  = &path if request.operator_path != nil else nil,
+		}
+		_, ready := probe_expression(p, file, body, operand, token, {kind = .Operand_Type, query = &query})
+		if !ready || declaration_type_blocked(p) do return false
+		if query.completed do break
+		// A decided refusal can expose the next candidate's input.
+		if input.decision == parser.NO_NODE || !ordered_operand_pending(query.input) || query.input.decision != parser.NO_NODE do return false
+		input = query.input
+		request.last_procedure = query.last_procedure
+	}
+
+	if input.decision != parser.NO_NODE {
+		if query.value != 0 {
+			decision_file := query.value_file if query.value_file != NO_FILE else file
+			p.files[decision_file].node_symbols[input.decision] = query.value
+			p.files[decision_file].node_types[input.decision]   = query.result
+			return record_expression_flag(p, decision_file, input.decision, .Unevaluated)
+		}
+		return true
+	}
+	key := input.key.node
+	if node_sym_is_comptime(query.value) {
+		result := p.comptime_values[query.value - COMPTIME_SYMBOL_BASE]
+		if u32(query.result) >= query.first_type {
+			// A fresh procedure type can leave the probe only in the retained declarations.
+			if !input.key.local_initializer || u32(query.result) >= query.retained_type_limit ||
+			p.types[type_unwrap_distinct(p, query.result)].kind != .Proc ||
+			result.kind != .Int ||
+			(result.int_val != 0 && value_procedure(p, result) == 0) do return false
+		}
+		if !body.type_inquiry && result.kind != .Int && result.kind != .Float do return false
+		declaration := query.value_declaration if query.value_declaration != parser.NO_NODE else key
+		value_file  := p.files[query.value_file] if query.value_file != NO_FILE else source
+		value_file.node_symbols[declaration] = query.value
+		value_file.node_types[declaration if query.value_file != NO_FILE else key] = query.result
+		return true
+	}
+	if query.branch != {} {
+		condition_file := p.files[query.value_file] if query.value_file != NO_FILE else source
+		condition_file.expression_flags[input.condition] |= query.branch
+		return true
+	}
+	return false
+}
+
+@(private)
+finish_ordered_replay :: proc(query: ^Operand_Type_Query, storage: ^Probe_Checker, annotations: []Probe_Annotation) {
+	p    := query.checker.program
+	file := p.files[query.file]
+	retire_inquiry_procedures(p, storage.entry.symbols)
+	if !query.published {
+		storage.retained = storage.entry
+	} else {
+		// The next check can reach a published instance through a retired template signature.
+		keep_inquiry_procedures(p, query.file, annotations, storage.entry.symbols, storage.retained.symbols, retain_signatures = true)
+		query.retained_type_limit = storage.retained.types
+	}
+	if !query.completed do return
+	if replaying_default_run(query) do return
+	if query.replay.decision != parser.NO_NODE do return
+	if query.value_file != NO_FILE do return
+	key := query.replay.key.node
+	if key != parser.NO_NODE {
+		declaration := query.value_declaration if query.value_declaration != parser.NO_NODE else key
+		query.value  = file.node_symbols[declaration]
+		query.result = file.node_types[key]
+	} else {
+		query.branch = file.expression_flags[query.replay.condition] & CONDITIONAL_BRANCH_FLAGS
+	}
+}
+
+@(private)
+request_ordered_local_type :: proc(body: ^Body_Checker, local: u32) {
+	query := ordered_operand_request(body)
+	if query == nil || query.private_locals == nil || ordered_operand_pending(query.input) do return
+	request_ordered_binding(query, LOCAL_SYMBOL_BASE + local)
+}
+
+@(private)
+request_ordered_layout :: proc(p: ^Program, type: Type_Id) -> bool {
+	if !p.checking_probe do return false
+	query := ordered_operand_request(p.active_bc)
+	if query == nil || query.private_locals == nil || ordered_operand_pending(query.input) do return false
+	request_ordered_binding(query, TYPE_SYMBOL_BASE + u32(type))
+	return ordered_operand_pending(query.input)
+}
+
+@(private)
+request_ordered_binding :: proc(query: ^Operand_Type_Query, symbol: u32) {
+	for binding in query.private_locals.items[:query.private_locals.count] {
+		if binding.symbol == symbol {
+			query.input = binding.input
+			return
+		}
+	}
+}
+
+// Opening the requested input does not make the rest of the operand evaluated.
+@(private)
+Ordered_Execution :: struct {
+	unevaluated, infer: bool,
+	query:  ^Operand_Type_Query,
+	before: Probe_Declarations,
+}
+
+@(private)
+begin_ordered_execution :: proc(body: ^Body_Checker) -> Ordered_Execution {
+	saved := Ordered_Execution {body.unevaluated_operand, body.infer_call_result, body.ordered_operand_type, probe_declarations(body.program)}
+	body.ordered_operand_type = nil
+	body.unevaluated_operand  = false
+	body.infer_call_result    = false
+	p := body.program
+	p.checking_probe  = false
+	p.suppress_errors = saved.query.suppressed
+	// A dependency of the executed input suspends the caller's constant walk.
+	p.constant_walk = saved.query.walk
+	return saved
+}
+
+@(private)
+end_ordered_execution :: proc(body: ^Body_Checker, saved: Ordered_Execution) {
+	p := body.program
+	p.checking_probe  = true
+	p.suppress_errors = true
+	p.constant_walk   = nil
+	// A body without parameters or locals can finish without allocating a table entry.
+	// A later input still needs the same declarations, even when this input was a literal.
+	storage := p.expression_probe
+	after   := probe_declarations(p)
+	if (after != saved.before || (body.type_inquiry && saved.query.completed)) && publish_probe_values(p, storage) {
+		storage.retained      = after
+		saved.query.published = true
+	}
+	body.ordered_operand_type = saved.query
+	body.unevaluated_operand  = saved.unevaluated
+	body.infer_call_result    = saved.infer
+}
+
+// Reserve related slots together. Zip selectors and column references use ascending offsets.
+@(private)
+reserve_replay_slots :: proc(body: ^Body_Checker, count: int) -> bool {
+	p := body.program
+	if p.table_full || p.parallel_abort do return false
+	query := operand_type_probe(body)
+	if query == nil || query.replay == nil do return program_table_reserve(p, .Locals, p.local_count, count)
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return false
+	}
+	probe := p.expression_probe
+	end   := probe_local_floor(probe)
+	if !entries_fit(p.local_count, count, end) {
+		program_table_error(p, .Locals, true)
+		return false
+	}
+	first := end - count
+	if !program_table_commit_range(p, .Locals, first, end) {
+		program_table_error(p, .Locals, false)
+		return false
+	}
+	probe.local_slots += count
+	query.next_slot    = u32(first)
+	query.end_slot     = u32(end)
+	return true
+}
+
+@(private)
+ordered_variable_slot :: proc(body: ^Body_Checker) -> (u32, bool) {
+	p := body.program
+	if p.table_full || p.parallel_abort do return 0, false
+	query := operand_type_probe(body)
+	if query == nil || query.replay == nil do return local_add(p)
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return 0, false
+	}
+	if query.next_slot == query.end_slot && !reserve_replay_slots(body, 1) do return 0, false
+	local := query.next_slot
+	query.next_slot += 1
+	return local, true
+}
+
+// The first block can share the checker's root scope ID.
+@(private)
+ordered_operand_nested :: proc(query: ^Operand_Type_Query) -> bool {
+	body := query.checker
+	return body.current_scope != query.scope || body.scope_depth != query.scope_depth
+}
+
+@(private)
+request_ordered_key :: proc(body: ^Body_Checker, query: ^Operand_Type_Query, requested: Run_Argument_Key, initializer_type := TYPE_INVALID) {
+	if query.initializer != nil {
+		query.initializer.needs_input = true
+		return
+	}
+	if ordered_operand_pending(query.input) do return
+	key := requested
+	if !key.local_initializer && key.source == nil do key.source = ordered_fragment_source(query)
+	nested := ordered_operand_nested(query)
+	if (query.replay == nil || replaying_default_run(query)) && !query.reading_input && !key.local_initializer && nested &&
+	ordered_source_at(body, query, key.source) {
+		inspect_ordered_input(query, key.node, key.destination)
+		if ordered_operand_pending(query.input) do return
+	}
+	if replaying_default_run(query) do return
+	// A deferred initializer must resume at its declaration, even at the entry depth.
+	query.input = {.key, nested = key.local_initializer || nested}
+	if !ordered_key_at(body, query, key.node) || !ordered_source_at(body, query, key.source) ||
+	u32(key.destination) >= query.first_type do return
+	replay       := query.replay.key
+	replay.source = key.source
+	if replay != key do return
+	saved := begin_ordered_execution(body)
+	defer end_ordered_execution(body, saved)
+	destination := initializer_type if key.local_initializer && key.destination == TYPE_INVALID else key.destination
+	check_specialization_value(body, key.node, destination)
+	value := saved_run_value(body, key.node)
+	query.completed = value != 0
+	if query.completed && body.file_index != query.file {
+		query.value      = COMPTIME_SYMBOL_BASE + value
+		query.result     = body.program.files[body.file_index].node_types[key.node]
+		query.value_file = body.file_index
+		query.value_declaration = key.node
+	}
+}
+
+@(private)
+ordered_key_at :: proc(body: ^Body_Checker, query: ^Operand_Type_Query, node: u32) -> bool {
+	if query.replay == nil || query.replay.key.node != node do return false
+	return ordered_source_at(body, query, query.replay.key.source)
+}
+
+@(private)
+ordered_source_at :: proc(body: ^Body_Checker, query: ^Operand_Type_Query, source: ^Source_File) -> bool {
+	if source == nil do return body.file_index == query.file
+	return same_replay_source(source, body.program.files[body.file_index], same_instance = true)
+}
+
+@(private = "file")
+ordered_fragment_source :: proc(query: ^Operand_Type_Query) -> ^Source_File {
+	body := query.checker
+	return body.program.files[body.file_index] if body.file_index != query.file else nil
+}
+
+// The selected procedure can call earlier declarations in its captured scope.
+@(private)
+ordered_signature_only :: proc(body: ^Body_Checker, node: u32) -> bool {
+	// A later synthesis can need the declaration even if it never reads the body.
+	if body.type_inquiry do return false
+	query := ordered_operand_request(body, node)
+	if query == nil || query.replay == nil do return false
+	if query.last_procedure == parser.NO_NODE do return true
+	if query.last_procedure == node do query.last_procedure = parser.NO_NODE
+	return false
+}
+
+@(private)
+check_local_constant_input :: proc(body: ^Body_Checker, node: u32, expected: Type_Id, locals: ^Run_Locals = nil) -> Type_Id {
+	p     := body.program
+	file  := p.files[body.file_index]
+	value := file.ast.nodes[node]
+	run   := value.kind == .Expr_Run
+	// Replaying the operand of a published run can execute its nested runs twice.
+	if run && saved_run_value(body, node) != 0 do return file.node_types[node]
+	explicit_probe := explicit_local_probe(body)
+	reads       := body.frame_input.reads
+	unevaluated := body.unevaluated_operand
+	probe_input := body.probe_constant_input
+	if explicit_probe {
+		// Compilation probes check run inputs even when the initializer cannot fold.
+		body.frame_input.reads    = {errors = p.error_count, active = true}
+		body.probe_constant_input = p.expression_probe.kind == .Compiles
+		if !body.probe_constant_input do body.unevaluated_operand = true
+	}
+	initializer := body.inquiry_run_initializer
+	if run && body.type_inquiry && body.unevaluated_operand do body.inquiry_run_initializer = node
+	defer body.inquiry_run_initializer = initializer
+	defer if explicit_probe {
+		body.frame_input.reads    = reads
+		body.unevaluated_operand  = unevaluated
+		body.probe_constant_input = probe_input
+	}
+	if run && body.skipped_choice != nil do return check_run_input(body, value.a, expected, locals)
+	query := ordered_operand_request(body, node)
+	if run && query != nil && ordered_key_at(body, query, node) && query.replay.key.infer_initializer {
+		request_ordered_key(body, query, query.replay.key)
+		return file.node_types[node] if query.completed else TYPE_INVALID
+	}
+	if query == nil || query.initializer != nil || ordered_operand_pending(query.input) {
+		if run do return check_run_input(body, value.a, expected, locals)
+		return check_constant_expression(body, node, expected)
+	}
+
+	// A later use can request this initializer after its names have been shadowed.
+	reading   := query.reading_input
+	procedure := query.last_procedure
+	infer     := body.infer_call_result
+	if query.replay == nil {
+		query.last_procedure = parser.NO_NODE
+	}
+	if query.replay == nil || replaying_default_run(query) {
+		query.reading_input    = true
+		body.infer_call_result = false
+	}
+	result := check_run_input(body, value.a, expected, locals) if run else check_constant_expression(body, node, expected)
+	body.infer_call_result = infer
+	query.reading_input    = reading
+	// Only the requested input can stop replay before the block result.
+	if query.replay != nil && (query.completed || query.input == query.replay^) do return result
+	if ordered_operand_pending(query.input) || (query.replay == nil && run && query.last_procedure != parser.NO_NODE) {
+		keep_ordered_initializer(p, query, node, value.token)
+	}
+	if query.replay == nil do query.last_procedure = procedure
+	return result
+}
+
+@(private)
+keep_ordered_initializer :: proc(p: ^Program, query: ^Operand_Type_Query, node, token: u32) {
+	binding := Ordered_Operand_Local {file = query.checker.file_index, initializer = node, input = query.input, procedure = query.last_procedure}
+	if !collections.stack_push(query.private_locals, binding) {
+		storage_error(p, query.file, token, "the checker cannot store the deferred initializer", "E5004")
+	}
+	// A required run checks local declarations even in an inactive arm.
+	if !query.reading_input || !query.checker.frame_input.inactive_value_reads do query.input = {}
+}
+
+@(private = "file")
+inquiry_literal :: proc(p: ^Program, file: File_Id, symbol: u32) -> u32 {
+	current := symbol
+
+	for current > 0 && current < p.symbol_count {
+		info := &p.symbols[current]
+		if info.kind != .Proc do break
+		if info.file_index == file && info.decl_node != parser.NO_NODE &&
+		p.files[file].ast.nodes[info.decl_node].kind == .Expr_Proc_Lit do return info.decl_node
+		scope := info.kind_data.procedure.nested_scope
+		if scope == nil do break
+		current = scope.inquiry_source
+	}
+
+	return parser.NO_NODE
+}
+
+// Replay can complete an earlier constant after this instance first captured its name.
+@(private)
+inquiry_body_scope :: proc(p: ^Program, symbol: u32, storage: ^Nested_Scope) -> ^Nested_Scope {
+	scope := p.symbols[symbol].kind_data.procedure.nested_scope
+	if scope == nil || scope.inquiry_source == 0 do return scope
+	origin := scope
+
+	for origin != nil && origin.inquiry_source != 0 {
+		origin = p.symbols[origin.inquiry_source].kind_data.procedure.nested_scope
+	}
+
+	storage^ = scope^
+	storage.constants     = origin.constants if origin != nil else nil
+	storage.static_locals = origin.static_locals if origin != nil else nil
+	return storage
+}
+
+@(private = "file")
+record_ordered_procedure :: proc(query: ^Operand_Type_Query, node: u32) {
+	if node == parser.NO_NODE do return
+	previous := query.last_procedure
+	nodes    := query.checker.program.files[query.file].ast.nodes
+	if previous == parser.NO_NODE || nodes[node].token > nodes[previous].token do query.last_procedure = node
+}
+
+// A specialization key is a value read even in a type-only operator probe.
+@(private)
+ordered_specialization_query :: proc(body: ^Body_Checker) -> ^Operand_Type_Query {
+	query := body.ordered_operand_type
+	if query == nil || !body.unevaluated_operand do return nil
+	if body.type_inquiry do return query
+	if trial := body.run_argument; trial != nil && trial.key != nil && query.operator_path != nil &&
+	query.operator_path.result == trial.call do return query
+	return nil
+}
+
+// Read the value at its declaration. The current scope can shadow the names in its initializer.
+@(private)
+request_ordered_local_value :: proc(body: ^Body_Checker, constant: ^Local_Const, read_value := false) {
+	if body.skipped_choice != nil do return
+	if body.ordered_default != nil && body.unevaluated_operand && !read_value do return
+	if body.ordered_default != nil && body.default_field_request != nil && body.default_field_request.field != NO_INDEX_U32 do return
+	if symbol := constant.proc_sym; symbol != 0 {
+		query := operand_type_probe(body)
+		if query == nil || !query.reading_input || query.replay != nil do return
+		p    := body.program
+		node := inquiry_literal(p, query.file, symbol)
+		if node != parser.NO_NODE && probe_nodes_contain(query.nodes, node) do record_ordered_procedure(query, node)
+		return
+	}
+	if constant.deferred_run == parser.NO_NODE do return
+	if body.frame_input.inactive_value_reads && !read_value && constant.type_id != TYPE_INVALID && !checks_constant_projections(body) do return
+	specialization := ordered_specialization_query(body) if read_value else nil
+	query := specialization
+	if query == nil && body.type_inquiry && body.unevaluated_operand do query = body.ordered_operand_type
+	if query == nil || (query.file != constant.deferred_file && query.parent == nil && !query.result_body) {
+		probe := body.program.expression_probe
+		if probe != nil do query = operand_type_probe(&probe.body)
+	}
+	p := body.program
+	source: ^Source_File
+
+	for query != nil {
+		if query.file == constant.deferred_file && ordered_operand_request(query.checker, constant.deferred_run) != nil do break
+		if query.result_body {
+			file := p.files[constant.deferred_file]
+
+			for fragment := file.insert_parent; fragment != nil; fragment = fragment.insert_parent {
+				if fragment != p.files[query.file] do continue
+				source = file
+				break
+			}
+
+			if source != nil do break
+		}
+		query = query.parent
+	}
+
+	if query == nil || query.replay != nil || ordered_operand_pending(query.input) do return
+	requires_value := read_value && (body.type_inquiry || query == specialization)
+	if !query.reading_input && !requires_value && constant.type_id != TYPE_INVALID do return
+	if source == nil && query.checker.file_index != query.file do source = p.files[query.file]
+
+	for index := query.private_locals.count; index > 0; index -= 1 {
+		binding := &query.private_locals.items[index - 1]
+		if binding.file != constant.deferred_file || binding.initializer != constant.deferred_run do continue
+		record_ordered_procedure(query, binding.procedure)
+		if ordered_operand_pending(binding.input) {
+			query.input = binding.input
+			return
+		}
+		break
+	}
+
+	type := constant.type_id
+	kind := p.types[type_unwrap_distinct(p, type)].kind
+	// A captured read runs in the procedure checker. The enclosing inquiry owns the initializer.
+	inquiry_value := (query.checker.type_inquiry || (requires_value && query == specialization)) &&
+	type != TYPE_INVALID && u32(type) < query.first_type
+	if query.checker.type_inquiry && !inquiry_value && kind == .Proc {
+		// The initializer can reconstruct a procedure type that belongs to this probe.
+		query.input = {key = {node = constant.deferred_run, .source, local_initializer = true}, nested = true}
+		return
+	}
+	if inquiry_value || kind == .Int || kind == .Bool || kind == .Float || kind == .Enum ||
+	kind == .Untyped_Int || kind == .Untyped_Float || kind == .Untyped_Bool {
+		query.input = {key = {node = constant.deferred_run, .source, destination = type, local_initializer = inquiry_value}, nested = true}
+	}
+}
+
+@(private)
+ordered_input_call_query :: proc(body: ^Body_Checker, replay_default := false) -> ^Operand_Type_Query {
+	probe := body.program.expression_probe
+	if probe == nil || body.skipped_choice != nil || (body.ordered_default != nil && body.unevaluated_operand) do return nil
+	if body.ordered_default != nil && body.default_field_request != nil && body.default_field_request.field != NO_INDEX_U32 do return nil
+	query := operand_type_probe(&probe.body)
+	if query == nil || !query.reading_input || ordered_operand_pending(query.input) do return nil
+	if query.replay != nil && (!replay_default || !replaying_default_run(query)) do return nil
+	return query
+}
+
+@(private = "file")
+same_replay_source :: proc(left_source, right_source: ^Source_File, same_instance := false) -> bool {
+	left, right := left_source, right_source
+
+	for left != right {
+		if left == nil || right == nil do return false
+		if left.insert_parent == nil && right.insert_parent == nil {
+			// A body key belongs to one clone, even when two clones share the token table.
+			return !same_instance && raw_data(left.ast.tokens) == raw_data(right.ast.tokens)
+		}
+		if left.insert_token != right.insert_token || left.ast.source != right.ast.source do return false
+		left, right = left.insert_parent, right.insert_parent
+	}
+
+	return true
+}
+
+// The same literal in two specializations can have the same name. The calls that selected them differ.
+@(private = "file")
+ordered_default_path :: proc(body: ^Body_Checker, query: ^Operand_Type_Query, token: u32) -> (Default_Run_Path, bool) {
+	active := body.ordered_default.active
+	sites  := query.default_sites
+	path   := Default_Run_Path {first = sites.count, count = u32(len(active)), run_token = token}
+	if query.replay != nil {
+		saved := query.replay.default_path
+		if saved.count != path.count || saved.run_token != token do return {}, false
+		path.first = saved.first
+	} else if !checker_stack_reserve(sites, path.count) {
+		storage_error(body.program, body.file_index, token, "the checker cannot store the parameter default path", "E5004")
+		return {}, false
+	}
+
+	for use, index in active {
+		field := &body.program.fields[use.field]
+		site  := Default_Site {body.program.files[field.file_index], field.name_token, use.call_token}
+		if query.replay != nil {
+			saved := sites.items[path.first + u32(index)]
+			if saved.field_token != site.field_token || saved.call_token != site.call_token ||
+			!same_replay_source(saved.source, site.source) do return {}, false
+		} else {
+			sites.items[sites.count] = site
+			sites.count += 1
+		}
+	}
+
+	return path, true
+}
+
+// The outer inquiry owns replay. The default checker supplies the lexical scope of its run.
+@(private)
+request_ordered_default_run :: proc(body: ^Body_Checker, node: u32) {
+	query := ordered_input_call_query(body, replay_default = true)
+	if query == nil || query.default_call == parser.NO_NODE || query.default_sites == nil do return
+	p    := body.program
+	file := p.files[body.file_index]
+	destination := type_default_concrete(p, file.node_types[node])
+	if destination == TYPE_INVALID || u32(destination) >= query.first_type do return
+	path, matched := ordered_default_path(body, query, file.ast.nodes[node].token)
+	if !matched do return
+	query.input = {key = {.destination}, default_call = query.default_call, default_path = path,
+		nested = true, default_read = query.replay == nil}
+	if query.replay == nil || query.replay^ != query.input do return
+	saved := begin_ordered_execution(query.checker)
+	defer end_ordered_execution(query.checker, saved)
+	probing    := p.probing_declaration_condition
+	request    := body.default_field_request
+	inspection := body.ordered_default
+	p.probing_declaration_condition = false
+	// The requested run checks its omitted arguments through ordinary activation.
+	body.default_field_request = nil
+	body.ordered_default       = nil
+	defer {
+		p.probing_declaration_condition = probing
+		body.default_field_request      = request
+		body.ordered_default = inspection
+	}
+	result := check_expr(body, node, destination)
+	value  := saved_run_value(body, node)
+	if result == TYPE_INVALID || value == 0 do return
+	query.value      = COMPTIME_SYMBOL_BASE + value
+	query.result     = result
+	query.value_file = body.file_index
+	query.value_declaration = node
+	query.completed         = true
+}
+
+@(private)
+Ordered_Value_Read :: struct {
+	query: ^Operand_Type_Query,
+	last_procedure: u32,
+}
+
+@(private)
+begin_ordered_value_read :: proc(body: ^Body_Checker) -> Ordered_Value_Read {
+	query := ordered_input_call_query(body)
+	if query == nil do return {}
+	return {.query, last_procedure = query.last_procedure}
+}
+
+// A type-only result keeps its layout dependencies. It discards the omitted argument's value read.
+@(private)
+discard_ordered_value_read :: proc(read: Ordered_Value_Read) {
+	query := read.query
+	if query == nil || !query.input.default_read do return
+	query.input = {}
+	query.last_procedure = read.last_procedure
+}
+
+@(private)
+inspect_ordered_call :: proc(body: ^Body_Checker, symbol: u32) {
+	query := ordered_input_call_query(body)
+	p     := body.program
+	if query == nil || symbol == 0 || symbol >= p.symbol_count do return
+	target := &p.symbols[symbol]
+	if target.kind != .Proc || target.body_checking do return
+	retained := symbol < p.expression_probe.entry.symbols
+	if retained || target.file_index != query.file {
+		node := inquiry_literal(p, query.file, symbol)
+		if node == parser.NO_NODE || !probe_nodes_contain(query.nodes, node) do return
+	}
+	if target.checked {
+		// A later call can need the input that an unused local set aside.
+		request_ordered_binding(query, symbol)
+		return
+	}
+	inquiry_scope: Nested_Scope
+	scope := inquiry_body_scope(p, symbol, &inquiry_scope)
+	if scope == nil do return
+
+	for item := scope.constants; item != nil; item = item.previous {
+		node := item.binding.deferred_run
+		if node == parser.NO_NODE || item.binding.deferred_file != query.file || !probe_nodes_contain(query.nodes, node) do continue
+		// A polymorphic argument can fail until the captured initializer has a value.
+		if retained && !save_probe_body(p, symbol, false) do return
+		saved         := suppress_begin(p)
+		removed       := target.removed
+		target.removed = false
+		check_single_proc_body(p, symbol)
+		target.removed = removed
+		_ = suppress_end(p, saved)
+		if !ordered_operand_pending(query.input) do return
+		if !collections.stack_push(query.private_locals, Ordered_Operand_Local { .symbol, input = query.input }) {
+			storage_error(p, query.file, p.place_token, "the checker cannot store the deferred procedure input", "E5004")
+		}
+		return
+	}
+}
+
+@(private)
+inspect_ordered_input :: proc(query: ^Operand_Type_Query, expression: u32, expected := TYPE_INVALID) {
+	if (query.replay != nil && !replaying_default_run(query)) || ordered_operand_pending(query.input) do return
+	read  := query.reading_input
+	body  := query.checker
+	infer := body.infer_call_result
+	query.reading_input    = true
+	body.infer_call_result = false
+	defer {
+		query.reading_input    = read
+		body.infer_call_result = infer
+	}
+	_ = check_expr(body, expression, expected)
+}
+
+@(private)
+request_ordered_condition :: proc(query: ^Operand_Type_Query, node: u32) {
+	if ordered_operand_pending(query.input) do return
+	query.input = {condition = node, source = ordered_fragment_source(query), nested = ordered_operand_nested(query)}
+}
+
+@(private)
+request_ordered_decision :: proc(query: ^Operand_Type_Query, node: u32) {
+	if ordered_operand_pending(query.input) do return
+	query.input = {decision = node, source = ordered_fragment_source(query), nested = true}
+}

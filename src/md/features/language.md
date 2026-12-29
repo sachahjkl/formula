@@ -117,6 +117,26 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Places | `#location()` (its own place), `#location(name)` and `#location(module.name)` (the place of a declaration, as in Odin: its file, the line and column of its name, and the name of a procedure), `#caller_location`, `#line`, `#file`, `#procedure` | A `Source_Place` value. `#location` of a local or an expression is an error. A test names the place of a check from its procedure: `testing.place_below(#location(divide), 1)` ([../infrastructure/tests_as_code.md](../infrastructure/tests_as_code.md)). A constant of a place (`LOC :: #location()`) is a record constant: `LOC.line` reads its field, also in `#assert`; the interpreter gives its value |
 | Context | `context`, `push_context`, `context = value` for the rest of a block, `#add_context` | [context.md](context.md) |
 
+The source length must fit its unsigned 32-bit end offset. Each token's one-based line and byte column must fit the `i32` fields of `Source_Place`.
+A file can exceed 2 GiB when the tokens still meet these bounds. See [source places](context.md).
+
+The checker folds a direct position field such as `#location(target).line` with its declared field type.
+The field uses the same position as a whole `Source_Place` constant, without allocating a record.
+Conversions and aliases read the resulting constant value, even across imports.
+If an aggregate defers its storage, the checker saves the field value for the static writer.
+The name in `#procedure` and in a position without a named target comes from the enclosing procedure.
+A constant keeps the name from its initializer, including when a nested procedure reads it.
+At module scope the name is empty.
+An omitted `#caller_location` argument still uses the procedure and position of the call.
+
+An ordinary parameter default has a declaration site and an evaluation site.
+`#procedure` and `#location()` describe the declaration, including the procedure name, even when the caller evaluates the expression.
+The checked signature supplies the default. A procedure type written inside another procedure uses that enclosing procedure.
+Never infer the name from a dynamic call target. A generic declaration uses the same name as its body.
+An omitted argument that reads `#caller_location` uses the site of the call, including when it reads just one field.
+Use the same rules in `#run`. Folding an omitted argument in the current body lost the procedure name or mixed two different places.
+When evaluation of a nested default resumes, restore the declaration and call sites of that default.
+
 An unresolved scalar constant can still have a valid expression type. A variable read in its initializer must fail at the declaration, before lowering needs the missing value. This applies even when the variable has a literal initializer or the constant has no uses.
 
 An unannotated global uses the default value type of a named constant, including through an alias or a module qualifier.
@@ -126,6 +146,9 @@ Infer this type before the first use. Apply the same constant reference rule whe
 ## Procedures
 
 - **Qualified types and layout queries.** In type syntax, a file import owns its qualifier even if a record or value has the same name. Without an import, a record type or instance can qualify a nested type. A layout query checks a local or imported qualifier before a global of the same name. Resolve each prefix of a selector as a layout operand before checking its type for a record parameter or nested type.
+  For a bare operand, direct queries and their aliases use the same binding as a value reference.
+  A winning local variable takes priority over a `using` field. The field takes priority over local constants and module declarations.
+  A layout or fixed-length query needs only the field type. It does not read the record or follow pointers at run time.
 - **Nested procedure specialization.** A procedure literal keeps the constants, procedure names, static locals, and polymorphic bindings visible at its declaration. A specialization uses that scope for parameter types and its body, including when an expected procedure type selects it. Its own parameters can shadow those bindings. Specialization does not capture runtime locals or add names from the caller.
 
 - **Four call forms.** The default form takes the context when the procedure needs it ([context.md](context.md), "How the context travels"); `"formula"` names it. `"contextless"` refuses any use of the incoming context. A failed check there calls the handler of the default context ([context.md](context.md), "A check with no context"). Procedure values keep their calling convention. The compiler can adapt a known contextless procedure to a Formula closure and preserve the effect check at its entry. `"c"` uses the AMD64 System V C ABI on non-Windows targets and the Win64 ABI when `--define TARGET_OS=Windows`, so one binding works on both Linux and Windows. `"win64"` always uses the Microsoft x64 convention (for example UEFI).
@@ -135,6 +158,12 @@ Infer this type before the first use. Apply the same constant reference rule whe
 - **The default form is System V with two changes.** It returns up to four integer results in `rax`, `rdx`, `rcx`, `r8`, and up to four float results in `xmm0` to `xmm3`. A record of more than 16 bytes passes by address, never by value in registers. More than four results go through memory that the caller gives as a hidden first argument, as a result in memory does. Reason: one convention, close to the one the processor and the debuggers know, with the multiple results of the language in registers.
 - **A default value is a constant or caller-evaluated expression**, as in Odin: a number, a string, `nil`, a record or an array of constants (`{}`, `Rule{...}`, or the name of such a constant), a procedure, or a context expression such as `context.allocator`. When a parameter omits its explicit type (`proc(limit := 10, allocator := context.allocator)`), the checker infers its concrete type from the default expression (concretizing untyped integer to `int`, untyped float to `f64`, untyped string to `string`, and untyped boolean to `bool`) and propagates `uses_context` only to callers that omit a context-reading default.
   An ordinary procedure signature checks its defaults with the compile-time bindings visible where it is declared. This also applies to procedure values.
+  If a type query needs an omitted value, resolve the default's condition before reading its selected operand.
+  A type query that only validates the call does not request the omitted value.
+  An indirect call takes names, defaults and variadic arguments from its static signature.
+  A closure follows the same rule as a plain procedure value. Its hidden environment does not take a source argument.
+  Use the same structural comparison for both kinds of callable. Names and defaults do not change canonical type identity.
+  Keep the declaration's parameter fields separate from the canonical shape. Closures with that shape share one entry signature.
   A local signature in a concrete specialization keeps that specialization's bindings. Runtime parameter values are not compile-time bindings.
   Inference and lifting can create separate signatures for the same literal. They share completed compile-time results through the declaration's expression nodes.
   A parameter default can use `or_return`. When a call omits the argument, the status propagates to the enclosing procedure or expansion.
@@ -145,15 +174,89 @@ Infer this type before the first use. Apply the same constant reference rule whe
 - **`#force_inline` and `#force_no_inline`** as Odin: 535 and 47 procedures of the `src` of modus keep their meaning. Before a call, as `#force_inline f(x)`, the call stays a call: it is a statement.
 - **A call with several results as the one argument of a call** gives its results to the first parameters, and the defaults take the rest: `answer_of(open(...))`. Each result has the type of its parameter. Odin also spreads such a call among other arguments; modus has no such call, so formula refuses it.
 - **A return takes calls with several results among its values**: `return nil, failed(outcome)` gives `nil` to the first result and the results of the call to the next ones, as in Odin.
+  Check each forwarded tuple element against its result slot by type identity or a valid `#as` projection.
+  Other expressions in the same return keep their usual implicit conversions.
 - **Count the values, not the expressions, in a return.** A call contributes all its results. Only a final success code can be implicit (see Errors). Report a wrong count at the return before guessing which position has a wrong type.
+- **Every path to the end of a procedure with results needs a return.** Apply the same rule to a concrete generic instance,
+  a lambda and an expansion. A `break` from `for {}` can reach the closing brace. It cannot supply an implicit result.
+  A short success return still requires an explicit `return` and the preceding values.
+  An enum switch without a default can miss an unnamed value. Keep the check for every member, then handle the unmatched path.
+  A switch expression already traps on that path. An ordinary switch statement still runs no case.
+  An unguarded pattern that matches every value ends the search. Only an explicit jump can then reach a later default.
+  An evaluated pattern bound can transfer control before a match. Keep that transfer even in an `is` expression.
+  A condition can have a known result after a choice. Only arms that reach the end of the expression supply a value.
+  A true guard closes the search only on paths that match its pattern. A missed pattern skips the guard.
+  A test can prove that one result excludes every closure write in that test. That edge keeps the exact incoming bindings,
+  including captures from earlier tests. The other edge keeps the checker's ordinary join. This also applies during replay.
+  Partition scalar facts by whether a closure write has occurred. Join each partition at every choice to avoid enumerating paths.
+  Start with unknown locals. Boolean copies share the value at the copy site. Negation reverses its meaning.
+  A direct pointer to a boolean local follows that slot through reassignment. An unknown mutation ends the proof.
+  Only adjacent declarations can seed the first test. A first literal match can constrain a boolean subject in its guard.
+  A return or jump removes its path from the normal result. At the next conditional, a branch that excludes
+  the preceding conditional's writes takes the earlier bindings before any exit records them. Replay uses its own incoming bindings.
+  Record a loop inside a deferred block with its jump destinations. Replay each iteration from its current bindings.
+  Apply the preceding condition's proof before saving a break or continue, including jumps from switch tests and guards.
+  If a short-circuit expression skips the whole loop, its incoming bindings also reach the next statement.
+  Compare an integer result with a saved subject only while the original local still denotes that subject.
+  This proof changes neither coverage nor control transfers.
+  For a single known status, `true` or a zero enum member skips the failure action. A field of a variable remains unknown.
+  For a computed array or a search, separate the first evaluation from later iterations. An empty input can skip the body.
+- **A `-> !` body has no normal exit.** Its caller can rely on this promise in a return check, a switch arm or a failure handler.
+  Reject a reachable return and any path to the body's closing brace. A deferred action starts after the exit decision.
+  It cannot supply the proof. A nested procedure or expansion owns its own returns.
+  Check each concrete body before publication. Use the declared signature for an import or an indirect call.
+  An expansion can make the same promise. Its runtime arguments still execute before control enters its body.
+  An ordinary call with no results carries no such promise, even if its implementation currently loops forever.
+  A conversion between callable types cannot add this promise. The same restriction applies to a callback in a parameter or result.
+  A conversion such as `Stop(callback)` evaluates its operand and produces a value. It does not invoke the callback.
+  Only the outer call in `Stop(callback)()` uses the promise. Keep paths through the conversion for reads, returns and capture checks.
+  A plain procedure has no slot for a closure's environment. Keep the closure type when converting a callback that needs that slot.
+- **Evaluate runtime arguments in source order.** Use the declared parameter name for a named argument.
+  Reordering arguments cannot turn a runtime expression into a compile-time argument or hide a transfer in that expression.
+  The checker and lowering use the same argument mapping. The checked signature decides which defaults remain after a call with several results.
+  Specialization can inspect arguments in parameter order. Discard its changes to the caller's closure bindings and deferred actions.
+   An argument that needs a parameter type can wait for inference. If its inspection reports an error, stop that inference.
+   Stop inference also when a dependency already reported the argument's error. Do not report a missing binding in either case.
+   If a dependency is pending, let its owner retry the inspection. A wait does not prove a type mismatch.
+   An error found only while probing a group member stays private to that probe.
+  The outer call owns the checked calls in its arguments until binding ends. An inner call selects its target and runs `#modify` once.
+  Candidate probes can read that result. They cannot consume the caller's pending reads or repeat a completed `#run`.
+  A value block can need the parameter type for its final expression even when the only run belongs to a nested call.
+  Inspect its statements in order. Let the checker select conditional branches and test the result against each candidate type.
+  At the written position of a checked call, visit its runtime inputs for flow analysis and closure captures.
+  Bindings from argument inspection do not publish unread-variable warnings. Inspection does not consume pending writes.
+  The final check records unread locals and dead writes.
+  Keep the selected signature and its effect diagnostics. Discard all call marks on every exit from the outer call.
+  An inspected expansion keeps the specialized signature, the clone and the mapping of arguments to parameters.
+  Bind its runtime arguments and enter its body at the written position. Only then can it write through a caller scope.
+  A compile-time evaluation needs its own complete calls before the interpreter starts. It cannot wait for runtime binding.
+  After specialization, check each explicit runtime argument once in source order against its parameter type. This includes fixed parameters that did not contribute to inference.
+  Save each runtime argument that can carry closure state before checking the next argument. Include pointers and separate tuple results.
+  Deferred calls save each argument at the same point during replay.
+  Record one call after its inputs, even for a procedure with no result. A deferred call can write through a pointer.
+  Replay binds snapshots to concrete parameter slots. The checked call signature supplies names and defaults even through a procedure alias.
+  Walk positional arguments once. Each tuple projection advances both the template and runtime positions.
+  Index concrete names only when the first named argument occurs. Baked names have no runtime slot.
+  An expansion can reuse its caller's backing array for separate variadic elements. Ordinary calls acquire that storage only during lowering.
+  An expansion binds its inputs before the cloned body runs. Inspection and unevaluated operands contribute no call steps.
+  This capture check covers specialized procedure calls. Generic `#expand` calls bind syntax, scope, and runtime parameters in their own expansion path.
 - **A declaration with no body** (`name :: proc "c" (...) ---`) names a procedure that the build binds: an export of an imported module, or a procedure of the runtime.
+  The trailing `---` distinguishes this declaration from a procedure type. It has the same binding as a declaration in `#foreign _`.
+  The checker records the import from the declaration and its absent body. A syntax capture retains these facts even when it predates the check.
+  The linker needs a provider when an executable takes the address, even if the program never calls the procedure.
 - **Declare a foreign procedure where its library is known.** In `#foreign "libc.so.6" "c" { ... }`, the first string selects a library. The second selects a calling convention. A name can stand for a reused library or a list of libraries. Use `_` when the block names no library. The compiler keeps the library for the executable writer.
   - The 1.0 freeze keeps the grammar and calling convention unchanged. Linux now enforces the declared library in native executables. The POSIX bindings and the Linux system link test used shorthand that could silently select a different library. Use the SONAME instead. Module imports keep their collection prefixes.
 - **A signature inside a foreign block names a symbol.** The block already excludes a local implementation. A trailing `---` adds no information. Outside the block, the same bare signature declares a procedure type. This decision belongs to the parser, before symbol collection. An explicit member convention or `#abi` overrides the block. Never infer a calling convention from the library filename: one library can expose multiple conventions.
+  A newline leaves the signature open for procedure directives. A semicolon ends it before a separate directive such as `#assert`.
+  With `#type proc()`, the parser reads a type directly and skips the procedure declaration suffix.
 - **A foreign procedure is also a procedure value.** A WebAssembly module imports a foreign procedure when its code or emitted static data takes the procedure's address.
 - **An attribute on an import** (`@(require) #import "x"`) is read and dropped: each import is a part of the build.
 - **Attributes.** The compiler acts on the attributes that it knows (`@(export)`, `@(private)`, `@(link_name)`, `@(rodata)`, `@(require_results)`, `@(optimization_mode)`, `@(enable_target_feature)`, `@(static)`). It keeps each other attribute on its declaration, with no check, for the build program: `@(log_fact)` of modus is read by the build program of modus, not by the compiler.
 - **A static local has one name and no caller frame.** Startup initializes it separately from calls to the enclosing procedure.
+  Its initializer keeps the enclosing procedure as the owner of its source positions.
+  This applies at startup, in `#run`, and in images without startup.
+  Module and context initializers have no procedure owner, even when startup runs in a procedure.
+  An omitted `#caller_location` argument in an initializer uses the initializer's owner and the call position.
   The checker uses the same local boundary as for a `#run` operand. The initializer can use its own locals, constants, globals and other static locals.
   A type query can inspect an outer local because the query does not evaluate it. A `compiles` probe checks its operand without using its value.
   A skipped `#if` branch adds no dependency. A jump must stay inside the initializer.
@@ -174,6 +277,14 @@ Infer this type before the first use. Apply the same constant reference rule whe
   ```
 
   An `#asm(...)` procedure has a normal procedure type (0 or more scalar/pointer parameters and 0, 1, or multiple results), explicit register or flag bindings (`name = %reg`, `in -> out = %reg`, `out = %flags.<cc>`), optional `#volatile` and `#clobber` directives, and an x86-64 Intel-syntax instruction body where operands reference parameters/results (`name` or `$name`), physical registers (`%rax`, `%cr0`, `%dr6`, etc.), immediates, and memory operands (`[base + index * scale + disp]`, `[%gs: 16]`, `[%fs: 0]`). The backend allocates free registers for unpinned operands, preserves any callee-saved registers that the template pins or clobbers, emits exact x86-64 machine code bytes, and canonicalises narrow results. Calls to `#asm(...)` procedures are never inlined, eliminated, merged, or hoisted, and `#clobber memory` acts as a full memory barrier in the optimiser. At compile time (`#run`), `#asm(...)` procedures stop the interpreter with a diagnostic because their behaviour depends on the target processor.
+  Inputs and results must fit the available registers. A tied pair uses one register of the width of both values.
+  A name can have only one binding. The same register can carry one input and one output.
+  If an input and a result share a name, tie them to the same register. Two different registers leave the result inaccessible by name.
+  Use `%` before a physical register. `$` always names a declared operand.
+  `#clobber` reserves a register for the body. `#clobber memory` and `#clobber %flags` describe other effects.
+  A repeat prefix applies to one string instruction. `lock` needs an operation that updates memory.
+  Stack and frame pointers cannot hold bindings. The assembler rejects unknown constraints and instructions, extra operands and unencodable values.
+  The instruction subset has no local labels or branches to labels. Dropping such a branch changes the result of the procedure.
 - **The instructions of a kernel also exist as intrinsics**, one for each instruction or fixed sequence that modus runs. Each one takes its operands in the registers of the instruction, and the optimiser never removes or moves it:
 
   | Intrinsic | Instruction |
@@ -197,19 +308,206 @@ Infer this type before the first use. Apply the same constant reference rule whe
 - **No overload by type.** A procedure group (`proc{a, b}`) is an explicit list, as Odin.
 - **Non-allocating scoped closures (`proc[..]`).** A closure type `proc[..](params) -> results` is a 16-byte fat pointer `{ fn, env }` (`nil`-comparable, zero-initialized to `{ nil, nil }`), where `fn` takes `env: rawptr` as its hidden first parameter. A closure literal `proc[x, &y](params) -> results { ... }` declares explicit captures: `x` copies into a stack-allocated environment record in the enclosing frame, `&y` borrows the address of an addressable local and auto-dereferences `y` inside the body, and `proc[]` captures nothing (`env == nil`). No closure allocates on a heap or arena. E5051 rejects a direct return of a closure created in the current procedure when its environment holds captures. The check follows local bindings, conditional values, and explicit conversions that retain the closure value. If the condition is constant, only the selected arm contributes. Otherwise, either arm can contribute. The checker records each value block’s capture proof at its result, while its local bindings are in scope. It records each conditional arm’s proof before checking the other arm. Parallel assignment reads all tracked source values before it replaces any tracked destination value. An incoming callback or a procedure with no captures does not by itself prove a local environment. A plain `proc` or `proc "contextless"` value converts automatically to a matching `proc[..]` type of the default convention through a static thunk. In `--release` mode, indirect closure calls whose procedure pointer resolves to a constant procedure devirtualize to direct calls and inline cleanly.
 
-  Reading a field of a record literal, dereferencing an immediate address and calling a direct identity procedure preserve the selected value's environment. Follow only the selected expression. Use the declaration syntax of the identity procedure so the result does not depend on body checking order. Do not infer the result from all arguments or fields.
-  A local record copies the environment reference at the write. Track each callback field separately. A pointer to a callback names the local storage instead: read its current value and update it on a write through a unique target. Merge possible fields and targets at branches. For a procedure that returns one parameter directly, follow the corresponding argument only.
+  A by-value capture takes a snapshot when the literal runs. A 128-bit local can live in two SSA variables without a stack slot.
+  Store both words directly in the environment at the field offset from the checker. Only addressable values can supply a memory copy.
+
+  An unfinished procedure check does not prove that a call can reach a later return that exposes a capture.
+  If a `#run` needs that active check to validate its callee, it reports E7065 before lowering the callee.
+
+  Reading a field, dereferencing a known address and forwarding a parameter preserve the environment of the selected value.
+  Use the [typed transfers of the called procedure](closure_calls.md) to identify each source.
+  A local record copies the environment reference at the write. Track each callback field separately. A pointer to a callback names the local storage instead: read its current value and update it on a write through a unique target. Merge possible fields and targets at branches.
   A field index identifies a declaration, so two fields of the same record type share their nested field indices. Track captured callbacks by byte offset within the owning record. A subrecord copy rebases those offsets. A write replaces only the destination range. Read the source before removing any destination offsets.
+  For `pointer.field` and `pointer^.field`, add the field offset to each possible target's offset in its local record.
+  Read the current field at each target, including its loop sources. Resolve deferred accesses when the cleanup runs.
+  Only a unique target permits a write to erase a previous capture. Other fields keep their own bindings.
+  At each fixed array literal entry, use its checked position and snapshot its value. A later entry replaces the covered elements.
+  A scalar fill repeats the converted leaf value with the same capture offsets. Copies and `#as` projections select and rebase those offsets.
+  For a fixed array index, read the checked result of a value block and its integer conversions. This lookup runs no effects.
+  When indexing through an array pointer or a tracked view, save the alias before evaluating the index.
+  Translate an enum index from the array's lowest key. For an unknown index, include each in-bounds element.
+  Represent repeated capture offsets with the same bounded pattern for literals, fills and selections. Clipping preserves the pattern phase.
+  If a clip keeps only one occurrence of an enclosing pattern, drop that repetition before testing stride compatibility.
+  Keep the original position of each capture, even if the remaining pattern's origin is before zero.
+  On a read, clip the capture offsets to the selected array, fold them onto one element, then select its fields or nested elements.
+  A zero-size field selects no capture offsets, even at the end of the largest type layout.
+  An array loop binding reads the positions that its input can visit. Each zip input has its own positions, bounded by the shortest known input.
+  A value binding copies the selected fields and loop dependencies before the body runs. A reference binding reads those positions in the current array.
+  For an explicit view of a tracked array, keep its origin and restrict its range with each known bound.
+  For `#soa[]`, track the known address of each column and keep the descriptor length separate.
+  Copies and calls preserve these addresses. A write to a column pointer changes only that column of the selected descriptor.
+  A row read or write uses the selected columns of the saved descriptor. A projected column pointer follows the raw pointer rules.
+  The maximum length limits the zip count. An unknown start can still put any element in that range at the front of a short zip.
+  With one known origin, an indexed read excludes positions before the minimum start plus the index. It keeps all remaining positions if the start is unknown.
+  Iteration can combine positions from several known origins. Unknown bounds cannot prove a definite overwrite.
+  Reverse iteration changes the order, but the capture check uses the same set of positions. An index binding does not correlate separate reads.
+  A procedure journal saves each result at its evaluation point. It reads omitted named results last, before cleanup.
+  An error in a deferred action excludes paths through the failed step. E5051 still applies to captures on other paths.
+  The caller cannot use the rejected procedure as evidence that a capture escapes.
+  Copy pending cleanups in reverse registration order on the returning path only. One end marker follows them, even for a void return.
+  An expansion owns its returns. An inserted iterator body resumes the caller's return frame.
+  Cleanup replay reads the iterable at the loop header during cleanup. Each replay pass binds its elements again before checking the body.
+  A fresh element binding does not carry its previous value across a back edge. Only changes that can reach the next pass keep the replay active.
+  Reserve the storage and journal slots for all element bindings before publishing any binding. A storage refusal leaves the incoming bindings intact.
+  If overlapping union layouts have incompatible strides, retain every possible offset in the selected element.
+  On a write, repeat only the selected offsets. Erase previous captures only for a definite target, including an array of length one through a unique alias.
+  An alias repeats offsets within one local. A loop dependency can repeat destinations from one concrete source offset.
+  An array read before a definite write observes the corresponding positions at loop entry. A definite write removes only its own destination positions.
+  Keep an array entry dependency as a projection of its input positions. Apply that projection to captured offsets when the loop resolves its transfers.
+  A projection follows copies, field offsets, aliases and cleanup reads. It covers only the positions that the read can select.
+  For a fixed `#soa` array or `#aosoa` tile, an indexed field shares its capture state with the corresponding column slot.
+  A copied row keeps its own capture state. A row assignment changes only the selected lane's fields.
+  Propagate repeated destinations and project entry dependencies without expanding a declared dimension into individual offsets.
+  Resolve a recognized shift or rotation from its distance and iteration count. Compose affine copies across bindings to skip complete cycles.
+  Other transfers follow distinct capture states until the bound or a repeated state.
+  The checker does not correlate two unknown index evaluations, even when they use the same expression.
+  When a declaration or assignment decomposes a tuple, track each selected result independently.
+  A direct return selects its expression by position. A bare return reads the named bindings at that exit.
+  An earlier expression can change a later result. Later expressions cannot change an already copied result.
+  When two result slots share a name, an identifier resolves to the last slot. A bare return still reads each slot by position.
+  Apply the writes of the selected call, including calls whose result the caller discards.
+  A call alone does not prove a capture in the caller's frame.
+  Apply `#as` at every copy, including the argument to the parameter and the result to the caller's destination.
+  Keep the selected field's captures. Rebase record offsets and adjust pointer targets by the field offset.
+  When a positional tuple supplies several parameters, map each parameter to its own tuple result.
+  Save those results at the argument boundary. A later argument or deferred write cannot change a saved result.
+  Use the selected result's type for the conversion to the parameter. Never treat the entire tuple as a callback.
+  Save each argument or assignment source before a later expression can replace its binding.
+  A saved value can have no captures. A later write must not introduce a capture into that earlier value.
+  Keep these snapshots private to each probe and to each execution of a deferred statement.
+  A single assignment resolves its target before the source. Keep that target if the source changes a pointer.
+  An explicit assignment list saves each source after its effects and before the next source.
+  A tuple or comma-ok assignment saves each result before the first target.
+  For multiple targets, resolve and write each target before evaluating the next one.
+  An explicit list needs each target type before checking its source. Record the target's capture operations and roll back its provisional bindings.
+  Replay those operations after the sources, without checking the target again.
+  A deferred assignment uses the same order at cleanup. Save its targets and values from the bindings at cleanup, not at registration.
+  An assertion of an aggregate union variant reads its payload at offset zero, with or without `#no_nil`.
+  Copy the tracked fields in that payload range to the asserted value. The comma-ok status carries no captures.
+  A write to a tracked payload field replaces only its range. These reads and writes also apply when a deferred assignment runs.
+  The checker tracks local storage and known pointer targets. It does not infer a target from an untracked alias.
+  An indirect call can return a local capture if any known target returns it. An unknown target proves no transfer.
+  A call clears a capture in shared storage only when every normal exit clears the same location.
+  An array view keeps its possible backing places through reslicing. An index or loop element can carry captures from any of those places.
+  A write through a view clears a previous capture only when it selects one definite place.
+  In a record or array, track the slice header at its own byte positions. A header is not a captured field.
+  Reuse the same spans for copying, clipping and replacing headers. Keep the backing places and bounds in a separate immutable list.
+  Rebinding a header leaves its copies unchanged. Indexing any copy reads the current fields of the backing storage.
+  An unknown backing place prevents a strong write through a choice of headers.
+  A loop carries the slice header separately from the captured fields of its backing arrays.
+  A direct or indirect assignment changes the header for later accesses, including those on the next iteration.
+  An iteration reference keeps the place selected when its loop starts. A nested loop selects that place again on each entry.
+  A skipped body has no effect. A single iteration cannot read a header from a back edge.
+
+  **Loop transfers for mutable views.** A copy graph alone cannot distinguish a read before a clear from a read after it.
+  Keep the graph for invariant views. When a loop changes a local slice or its header pointer, replay the checked capture steps.
+  Snapshot list sources before targets. Resolve each access against the current header. Freeze iteration inputs at loop entry.
+  A nested entry evaluates its own inputs again. Recreate iteration locals on each back edge.
+  Only normal completion and continue reach the post statement. Accumulate breaks separately and check returns at their read.
+  Compare headers and captures together before skipping a period. Join unknown counts and widen sliding origins to backing ranges.
+  Roll back provisional writes before replay. Publish the result only after the entire transfer succeeds.
+
+  A published body can serve several independent replays. Keep its local numbers so typed steps need no rewriting.
+  Copy the body's local metadata once per replay. Reset capture facts and write depths, and keep changes to loop flags private.
+  The caller supplies private cells after the program's local range. Aliases share a cell number, even across loop iterations.
+  A loop carries those cells and the body's preceding locals. It needs no lexical scope from the original checker.
+  Install the frame only after allocation succeeds. Ordinary checking continues to use the program's locals.
+
+  Track the backing places of a slice separately from the captures of its containing record or array.
+  Compare the complete sets of backing places, including bounds. Reconstructing an equal header cannot postpone convergence.
+  A write replaces a capture only for one definite place. Multiple possible origins keep the previous captures.
+  A known count preserves the phase of a header rotation. A comparison with the first range index can select the initial pass.
+  Other runtime conditions join paths. Element bindings cover the reachable span, without enumerating its positions.
+  When the same reslice advances again within a backing range, widen the possible starts to the remaining extent.
+  This can reject a safe final read after an earlier position held a capture. Unknown counts also include the skipped path when possible.
+  Record each switch jump after its cleanups. Keep the destination with the recording so replay needs no label lookup.
+  A break supplies the switch exit. A fallthrough supplies the next body without evaluating its tests again.
+  Join each destination once. Keep returns and jumps to enclosing loops out of the normal case exits.
+  A jump across a nested iteration must retain its bindings before that iteration releases its storage.
 
   For a runtime `if`, each arm starts with the incoming closure bindings. After the statement, a local can refer to this frame if any arm that falls through leaves it so. A missing `else` also preserves the incoming path. A later unconditional assignment replaces this result. This check must work with warnings disabled: the optional warning analysis can stop before it visits the return.
 
-  A `switch` expression carries a local environment if any value arm carries one. Record the result before the next arm changes local bindings. Each statement case starts with the incoming bindings. An explicit `fallthrough` also supplies the previous case's bindings to the next case. Merge only exits that can reach the statement after the switch. Include the unchanged path when no case can match.
+  A `switch` expression carries a local environment if a reachable value arm carries one. Record the result before the next arm changes local bindings. Each statement case starts with the incoming bindings. An explicit `fallthrough` also supplies the previous case's bindings to the next case. Merge only exits that can reach the statement after the switch. Include the unchanged path when no case can match.
+  For statements and expressions, a known enumeration member or a known union tag can exclude a case from the closure check.
+  In a nullable union without a stored tag, only a literal `nil` in the preceding declaration proves the tag.
+  A missing case still reports a coverage error. This error does not hide a local capture returned by a reachable case.
 
   A loop can leave a binding untouched. Join the incoming closure with the body's final binding when the loop can run zero times. The initializer and first condition run before this choice. A post statement cannot erase the binding seen on the first iteration. Keep this local check independent of the warning pass.
-  A local copy reads the source at the assignment. Track which incoming callbacks can reach each return and the end of each iteration. A simultaneous assignment reads every source before any destination changes. Stop propagation at the known iteration count or when no new binding can carry a capture. Stores through pointers remain outside this check.
+  A local copy reads the source at the assignment. Track which incoming callbacks can reach each return and the end of each iteration. A simultaneous assignment reads every source before any destination changes. Stop propagation at the known iteration count or when no new binding can carry a capture.
   A nested loop reads the bindings at its own entry. Translate its copy sources into the enclosing loop's bindings before applying any outgoing writes. A return inside the loop can read an entry binding on the first iteration. Later reads also depend on copies from earlier inner iterations. Keep inner temporaries local to their loop.
   A jump bypasses later assignments. Keep the captures visible at a break until the target loop exits. A continue can end the last iteration of a finite loop. Only bindings in scope at the target loop's entry can survive it. Resolve labels before merging these paths.
+  If the loop must run and no path reaches the post statement or the end of the body, only breaks to this loop contribute to its exit.
+  Join the bindings after each break's deferred writes, including bindings with no captures. Resolve all field sources in the parent loop before replacing any binding.
   A direct return can read the previous iteration's value until every path to it overwrites the binding. Join captures by union and definite writes by intersection. Apply the post statement to normal and continue paths, before the next condition. A break skips the post statement. A skipped loop preserves the incoming binding.
+  Keep an environment created in the loop distinct from every incoming local. The first parameter can have local index zero.
+  A result or capture can also occupy the first local. Its position cannot change the escape check.
+  A bare return reads the procedure's own result bindings even when a nested declaration shadows a result.
+  The first iteration and the normal exit use the same checked bounds. A typed integer literal keeps its declared width and sign.
+  Only a verified integer conversion can supply a bound. Do not execute a call or force a constant to decide whether a path exists.
+
+### Procedure transfers
+
+Record transfers during the concrete body check, before result defaults can run.
+A caller can supply a capture even when the body creates none.
+Keep the steps with the checked symbol so a discarded attempt also discards its transfers.
+Only a procedure owns this pointer. Retirement must preserve the payload of every other symbol kind.
+Inspect results and top-level pointer or slice parameters. A record passed by value can contain a writable pointer;
+the current recording decision misses that path. Keep this limitation separate from type reachability.
+Cache only complete layouts outside probes and workers. A signature can change during specialization, so never cache its decision.
+Follow reverse edges from closures and `any` to classify all reachable types in one pass, including cycles and shared tails.
+Store the result with the layout so a new type in the same slot starts without a result.
+Only the coordinator records these bodies. Worker local indices and temporary storage expire at publication.
+Replay each outer loop from its own marker so a mutable slice header cannot repeat earlier statements.
+
+### Captures on failure paths
+
+The success path of `or { ... }` skips its handler. Writes in the handler cannot replace the closure on that path.
+Record a jump or return from the handler before restoring the success path.
+With `or_else`, combine the closures reachable after success with those reachable after the fallback.
+Replacing a local capture in the fallback alone still leaves the capture on success.
+The value of the fallback can itself carry a local environment. Save that value before joining the two sets of bindings.
+This applies to a callback, a field of an aggregate and a result copied into a named return slot.
+
+An implicit `or_break` or `or_continue` carries the same bindings as an explicit jump to that target.
+Check the preceding named results of `or_return` at the failure site. They can still refer to local captures.
+This rule also applies when the success path replaces the capture before its own return.
+Inspect the captured fields of each named result, including subrecords. Use the same rule for an explicit result and a bare return.
+Take the return values before running deferred statements. A cleanup cannot clear an environment that these values already contain.
+Checking a `defer` at its declaration cannot change the bindings of the next statement.
+On an ordinary scope exit, apply its writes before checking the continuation. Read the sources at that exit, in cleanup order.
+The cleanup records where it reads each result. A local can acquire or lose a capture after the `defer`.
+Use the bindings at each read, including the two results of a choice, a switch arm and a fallible call.
+A test that runs on every path can replace a capture before a deferred read.
+Keep the paths that skip a write when the test can fail. The surrounding loop alone cannot make the write optional.
+For an `if`, use the checked condition to select its possible paths. Do not evaluate the condition again to prove its value.
+Apply each condition's effects before entering its body or testing the next condition. An unknown condition keeps both paths.
+At the join, use only the capture bindings of paths that reach it.
+A value block saves its result before its own cleanups. A later write cannot change that saved result.
+Record a deferred read only for an operand that contributes to the checked result.
+Keep its position among the writes. Replaying a second walk over the syntax loses that position.
+Use the body checker's value table for both immediate and deferred reads. A syntax flag cannot describe several exits.
+Keep the writes of an unconditional value block in order. Only a branch or an iteration can skip a write in that block.
+For `&&`, `||`, `&&=` and `||=`, the right operand can leave the incoming bindings untouched.
+If the left operand fixes the choice, use only the selected path. Keep a possible capture on either path otherwise.
+For a switch expression, combine the values of the arms that return to the expression.
+Carry the same field offsets, pointer targets and loop dependencies as for a conditional expression.
+Taking one field from the result cannot expose the captures of a different field.
+
+### Captures at switch exits
+
+Take the bindings at each jump. A later assignment runs only on paths that skipped the jump.
+Send a `break` to the exit of its actual target, including an outer labelled switch.
+Send a `fallthrough` to the next case body. Combine it with direct entry there, before the body reads a closure.
+In the last case, this jump goes to the switch exit. A later case can overwrite an incoming capture before it leaves.
+Keep the bindings of a jump separate from the path that continues in the current case.
+This also applies to a jump from a failure handler or from a loop inside the case.
+If the other cases cover the subject, the default has no direct entry. Evaluate its effects only on incoming jumps.
+A default without an incoming path contributes no value, assignment or jump to any enclosing target.
+
+An iteration can leave a capture in a record field. A later iteration can read that field before the next write.
+Keep the field path on each dependency through a copy, a jump or a return. A sibling field can still hold a borrowed callback.
+For a fixed range, a copy can carry an initial capture out of the first iteration and lose it on the next one.
+Use the last reachable value at the loop exit. A body with zero iterations has no return path.
 
 ## Scoped replacements
 
@@ -228,10 +526,30 @@ A compound indexed assignment keeps independent bindings for the read, the
 in-place update and the store. Its read and store share one saved key.
 Inspection operands do not execute in the replacement scope.
 
+An inserted expression inherits the index role of its position on the target
+path. A whole indexed target uses the assignment's store binding. A field
+target uses the index address binding. The receiver and key remain in the
+fragment, and the right operand and store binding remain with the assignment.
+Check the operands in their own files. Evaluate the receiver and key once in
+written order, before the read or right operand.
+
 ## Polymorphism
 
 - **`$T` in a parameter** makes a polymorphic procedure. `$N: int` takes a constant, and `$text: string` a constant string, a constant in the body: `len(text)` is a constant and a `#run` of the signature reads it ([string_value_parameters.md](string_value_parameters.md)). `where` clauses run at compile time on the types and constants.
+  Only polymorphic procedure declarations and literals, and structs and unions with parameters, have a specialization at which to check `where`.
+  Reject other uses at the keyword, including on procedure types. A procedure type in a result leaves `where` to the enclosing procedure.
+  Each declaration has one `where` list. A second keyword must fail at that keyword, even across directives.
+  Otherwise a later condition can replace the earlier constraints. Commas keep all conditions in the same list.
+  Fold each reached predicate once in the declaration scope with the final specialization bindings.
+  A runtime parameter hides an outer constant even when its argument comes from `#run`.
+  Preserve the existing integer fold: test both words for zero, including for a wide set.
+  Use the checker's address identities for comparisons with nil. A failed fold cannot establish an interface match.
+  Keep annotations private to the specialization. Another key can give the same syntax different values.
 - **Concrete parameters of a polymorphic procedure use ordinary call conversion.** Inference matches the parameters that supply bindings. The checker uses the instance signature to check a concrete parameter, so it can give an untyped argument its contextual type. A group still gives a slice borrow lower priority.
+- **Check fixed parameters before constraints.** Reject a candidate if a known argument cannot match a fixed parameter.
+  Check named arguments, variadic elements and array borrows in calls and expansions.
+  If `#modify` can change a parameter type, wait for the rewritten type.
+  A fault in a constraint that executes keeps its diagnostic.
 - **Polymorphic calls and `#expand` share argument inference.** Match concrete types before untyped literals. Check dot shorthand, untyped compound literals and contextual callbacks against the specialized parameter types. A bracket literal can supply missing bindings from its elements. A lambda or polymorphic callback can supply missing result bindings once its input types are known. Check the arguments against the final signature after `#modify`, including in probes.
   A template parameter shadows outer names even before the call binds it. In `(callback: proc(value: $T) -> T, source: T)`, only a typed callback can bind `T`. The bare `T` on `source` checks that binding. If a contextual callback still needs an input binding, report E6125 at the argument or reject the group candidate. Resolve other names normally. Keep the existing order for deduction from callback results.
   The same rule applies inside a typed callback. In `(callback: proc(T) -> $Result, source: $T)`, infer `Result` from the callback and `T` from the source. Until then, defer only the bare reference, even inside a pointer, slice or array. Continue matching the remaining fields in order.
@@ -250,7 +568,22 @@ Inspection operands do not execute in the replacement scope.
   A new body starts with no callee and no statement call (`parser.NO_NODE`). The checker reuses stack storage. A stale node number can exempt an unrelated name from E4013 or let a void call supply a value.
   A callee belongs to one file. An insertion or expansion can reuse its node number in another file. Nested calls save and restore both parts together.
 - **A group chooses a polymorphic member only when the arguments fit the shapes and interfaces of its parameters**: a pointer for `^$T`, an instance of `Input` for `Input($T, $w)`, or a struct satisfying `$T/interface S`. A parameter of a record with a default value binds from the instance too.
+  Prefer an exact concrete match, then an assignable concrete match, then the first compatible polymorphic member in list order.
+  A match that borrows an array as a slice comes last. Equal concrete matches at the winning priority are ambiguous.
+  An exact procedure argument matches by canonical callable shape: purity, calling convention, flags, parameters and results.
+  A named procedure then matches a written type with that shape, whatever its parameter names, defaults or type identifier.
+  Check each contextual literal against the candidate's parameter type, including each variadic element. A named variadic argument supplies the slice type.
+  A field, length, member or element mismatch rules out that candidate. A literal alone gives no preference between two valid destinations.
+  Restore the argument's annotations after each check. Leave new runs and modifications to the selected call.
+  A check that needs their results cannot prove a mismatch from their absence.
+  For a procedure value, prefer an exact concrete member, then an assignable concrete member, then the first compatible polymorphic member in list order. An expansion has no address.
+  A pending constraint can still change the result type or reject the member. Decide it before taking a later member.
 - **A variadic parameter receives elements or one slice.** Positional arguments supply zero or more elements, or one slice with `..`. A named argument for the variadic parameter supplies one slice. The checker rejects a mix or a second spread before lowering. Named arguments can still supply later parameters, and omitted later parameters keep their defaults.
+  An implicit tuple expansion can fill only fixed parameters before the variadic parameter. A slice result does not imply `..`.
+  The argument mapper rejects an explicit `..` at its token unless the argument fills a typed variadic slot. A group rejects a candidate with a fixed slot at that position before it ranks the candidates. Calls with no parameter mapping, such as conversions and builtins, reject the marker before they check the operand.
+- **Reject incompatible variadic arguments before requesting a specialization key.** Two candidates can require different widths for the same `#run` value parameter.
+  A known mismatch in any element or in the supplied slice rules out that candidate without executing the argument.
+  Leave contextual arguments for the selected signature. Stop the element check before later named parameters.
 - **The variadic rule applies to each call form.** Direct calls, indirect calls, group members, polymorphic instances and `#expand` share the rule. Each argument must fit the element type or slice type for its form. A reused semantic query keeps the argument form and checks its value against the current signature.
 - **A variadic pattern such as `..$T` can infer a type.** Match every independent element or the element type of a named or spread slice, even if the slice is empty. Defer arguments that need context until the bindings are known. Without any type evidence, the call cannot bind `T`. A parameter such as `..T` uses the binding from another parameter and checks its arguments against the specialized signature.
 - **One instance for each set of polymorphic bindings.** Runtime arguments of concrete parameters do not identify an instance. A repeated call can reuse resolved bindings, but it still checks every argument against the instance signature. An argument that needs deferred inference cannot use this shortcut. All threads share the instance cache ([../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md), "Typecheck").
@@ -263,6 +596,10 @@ Inspection operands do not execute in the replacement scope.
 - **A `switch` on an enumeration is complete**, or it says `#partial`. A switch with patterns is complete on a union, an enumeration, a boolean, a record or a fixed array too ([match.md](match.md), "Completeness").
 - **`[E]T` has one element for each value from the least member to the greatest**, so an enumeration with gaps needs no other form, and a literal can leave elements out. `#sparse[E]T` and `#partial [E]T{...}` of Odin are read and give the same type.
 - **A value read from memory can name no member.** `enum_valid(e)` gives true when the value names a member. The compiler makes no assumption that an enumeration value is a member: a missing member is data, not undefined behaviour.
+  For a constant, compare the operand and each member as stored in the underlying integer type. Compare both words for 128-bit storage.
+  Keep the raw discriminants for implicit numbering and bit set ranges. If evaluation fails, membership remains unknown.
+  Fold only a call bound to the builtin. A procedure with the same name can have effects and requires `#run` in a constant.
+  At run time, evaluate the argument once. An argument outside the enumeration types has no members and gives `false`.
 
 ## Vectors
 
@@ -277,6 +614,18 @@ Inspection operands do not execute in the replacement scope.
 ## Conditional evaluation
 
 For scalar booleans, evaluate the left operand first. A false left operand of `&&` or a true left operand of `||` determines the result. Skip the right operand in these cases. In `a if condition else b`, evaluate the condition before the selected branch. A skipped expression has no effects, including error propagation through `or_return`.
+
+## Assignment targets
+
+An ordinary assignment writes a variable, a reference, or a writable projection of storage. A value alone cannot receive a write. A field of a parameter passed by value can receive a write even though the parameter itself cannot be rebound. A bit-field member receives an ordinary write through its backing value. It has no address of its own for `next`.
+
+A bulk slice assignment writes elements through a descriptor. It can take a descriptor returned by a call or passed as a parameter. A direct slice or column view retains the writability of its backing elements. Constant arrays and strings do not gain writable elements when projected or sliced. This check follows the checked expression and does not infer provenance through mutable aliases or procedure calls.
+
+A conditional view used for a write requires writable elements in both arms of an ordinary conditional. For `#if`, check only the arm selected by the expression checker. The storage check reads the recorded choice and does not evaluate the condition again.
+
+A resolved indexed store follows the operator's contract. It need not expose an ordinary storage location.
+
+In an explicit assignment list, a target with a known value type supplies that type to its source even if the target rejects writes. This lets the checker resolve forms such as `.Other` without a second error about missing type context. Check the other sources and targets independently.
 
 ## Compound assignment to a scalar in memory
 
@@ -326,7 +675,17 @@ These built-in procedures and intrinsics have the semantics of Odin.
 - **`sqrt`** takes `f32` or `f64`: `sqrtss` and `sqrtsd`. The interpreter computes the root with integers, rounded to nearest, so a `#run` gives the bits of the instruction.
 - **`overflow_add`, `overflow_sub`, `overflow_mul`** give the wrapped result and whether the exact result differs, as two results. They take integers of 64 bits at most.
 - **`cpu_relax()`** is `pause`.
-- **`has_target_feature(names)`** is a constant: true when each feature of the list, split at commas, is in the target. The target is the x86-64 baseline: `sse`, `sse2`, `cmov`, `cx8`, `fxsr` and `mmx` are true, each other feature false, until a build option adds features.
+- **`has_target_feature(names)`** requires a constant string. A runtime value has no feature list at compile time. A `cstring` can share the bytes of a string but has a different type. The result is true when the target has each feature in the comma-separated list. The x86-64 baseline includes `sse`, `sse2`, `cmov`, `cx8`, `fxsr` and `mmx`.
+- **Type queries** take a type. The `type_is_*` predicates classify it.
+  The procedure parameter and return counts give zero for other types.
+  `type_elem_type` requires a pointer, slice, array or SIMD vector.
+  `type_proc_parameter_type` requires a procedure type and a constant integer index in range.
+  Check the type of the folded index before its range. A boolean or an enum can have the same bits as a valid index.
+  If an operand reports an error, keep that diagnostic. Check the other operand independently.
+  A failed operand gives no evidence that the index is outside the signature.
+  Bind each predicate to its own form. The call has one argument rule for all predicates.
+  The callee identifies the predicate after an import, an alias or a specialization. Reading the last token of the call
+  loses this information. A misspelled predicate has no binding and must give the same error as another unknown intrinsic.
 - **`simd_extract_msbs(v)`** gives the top bit of each lane of a vector of integers as a `bit_set[0..<N]`. The newer names of Odin `simd_bit_and`, `simd_bit_or`, `simd_bit_xor` and `simd_bit_and_not` are `simd_and` and its neighbours.
 
 ## Array arguments
@@ -346,6 +705,16 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 ## Small rules of typing from Odin
 
 - **Lookup order belongs to each reference form.** A bare name checks local bindings, `using` fields and local constants before module declarations. A selector checks compile-time scope and import forms before field access. After lookup, both forms share declaration typing. A failed lookup or instantiation stops before the checker records the node type. A declaration with an unresolved type still reaches the common recording step.
+  A local type alias and an outer value can have the same name. Select the nearest visible declaration before deciding whether the name denotes a type or a value.
+  Use the same selection for an expression, a conversion, `typeid_of`, `size_of` and `align_of`. Record the reference on the selected declaration only.
+  For example, inside a block with `Item :: [2]u8`, `size_of(Item)` is 2 even when an outer constant is `Item :: i64(42)`.
+  An inner value can also hide an outer alias. Leaving the block restores the outer declaration.
+  Capture the visible bindings at the declaration of a nested procedure. Its own type parameters take precedence over captured values.
+  The checker keeps separate tables for types, constants and runtime locals. Their storage order cannot decide which declaration wins.
+  Evaluate a named constant in its declaration scope, even when a use in the same file starts the evaluation.
+  In `LOCAL_BASE[index + OFFSET]`, the index uses the caller's `OFFSET`. The initializer of `LOCAL_BASE` uses its own `OFFSET`.
+  Restore the caller's scope before publishing the result of a local projection. An inner query can need a separate body checker.
+  For `size_of(box.V)`, select the binding of `box` first. The concrete instance of its type supplies the type argument `V`.
 - **A reference to a named constant uses one rule to take its expected type.** Lookup supplies the declared type and whether an untyped string comes from `#load`. The type rule selects the result and identifies integer conversions that need a range check. The reference keeps its symbol and checks the value from that symbol's storage. A caller-scope selector checks the range for a module constant, as an import selector does. It does not check the range for a local constant. A module constant keeps an untyped boolean through a selector; a bare name or a reference to a local constant gives `bool`.
 - **A boolean converts to an integer**: `int(b)` is 0 or 1. Both `bool(x)` and `cast(bool) x` require a boolean. Compare an integer to produce a boolean.
 - **An explicit scalar conversion never reads the storage address of an aggregate or a closure.** Both spellings check the base types below `distinct`.
@@ -353,8 +722,22 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   A string can still form a `cstring`. Use `raw_data` to obtain the data pointer of a string or slice.
   Apply the same check in a constant declaration and in `compiles` so that neither depends on how the compiler stores the value.
 - **An operator takes operands of one type**, as in Odin: `u32 + u64`, `int * f64` and `u32 == u64` are errors that name both types (`` mismatched types `u32` and `u64`: convert one of them ``). An untyped constant takes the type of the other side, even when the place of the expression gave it a type first (`pairs[2 * k]` with `k: u32`); a shift takes any integer count; a comparison takes a value and `nil`, a variant and its union, or a pointer and `rawptr`, as one side assigns to the other. Each operator takes the kinds of its operation: numbers, bit sets for `+ - & | ~ &~`, booleans for `& | ~ &~`, strings for `+`; `pointer + other` and `pair + pair` are errors (`` `+` takes no operand of the type `^u32` ``). Decided on 2026-12-10: the check took any two operands, so `u32 + u64` wrapped in 32 bits, `int + f64` dropped the fraction in native code but not in `#run`, and `u32 + bool` gave 0 (`formulatool fuzz`). Of the code of the repository and the 186 modules of modus, only the module `gears` of modus mixed types (4 lines).
+- **Saturation clamps the result.** For scalar `+|`, `-|` and `*|`, both operands must fit the operation's integer type. The type can come from either side of an enclosing comparison. Without an integer context, both operands must fit in `int`. An explicit conversion such as `u8(200 +| 200)` converts the result of the `int` operation.
 - **The checker and constant evaluator recognize the same six comparisons.** Resolve operands before checking
   compatibility. A shorthand left operand needs the right operand's type first. Mixed untyped numbers use `f64`.
+  An untyped number under `#run` can take its width from either side. Select that width before executing the operand.
+  An untyped floating operand supplies `f64` to a division under `#run`. Converting the integer quotient loses the fraction.
+  If the peer supplies a free operator's parameter type before execution, use it for the calculation.
+  Otherwise compare the parameter with the arithmetic that actually ran. An untyped integer result uses both words of `i128`.
+  Its default type `int` cannot prove that a shift discarded the same bits. An untyped float uses `f64`.
+  A result slot alone cannot prove the width of a rotation, saturation or builtin inside it.
+  Reuse a saved calculation across domains only when the whole value folds before conversion.
+  A final range check cannot detect intermediate wraparound or rounding.
+  Follow only the result of a block and the selected branch of `#if`. An ordinary conditional needs the guarantee on both results.
+  Never repeat effects to recover a different value. Ask for an explicit type inside `#run` when the proof fails.
+  Name the operator parameter type in the diagnostic. The default type of the saved result can hide a wider calculation.
+  An abbreviated record literal under `#run` needs its peer's type, in either position.
+  A typed `#run` keeps its own type. This rule also applies when a declaration asks for the value before the body checker runs.
   Preserve the distinction between incompatible operands and a type that does not support the operator.
   Shallow logical expressions and the explicit stack share operand checks and the final type annotation.
 - **Each form of an operator takes what the operator takes** (`operator_takes`, after `binary_operator_takes`): a compound assignment (`moved += moved` of a record, `flag += flag`, `ratio &= ratio` of a float, `color += color` of an enumeration, `address += address` of a `rawptr` are errors, `` `+=` takes no operand of the type `Point` ``; `text += "x"` is the error of a join at run time; `_ &~= 0` reads `_`, which gives no value), a shift (an integer or an array of integers, by an integer count or an array of the same type: `1.5 << 2` and `ratio >> 1` of an `f64` are errors), and an array, which takes the operators of its element when the element is no array, no string and no `#soa` record (`points + points`, `texts + "c"`, `grid + 1` of `[2][2]int`). Two arrays are of one type, and a scalar for an array takes the type of its element: `pair + triple` and `pair + "s"` are `mismatched types`. An untyped number with an operand of another kind is `mismatched types` too: `1 + "a"`. An integer takes each operator, so the check reads the table only for another kind (0.2 % of `check src/driver` for the rules of this list). Before 2026-12-11 the check read no operand of these forms: each stopped the lowering with an internal error, or computed something with no meaning, as `[2]bool + [2]bool` and a shift of the bits of a float (`formulatool fuzz`, seeds 482000243 and 478500255; `tests/error_operator_operands.fm`, `tests/error_blank_value.fm`).
@@ -375,6 +758,12 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **An inclusive range visits its final value once.** Stop before stepping past that value, including after `continue`. At the maximum or minimum of the index type, a wrapping step can restart the loop. Empty ranges still skip the body (`tests/range_limits.fm`).
 - **Check an exclusive reverse range for emptiness before subtracting one.** When the upper bound is the type minimum, no smaller starting value exists. A nonempty reverse range ends at its lower bound without a further decrement (`tests/range_limits.fm`).
 - **A numeric range evaluates its lower bound and then its upper bound once.** Both evaluations precede the first iteration, even for an empty range. `#reverse` changes the traversal order. Changes to the bound variables inside the loop cannot change the range (`tests/loop_forms.fm`).
+- **A loop is a jump target in its body and post statement.**
+  The initializer, range bounds, iterable and condition can only jump to targets already active around them.
+  A label names its own statement. It does not pass to loops in these operands.
+  A named jump uses the nearest active label of that name.
+  An unlabelled `break` selects the nearest active loop or switch. An unlabelled `continue` skips switches.
+  A continue in the body reaches the post, if present. A continue in the post reaches the next condition.
 - **A range variable holds the current value for one iteration.** Writes to it remain visible to the body and its deferred actions. Test the endpoint and advance from the original value, even after a labeled `continue`. Otherwise changing the binding can skip values or restart the range. A loop with an explicit post statement still evaluates that statement on the updated variables (`tests/range_binding.fm`).
 - **An explicit loop post reads the results of cleanup.** On a labeled `continue`, run deferred actions from the innermost scope through the target body before evaluating its post. Skip the posts of intervening loops. A labeled `break` runs the same cleanup and skips the target post too (`tests/range_binding.fm`).
 - **Every evaluation of a loop condition or post owns its expanded cleanups.** Keep the condition's acquisitions alive through the body. Release them after body cleanup and before the post, including on `continue`. A false condition releases them before loop exit. Finish post cleanup before testing again. An initializer runs once and keeps its registrations until loop exit. This bounds storage and pairs each acquisition with its own cleanup.
@@ -383,6 +772,9 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **Bit set range bounds must fit in `int`.** The bounds must be in order and the range must contain 1 to 128 positions. Compute its span without wrapping at the limits of `int`.
   An enum bit set includes zero in its domain. Its lowest and highest positions must fit in a span of at most 128 bits that includes zero.
   An explicit backing type must have an integer representation with room for every position in that span. Signed and distinct integer types keep their representation.
+- **A membership test takes a member of the set's element type**, as a set literal does (`bit_set_member_type_assignable`): an untyped integer takes the element type, a range set takes `int`, and an enum set takes a member of that enumeration or an untyped integer. A bare or named `nil` is no member. Before 2026-12-28 the left operand of `in` and `not_in` only had the element type as a context: `false in Set{1}` and `u8(1) in Set{1}` for `Set :: bit_set[0..<7]` passed the check, and a string, a slice, a record or a `u128` member stopped the lowering with an internal error (`tests/error_bit_set_membership.fm`, `tests/error_bit_set_membership_const.fm`). The folder of constants shares the rule, so a length, a constant and a directive report the same mismatch.
+- **Set operators take two sets of the same type.** A number can name a member in a literal. It cannot supply a mask implicitly, in either operand order. A comparison gives a bare or named `nil` the opposite set type. Fold it as an empty set before comparing the masks, including both words of a wide set. Keep the type of an explicitly converted zero. Otherwise a named comparison can reach lowering without a scalar value (`tests/bit_set_values.fm`).
+- **A signed storage type preserves the bits of a set.** `#run transmute(Set) i8(-128)` keeps the top bit without sign extension. A plain `transmute` has no scalar constant fold. If a set or its comparison has no value, let the checked evaluator report the invalid initializer before lowering.
 - **A range in a bit set literal contributes no members when empty or reversed.** Read both constant bounds in source order. Test for an empty range before finding the last included member. Check the first and last included members against the set's domain. Form the mask from bit indices relative to the set's base, with at most two words. This also handles a range that includes `max(int)` or excludes `min(int)` without stepping past either limit.
 - **A type dimension uses the full constant value.** The compiler does not implicitly discard high bits. A cast can produce a smaller value before the dimension is checked.
 - **An iterator index is local to the iteration.** Keep the count of successful calls separate from its binding. A write through the address of the index cannot redirect the next iteration (`tests/iteration.fm`).
@@ -391,7 +783,7 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **String loops report byte offsets in both directions.** Decode the captured bytes as UTF-8. Each invalid byte yields U+FFFD separately. `#reverse` visits the same rune and offset pairs in reverse order. A valid final rune starts at most four bytes before the current end. If no valid rune ends there, consume just the last byte (`tests/iteration.fm`).
 - **A loop over a slice keeps its initial address and length.** Evaluate the slice once, even for an empty range. Read each element when its iteration starts. A reference binding writes to the original storage. The same rules apply in reverse order (`tests/iteration.fm`).
 - **Capture a slice before evaluating its bounds.** Evaluate the slice expression, then the lower and upper bounds, each once. An omitted upper bound uses the captured length. Reassigning the slice variable cannot redirect the result. Writes to its original elements remain visible (`tests/slices.fm`).
-- **Capture the slice before evaluating an index.** Use the original length for the bounds check and the original address for the access. The index expression can change an element before the read. Rebinding the slice cannot redirect a read, write or address calculation (`tests/slices.fm`).
+- **Capture the slice before evaluating an index or slice bound.** Use the original length and backing addresses, including every column pointer of a `#soa[]` descriptor. Rebinding the slice cannot redirect a read, write or address calculation (`tests/slices.fm`, `tests/soa_slices.fm`).
 - **Indexing and slicing see the same container.** Follow one ordinary pointer to an array, a slice or a string.
   A multi-pointer still addresses its elements directly. Only a direct array index gets the constant bounds check.
   A typed slice supplies its key for both operations. An array's enumeration supplies the index but not the slice bounds.
@@ -449,6 +841,7 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   In particular, `hash.crc32(nil)` selects the byte slice overload. A string also has a zero value but does not compete here.
   A null `typeid` names no type. A set or an enumeration can need two zero words.
   A union with `#no_nil` has no nil tag. Reject `nil` in both assignments and explicit conversions to that union.
+  Reject it as a case or a nested pattern on that union too. The tag zero names the first variant.
   A local procedure constant can select a procedure or `nil`. Check the selected value before treating it as a direct call.
   Both operands of a comparison can have the same contextual type. Identify the literal by syntax and evaluate the other operand once.
   A slice compares to `nil` by length. The length follows the columns of a `#soa` slice or the offset of a relative slice.
@@ -478,9 +871,27 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **A conversion from `cstring` to `string` keeps the pointer and reads the length up to the first zero.** A nil pointer gives an empty string. Both conversion forms apply the rule below `distinct`.
   A constant declaration computes the length once. An executable conversion reads the length when it runs, including in `#run`.
   A constant view keeps the complete backing storage and a separate visible length. A non-nil view with zero length still keeps its address.
+  Converting a literal view back to `cstring` uses the original storage and offset when the view ends at a NUL.
+  A constant literal view that ends earlier uses a terminated copy. This also applies to a view of a constant field in executable code.
+  A constant `len` of a `cstring` conversion uses the same bytes whether the conversion is inline or named.
+  If the known storage has no NUL at or after the address, the compiler rejects a constant `len` during declaration checking.
+  A null string descriptor gives a null pointer. An empty `cstring` literal has a terminator and a non-null address.
+  An untyped constant keeps the literal's terminator through aliases and imports. Contextual typing at a use site cannot remove it.
+  An ordinary empty `string` has no storage. A zero-length view keeps its backing storage and byte offset.
+  Direct `#run` calls pass a null `cstring` as a zero pointer, just like calls lowered in a procedure.
+  Imports and aggregate copies preserve this distinction. Only a null address can fold to the integer zero.
   For private storage returned by `#run`, keep the relocation and its byte offset. Later writes change the bytes visible through the view, while its length stays fixed.
   Bindings, aggregate elements and static initializers carry the same view to each target. Only operations that construct new strings discard the backing storage.
   A constant string concatenation folds its operands to bytes before constructing the result.
+  Procedure names and the text fields of `Source_Place` are constants in their source context.
+  Use the same context to fold a string and to emit the corresponding directive, including inside omitted arguments.
+  The context also applies to a length, index or comparison inside a slice bound or a branch condition.
+  For example, `(#caller_location).procedure[:len((#caller_location).procedure)] + "!"` uses the caller for both reads.
+  If a bound becomes invalid at the call site, evaluating the join uses the usual bounds check.
+  The lowering supplies this context explicitly. It cannot infer an owner from an active body checker or repeat name resolution on a worker.
+  The context carries the declaration owner and the call site for an omitted argument. A named target uses the checked binding.
+  When a join converts a byte view to a string, the lowering reads the checked view. It builds the joined bytes in its own arena.
+  A reference to a named constant keeps the context of its initializer.
   A `cstring` conversion of a constant file view that reaches the file terminator keeps the file address, including for a suffix.
   For a constant file view that ends earlier, the compiler uses an independent terminated copy. Later file mutations do not change that copy.
 - **An untyped constant follows the same shape rules as a typed value.** A string constant can form a string or a byte slice. A numeric or boolean constant can fill an array of scalar elements. An untyped constant forms a union value only if the existing variant rules find a match. Both conversion forms apply these checks below `distinct`. Before these checks, `string(4)` and other invalid aggregate conversions passed type checking and stopped lowering (fuzz seed 1000000001112).
@@ -510,9 +921,19 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **A skipped operand still needs a type.** If the left operand decides the result, check names and arguments on the right without executing it.
   Keep the evaluation phase explicit. In `#assert(true || (#run tick()))`, the constant evaluator skips `tick`.
   In ordinary code, `assert(true || (#run tick()))` contains a separate compile-time request.
-  The checker evaluates that request before the runtime assertion can skip its right operand.
-  [The regression](../../../tests/constant_short_circuit.fm) counts both the selected call and the separate request.
-  A nested `#if` must select its branch without starting another `#run`. The unselected branch can contain undeclared names.
+   The checker evaluates that request before the runtime assertion can skip its right operand.
+   [The regression](../../../tests/constant_short_circuit.fm) counts both the selected call and the separate request.
+   If a directive needs IR to execute a call, keep the branch decisions from its check.
+   Lower the evaluated prefix in order. A skipped operand can lack a value or a complete binding and must never reach IR.
+   If a nested `#if` needs a new `#run` to select a branch, check the condition's type and leave both branches unchecked.
+  A skipped choice gives no branch type. Keep checking independent operands. Never run a modifier to obtain a skipped value.
+  Use the same inspection for directives and constant initializers in the current specialization.
+  A deferred run explains only its own missing value. A mutable input still makes the condition nonconstant (E4107).
+  Collect the same value reads for a deferred condition and a feature query. Keep the reads in the current evaluation frame.
+  A type, a fixed length or a probe can discard the reads of its operand. A nested run checks its own inputs.
+  A call that reads runtime state still depends on that state when it takes no arguments.
+  Check call arguments before stopping at a modifier. Its result type can depend on code that must stay idle.
+  When the choice is known, check only the selected branch. The other branch can contain undeclared names.
   Calls forbidden in module initializers still give E7018.
 - **Check the source type before executing a directive condition.** A direct call in `#if` or `#assert` must produce one boolean.
   The interpreter can convert a result to a requested type. This conversion cannot establish that the source is boolean.
@@ -546,6 +967,9 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   The declaration pass does not check the rejected initializer again.
   Once an operand reports an error, stop folding that expression. Trying a second representation can repeat the diagnostic.
   Only an actual wait leaves an initializer open for retry during declaration waves.
+  Check and fold a field default in the scope that declares its record. Generated fields share that scope.
+  A local constant can hide a specialization parameter. A runtime local hides an outer constant but cannot supply a default.
+  A module record sees only its own parameters and module names, even when a local declaration requests its layout.
   A field default that waits for a name suspends the enclosing record before inference or constant folding.
   A partial field list cannot define a layout. Retry the record when the name arrives.
   On closure, report the missing name at its use. A resolved `nil` still needs an explicit field type.
@@ -561,6 +985,10 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   Supply a destination type to the value check only when the declaration specifies one.
   For a compile-time conditional, infer the type of the selected branch. The other branch can contain unknown names.
   The value check still enforces the range of each literal and the conversion rules for typed operands.
+  For built-in arithmetic, an untyped integer and an untyped float give a floating result in either order.
+  An integer destination cannot discard the fraction, even when it is zero.
+  A typed integer needs an explicit conversion before arithmetic with a float.
+  Apply these rules after free operator selection and before folding constants, including inside `#run`.
 
 - **An inferred global or parameter default uses the same expression type as a local.**
   Resolve the overload and bind its signature without an expected type. A template alone cannot give the result of `same(target)`.
@@ -589,10 +1017,49 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **A constant has one rule, in a module and in a body**: its value is known at compile time, so it reads no variable, and a call in it needs `#run`: `SIZE :: #run table_size()`. Reason: `#run` marks each place where the compiler runs the code of the program, so a reader sees it; a constant that called a procedure with no mark ran code, perhaps with effects, where the text looks like a value. Each is an error at its place (`tests/error_local_constant_rule.fm`), and a use of a refused constant gives no second error. Before 2026-12-09 a local constant ran a call with no `#run` and read the first value of a variable of the file; no site of the repository, nor of modus, did either (a check of each tree with the rule, and a scan of the text for the bodies that no check reaches).
   Each initializer evaluation owns one pending failure: a variable read, a procedure call, or an unknown address comparison.
   A dependency owns a separate evaluation and its errors take precedence. Discard causes from speculation, successful folds, and retries.
+  An ordered type query can check a nested procedure before the value of its captured constant is ready.
+  If replay changes its captured scope, check a failed procedure body again before running it. The failed body has no cached code.
   Report the read or call once. Bind the failed declaration so its uses do not report an undeclared name.
   An unselected branch, an address, and a type-only query need no read of the value.
+  Bind a call before folding it. A procedure named `len` or `card` still requires `#run`, even through an alias.
+  A builtin alias retains the original operation. A fixed length depends on the layout, even through an alias.
+  An intrinsic reads the same checked arguments in a directive and in a procedure. Checking a feature list
+  must distinguish strings from other values that share their storage representation.
+  A feature query needs a constant string. A skipped operand can defer a run, but cannot take a runtime variable.
+  A probe that needs new bytes from a run returns false. It never starts the run.
+  A computed initializer checks the query in the loop scope. Fold the checked argument with each element's bindings.
+  Only a computed binding or a pending constant value can postpone this check.
+  Compare the exact element and index bindings in each enclosing array. A later local can belong to a nested block.
+  A fixed length, an expression probe and a skipped branch do not read their operands' runtime values.
+  Fold a known condition before collecting the inputs of its arms. An inspection cannot start a run to decide the condition.
+  Reading the cycle counter needs runtime state even if the intrinsic takes no argument.
+  A local constant can name a deferred run. Keep its type in a skipped block without reading its value.
+  In a constant array, only a visited element needs the result of a deferred run. A probe of an empty initializer needs none.
+  A direct probe of the query still needs the name. Knowing the type of an unresolved constant cannot supply its bytes.
+  If a condition fails its type check, keep its diagnostic and do not fold that condition again.
+  Keep the input of a nested query when its result supplies the outer name. A run owns its own inputs.
+  A runtime loop still needs a constant name. An empty constant array still rejects a runtime feature name.
+  A fixed array can keep its initializer as syntax. Read the selected string through the same projection as other constant elements.
+  Resolve source directives in the procedure that owns the expression. Missing bytes do not mean a missing CPU feature.
+  Check argument count, names and spreads before evaluating any argument of a builtin or conversion.
+  A rejected call has no demand for the effects of `#run`, even when an argument determines its type.
+  If a floating-point fold reports an error, stop at that error. Retrying as an integer can repeat the diagnostic or an effect.
+  A directive or array dimension can consume the result without another check.
+  `card` counts set members. Check the operand before reading the set bits.
+  A boolean or an integer outside the member type can otherwise select a bit after truncation.
   - A local constant with no `#run` folds as a constant of the module does (`constant_value_fold`, 2026-12-11), with the same type: before, the interpreter of the AST evaluated it, and gave `len("abc")` the type `int` in a body, where the module gives an untyped integer (`tests/local_constant_fold.fm`).
+    When explicit type inference gives no type, keep the boolean type supplied by the fold.
+    A boolean constant can use integer storage without becoming an integer constant.
+    Use the value from the selected binding so an alias keeps the type of the declaration it names.
 - **A computed array constant checks its `yield` expression even when the array is empty.** Each `#if` selects its branch once. Each element evaluates the `#run` expressions that it reaches in operand order. See [Collection yield](collection_yield.md).
+  An enclosing `#run` waits for the nested runs that its operand reaches. A known condition leaves the other arm unevaluated.
+  An inactive call can satisfy an explicit destination with a compatible result signature. An operator, projection or `len` needs a common concrete result type.
+  An ordinary call reached during the fold reports `E7018` and stops value evaluation at that call. Type prerequisites keep their order.
+  A failed projection stops the enclosing element. A text comparison reads the left operand before the right operand.
+  When a constant initializer, directive condition or array length reads an inline computed array, it evaluates the array before the index.
+  When a directive folds a computed source, each reached source element evaluates its own `#run` expressions.
+  A known choice in a directive skips the effects of the unused operand, even inside an interpreted array loop.
+  An array in runtime code or in the operand of an explicit `#run` can still use runtime values.
 - **A constant can read a different field of the same literal.** For example, `P :: Pair {a = 1, b = P.a}` has no cycle.
   Track the selected initializer separately from the declaration's value and the storage for the whole aggregate.
   Read an existing object directly. A request for an address or for a projection without a literal initializer needs the whole aggregate.
@@ -612,8 +1079,10 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
     Folding an initializer or creating a projected default again can change object identity. Hide unfinished objects until patching resumes.
     Match the owner, entry procedure and [concrete run site](metaprogramming.md) on resumption.
     A computed element includes its object and index in that site. A captured run local cannot outlive its binding.
-    A run starts from the last published retained storage, keeps that snapshot while suspended, and publishes at success.
-    Overlapping runs do not share writes that they have not published.
+    A constant declared inside a concrete block belongs to that site. Checking the block again cannot repeat its runs.
+    A binding inherited from a template can vary across uses. Only a concrete instance owns its results.
+    A run loads each retained allocation on first use. It keeps that private copy while suspended.
+    At success it publishes the bytes it wrote. See [retained storage](metaprogramming.md#retained-storage-no_reset).
     Yield only across the ordering edge. An address or a dependency that closes a cycle without that edge still fails.
     During initialization, request only the selected field. A probe cannot start initialization.
     If another initializer has a cycle, its error does not make the selected initializer unavailable.
@@ -635,7 +1104,8 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
     The interpreter can suspend the current walk while an enclosing check can still discard provisional errors.
 - **Suspension preserves completed work.** Discard secondary diagnostics of the interrupted attempt.
   Keep the values, diagnostics and effects of completed dependencies. A workspace wait leaves the initializer unfinished.
-  Ordinary constant arithmetic visits the right operand first. A computed array element visits the left operand first.
+  The scalar arithmetic folder visits the right operand first in a module constant. A computed array element visits the left operand first.
+  These walks do not order independent runs across checking and folding. Checking a local initializer can already supply their values.
   A conditional does not change this order inside the selected operand. An inactive `#if` arm contributes no effects.
   The result type of a conditional guides its arms. In its condition, an implicit enum member takes its type from the other comparison operand.
   For example, `target.OS == .Windows` compares two values of `target.Os` even when the arms return `compiler.Workspace_System`.
@@ -646,7 +1116,11 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   If the run cannot keep its state, resolve the dependency synchronously.
 - **A probe owns its provisional answers.** It borrows declaration state and annotations. It publishes no execution result or cycle.
   A suspended probe has no boolean result. A failed nested probe returns false without rejecting its caller.
+  A type query, a procedure value and a call to a named concrete procedure can use the signature alone.
+  When the probe creates and directly calls a procedure literal, check its body as for a new specialization.
   - `is_constant` reports errors in its operand, including the index of a projection.
+    A new `#run` is unavailable to this probe, even when its operand is an integer literal.
+    A nested probe still applies this rule inside `compiles` or a group candidate.
     It uses the checked relocations of known addresses and compares procedure targets by identity.
     An address that depends on a mutable index or unavailable execution gives false.
     A fixed array has an address before its elements are ready. A slice needs its stored descriptor.
@@ -670,8 +1144,15 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **A constant can hold a procedure**: in an element or a field of a constant (`[2]Entry{{proc() -> int { return 3 }}, {seven}}`), as a constant of a procedure type (`F : Call : seven`, `F : Call : proc() -> int { return 7 }`, `F : Call : nil`), or in a value of `#run`. Its value is the address of the procedure, a call of `F` is a call of the procedure, and `#run` calls it too.
   - The checker makes a procedure of each literal in the value of a constant, as a body does with its literals (`procedure_literal_lift`, from `check_const_initializer`), so the writer of the data points to a symbol.
   - A scalar constant keeps the symbol of its procedure as its value (`const_is_procedure`, `constant_procedure`), whether its value is a name, a literal or a `#run`. A call of it is a direct call of the procedure, and a local constant of `#run` too.
-  - The code generator emits each procedure that a constant names: from the nodes of a literal constant, and from the value of a `#run` (`dce_mark_value_procedures`). A value of `#run` in a body, in an initializer or in a note can hold one too: the checker records each such value with the procedure that holds it (`run_value_record`, `Program.run_values`), and the code generator marks its procedures when that procedure is reachable, or always for a value that no procedure holds. Refused: a test in the walk of the bodies, at each node that can hold such a value; it was simpler, but each test in that walk cost 0.5 to 9 million instructions in a debug build of `src/driver` (an extra saved register in a recursive procedure), where the list costs none.
+  - The code generator follows procedure addresses in literal constants and in the results of `#run` (`dce_mark_value_procedures`).
+    The checker records each value with its reader (`run_value_record`). A global initializer has no owning procedure and keeps its value unconditionally.
+    A type query can bind an aggregate many times while it resolves missing inputs.
+    The interpreter and each local binding share the data symbol of the constant.
+    An inspection adds no reader to the image. When a probe discards the symbol, it also removes the link from the value.
+    A note gets a reader when a body selects its value. Evaluating a note for the descriptor alone must leave its payload out of the image.
+    The reachability walk follows the list for each reachable reader. It needs no additional test at every expression.
   - A constant of a procedure type takes a procedure that is not polymorphic, of its type, its literal, or `nil`. A call of a nil constant is an error at the call.
+  - A local closure literal in a constant initializer cannot capture a variable. A capture needs an environment in the enclosing frame. The checker rejects the capture at the declaration, even if the constant has no uses. A `proc []` literal has a nil environment and can initialize a constant with or without an explicit closure type. A named literal can call itself through that constant.
   - A module constant of a procedure type stays busy while the checker resolves its initializer. Each constant in the cycle gets the same error as other module constants.
   - The checker tracks each encounter with a cycle, even after it reports the error. This prevents a second error about the initializer on later reads.
   - The static type of the callee supplies parameter names and defaults. The procedure held in the constant supplies the implementation.
@@ -685,12 +1166,35 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **A local of the body takes the name of a parameter**: `x := x`.
 - **`f() or_return`** of a call whose one result is the error gives no value.
 - **The untyped constants of a ternary** take the type of the place when both fit it. Where the place gives no type, an untyped branch takes the type of the other branch, in native code and in `#run`: before 2026-12-10 `#run` kept its untyped value, so `(u8(value) if c else 200) + 100` gave 300 there and 44 in native code (`tests/run_ternary_branch_type.fm`, found by `formulatool fuzz`).
+  An inner `#run` must know this type before its first execution. An untyped float selects floating division without fixing the final precision.
+  Inspect the types without executing either arm. Use only a type that existed before inspection.
+  Check the condition and the arms in their original order. A later conversion cannot recover a lost fraction or change a completed rotation.
+  An explicit floating destination supplies its type through the expressions that produce its value.
+  A literal element or field has its own destination. A block passes its destination to its result, and a conditional passes it to its value arms.
+  A type inferred from a sibling expression is only a hint. An explicit conversion still checks the source independently.
+  If a visible free operator can supply the destination's result, keep its numeric parameter independent of the destination.
+  A free operator's result does not determine the precision of its numeric operand.
+  A direct call or the last call in a block can have a modifier that fixes the record type before its acceptance test.
+  Use the same proof as for a conditional branch. Inspect the output without running the modifier or selecting a member.
+  A group with one member has the same output proof as that member. The real call still checks its acceptance.
+  A known compile-time choice supplies only the selected arm's type.
+  If all possible arms agree on the parameter, leave the condition for the right operand.
+  If they require different parameters, resolve the condition first when a possible parameter changes the left integer calculation.
+  If the left calculation already has a floating domain, keep operand order and check the saved calculation after selection.
+  If the proof fails, evaluate the left calculation before the right modifier. The modifier can read the effects of that calculation.
+  A symmetric match reverses parameter positions only. A record on the left cannot supply the type of a conditional on the right.
+  Inspect a conditional on either side for a contextual calculation. Only the matching parameter can give that calculation its type.
+  If a shorthand run needs an unresolved right call to supply its type, require an explicit type before either effect.
+  An ordinary conditional can contain saved calculations even when the conditional itself has no saved value.
+  Before binding a late operator parameter, check the results of both arms against the selected arithmetic.
+  If the parameter remains unknown, keep the saved calculation checks above.
 - **`for x in f()` calls an iterator**, as in Odin: `f` gives `(T, bool)` or `(T, I, bool)`, and the loop calls it before each turn until its last result is false. The second name of the loop takes `I`.
 - **`for e in set` gives the elements of a bit set**, from the least.
 - **The bounds of a range are integers of at most 64 bits or enumerations**: `for i in a ..< b` and `a ..= b` take an integer type, a rune, a distinct integer, an enumeration or an untyped integer (`range_bound_check`). Another type is an error at the bound, `` the bound of a range is an integer of at most 64 bits or an enumeration, not a value of the type `[]i32` ``; the end takes the type of the start, so a refused start is the one error. Before 2026-12-11 the check read no type of a bound: a slice, a string, a float, a record or a `u128` stopped the lowering with an internal error, and a boolean or a pointer counted (`formulatool fuzz` found `for i in 0 ..< n` with `n` a slice in a mutant; `tests/error_range_bounds.fm`). Decided in the night mode of the owner: a 128-bit counter is refused, not lowered; no code of `tests/`, `library/` or `src/` has one, and the loop of the lowering counts in one register.
 - **`a <= b` of bit sets is a subset**, `a >= b` a superset, and `<` and `>` the strict forms, as in Odin.
 - **`p[low:]` of a multi-pointer is a multi-pointer**: it has no end to count. `p[low:high]` and `p[:high]` give a slice.
 - **`len`, indexing, and slicing reach through a pointer** to an array, a slice, a `#simd` vector, or a string: `len(p)` and `p[i]` with `p: ^[]u8`. `len()` accepts `string`, `cstring` (NUL-terminated byte length at compile time and runtime, returning `0` on `nil`), slices (`[]T`, `#relative`), fixed arrays, `#simd` vectors, non-multi pointers to those types, and `enum`/`array`/`#simd` type expressions; it rejects structs, unions, scalars, enum values, multi-pointers (`[^]T`), `nil`, and arbitrary types at compile time.
+  For a fixed array or SIMD result, `len(call())` reads the result type. It does not evaluate the call or its omitted arguments.
 - **`_` gives no value**: it takes the value that an assignment discards (`_ = f()`, `first, _ := pair()`), and an expression that reads it is an error at `_` (`` `_` gives no value: it only takes the value that an assignment discards ``). Before 2026-12-10 the check passed `take(_)` and `value := _`, and the lowering stopped with an internal error (`formulatool fuzz` found it in a mutant).
 - **A type name has no storage for assignment.** Check the resolved binding of each target in simple, compound, parallel, and tuple assignments. A variable of type `typeid` or a local that hides a type name remains a valid target. A mutant with `int, status = named(false)` passed checking and failed in lowering (seed 24000256985).
 - **The check refuses each form that the lowering cannot give a meaning to** (found by `formulatool fuzz` in mutants on 2026-12-11; before, each passed the check and stopped the lowering with an internal error; `tests/error_mutant_forms.fm`, `tests/error_builtin_values.fm`):
@@ -706,6 +1210,7 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   - **`#c_vararg` belongs to a foreign procedure**: formula writes no callee of C variadic arguments, so a procedure with a body and such a parameter is an error at its declaration (`tests/error_c_vararg_body.fm`).
 - **A literal with a base takes digits of its base only, one at least**: `0b` takes 0 and 1, `0o` 0 to 7, `0x` 0 to 9 and a to f, each with `_` between them. The lexer reads each hex digit after a base, so `0b1012`, `0o19` and `0x` are one token each, which `lexer.literal_problem` gives `.Integer_Digit`, and the parser reports at the literal, as an escape that does not exist. Before 2026-12-11 such a literal had no error and no value: a constant of it built with a wrong value, and a conversion stopped the lowering with an internal error (`formulatool fuzz` found `u8(0b1010_00000b1010_0000)` in a mutant; `tests/error_literal_base_digits.fm`, `tests/literal_forms.fm`). A decimal literal cannot have the fault: its loop reads decimal digits only, so `12ab` is two tokens.
 - **An untyped integer constant is exact** up to 128 bits of magnitude. For example, `0xFFFFFFFFFFFFFFFF` is 2^64 − 1. Two untyped integers use signed 128-bit arithmetic. Check the mathematical value before an implicit conversion to `int` or any other integer type. Only an explicit conversion can discard significant bits. Preserve both words in the checker and in `#run`. When the low word alone represents a signed value, recover the high word by sign extension. See `tests/untyped_constants_exact.fm` and `tests/run_typed_wide_constants.fm`.
+- **Wide set conversions.** A conversion to a 16-byte `bit_set` keeps both words of an integer or set of that size. The same rule applies to aliases and identity conversions. Read the source once: a call can supply both words and have side effects. A narrower integer follows the usual integer widening rule. The reverse conversion to a narrow integer takes the low bits. The checker excludes a 16-byte set as a source for `u128` or `i128`; use `transmute` for the full representation. See `tests/bit_set_wide_conversions.fm`.
 - **A constant of a `bit_set` of 16 bytes holds its 128 bits**, as a constant of a smaller set holds its bits: its high word is the high half of `Constant_Int` and of `Symbol_Info`, the set operations, `~`, `in` and `card` read both words, and a name of such a constant lowers to its two words. Until 2026-12-11 the fold of `card` read the low word alone: `#assert(card(Wide{100}) == 1)` failed (`tests/bit_set_literal_constants.fm`). A comparison of such a set with an operand of no value, a local, has the type of a comparison, a boolean: the first form of the fold of wide sets gave it the type of the set, so `a % ((3 if (Range{1} == ranks) || x else 5) + 1)`, whose divisor the checker folds for a division by zero, was refused (`tests/bit_set_wide_constants.fm`; found by `formulatool fuzz`). Before 2026-12-11 the checker folded no set of more than 8 bytes, so `X :: S{.A, .C}` of `S :: bit_set[R; u128]` had no value and no type: `s := X` dropped the declaration of `s` with no error, and `s: S = X` stopped the lowering with an internal error (`tests/bit_set_wide_constants.fm`; found by the agent of the backends).
 - **A set literal accepts members and constant ranges.** Named and keyed initializers assign values to fields or indices, which a set does not have. The checker and constant evaluator reject these initializers at the entry. A constant declaration of the form `C : Set : {...}` supplies the type for the fold. Before this check, `Set{hash = 0}` reached the lowering as a member expression (CI fuzz seed 623501000).
 - **A SIMD vector literal supplies lanes in order.** The checker and constant evaluator reject initializer keys, even when a constant reads only one lane. Fixed arrays still accept index and range keys. Before this check, a vector literal such as `Lanes{0 = 1}` passed the array key checks and stopped the lowering.
@@ -739,7 +1244,13 @@ Convert the result of that operation, as both `cast` and conversion calls
 do in the IR. Thus `f32(1 / 2)` gives 0.0, while `f32(1.0 / 2)` gives 0.5.
 Passing the destination down to the operands changes integer division and
 can round away bits before a shift, mask or subtraction. Keep both integer
-words until the conversion. An assignment or parameter of type `f32`
+words until the conversion. Parentheses do not change the type of the operand.
+In an integer expression, a conditional result stays integer when an enclosing
+operator consumes it. For example, `f64((5 / 2 if true else 3) + 1)` gives 3.0.
+An ordinary conditional uses the common branch type. A compile-time conditional
+uses only the selected branch type. Constant folding preserves these types at
+module scope, in a procedure and under `#run`.
+An assignment or parameter of type `f32`
 supplies a floating-point context directly, so `single(1 / 2)` gives 0.5.
 The same distinction applies when a specialization reads the argument.
 
@@ -760,6 +1271,24 @@ shifts still interpret the two words as signed. A bitwise operation makes
 a mask. Either 128-bit type can take its bits, including `~0` and
 `1 | 1 << 127`. A divisor is zero only when both words are zero.
 
+An integer destination checks the result of an untyped operation. It cannot change
+the operation's sign or introduce a runtime division. Lower the folded pair of
+words even when the result node has the destination type. In particular,
+`0xffffffffffffffffffffffffffffffff / 2` divides the signed value −1 by 2.
+The result is zero in a `u128` slot, argument or return, as in a named constant.
+
+For a shift of two untyped constants, test the count's mathematical sign
+before interpreting its bits. A negative magnitude can have a positive low word.
+A positive count can set bit 63 or bit 127. Preserve both words through
+the shift. A typed left operand gives an untyped count the `uint` context.
+Rotations also use that context because they need a concrete width.
+
+Without a concrete integer context, rotate an untyped value in signed `int`.
+Keep the result untyped so ordinary arithmetic and shifts use both words again.
+For example, `((1 <<< 1) << 65) >> 64` gives 4.
+A concrete arithmetic operand on either side can still set the rotation width.
+A typed shift or rotation count never supplies that width.
+
 `i128` and `u128` live in two registers. Addition, subtraction, comparison, shifts and the bitwise operations are inline, `&~` and `&~=` too: before 2026-12-10 the lowering had no case for those two and stopped with an internal error (found by `formulatool fuzz` in a quarter of its programs). A conversion of an untyped constant, `u128(1 << 100)` or `i128(0x1_0000_0000_0000_0000)`, keeps its 128 bits, as `#run` does: before 2026-12-10 the lowering read it as a scalar and kept its low 64 bits. Multiplication is inline (`mul` and two `imul`). Division and remainder call two procedures of the runtime of formula, written in formula. 31 files of modus use them.
 
 - **An explicit numeric conversion cannot use the address of aggregate data as its value.**
@@ -774,6 +1303,7 @@ a mask. Either 128-bit type can take its bits, including `~0` and
   The same shape check applies to `T(value)` and `cast(T)value`, including distinct types and enumerations.
   The check uses the operand's type even when `#run` produced its value.
   The array in fuzz seed 666500161 passed the check and failed during lowering.
+- **Saturating addition, subtraction and multiplication** (`+|`, `-|`, `*|`) clamp to the bounds of `i128` or `u128` when the operands or their context supply that type. For example, `u128(0xffff_ffff_ffff_ffff) +| 1` is `1 << 64`. See [arithmetic and bits](constructs.md#arithmetic-and-bits) for untyped operands and checked operators.
 - **The debug mode keeps them in memory**, as a record of two words. The lowering writes each operation on the two halves with the operations of 64 bits of the IR, so the backend and the interpreter need no new instruction. The product of the low halves comes from four products of 32 bits, because the IR has no high multiply yet.
 - **Division is a loop of 128 steps at each site** until the runtime library exists. Its divisor is checked as for the other integers ("Semantics").
 
@@ -787,7 +1317,9 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 - **An integer division or remainder checks its divisor**, in each mode, with no opt-out: `/`, `%`, `%%` and their `op=` forms, at each width. A divisor of zero calls the handler of the context with "division by zero" and the place of the operator, then traps. The least value of a signed type divided by -1 does the same with "the quotient of INT_MIN / -1 does not fit", for the remainder too, as the processor faults on both. A constant divisor of 0 is an error of the check; any other constant needs no check, and -1 checks only the dividend. Before 2026-12-09 a division by zero ended with `SIGFPE` and no report, and the least value divided by -1 wrapped. Refused: the wrap, as the processor faults on it and a quiet wrong quotient is worse than a report; a check in debug only, as a mode must not change the result of a program.
 - **A float division by zero follows IEEE in each place**: the code, `#run`, a constant of a body and a constant of the module give the same infinity or NaN, as `INF_F64 :: f64(1e308) * f64(10.0)` of std:math does (decided on 2026-12-11, in the night mode of the owner). `POSITIVE :: 1.0 / 0.0` is the infinity, and `ZERO / ZERO` a NaN. Two integer constants divide as integers in a place of a float too: `x: f64 = 1 / 0` and `C : f32 : 1 / 0` are `a division of constants by zero`. Before, a module constant `1.0 / 0.0` had no value and no error, and the lowering stopped with an internal error at its use; a constant of a body was `floating-point division by zero in #run` (`tests/float_division_by_zero.fm`). Refused: an error for a float constant divided by zero, as Go and Odin give; std:math makes its infinity with a constant that overflows, and `tests/poly_proc_lit_and_float_abs.fm` writes `-1.0 / 0.0` in a body, so the constants of floats are IEEE already.
 - **An index out of bounds, or a bound of a slice out of `0..=len` or below the low bound,** calls the bounds handler, unless `#no_bounds_check` is on the procedure or the block. The bounds handler stops the program with the place of the source ([context.md](context.md), "What the context holds").
-- **`target op= right`** computes the place of the target, then runs the right side, then reads the target. A call in the right side that writes the target through a pointer is not lost, in each backend and in `#run`.
+- **A primitive `target op= right`** computes the place once, evaluates the right side, then reads and updates the target. This order applies to local bindings and places in memory, including in `#run`.
+  The operators `&&=` and `||=` read the target first and skip the right side and the write when the target decides the result.
+  A compound assignment through `[]` and `[]=` calls the getter before the right side and calls the setter last.
 - **The layout of a type** is the layout of Odin for the same declaration: size, alignment, field offsets, the place of a union tag. A test compares the size and the offsets of each type of modus under both compilers ([../infrastructure/translator.md](../infrastructure/translator.md), "The checks").
 - **A float literal** is the nearest double, ties to even, for any count of digits and any exponent. The compiler computes it with integers, not with the floats of its host, so each build of the compiler reads the same bits. A literal past the greatest `f64` is an error.
 - **A `0h` literal gives the bits of a float**, as in Odin: 16 hex digits for an `f64`, 8 for an `f32`, with `_` between them. The value is exact: the bits of an `f32` widen to the `f64` of an untyped constant with integers, so a subnormal stays exact and a NaN keeps its payload. Another count of digits is an error.
@@ -832,11 +1364,20 @@ its type is known and the edit preserves the other expressions and comments.
 - **Capture each value argument when its expression runs.** A later argument can modify the source before the procedure starts. A fixed array retains the earlier elements. A slice retains its earlier address and length but exposes changes to the elements (`tests/array_arguments.fm`).
 - **An `any` argument borrows storage.** A variable supplies its own address. A computed value uses temporary storage. A later argument can change the variable before the callee reads it. Copying an `any` copies the address and type identifier without extending the storage lifetime (`tests/any_variadic_rtti.fm`).
 - **A conversion to `any` boxes a concrete value once.** Implicit conversion, `cast(any) value` and `any(value)` use the same storage rules. A constant box holds a relocation to a static copy of the value. The copy keeps its relocations. An untyped `nil` makes an empty box. A typed nil pointer still has a type and an address for its payload.
+  When the value denotes a type, the payload holds its ID. The box's own ID describes `typeid`.
+  This applies to type names, `typeid_of` and type queries such as `type_elem_type`, including in an initializer read early by `#run`.
+  An integer representation of the ID does not change the payload type.
 - **An `any` literal initializes `data` and `id` directly.** The record literal rules apply to `any{...}` and to a literal that takes its type from its destination. Omitted fields are zero. A static address in `data` keeps its relocation. The literal creates no payload copy.
 - **A constant can infer `any` from a conversion.** A constant record or array can store an `any` value. A projection or copy of an existing box keeps its address and type identifier.
 - **A variadic parameter borrows a slice.** Separate arguments supply element values in temporary storage for the call. Spreading a slice passes its existing storage and range. Assigning to an element affects the caller's slot only in the spread case. A copied element can still contain references to shared storage (`tests/variadic.fm`).
 - **Evaluate omitted defaults after the explicit arguments.** Each omitted default runs once, in parameter declaration order. If an explicit argument exits the call, no default runs (`tests/named_arg_skip_default.fm`).
 - **A jump in a positional argument abandons the call.** Earlier arguments keep their side effects. Later arguments, the called procedure and the assignment of its result do not run. Cleanup sees the effects that preceded the jump (`tests/defer_jump_order.fm`).
+- **Jump targets belong to the code that runs them.** A procedure, a `#run` operand, an expansion, a static initializer
+  and a deferred statement each start with no enclosing loop or switch. Restore the caller's labels and targets after checking the body.
+  Saving the length of a shared label stack lets a nested declaration overwrite the caller's label.
+  An ordinary `#insert` runs in its enclosing scope. A jump there can still leave an enclosing loop or switch.
+  A `continue switch` requires a reachable enclosing `#threaded switch` in the same evaluation.
+  A `fallthrough` requires the body of a switch statement case. It cannot enter a case that needs new pattern bindings.
 - **Explain possible errors.** The checker follows the last result of a procedure when it is an error enum. The inferred set does not change the declared result type.
 - **`expr or { ... }` and `expr or err { ... }` handle failure in a diverging block.** `or` is contextual in expression position right before `{` or `ident {`, so existing identifiers named `or` keep their meaning. A local branch can also inspect a nonzero ordinary enum, integer or pointer. It does not declare an error domain. The operand can be: `u.(T)`, `u.?`, checked arithmetic (`+?`, `-?`, `*?`), a multi-result expression whose last result is a failure type, or a single failure value used as a statement. On success, the expression produces the unwrapped value (or tuple for multi-value targets, or void for a single failure value). On failure, the optional `err` identifier binds the failure value as a read-only local in a fresh scope for the block, and `_` discards it. Every control-flow path through the block must exit with `return`, `break`, `continue`, `err or_return`, `trap()`, `unreachable()`, `panic(...)`, `panic_contextless(...)`, or a `#noreturn` call; a block that can fall through is a compile-time error. A `return` inside the block runs enclosing `defer` and `defer #on_error` statements normally (`tests/or_block.fm`, `tests/error_or_block.fm`).
 - **A deferred call reads its target and arguments when the statement runs.** A later assignment can change which procedure runs and which values it receives. A skipped error cleanup evaluates neither the target nor its arguments (`tests/defer.fm`).

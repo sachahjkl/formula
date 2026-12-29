@@ -10,6 +10,29 @@ A native workspace and a direct build can use the same writers because they supp
 It records bytes, rebases, references, procedures, globals, exports and line information.
 Keep target and library selection in the compiler. Keep native file layout in `std:binary`.
 
+Native images and Wasm use the same reachability walk. Allocate one mark per symbol.
+The roots can also include the startup procedure. Widen the symbol count before adding this slot.
+At the last 32-bit count, adding first gave the native writer empty tables.
+
+For a native relocation, take procedure membership from the procedures emitted for this image.
+The list includes foreign stubs, cached bodies and serial retries. Its entries survive the release of worker storage.
+Reachability requests emission. Only a successful emission publishes a place, which can be zero.
+An empty `#abi(abi.Naked)` body can occupy zero bytes at that place. Its address remains a valid relocation target.
+Keep its symbol in ELF and COFF objects. A caller in another object resolves an exported name even when it marks an empty range.
+Identify the object entry by its procedure, not by its offset. Several empty procedures can share the entry's address.
+Each keeps its own name. Only the entry can receive the internal name used by the startup code.
+`image.Procedure.name` holds the output name, including any `@(link_name)` the checker resolved.
+An image constructed by a library caller follows the same rule. A second name once let the global symbol and its debug record disagree.
+Use the output name when reserving and emitting exported symbols. Apply the startup rename to local symbols and their debug records together.
+Do not invent an instruction or a source line for that range. A foreign declaration still has no local definition.
+If the unit has no subprogram entries, its DWARF abbreviation declares no children. Omit the terminator for a child list in that case.
+An external declaration ending in `---` needs the same import and stub as a declaration inside `#foreign _`.
+An object names the external symbol. An executable must resolve it through the target linker.
+Treating a missing body as a local definition once gave unrelated declarations the same address at the start of the image.
+Never infer membership from a byte count or a place left in a symbol by an earlier image.
+Check the same membership before applying a code reference, a jump table entry or a pointer in read-only or writable data.
+If the symbol has no place in this image, reject the relocation before writing the field or recording a rebase.
+
 On Linux amd64, `commands.emit_linux_executable` selects `elf.executable_file` for a standalone program.
 For system imports, `commands.link_linux_executable` resolves the libraries and calls `elf.dynamic_executable_file`.
 Windows uses `pe.windows_file`. Relocatable objects use `elf.object_file` or `pe.object_file`.
@@ -21,6 +44,13 @@ A single DWARF sequence for all of `.text` assigned the last line to the return 
 Use a separate sequence for each procedure with source rows. Reset the DWARF state at each start.
 The object keeps a relocation for each start. The executable resolves the same addresses directly.
 CodeView and DWARF select rows by the same half-open interval. Only the rows have a guaranteed address order.
+The native PDB reader in LLDB skips `S_GPROC32` with type index zero. It can stop at the right address and still lose the procedure name.
+An image carries names and lines without source signatures. Use one empty CodeView procedure type for the line tables.
+It carries no argument or result information. Do not use it to reconstruct a Formula call.
+CodeView stores the line in 24 bits. Two numbers in that range are stepping directives (`0xf00f00` and `0xfeefee`).
+Refuse an unrepresentable source line, including a declaration without statement rows. Truncation mapped line 16,777,216 to zero.
+An aligned symbol or type record must fit the CodeView limit of `0xff00` bytes.
+An oversized procedure name once wrapped the length and made the next record unreadable.
 The Modus debug file uses the same file indices for declarations and rows as the two object formats.
 A generated procedure can have a symbol and no declaration file. Keep its file index at -1 in the image.
 Omit the declaration location from its DWARF entry. Do not invent a CodeView line for it.
@@ -30,6 +60,9 @@ File zero identifies the first real file. Assigning it to a generated procedure 
 WebAssembly needs structured control flow and function indices.
 The `freestanding-wasm64p32` target uses `formula:backend/wasm` to encode the checked IR directly.
 If the module needs initialization, its start function runs global initializers and `@(init)` procedures at instantiation.
+When the prelude type table is reachable, reserve its global in the active data segment.
+Both writers use [the same descriptor table](../features/runtime_type_info.md) and a private view of the image constants.
+The checked program owns the diagnostics and the original constant objects. Neither writer changes their bytes.
 
 | Output | Who writes it | User |
 |---|---|---|
@@ -50,6 +83,19 @@ Select the startup procedure once per native image. Layout, lowering and the mer
 Without a startup procedure, fold checked initializers to values and constant objects without resolving names or executing code again. Materialize slice backing in the initialized part of writable data. Use the same relocation records for initializer values and constant objects. Reject an initializer that needs execution. Substituting zero changes the first read.
 
 A reachable deferred aggregate folds with the same checked bindings as a static global initializer. Use the named constant's checked type to realize a byte slice from an untyped string. Read the stored value and retain its backing and offset. A loaded file has one writable allocation, even when it is empty or a view starts inside it. Aggregates that the image does not reach stay deferred.
+
+The checked program owns the constant objects that exist before image generation.
+One image borrows those object IDs and owns the objects it adds for initializers, context defaults, constant arrays and runtime type descriptors.
+Materialize them in a private view of the checked program. Keep the existing IDs as a read-only prefix.
+The prefix includes unused slots linked by the checker's probe allocator. The image must not write these links.
+Start with empty free lists so the first append detaches the image's table, even when the checker has spare slots.
+Keep that view until the last relocation has its target. The output contains bytes and relocations, never references into the private tables.
+Discard the view on success and on refusal. A second image of the same program starts with the original objects and type IDs.
+If the header allocation fails, the view is nil. Its destructor accepts this result so both paths can share one cleanup.
+Do not reset the program arena. The program can still own diagnostics, line indexes and the checked declarations in that arena.
+Report a storage refusal to the program that requested the image. Never substitute a missing name, an empty result or an initializer that needs execution.
+WebAssembly writes the descriptor table while the checker suppresses speculative diagnostics from lowering.
+The image writer must still report its own refusal once. A failed scratch allocation need not set a refusal in the private constant view.
 
 Emit string and slice addresses from the text descriptor, even when the visible length is zero. Only a `cstring` needs a NUL after its visible bytes. It can borrow a file's terminator at the end of the file. An earlier range uses a separate terminated copy.
 
@@ -212,6 +258,7 @@ A Linux program in formula is a module in an ELF wrapper. So the code that a tes
 - **Source breakpoints after external linking.** With `-g --emit obj`, keep the same amd64 statement locations in ELF and COFF. A declaration alone cannot distinguish two statements in a procedure. DWARF uses section offsets. CodeView groups consecutive rows by source file and uses offsets relative to the procedure. Preserve source changes within a procedure, including expanded calls. Debug data must leave the code bytes unchanged.
   Each CodeView line contribution names its own procedure symbol. A relocation against the common `.text` symbol gives LLVM the same linkage name for all contributions. LLVM then rejects the second one.
   A Formula object can be the only source of debug records in a Windows executable. LLDB's native PDB reader requires an ID stream even when the program has no type information. Emit CodeView build information for the source unit so LLD creates that stream. Use the recorded source path and omit host-specific build paths. A second object from another compiler can hide this omission.
+  Windows qualification must stop the running program at a source line and resume it. A resolved breakpoint alone does not test the loader's addresses.
 - **No second reader for modus.** The wrapper reads the module format only in the stub, at the start, for the rebases and the import slots; the modus loader is the reader that `validate` defines. The test of the wrapper runs `module.validate` on each module that it wraps.
 
 ## The in-memory runner of the tests
@@ -238,6 +285,28 @@ The tests of the backend run its code with no file. The test harness of the comp
 - **It is not the ELF wrapper of a module.** It writes the image itself, with no module file. The system calls come through `intrinsics.syscall`.
 
 ## The first module
+
+The direct Modus writer describes each parameter as one integer word. Each result occupies one word or no word.
+A callable export must match this description. A by-value array can consume a whole stack block even when the procedure has only one parameter.
+The old wrapper called the body without that block. It read the saved frame pointer as the first argument.
+Refuse call forms that the writer cannot describe. Report the export by name. Preserve pointer arguments and the kernel entry that never returns.
+The compiler and `module_image.module_file` must reject the first parameter past `modus.PARAMETER_CAPACITY`.
+Dropping the tail changes the call even though the file passes the format checks.
+The loader supplies no Formula context. Reject a procedure that reads the incoming context, including a read through a callee.
+An indirect call through a procedure type with an implicit context can read it too. Preserve that requirement through direct calls.
+An assignment to the context or a fresh local context supplies the register within its scope.
+An export can establish a context of its own. Validate the use that the checker propagates through the call graph.
+An implicit check in a Formula procedure can also need the failure handler. The caller has no context register to lend.
+Use the module's default record for that path. Preserve the caller's register on return. A local context still takes precedence.
+The loader maps data before the first call. It does not run the startup code of an executable.
+Store the program's constant context defaults with the initialized globals, including their relocations.
+An `any` that borrows a global needs its address and its concrete type ID. Resolve the address in the same way as `&global`.
+Keep the addend for a field or array element. Do not copy the value into a second object.
+Refuse a default that needs execution with E7096. Leaving the slot at zero changes the result of `context_default()` and `push_context()`.
+The format carries an integer word with no boolean tag. Convert a boolean argument from the entire word at the export boundary.
+Zero means false. Any other word means true. Return a boolean as zero or one.
+The host test runner passes no arguments. It must check the entry description before calling it.
+A boot loader can supply an argument to a kernel entry. The compiler must keep that parameter in the module.
 
 `examples/first_module` is the first module of modus that formula writes. Its build program compiles the module `src`, whose procedure `entry` returns 42, then:
 
@@ -331,6 +400,11 @@ The boot program of modus is an EFI application: a PE32+ file that the firmware 
 A build never stops with no reason. Each refusal of the code generator and of a writer is an error that names its subject and its cause.
 
 - **A write of the file** gives the path and why the system refused (`codegen.output_file_write`, `checker.sys_write_file_failure`): ``cannot write `build/program`: a running program holds it``. The reasons are: its folder does not exist, it is a folder, the access is denied, a running program holds it, the disk is full, the file system is read-only, and the name is too long; another one gives its number. `compiler.output_write` of a build program gives the same error at its call, and still returns false. A refused name (`..`, an absolute path, an empty name) names itself.
+  On Linux, a write beyond `RLIMIT_FSIZE` sends `SIGXFSZ` to the writing thread and returns `EFBIG`.
+  The compiler blocks that signal on the writing thread so the staged IR can report E7039 and remove the incomplete file.
+  After `EFBIG`, consume one pending `SIGXFSZ` before restoring the mask if the caller did not already block it.
+  Linux takes the writing thread's pending signal first. Leave an already blocked signal pending for the caller.
+  The wait matches the signal number. It cannot distinguish an unrelated concurrent `SIGXFSZ` if the write did not queue its own signal.
 - **An allocation** that the arena refused names its size and what it holds (`codegen.codegen_allocated`): ``the arena of the code generator cannot give `1048576` bytes to the code``. A growth of a buffer of the main thread that failed (`failed`, `overflowed`), or a relocation of the data that was lost, gives the same error after the emission (`codegen_buffers_kept`, `Data_Reloc_List.lost`). Until 2026-12-10 nothing read these after the emission, so such a program was written with lost bytes.
 - **An import** that its DLL lacks names the procedure and the DLL that exports it (`windows_exports_check`).
 - **An error counted with no text** is a fault of formula: `build_failed` then says so with its phase, ``the phase `generate` failed with an error that has no text``. Until 2026-12-10 such a build ended with "generate stopped" alone.

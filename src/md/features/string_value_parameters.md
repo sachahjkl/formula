@@ -40,6 +40,9 @@ After a modification, intern the resulting pair before instance lookup.
 A partial record retains its typed keys, including named arguments.
 Names use the type and both hexadecimal words so allocation order cannot affect the output.
 Ordinary baked procedure arguments already retain complete compile-time values.
+An explicit bake of a polymorphic value parameter must produce a key that an ordinary call can use.
+If the value has no key representation, report E6124 at the baked argument before publishing the specialization.
+An array or record value can still bind an ordinary baked parameter.
 
 ## Refused
 
@@ -57,6 +60,16 @@ Ordinary baked procedure arguments already retain complete compile-time values.
 - The same program built on 1 thread and on 16 threads gives the same bytes and the same result.
 - The errors: a runtime string for a procedure or record and a number for a string parameter.
 - `tests/error_string_value_parameters.fm` holds the errors; `tests/stdlib_utf16.fm` uses `utf16.literal` with a literal, a constant and a join.
+
+## String joins in argument inquiries
+
+An inquiry can leave a runtime argument or an optional key unread. The join still
+needs constant text for every operand. A checked string `#run` can supply text
+later. A pending condition alone says nothing about the text it selects.
+If the condition is known, only the selected branch supplies text. Otherwise,
+an unread join needs proof for both possible branches. A required key can
+settle the condition and check the selected branch on replay.
+Inspection must neither run the condition nor publish a key request.
 
 ## Measures
 

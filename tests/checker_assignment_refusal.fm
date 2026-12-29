@@ -1,0 +1,254 @@
+#module checker_assignment_refusal
+
+#import "formula:checker"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+address_source :: `#module app
+exercise :: proc() {
+	items: [4]int
+	value := 0
+	other := 0
+	items[{
+		value = 1;
+		other = 2;
+		_ = other;
+		_ = &other;
+		defer { _ = value };
+		if other != 3 do break;
+		0
+	}], _ = 3, 4
+}
+`
+
+target_source :: `#module app
+Callback :: proc [..]() -> int
+answer :: proc() -> int { return 7 }
+mixed :: proc(value: int) -> Callback {
+	borrowed: Callback = answer
+	captured := proc [value]() -> int { return value }
+	first, second, third, fourth := 1, 2, 3, 4
+	result := borrowed
+	first, second, third, fourth, result = 5, 6, 7, 8, captured
+	return result
+}
+mandatory :: proc(value: int) -> Callback {
+	borrowed: Callback = answer
+	captured := proc [value]() -> int { return value }
+	first, second, third, fourth := borrowed, borrowed, borrowed, borrowed
+	result := borrowed
+	first, second, third, fourth, result = captured, captured, captured, captured, captured
+	return result
+}
+`
+
+Address_Storage :: enum { Inputs, Writes, Jump_Changes, Jumps }
+
+prepare_fixture :: proc(test: ^testing.T, program: ^checker.Program, source: string) -> bool {
+	sources := [1]checker.Source_Override {{path = "app/main.fm", .source}}
+	table   := checker.Source_Table {files = sources[:]}
+	program.thread_count = 1
+	if !testing.expect(test, checker.source_table_bind(program, &table)) do return false
+	defer program.source_table = nil
+	loaded := checker.load_program(program, "app") && checker.prepare_analysis(program)
+	if !testing.expect(test, loaded, checker.program_error_text(program, false)) do return false
+	checker.register_declarations(program)
+	checker.prepare_declarations(program)
+	checker.resolve_declarations(program, 1)
+	return testing.expect(test, program.error_count == 0, checker.program_error_text(program, false))
+}
+
+@(test)
+address_refusal_restores_its_inputs :: proc(test: ^testing.T) {
+	for storage in Address_Storage do check_address_refusal(test, storage)
+}
+
+check_address_refusal :: proc(test: ^testing.T, storage: Address_Storage) {
+	arena, reserved := os.arena_reserve(64 << 20)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	if !prepare_fixture(test, &program, address_source) do return
+
+	symbol := checker.lookup_module_symbol(&program, 0, "exercise")
+	if !testing.expect(test, symbol != 0) do return
+	procedure := program.symbols[symbol]
+	nodes     := program.files[procedure.file_index].ast.nodes
+	body: checker.Body_Checker
+	checker.body_checker_init(&body, &program, procedure.file_index, 0, symbol, procedure.type_id)
+	flow_storage: checker.Flow_Storage
+	checker.flow_begin(&body, &flow_storage)
+	statement := nodes[nodes[procedure.decl_node].c].a
+
+	for _ in 0..<3 {
+		checker.check_stmt(&body, statement)
+		statement = nodes[statement].next
+	}
+
+	if !testing.expect_value(test, body.scope_count, u32(3)) do return
+	body.loop_depth = 1
+	checker.flow_target_begin(&body, statement, .Loop)
+	bindings := checker.body_bindings(&body)
+	bindings[1].last_loop_read = body.flow.loop_start
+	bindings[2].marks         |= checker.BINDING_PROBE
+	before     := [3]checker.Scope_Binding {bindings[0], bindings[1], bindings[2]}
+	loop_start := body.flow.loop_start
+	parent: checker.Flow_Address
+	body.flow.address = &parent
+
+	empty: memory.Arena
+	refuse := memory.fixed_arena_allocator(&empty)
+	address := checker.Flow_Address {
+		inputs  = {allocator = context.temp_allocator},
+		jumps   = {allocator = context.temp_allocator},
+		changes = {allocator = context.temp_allocator},
+	}
+	defer collections.stack_release(&address.inputs)
+	defer collections.stack_release(&address.jumps)
+	defer collections.stack_release(&address.changes)
+	inputs: [1]checker.Flow_Input
+	jumps        := [1]checker.Flow_Address_Jump {{target = 7, end_change = 1}}
+	changes      := [3]checker.Flow_Jump_Change {{binding = 8}, {}, {}}
+	jump_refusal := storage == .Jump_Changes || storage == .Jumps
+	if jump_refusal {
+		address.jumps       = collections.stack_make(jumps, refuse)
+		address.jumps.count = 1
+		capacity       := 2 if storage == .Jump_Changes else 3
+		address.changes = collections.stack_make(changes[:capacity], refuse)
+		address.changes.count = 1
+	}
+	switch storage {
+	case .Inputs: address.inputs = collections.stack_make(inputs, refuse)
+	case .Writes:
+		body.flow.writes.allocator = refuse
+		body.flow.writes.capacity  = body.flow.writes.count + 2
+	case .Jump_Changes, .Jumps:
+	}
+
+	address_result: checker.Flow_Operand
+	recording := checker.Closure_Defer_Recording {owner = &body, steps = {allocator = memory.arena_allocator(&arena)}}
+	_, valid  := checker.flow_check_list_target(&body, nodes[statement].a, &recording, &address, &address_result)
+	testing.expect(test, valid)
+	testing.expect(test, !body.flow.on, "The selected allocation must stop A0002")
+	testing.expect_value(test, program.error_count, u32(0))
+	testing.expect(test, body.flow.address == &parent && body.flow.reachable)
+	testing.expect_value(test, body.flow.journal.count, u32(0))
+	testing.expect_value(test, body.flow.nesting, u32(1))
+	testing.expect_value(test, body.flow.targets.count, u32(1))
+	testing.expect_value(test, body.flow.loop_start, loop_start)
+
+	for previous, index in before {
+		binding := bindings[index]
+		testing.expect(test, binding.value == previous.value && binding.target_input == previous.target_input)
+		testing.expect(test, binding.marks & ~checker.BINDING_UNREAD == previous.marks & ~checker.BINDING_UNREAD)
+		testing.expect_value(test, binding.last_loop_read, previous.last_loop_read)
+	}
+
+	installed := u32(1) if storage == .Inputs else u32(2) if storage == .Writes else u32(4)
+	testing.expect_value(test, address.inputs.count, installed)
+	if jump_refusal {
+		testing.expect(test, address.jumps.count == 1 && address.jumps.items[0].target == 7)
+		testing.expect(test, address.changes.count == 1 && address.changes.items[0].binding == 8)
+	} else {
+		testing.expect(test, address.jumps.count == 0 && address.changes.count == 0)
+	}
+	testing.expect_value(test, program.locals[bindings[2].local_id].dead_write, u32(0))
+}
+
+@(test)
+replay_refusal_restores_the_jump_journal :: proc(test: ^testing.T) {
+	for snapshot in ([2]bool { false, true }) do check_jump_replay_refusal(test, snapshot)
+}
+
+check_jump_replay_refusal :: proc(test: ^testing.T, snapshot: bool) {
+	program: checker.Program
+	bindings := [2]checker.Scope_Binding {
+		{local_id = 0, marks = checker.BINDING_PENDING, value = 1},
+		{local_id = 1, marks = checker.BINDING_PENDING, value = 2},
+	}
+	body := checker.Body_Checker {program = &program, scope_count = 2, spilled_bindings = raw_data(bindings[:])}
+	storage: checker.Flow_Storage
+	checker.flow_begin(&body, &storage)
+	checker.flow_target_begin(&body, 0, .Loop)
+	empty: memory.Arena
+	refuse := memory.fixed_arena_allocator(&empty)
+	journal: [1]checker.Flow_Entry
+	if snapshot {
+		body.flow.entries.allocator = refuse
+		body.flow.entries.capacity  = body.flow.entries.count + 1
+	} else {
+		body.flow.journal = collections.stack_make(journal, refuse)
+	}
+	jumps   := [1]checker.Flow_Address_Jump {{target = 0, end_change = 2}}
+	changes := [2]checker.Flow_Jump_Change {{binding = 0, local_id = 0, input = 9}, {binding = 1, local_id = 1, input = 9}}
+	address := checker.Flow_Address {
+		jumps   = {items = raw_data(jumps[:]), count = 1, capacity = 1},
+		changes = {items = raw_data(changes[:]), count = 2, capacity = 2},
+	}
+	checker.flow_apply_list_target(&body, &address, {end_jump = 1})
+	testing.expect(test, !body.flow.on && program.error_count == 0)
+	testing.expect_value(test, body.flow.journal.count, u32(0))
+	testing.expect(test, bindings[0].value == 1 && bindings[0].marks == checker.BINDING_PENDING)
+	testing.expect(test, bindings[1].value == 2 && bindings[1].marks == checker.BINDING_PENDING)
+	testing.expect_value(test, body.flow.entries.count, u32(1))
+	target := body.flow.targets.items[0]
+	testing.expect(test, target.break_count == 0 && target.exits == 0)
+	testing.expect(test, target.continue_count == 0 && target.continues == 0)
+}
+
+@(test)
+target_growth_keeps_the_required_effects :: proc(test: ^testing.T) {
+	for name in ([2]string { "mixed", "mandatory" }) {
+		for track in ([2]bool { true, false }) do check_target_refusal(test, name, track)
+	}
+}
+
+check_target_refusal :: proc(test: ^testing.T, name: string, track: bool) {
+	arena, reserved := os.arena_reserve(64 << 20)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	if !prepare_fixture(test, &program, target_source) do return
+	symbol := checker.lookup_module_symbol(&program, 0, name)
+	if !testing.expect(test, symbol != 0) do return
+	procedure := program.symbols[symbol]
+	nodes     := program.files[procedure.file_index].ast.nodes
+	body: checker.Body_Checker
+	checker.body_checker_init(&body, &program, procedure.file_index, 0, symbol, procedure.type_id)
+	_, added := checker.body_add_local(&body, "value", checker.TYPE_INT, true, 0)
+	if !testing.expect(test, added) do return
+	flow_storage: checker.Flow_Storage
+	if track do checker.flow_begin(&body, &flow_storage)
+	statement := nodes[nodes[procedure.decl_node].c].a
+
+	for _ in 0..<4 {
+		checker.check_stmt(&body, statement)
+		statement = nodes[statement].next
+	}
+
+	if !testing.expect(test, program.error_count == 0, checker.program_error_text(&program, false)) do return
+
+	writes := body.flow.writes.count
+	empty: memory.Arena
+	push_context (temp_allocator = memory.fixed_arena_allocator(&empty)) {
+		checker.check_stmt(&body, statement)
+	}
+	bindings := checker.body_bindings(&body)
+	if name == "mixed" {
+		testing.expect(test, program.error_count == 0 && !body.flow.on)
+		checker.check_stmt(&body, nodes[statement].next)
+		testing.expect(test, program.diagnostic_count == 1 && program.diagnostics[0].rule_id == "E5051")
+	} else {
+		testing.expect(test, program.error_count == 1 && program.diagnostic_count == 1 && program.diagnostics[0].rule_id == "E5004")
+
+		for index in 3..<body.scope_count do testing.expect(test, !program.locals[bindings[index].local_id].holds_local_closure)
+
+		testing.expect(test, body.closure_targets.count == 0 && body.flow.writes.count == writes)
+	}
+}

@@ -117,6 +117,7 @@
           ./nix/modus-explicit-discards.patch
           ./nix/modus-git-imports.patch
           ./nix/modus-iwl-firmware-u64.patch
+          ./nix/modus-unnamed-enum-values.patch
         ];
       };
       FORMULA_LINUX_INTERPRETER = linuxInterpreter;

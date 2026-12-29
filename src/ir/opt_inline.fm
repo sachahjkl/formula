@@ -1,9 +1,9 @@
 #module ir
 
-// SSA procedure inlining for small leaf and hot helper callees. Each callee is lowered and optimized once for a worker
-// of the code generation, and each caller inlines a copy of that IR (`Inline_Cache`).
+// Each caller inlines a copy of the shared form or prepares the callee in private storage.
 
 #import "std:memory"
+#import "std:os"
 #import "std:lang/parser"
 #import "../checker"
 #import "../backend"
@@ -13,8 +13,6 @@ INLINE_MAX_SPECIALIZED_INSTS :: 160
 INLINE_MAX_NONLEAF\   _INSTS :: 64
 INLINE_MAX_CALLER\    _INSTS :: 4096
 INLINE_LOWER_MAX_VALUES :: u32(512)
-// The callees that one caller prepares itself, because the inlining inside their deep form met that caller.
-INLINE_MAX_OWN :: 64
 INLINE_MAX_RETURNS :: 16
 
 // A callee with more locals than this is too large to inline: its lowering would pass `INLINE_LOWER_MAX_VALUES`.
@@ -24,8 +22,7 @@ INLINE_SHARED_MAX_VALUES :: 16
 INLINE_SELF_MAX_PARAMETERS :: 2
 INLINE_SELF_MAX_SITES :: 2
 
-// `Inline_Cache.refused`: the inliner never takes the symbol: a static rule, or its lowering or its legalization
-// refuses it.
+// Only a static rule, the inlining limit or a target restriction can exclude a symbol across callers.
 INLINE_CACHE_NEVER :: u8(1)
 
 // One form of a callee, prepared once and kept in the arena of the cache.
@@ -61,13 +58,6 @@ inline_cache_tables_make :: proc(cache: ^Inline_Cache, arena: ^memory.Arena, sym
 	cache.deep = cache.base[symbol_count:]
 	cache.symbol_count = symbol_count
 	return true
-}
-
-// A callee that one caller prepared itself.
-Inline_Own :: struct {
-	symbol:   u32,
-	size:     Inline_Size,
-	function: Ir_Function,
 }
 
 inline_refused :: proc(cache: ^Inline_Cache, symbol: u32) -> bool #no_bounds_check {
@@ -109,9 +99,14 @@ inline_form_size :: proc(function: ^Ir_Function) -> Inline_Size #no_bounds_check
 	return .Normal if instruction_count <= INLINE_MAX_CALLEE_INSTS else .Specialized
 }
 
-// Lowers `symbol` into `arena` for the inliner, legalizes it for the machine (the callee joins IR that the legalization
-// has rewritten), and runs the passes of the base form. `refused` when the lowering or the legalization refuses it.
-inline_prepare_base :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol: u32) -> (function: Ir_Function, refused: bool) {
+// Only the value limit and target restrictions give a shared refusal. An unsupported construct
+// keeps its own diagnostic when the compiler lowers the callee.
+@(private = "file")
+Inline_Preparation :: enum { Ready, Refused, Unsupported, Storage }
+
+@(private = "file")
+@(require_results)
+inline_prepare_base :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol: u32) -> (function: Ir_Function, status: Inline_Preparation) {
 	failure: Lower_Failure
 	{
 		// The caller can rewind this arena after lowering. A new line table must not survive that rewind.
@@ -120,12 +115,21 @@ inline_prepare_base :: proc(arena: ^memory.Arena, program: ^checker.Program, sym
 		defer if protect_lines do program.lines_shared = false
 		function, failure = lower_procedure(arena, program, symbol, INLINE_LOWER_MAX_VALUES)
 	}
-	if failure.refused || backend.legalize(&function, program.machine).refused do return function, true
+	switch failure.reason {
+	case .None:
+	case .Value_Limit: return {}, .Refused
+	case .Construct: return {}, .Unsupported
+	case .Storage: return {}, .Storage
+	}
+	if rejection := backend.legalize(&function, program.machine); rejection.refused {
+		if rejection.storage do return {}, .Storage
+		return {}, .Refused
+	}
 	_ = opt_debug_checks_remove(&function)
-	_ = sroa_promote(&function)
-	_ = opt_fold_and_cfg(&function, true, merge_chains = true)
+	if _, prepared := sroa_promote(&function); !prepared do return {}, .Storage
+	if _, prepared := opt_fold_and_cfg(&function, true, merge_chains = true); !prepared do return {}, .Storage
 	_ = opt_devirtualize_calls(&function, program)
-	return function, false
+	return function, .Ready
 }
 
 // True when `function` contains at least one direct non-cold `.Call` eligible for inlining.
@@ -151,16 +155,14 @@ inline_form :: proc(cache: ^Inline_Cache, program: ^checker.Program, symbol: u32
 		base = inline_form(cache, program, symbol, false, scratch)
 		if base == nil do return nil
 	}
-	raw_form, ok_form := memory.arena_allocate_bytes(&cache.arena, size_of(Inline_Form), align_of(Inline_Form))
-	if !ok_form do return nil
-	form := (^Inline_Form)(raw_data(raw_form))
+	form: Inline_Form
 	if deep {
 		form.refused = base.refused
-		if base.refused do return inline_form_publish(slot, form)
+		if base.refused do return inline_form_publish(cache, slot, &form)
 		if !inline_has_direct_call(&base.function) {
 			form.size = base.size
 			if base.size != .Refused do form.function = base.function
-			return inline_form_publish(slot, form)
+			return inline_form_publish(cache, slot, &form)
 		}
 	}
 	mark := memory.arena_mark(scratch)
@@ -170,48 +172,53 @@ inline_form :: proc(cache: ^Inline_Cache, program: ^checker.Program, symbol: u32
 		callee       = base.function
 		callee.arena = scratch
 		met         := U32_List {}
-		deepened    := opt_inline_calls(&callee, program, cache, 1, 0, &met, copy_extra_values = 512)
-		if callee.arena == nil do return nil
-		if met.count > 0 {
-			raw_met, ok_met := memory.arena_allocate_bytes_uninitialized(&cache.arena, int(met.count) * 4, 4)
-			if !ok_met do return nil
-			_        = memory.bytes_copy(raw_met, ([^]u8)(met.items)[:int(met.count) * 4])
-			form.met = ([^]u32)(raw_data(raw_met))[:met.count]
-		}
+		deepened, prepared := opt_inline_calls(&callee, program, cache, 1, 0, &met, copy_extra_values = 512)
+		if !prepared do return nil
+		if met.count > 0 do form.met = met.items[:met.count]
 		if !deepened {
 			form.size = base.size
 			if base.size != .Refused do form.function = base.function
-			return inline_form_publish(slot, form)
+			return inline_form_publish(cache, slot, &form)
 		}
 	} else {
-		callee, form.refused = inline_prepare_base(scratch, program, symbol)
-		if form.refused do return inline_form_publish(slot, form)
+		status: Inline_Preparation
+		callee, status = inline_prepare_base(scratch, program, symbol)
+		if status == .Storage || status == .Unsupported do return nil
+		form.refused = status == .Refused
+		if form.refused do return inline_form_publish(cache, slot, &form)
 	}
 	form.size = inline_form_size(&callee)
 	// No caller inlines a deep form that does not fit, so it keeps no IR. A base form that does not fit keeps it: its
 	// deep form, and a caller that the deep form met, start from it.
-	if form.size != .Refused || !deep {
-		copied, ok_copy := ir_function_copy(&cache.arena, &callee, true)
-		if !ok_copy do return nil
-		form.function = copied
-	}
-	return inline_form_publish(slot, form)
+	return inline_form_publish(cache, slot, &form, &callee if form.size != .Refused || !deep else nil)
 }
 
-// Publishes `form` in `slot`, or gives the form that another worker published first: both are the same IR.
-inline_form_publish :: proc(slot: ^Atomic(u64), form: ^Inline_Form) -> ^Inline_Form {
-	previous, swapped := slot.compare_exchange(0, u64(uintptr(rawptr(form))), .Acq_Rel, .Acquire)
+// Nested calls can publish other forms. Take the mark only after those calls finish.
+@(private = "file")
+inline_form_publish :: proc(cache: ^Inline_Cache, slot: ^Atomic(u64), form: ^Inline_Form, source: ^Ir_Function = nil) -> ^Inline_Form {
+	mark      := memory.arena_mark(&cache.arena)
+	published := false
+	defer if !published do memory.arena_reset(&cache.arena, mark)
+	saved := memory.arena_allocate(&cache.arena, Inline_Form) or { return nil }
+	saved^ = form^
+	if len(form.met) > 0 {
+		saved.met = memory.arena_allocate_slice_uninitialized(&cache.arena, u32, len(form.met)) or { return nil }
+		_         = memory.bytes_copy(memory.slice_to_bytes(saved.met), memory.slice_to_bytes(form.met))
+	}
+	if source != nil do saved.function = ir_function_copy(&cache.arena, source, true) or { return nil }
+	previous, swapped := slot.compare_exchange(0, u64(uintptr(rawptr(saved))), .Acq_Rel, .Acquire)
 	if !swapped do return (^Inline_Form)(rawptr(uintptr(previous)))
-	return form
+	published = true
+	return saved
 }
 
 // Adds `symbol` to the callees that a deep form met, once.
-inline_met_add :: proc(arena: ^memory.Arena, met: ^U32_List, symbol: u32) #no_bounds_check {
+inline_met_add :: proc(arena: ^memory.Arena, met: ^U32_List, symbol: u32) -> bool #no_bounds_check {
 	for index in u32(0)..<met.count {
-		if met.items[index] == symbol do return
+		if met.items[index] == symbol do return true
 	}
 
-	u32_list_push(arena, met, symbol)
+	return u32_list_push(arena, met, symbol)
 }
 
 inline_met_holds :: proc(met: []u32, symbol: u32) -> bool #no_bounds_check {
@@ -274,7 +281,7 @@ opt_devirtualize_calls :: proc(function: ^Ir_Function, program: ^checker.Program
 
 Inline_Decision :: enum {
 	Inlined, Recursive, Invalid_Callee, Cached_Refusal, Ineligible, Simd_Variant, Cold,
-	No_Body, Inline_Disabled, Preparation_Failed, Callee_Budget, Missing_Result_Slot, Caller_Budget, No_Work_Memory,
+	No_Body, Inline_Disabled, Preparation_Failed, Callee_Budget, Missing_Result_Slot, Caller_Budget,
 }
 
 @(private = "file")
@@ -378,20 +385,20 @@ inline_specialized_arguments :: proc(function: ^Ir_Function, call: Value_Id) -> 
 // Inlines the small callees of `function`. At depth 0 it takes the deep form of each callee from `cache`; at depth 1,
 // inside a deep form, the base form. Ordinary inlining skips calls to the current function and its parent.
 // A caller that the deep form met prepares that callee itself, with itself skipped.
-// A nonzero `copy_extra_values` means the function holds shared arrays. A failed copy clears the function.
+// A nonzero `copy_extra_values` means the function holds shared arrays. Only a complete copy can replace them.
 // The deep form sets `met` after it finds a direct call in the base form. With `self_form`, only original self calls
 // take the snapshot, so cloned calls cannot consume another level.
-opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cache: ^Inline_Cache, depth: u32 = 0, parent_sym: u32 = 0, met: ^U32_List = nil, copy_extra_values: u32 = 0, observer: ^Optimize_Observer = nil, self_form: ^Ir_Function = nil) -> bool #no_bounds_check {
-	if program.symbols[function.symbol_id].simd_bytes != 0 do return false
-	if ir_value_work(function) >= INLINE_MAX_CALLER_INSTS || (met == nil && !inline_has_direct_call(function)) do return false
+opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cache: ^Inline_Cache, depth: u32 = 0, parent_sym: u32 = 0, met: ^U32_List = nil, copy_extra_values: u32 = 0, observer: ^Optimize_Observer = nil, self_form: ^Ir_Function = nil) -> (bool, bool) #no_bounds_check {
+	if program.symbols[function.symbol_id].simd_bytes != 0 do return false, true
+	if ir_value_work(function) >= INLINE_MAX_CALLER_INSTS || (met == nil && !inline_has_direct_call(function)) do return false, true
 
 	had_nops := function.has_nops
 	original_value_count := function.value_count
 	any_inlined   := false
 	shared_arrays := copy_extra_values != 0
-	own: [INLINE_MAX_OWN]Inline_Own = ---
-	own_count := u32(0)
-	single: Ir_Function = ---
+	scratch: memory.Arena
+	defer os.arena_release(scratch)
+	prepared: Ir_Function = ---
 	orig_succs: [IR_MAX_SUCCESSORS]Block_Id = ---
 	ret_vals: [INLINE_MAX_RETURNS]Value_Id  = ---
 	// The caller budget also bounds each callee's value count.
@@ -407,7 +414,7 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 			callee_sym := function.operand_a[v]
 			if self_form != nil && (callee_sym != function.symbol_id || u32(v) >= original_value_count) do continue
 			// Each call that a deep form meets, before any rule skips it: a caller among them would be skipped here.
-			if met != nil do inline_met_add(function.arena, met, callee_sym)
+			if met != nil do inline_met_add(function.arena, met, callee_sym) or_return
 			budget := inline_callee_budget(program, cache, observer, v, callee_sym, function.symbol_id, parent_sym, self_form != nil)
 			if budget == .Refused do continue
 			callee_ir: ^Ir_Function
@@ -425,85 +432,58 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 				callee_ir   = &form.function
 				callee_size = form.size
 			} else {
-				found := false
-
-				for index in u32(0)..<own_count {
-					if own[index].symbol == callee_sym {
-						callee_ir   = &own[index].function
-						callee_size = own[index].size
-						found       = true
-						break
-					}
-				}
-
-				if !found {
-					callee_mark := memory.arena_mark(function.arena)
-					prepared: Ir_Function
-					refused    := false
-					copy_extra := u32(0)
-					base       := inline_form(cache, program, callee_sym, false, function.arena)
-					if base != nil {
-						refused = base.refused
-						if !refused {
-							prepared       = base.function
-							prepared.arena = function.arena
-							copy_extra     = 256
-						}
-					} else {
-						prepared, refused = inline_prepare_base(function.arena, program, callee_sym)
-					}
-					if refused {
+				// Later passes need the same space after a cache hit and a local preparation.
+				if raw_data(scratch.buffer) == nil {
+					scratch = checker.scratch_reserve(program, checker.WORKER_ARENA_RESERVE) or {
 						observe_inline(observer, v, callee_sym, .Preparation_Failed)
-						memory.arena_reset(function.arena, callee_mark)
-						inline_refuse(cache, callee_sym)
-						continue
-					}
-					if depth == 0 {
-						_ = opt_inline_calls(&prepared, program, cache, 1, function.symbol_id, copy_extra_values = copy_extra)
-						if prepared.arena == nil {
-							observe_inline(observer, v, callee_sym, .Preparation_Failed)
-							memory.arena_reset(function.arena, callee_mark)
-							continue
-						}
-					}
-					callee_size = inline_form_size(&prepared)
-					if callee_size == .Refused do memory.arena_reset(function.arena, callee_mark)
-					if own_count < INLINE_MAX_OWN {
-						own[own_count] = Inline_Own {symbol = callee_sym, size = callee_size, function = prepared}
-						callee_ir      = &own[own_count].function
-						own_count     += 1
-					} else {
-						single    = prepared
-						callee_ir = &single
+						return false, false
 					}
 				}
+				memory.arena_clear(&scratch)
+				status     := Inline_Preparation.Ready
+				copy_extra := u32(0)
+				base       := inline_form(cache, program, callee_sym, false, &scratch)
+				if base == nil {
+					prepared, status = inline_prepare_base(&scratch, program, callee_sym)
+				} else if base.refused {
+					status = .Refused
+				} else {
+					prepared       = base.function
+					prepared.arena = &scratch
+					copy_extra     = 256
+				}
+				if status != .Ready {
+					observe_inline(observer, v, callee_sym, .Preparation_Failed)
+					if status == .Storage do return false, false
+					if status == .Refused do inline_refuse(cache, callee_sym)
+					continue
+				}
+				if depth == 0 {
+					_, completed := opt_inline_calls(&prepared, program, cache, 1, function.symbol_id, copy_extra_values = copy_extra)
+					if !completed {
+						observe_inline(observer, v, callee_sym, .Preparation_Failed)
+						return false, false
+					}
+				}
+				callee_ir   = &prepared
+				callee_size = inline_form_size(callee_ir)
 			}
 			if callee_size == .Specialized && .Fused_Multiply_Add in program.machine.operations do callee_size = .Refused
 			if !inline_call_fits(function, v, callee_sym, callee_ir, callee_size, budget, observer) do continue
 			if shared_arrays {
-				copied, ok := ir_function_copy(function.arena, function, false, extra_values = copy_extra_values)
-				function^   = copied
-				if !ok do return false
+				copied       := ir_function_copy(function.arena, function, false, extra_values = copy_extra_values) or_return
+				function^     = copied
 				shared_arrays = false
 			}
 			// Allocate the new block IDs before changing the caller's edges and instruction lists.
-			orig_sc  := ir_block_successors(function, blk, &orig_succs)
-			cont_blk := ir_block_add(function)
-			if cont_blk == 0 {
-				observe_inline(observer, v, callee_sym, .No_Work_Memory)
-				continue
-			}
+			orig_sc    := ir_block_successors(function, blk, &orig_succs)
+			cont_blk   := ir_block_add(function) or_return
 			block_base := function.block_count
 
 			for _ in u32(0)..<callee_ir.block_count {
-				if ir_block_add(function) == 0 do break
+				_ = ir_block_add(function) or_return
 			}
 
-			if function.block_count != block_base + callee_ir.block_count {
-				observe_inline(observer, v, callee_sym, .No_Work_Memory)
-				function.block_count = u32(cont_blk)
-				continue
-			}
 			// Inline `callee_ir` at `(blk, k)`!
 			// A check of the callee reports through the context, which its register holds: the caller keeps that register
 			// for it, also when this call was its last one (`backend.register_allocate`).
@@ -539,13 +519,6 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 				}
 			}
 
-			// Copy string literals if any.
-			str_base := function.string_count
-
-			for si in u32(0)..<callee_ir.string_count {
-				_ = ir_string_add_literal(function, callee_ir.strings[si])
-			}
-
 			// Map floating callee values to caller values.
 			arg_list  := function.operand_c[v]
 			arg_count := function.extra.items[arg_list]
@@ -554,25 +527,21 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 				cop   := callee_ir.ops[cv]
 				ctype := callee_ir.types[cv]
 				if cop == .Constant {
-					vmap[cv] = ir_constant_new(function, ctype, callee_ir.constants[cv])
+					vmap[cv] = ir_constant_new(function, ctype, callee_ir.constants[cv]) or_return
 				} else if cop == .Slot {
-					nv := ir_value_new(function, .Slot, ctype, NO_BLOCK)
+					nv := ir_value_new(function, .Slot, ctype, NO_BLOCK) or_return
 					function.operand_a[nv] = callee_ir.operand_a[cv]
 					function.operand_b[nv] = callee_ir.operand_b[cv]
 					vmap[cv] = nv
 				} else if cop == .Global_Address || cop == .Procedure_Address {
-					nv := ir_value_new(function, cop, ctype, NO_BLOCK)
+					nv := ir_value_new(function, cop, ctype, NO_BLOCK) or_return
 					function.operand_a[nv] = callee_ir.operand_a[cv]
 					vmap[cv] = nv
 				} else if cop == .Rodata_Address {
-					nv := ir_value_new(function, .Rodata_Address, ctype, NO_BLOCK)
-					// Find exact string index in caller.
-					sidx := callee_ir.operand_a[cv]
-					if sidx < callee_ir.string_count {
-						function.operand_a[nv] = ir_string_add_literal(function, callee_ir.strings[sidx])
-					} else {
-						function.operand_a[nv] = str_base
-					}
+					nv    := ir_value_new(function, .Rodata_Address, ctype, NO_BLOCK) or_return
+					index := callee_ir.operand_a[cv]
+					if index >= callee_ir.string_count do return false, false
+					function.operand_a[nv] = ir_string_add_literal(function, callee_ir.strings[index], copy_text = true) or_return
 					vmap[cv] = nv
 				} else if cop == .Parameter {
 					if (callee_ir.flags[cv] & FLAG_PARAM_SRET) != 0 {
@@ -582,7 +551,7 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 						if pidx < arg_count {
 							vmap[cv] = ir_operand(function, Value_Id(function.extra.items[arg_list + 1 + pidx]))
 						} else {
-							vmap[cv] = ir_constant_new(function, ctype, 0)
+							vmap[cv] = ir_constant_new(function, ctype, 0) or_return
 						}
 					}
 				} else {
@@ -601,7 +570,7 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 					cop := callee_ir.ops[cv]
 					if cop == .Nop || cop == .Parameter || cop == .Return do continue
 					if vmap[cv] != NO_VALUE do continue
-					nv := ir_value_new(function, cop, callee_ir.types[cv], dst_blk)
+					nv := ir_value_new(function, cop, callee_ir.types[cv], dst_blk) or_return
 					function.flags[nv]     = callee_ir.flags[cv]
 					function.constants[nv] = callee_ir.constants[cv]
 					// The inlined code still implements the statement that contained the call.
@@ -611,17 +580,17 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 			}
 
 			// Jump from `blk` to the first callee block.
-			j_in := ir_value_new(function, .Jump, .Void, blk)
+			j_in := ir_value_new(function, .Jump, .Void, blk) or_return
 			function.operand_a[j_in] = block_base
-			ir_block_append(function, blk, j_in)
-			block_list_push(function.arena, &function.block_predecessors[block_base], blk)
+			ir_block_append(function, blk, j_in) or_return
+			block_list_push(function.arena, &function.block_predecessors[block_base], blk) or_return
 
 			// Copy block predecessors for callee internal blocks.
 			for cb in u32(0)..<callee_ir.block_count {
 				cpreds := &callee_ir.block_predecessors[cb]
 
 				for pi in u32(0)..<cpreds.count {
-					block_list_push(function.arena, &function.block_predecessors[block_base + cb], Block_Id(block_base + u32(cpreds.items[pi])))
+					block_list_push(function.arena, &function.block_predecessors[block_base + cb], Block_Id(block_base + u32(cpreds.items[pi]))) or_return
 				}
 			}
 
@@ -642,10 +611,10 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 							ret_vals[ret_count] = vmap[rv] if rv < callee_ir.value_count else NO_VALUE
 							ret_count += 1
 						}
-						j_out := ir_value_new(function, .Jump, .Void, dst_blk)
+						j_out := ir_value_new(function, .Jump, .Void, dst_blk) or_return
 						function.operand_a[j_out] = u32(cont_blk)
-						ir_block_append(function, dst_blk, j_out)
-						block_list_push(function.arena, &function.block_predecessors[cont_blk], dst_blk)
+						ir_block_append(function, dst_blk, j_out) or_return
+						block_list_push(function.arena, &function.block_predecessors[cont_blk], dst_blk) or_return
 						continue
 					}
 					nv   := vmap[cv]
@@ -676,7 +645,7 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 					} else if info.field_c == .Block_List && callee_ir.operand_c[cv] != u32(NO_VALUE) {
 						old_list := callee_ir.operand_c[cv]
 						old_len  := callee_ir.extra.items[old_list]
-						new_list := ir_list_add(function, old_len)
+						new_list := ir_list_add(function, old_len) or_return
 
 						for li in u32(0)..<old_len {
 							tb := callee_ir.extra.items[old_list + 1 + li]
@@ -687,7 +656,7 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 					} else if info.field_c == .List && callee_ir.operand_c[cv] != u32(NO_VALUE) {
 						old_list := callee_ir.operand_c[cv]
 						old_len  := callee_ir.extra.items[old_list]
-						new_list := ir_list_add(function, old_len)
+						new_list := ir_list_add(function, old_len) or_return
 
 						for li in u32(0)..<old_len {
 							item := callee_ir.extra.items[old_list + 1 + li]
@@ -696,7 +665,7 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 
 						function.operand_c[nv] = new_list
 					}
-					ir_block_append(function, dst_blk, nv)
+					ir_block_append(function, dst_blk, nv) or_return
 				}
 			}
 
@@ -705,18 +674,18 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 				if ret_count == 1 {
 					ir_replace_with(function, v, ret_vals[0])
 				} else if ret_count > 1 && ret_count == function.block_predecessors[cont_blk].count {
-					rphi  := ir_value_new(function, .Phi, function.types[v], cont_blk)
-					rlist := ir_list_add(function, ret_count)
+					rphi  := ir_value_new(function, .Phi, function.types[v], cont_blk) or_return
+					rlist := ir_list_add(function, ret_count) or_return
 
 					for ri in u32(0)..<ret_count {
 						function.extra.items[rlist + 1 + ri] = u32(ret_vals[ri])
 					}
 
 					function.operand_c[rphi] = rlist
-					ir_insert_before(function, cont_blk, 0, rphi)
+					ir_insert_before(function, cont_blk, 0, rphi) or_return
 					ir_replace_with(function, v, rphi)
 				} else {
-					ir_replace_with(function, v, ir_constant_new(function, function.types[v], 0))
+					ir_replace_with(function, v, ir_constant_new(function, function.types[v], 0) or_return)
 				}
 			} else {
 				ir_nop(function, v)
@@ -728,39 +697,39 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 		}
 	}
 
-	if !any_inlined do return false
+	if !any_inlined do return false, true
 	// Each split already removed its call from the instruction list.
 	function.has_nops = had_nops
 	ir_nops_remove(function)
 	storage: [SROA_MAX_SLOTS]Value_Id = ---
-	slots  := sroa_prepare_slots(function, &storage)
-	_       = sroa_promote_slots(function, slots)
-	folded := opt_fold_and_cfg(function, false)
-	if sroa_promote_slots(function, slots, retry = true) || folded == .Round_Limit {
-		_ = opt_fold_and_cfg(function, true)
+	slots  := sroa_prepare_slots(function, &storage) or_return
+	_       = sroa_promote_slots(function, slots) or_return
+	folded := opt_fold_and_cfg(function, false) or_return
+	if sroa_promote_slots(function, slots, retry = true) or_return || folded == .Round_Limit {
+		_ = opt_fold_and_cfg(function, true) or_return
 	} else {
-		opt_convert_folded_branches(function)
+		opt_convert_folded_branches(function) or_return
 	}
-	return true
+	return true, true
 }
 
-opt_inline_self_calls :: proc(function: ^Ir_Function, program: ^checker.Program, observer: ^Optimize_Observer) -> bool #no_bounds_check {
-	if function.value_count > INLINE_LOWER_MAX_VALUES || function.return_slot != NO_VALUE do return false
+opt_inline_self_calls :: proc(function: ^Ir_Function, program: ^checker.Program, observer: ^Optimize_Observer) -> (bool, bool) #no_bounds_check {
+	if function.value_count > INLINE_LOWER_MAX_VALUES || function.return_slot != NO_VALUE do return false, true
 	call_count := 0
 
 	for call := ir_next_operation(function, .Call); call < function.value_count; call = ir_next_operation(function, .Call, call + 1) {
 		if function.flags[call] != 0 || function.operand_a[call] != function.symbol_id do continue
 		call_count += 1
-		if call_count > INLINE_SELF_MAX_SITES do return false
+		if call_count > INLINE_SELF_MAX_SITES do return false, true
 	}
 
-	if call_count == 0 || function.block_predecessors[0].count != 0 || inline_form_size(function) != .Normal do return false
+	if call_count == 0 || function.block_predecessors[0].count != 0 || inline_form_size(function) != .Normal do return false, true
 	parameter_count := 0
 
 	for parameter := ir_next_operation(function, .Parameter); parameter < function.value_count; parameter = ir_next_operation(function, .Parameter, parameter + 1) {
-		if (function.flags[parameter] & FLAG_PARAM_IN_MEMORY) != 0 do return false
+		if (function.flags[parameter] & FLAG_PARAM_IN_MEMORY) != 0 do return false, true
 		parameter_count += 1
-		if parameter_count > INLINE_SELF_MAX_PARAMETERS do return false
+		if parameter_count > INLINE_SELF_MAX_PARAMETERS do return false, true
 	}
 
 	snapshot := ir_function_copy(function.arena, function, false) or_return

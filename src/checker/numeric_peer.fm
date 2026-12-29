@@ -1,0 +1,239 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+
+Numeric_Path :: struct {
+	file:       File_Id,
+	node:       u32,
+	peer:       u32,
+	float_only: bool,
+}
+
+Numeric_Peer_Scope :: struct {
+	parent: ^Numeric_Peer_Scope,
+	scope:  Scope_Id,
+	depth, bindings, constants, types, usings: u32,
+	poly_bindings, program_constants: u32,
+	constant_prefix: ^Captured_Constant,
+}
+
+Numeric_Peer :: struct {
+	parent:      u32,
+	node:        u32,
+	depth:       u32,
+	type_id:     Type_Id,
+	outer_float: Type_Id,
+	known, float_known, arithmetic, parent_float_only: bool,
+}
+
+save_numeric_scope :: proc(body: ^Body_Checker) -> Numeric_Peer_Scope {
+	p := body.program
+	return {
+		parent = body.numeric_scope,
+		scope = body.current_scope, depth = body.scope_depth, bindings = body.scope_count,
+		constants = body.local_const_count, types = body.local_type_count, usings = body.using_count,
+		poly_bindings = p.poly_binding_count,
+		program_constants = p.local_const_count, constant_prefix = body.constant_prefix,
+	}
+}
+
+// A peer belongs to its operator's scope, even when the run sits inside a block
+// that declares a name before the run.
+probe_numeric_scope :: proc(checker: ^Body_Checker, scope: ^Numeric_Peer_Scope) {
+	p := checker.program
+	// The body can initialize its root after the peer saved its scope.
+	checker.current_scope = BODY_ROOT_SCOPE if scope.scope == NO_SCOPE && checker.lex_scope_count != 0 else scope.scope
+	checker.scope_depth   = scope.depth
+	if checker.scope_count != scope.bindings do checker.local_hash_active = false
+	checker.scope_count       = scope.bindings
+	checker.local_const_count = scope.constants
+	checker.local_type_count  = scope.types
+	checker.using_count       = scope.usings
+	checker.constant_prefix   = scope.constant_prefix
+	// Limit the writable slices so additions cannot overwrite hidden bindings.
+	p.poly_bindings      = p.poly_bindings[:scope.poly_bindings]
+	p.poly_binding_count = scope.poly_bindings
+	p.local_consts       = p.local_consts[:scope.program_constants]
+	p.local_const_count  = scope.program_constants
+}
+
+numeric_path_at :: proc(body: ^Body_Checker, node: u32) -> Numeric_Path #expand {
+	path := body.numeric_path
+	return path if path.node == node && path.file == body.file_index else {}
+}
+
+forward_numeric_path :: proc(body: ^Body_Checker, node, child: u32) #expand {
+	path := numeric_path_at(body, node)
+	body.numeric_path = {file = body.file_index, node = child, peer = path.peer, float_only = path.float_only}
+}
+
+numeric_context_enabled :: proc(body: ^Body_Checker) -> bool #expand {
+	p := body.program
+	return body.ordered_operand_type == nil && !body.unevaluated_operand && !p.checking_probe &&
+	!p.parallel_mode && p.codegen_mode == .None && !constant_dependency_blocked(p) &&
+	p.files[body.file_index].ast.has_typeid_or_run
+}
+
+// Only primitive operators that take a float can pass an outer floating type.
+passes_floating_peer :: proc(token: lexer.Token_Kind) -> bool #expand {
+	return token == .Plus || token == .Minus || token == .Star || token == .Slash
+}
+
+begin_numeric_peer :: proc(body: ^Body_Checker, node, child, peer: u32, arithmetic := false,
+	known := false, type_id := TYPE_INVALID) -> bool {
+	path := numeric_path_at(body, node)
+	p    := body.program
+	if arithmetic {
+		file := p.files[body.file_index]
+		if !passes_floating_peer(file.ast.tokens[file.ast.nodes[node].token].kind) do path = {}
+		kind := file.ast.nodes[peer].kind
+		if (known && type_id == TYPE_UNTYPED_INT) || (!known && (kind == .Expr_Int || kind == .Expr_Char)) {
+			// A proven untyped integer leaves no inquiry to record for this operator.
+			body.numeric_path = {file = body.file_index, node = child, peer = path.peer, float_only = true}
+			return true
+		}
+	}
+	entry := Numeric_Peer {
+		parent = path.peer, parent_float_only = path.float_only, node = peer, depth = body.scope_depth,
+		.known, .type_id, .arithmetic,
+	}
+	if !collections.stack_push(&body.numeric_peers, entry) {
+		storage_error(p, body.file_index, 0, "the arena of the checker is exhausted", "E5004")
+		return false
+	}
+	body.numeric_path = {file = body.file_index, node = child, peer = body.numeric_peers.count}
+	return true
+}
+
+check_binary_left :: proc(body: ^Body_Checker, node, left, right: u32, expected: Type_Id, hint: Operand_Hint) -> Type_Id {
+	path, count := body.numeric_path, body.numeric_peers.count
+	defer {
+		body.numeric_path        = path
+		body.numeric_peers.count = count
+	}
+	if numeric_context_enabled(body) && !begin_numeric_peer(body, node, left, right, arithmetic = true) do return TYPE_INVALID
+	return check_operand_with_hint(body, left, expected, true, hint)
+}
+
+check_binary_right :: proc(body: ^Body_Checker, node, right: u32, expected, left_type: Type_Id, hint: Operand_Hint) -> Type_Id {
+	if left_type != TYPE_UNTYPED_INT || numeric_path_at(body, node).peer == 0 do return check_operand_with_hint(body, right, expected, hint = hint)
+	path, count := body.numeric_path, body.numeric_peers.count
+	defer {
+		body.numeric_path        = path
+		body.numeric_peers.count = count
+	}
+	if !begin_numeric_peer(body, node, right, parser.NO_NODE, arithmetic = true, known = true, type_id = left_type) do return TYPE_INVALID
+	return check_operand_with_hint(body, right, expected, hint = hint)
+}
+
+check_conditional_arm :: proc(body: ^Body_Checker, node, arm, other: u32, expected: Type_Id,
+	other_checked := false, other_type := TYPE_INVALID, hint := Operand_Hint.None) -> Type_Id {
+	path, count := body.numeric_path, body.numeric_peers.count
+	defer {
+		body.numeric_path        = path
+		body.numeric_peers.count = count
+	}
+	if numeric_context_enabled(body) &&
+	!begin_numeric_peer(body, node, arm, other, known = other_checked, type_id = other_type) do return TYPE_INVALID
+	return check_operand_with_hint(body, arm, expected, hint = hint)
+}
+
+// Reuse the type checker, including selection and declaration type dependencies.
+// Neither a pending input nor a type owned by the probe proves a numeric peer.
+numeric_run_type :: proc(body: ^Body_Checker, node: u32, scope: ^Numeric_Peer_Scope, run := parser.NO_NODE) -> (type_id: Type_Id, ready, settled: bool) {
+	p       := body.program
+	operand := p.files[body.file_index].ast.nodes[node]
+	if operand.kind == .Expr_Float do return TYPE_UNTYPED_FLOAT, true, true
+	if operand.kind == .Expr_Int || operand.kind == .Expr_Char do return TYPE_UNTYPED_INT, true, true
+	site_buffer: [4]Default_Site = ---
+	sites := walk_stack_make(site_buffer)
+	defer collections.stack_release(&sites)
+	token := operand.token
+	replayed_input: Ordered_Operand_Input
+
+	for {
+		sites.count = 0
+		query := Operand_Type_Query {
+			hint = .Operator, numeric_context = true, numeric_scope = scope, default_sites = &sites,
+		}
+		_, inspected := probe_expression(p, body.file_index, body, node, token, {kind = .Operand_Type, query = &query})
+		if !inspected || declaration_type_blocked(p) do return TYPE_INVALID, false, false
+		input := query.input
+		if !ordered_operand_pending(input) {
+			if type_is_float(p, query.result) || type_is_integer(p, query.result) do return query.result, true, true
+			return TYPE_INVALID, true, true
+		}
+		// A choice supplies the type; it does not evaluate the selected operand.
+		if run == parser.NO_NODE || p.no_project_execution || input == replayed_input || (input.condition == parser.NO_NODE &&
+			!(input.nested && input.key.node != parser.NO_NODE)) do return TYPE_INVALID, true, false
+		if !ordered_operand_pending(replayed_input) {
+			// A typed run does not need to settle a later value's type.
+			actual, run_inspected, _ := numeric_run_type(body, run, nil)
+			if !run_inspected do return TYPE_INVALID, false, false
+			if actual != TYPE_UNTYPED_INT && actual != TYPE_UNTYPED_FLOAT do return TYPE_INVALID, true, false
+		}
+		errors, cycles := p.error_count, p.cycle_count
+		if !settle_ordered_operand(body, node, token, &query) do return TYPE_INVALID, !projection_interrupted(p, errors, cycles) &&
+		!declaration_type_blocked(p) && !p.waiting_hit && !p.parallel_abort && !p.table_full, false
+		replayed_input = input
+	}
+}
+
+numeric_context_for_run :: proc(body: ^Body_Checker, node: u32) -> (Type_Id, bool) {
+	p    := body.program
+	path := numeric_path_at(body, node)
+	float_only := path.float_only
+	current    := path.peer
+	cache_from := current if float_only else u32(0)
+	scope      := body.numeric_scope
+	result     := TYPE_INVALID
+
+	for current != 0 {
+		peer := &body.numeric_peers.items[current - 1]
+		if float_only && peer.float_known {
+			result = peer.outer_float
+			break
+		}
+		if !peer.known {
+			peer_scope: ^Numeric_Peer_Scope
+			if body.scope_depth != peer.depth {
+				for scope != nil && scope.depth > peer.depth do scope = scope.parent
+
+				if scope == nil || scope.depth != peer.depth do return TYPE_INVALID, true
+				peer_scope = scope
+			}
+			type_id, ready, settled := numeric_run_type(body, peer.node, peer_scope, node)
+			if !ready do return TYPE_INVALID, false
+			if !settled do return TYPE_INVALID, true
+			peer.type_id = type_id
+			peer.known   = true
+		}
+		type_id := peer.type_id
+		if type_id != TYPE_UNTYPED_INT {
+			if type_is_float(p, type_id) || (!float_only && p.types[type_id].kind == .Int) do result = type_id
+			break
+		}
+		if !float_only && (peer.arithmetic || peer.parent_float_only) {
+			float_only = true
+			cache_from = peer.parent
+		}
+		current = peer.parent
+	}
+
+	// Each outer frame needs at most one floating-context proof.
+	for index := cache_from; index != 0 && index != current; {
+		peer := &body.numeric_peers.items[index - 1]
+		peer.float_known = true
+		peer.outer_float = result
+		index = peer.parent
+	}
+
+	if current != 0 && float_only {
+		peer := &body.numeric_peers.items[current - 1]
+		peer.float_known = true
+		peer.outer_float = result
+	}
+	return result, true
+}

@@ -5,11 +5,38 @@ The checker still folds constant expressions. Executing a procedure requires its
 See [compiler architecture](compiler_architecture.md) for the boundary between the checker and the backends.
 The measurements below record the transition from separate AST backends.
 
+The checker records the choices that let it inspect an operand without evaluating it.
+A logical expression still lowers its left operand before producing the short-circuit result.
+A constant ternary choice uses the same branch annotation as a compile-time choice.
+The IR does not infer a choice from incomplete annotations or try to obtain a skipped value.
+
+Static folding reads checked values. An image view borrows the owner's symbols and syntax annotations.
+In `.Static_Data`, leave a request for an unchecked procedure body to the owner.
+Stop before binding locals or changing the symbol, even when the view has enough storage.
+Publishing a body from the view makes the owner skip its own check and can leave a closure journal in temporary storage.
+
 ## Purpose
 
 - **One place gives the semantics of the language**: the lowering from the typed AST to the SSA IR. Each construct of the language (`switch` with patterns, the ternary, `defer`, `using`, `or_return`, closures) is written once, there.
 - **Debug, release, `#run` and each target read the same IR.** A difference between two of them comes from a pass or from an instruction selector, never from a second reading of the source.
 - **A new construct costs one change**, in the lowering. Before step 4 the ternary `Expr_Ternary` appeared at 35 places in 17 files; after it, at 21 places in 13 files, the checker, the lowering, reachability and WASM among them.
+
+## Mode of an IR report
+
+The IR report takes its mode from the checked program because the mode can change the checked body through `target.DEBUG`.
+Test patterns for both modes use a program checked in each mode. Cost reports require a release program.
+The pass inspector explicitly replays release optimization on the debug body to show the passes.
+It uses the original body for debug allocation.
+
+## Procedures without standalone SSA
+
+The backend emits an assembly procedure directly. The checker expands an expansion body at each call site.
+The expansion declaration therefore does not need a checked standalone body.
+When `formula ir` selects either kind of declaration, it prints its name and the reason it has no standalone SSA.
+The same selection applies with or without a name filter. Each matching declaration in scope is listed in symbol order.
+
+An IR pattern needs a standalone body. If the procedure has none, checking the pattern or requesting its IR for rewriting fails with the reason.
+This case differs from an absent procedure and from a refusal while generating IR for a standalone body.
 
 ## Before the transition
 
@@ -32,7 +59,11 @@ error: 387 of 2423 procedures take the AST backend
 
 Since step 4 the same line is the internal error of each refusal, with no flag ("Step 4: one code generator").
 
-- **The refusal place comes from `#caller_location`.** `lower_reject`, `lower_fail` and `lower_refuse` (`ir/lower.fm`) and `ssa_refuse` (`codegen/ssa_emit.fm`) take it as a default parameter, so each of the refusal points names itself with no table of causes to keep. The place is for the report only: each refusal sets `Lower_Failure.refused`, and the report reads that flag. A compiler that gives no place to `#caller_location` (the seed before its fix) then gives a poorer report, never an empty procedure taken for a success.
+- **The refusal place comes from `#caller_location`.** `lower_reject`, `lower_fail` and `lower_refuse` (`ir/lower.fm`) take it as a default parameter.
+  The place is for the report only. Even when the seed compiler supplies no place, `Lower_Failure.reason` prevents the use of an empty procedure.
+  A rejected construct, a storage refusal and the inliner's deliberate value limit have different consequences.
+  Only the limit permits a shared refusal based on the size of the callee. Storage depends on the worker.
+  Only a rejected construct can identify an unresolved dependency during interpretation.
 - **The source line comes from `Lowerer.current_node`**, which `lower_stmt`, `lower_expr_scalar`, `lower_expr_into` and `lower_address` set at entry. Most refusals are in a catch-all `case:`, so the line of the compiler alone does not name the construct.
 - **The first refusal wins.** A later one is a consequence of it.
 - **The report runs on the main thread, in ascending symbol order**, so it is the same for each thread count.
@@ -244,6 +275,12 @@ The base is 6173f30 (the commit before this round), built in release mode; the m
 
 ### Step 2, third round: types and places
 
+- **The end of a procedure with results cannot produce a value.** The checker requires every normal path to return.
+  A structural join can still leave an open block after lowering. End it with a trap, as for a failure handler.
+  Returning a manufactured zero hid missing paths and exposed a successful status to callers.
+  The same rule applies to a `-> !` body. Zero result fields do not authorize a void return from that body.
+  An open join after a non-returning expansion cannot transfer control to its caller.
+
 - **Each type with a run-time layout lowers.** A scalar is one value; any other type is its bytes in memory (`type_is_in_memory`): a slot, a parameter in memory or a return buffer. The gate that refused whole types before a body is gone, so a refusal names the operation that is missing, with its node. A `^volatile T` is a scalar, as each calling convention passes a pointer; `Atomic(T)`, `any`, a raw union, a `bit_set` or a `#simd` of a size with no IR type, and a type of zero bytes are memory, as the AST backend passes them.
 - **A static local** (`@(static)`, `@(thread_local)`) is its global: its place is the `Global_Address` of `Local.static_symbol`, and its declaration does nothing at run time, as the checker gives the data its first value. A nested procedure that names the local reaches the same global.
 - **A thread-local global** is a `Global_Address` too. The selector materializes each `Global_Address` through `emit_global_addr` (`ssa_materialize_gpr`), which gives the TLS address under `--emit obj`; no pass and no selector folds one into an operand of another form.
@@ -257,6 +294,10 @@ The base is 6173f30 (the commit before this round), built in release mode; the m
   This also keeps half-open ranges valid across a word boundary.
 - **`#reverse for`** over a slice or an array counts down from the last index; the key of a typed index counts with it.
 - **`using`**: a field that `using` reaches through pointers follows each pointer that the checker records (`Field_Info.deref_first`), then adds its offset (`lower_field_address`); an identifier that a `using` local or parameter brings into scope is that field of the local.
+- **Union tests use the same representation** for assertions, patterns and type switches.
+  A `#no_nil` union with one variant has no stored tag. Its tag is always zero, even when the payload is nonzero.
+  A nullable union with no stored tag uses its pointer as the presence test.
+  Load a stored tag once for a type switch. A test of the first variant of a `#no_nil` union must still test and bind its payload.
 - **Unions**: `u.(T)` and `m.?` trap unless the union holds the variant, then read the payload at offset 0; the forms with `ok` write `(T, bool)` and `&u.(T)` with `ok` writes `(^T, bool)`. The tag to test is on the node (`node_symbols`), or the tag of the asserted type; a union with no tag holds its variant when it is `#no_nil`, else when its pointer is not nil. `u == nil` tests the tag (the pointer for a union with no tag). A value of a variant becomes a union with no tag as its payload alone.
 - **A `bit_set` of 16 bytes** is two words in memory, bits 0 to 63 then 64 to 127 (`lower_wide_set`): its literal, `~`, the set operators, `op=`, `in`, the comparisons, `card`, `.first` and `.last` work on the two words. **A `bit_field` of 16 bytes** reads and writes a field in its word, and joins the two parts of a field that crosses the words.
 - **`transmute` to a type in memory** copies the bytes of a value of the same size; `{}` is the zero value of any type; a constant string as a `cstring` is the address of its bytes in read-only data, which end with a NUL. Two `cstring` values compare their bytes, not their pointers ([ir_expressions.md](ir_expressions.md)).
@@ -324,7 +365,10 @@ The live `--impure` run of `examples/visualiser` stops with `SIGILL` before and 
 
 ### Step 4: one code generator
 
-- **`emit_procedure` (`codegen/parallel.fm`) is the one seam.** An `#asm` procedure goes to `asm.fm`; every other procedure, closure thunks with them, goes to `ssa_emit_procedure`. A refusal leaves no code and records its `Lower_Failure` in `Codegen.refusal`; a worker keeps it with its task, and the merge reports it on the main thread in symbol order (`procedure_refusal_report`), so the report is the same for each thread count. Then the build fails. The form is the one of the other internal errors of the compiler (`driver_assertion_failed`), the line of the compiler first; here, the first gap below before its fix:
+- **`emit_procedure` (`backend/parallel.fm`) dispatches each native procedure.** On amd64 an `#asm` procedure goes to `asm.fm`; all other procedures, including closure adapters, go to `ssa_emit_procedure`.
+  A worker keeps its `Procedure_Report` with its task. The main thread calls `report_procedure` in symbol order for serial, parallel and retried procedures.
+  A storage error names the stage and the procedure (E7057). A refused construct or operation keeps the internal error and its source location.
+  The build fails in either case. The first gap below had this internal error before its fix:
 
 ```
 formula internal error (src/ir/lower_expr.fm:2634): procedure `main` cannot be compiled at long_fill.fm:4:15 Expr_Int `a: [100]u8 = 7`
@@ -347,7 +391,8 @@ The measure of steps 1 and 2 saw only the procedures of the tests, of the compil
 
 After them the scan gives no internal error, and the benchmarks and the battery give the output of the old compiler. A construct that no scanned file holds can still be an internal error: it names itself, where the old backend took it in silence.
 
-**Left open**: the exit of the plan. `src/codegen` still reads `Ast` node kinds outside `asm.fm`: the reachability walk (`reachability.fm`), the static data of globals for `--emit obj` and workspaces (`write_const_expr_into` in `state.fm`), the weight of a procedure for the schedule (`estimate_proc_work`), `rtti.fm`, and WASM. The lowering knows the calls and the addresses that a procedure takes, so reachability can come from the IR; that is a step of its own.
+**Left open**: The reachability walk in `src/codegen/reachability.fm` still reads syntax.
+The lowering knows the calls and the addresses that a procedure takes. Computing reachability from the IR is a separate change.
 
 ### Measures of step 4 (2026-12-09)
 
@@ -400,14 +445,14 @@ Steps 5 and 6 removed those limits with the AST interpreter and WASM backend.
 The work changes what is behind two seams. Each step of the plan changes one seam, so a fault is under one node of this tree.
 
 ```
-emit_all_procedures (codegen/parallel.fm)            workers, merge in symbol order
+emit_all_procedures (backend/parallel.fm)            workers, merge in symbol order
 ├─ emit_procedures_serial                            one thread, symbol order
 └─ emit_procedure ─▶ ssa_emit_procedure              ★ seam 1: a procedure to machine code
-   ├─ ir.lower_procedure ─▶ (Ir_Function, Lower_Failure)
-   ├─ [release] ir.optimize_release
-   ├─ ir.x64_allocate                                the same allocator in both modes
+   ├─ ir.lower_for_codegen ─▶ (Ir_Function, Lower_Failure)
+   ├─ backend.optimize_procedure ─▶ legalize, [release] ir.optimize_release
+   ├─ backend.register_allocate                     the same allocator in both modes
    └─ ssa_emit_*: prologue, blocks, calls, traps, epilogue for each ABI
-   refused ─▶ an internal error, reported in symbol order (procedure_refusal_report)
+   refused ─▶ a diagnostic in symbol order (report_procedure)
 
 checker: #run and a constant with a call ─▶ program.evaluate   ★ seam 2 (step 5)
 ├─ const_eval: literals and operators, in the checker
@@ -433,13 +478,54 @@ The same data writer discovers procedure references and writes their table slots
 The procedure table holds symbol identifiers until the import set is complete.
 Imports keep canonical symbol order and precede the defined functions. Table slot zero stays null, even when the first import has function index zero.
 
+## WebAssembly locals
+
+One WebAssembly local per SSA value made 26,000 sequential conditions fail validation in both modes.
+The [WABT reader](https://github.com/WebAssembly/wabt/blob/1.0.41/src/binary-reader-ir.cc) limits each function to 50,000 locals.
+[V8](https://github.com/v8/v8/blob/main/src/wasm/function-body-decoder-impl.h) includes parameters in that limit.
+Check the combined count before adding a local. If it cannot fit, report the function and stop before publishing the module.
+
+Reuse a scalar local only for the same WebAssembly type and disjoint live intervals.
+Use the shared sparse liveness walk for values that cross blocks. A phi reads its inputs at the end of each predecessor.
+All phi results of a block become live together on entry. A back edge can keep an earlier value live through the loop.
+Keep the parameter copies, frame addresses and vector addresses separate. The prologue writes them before the first block runs.
+Instruction temporaries can share typed locals across instructions. They cannot overlap a live SSA value.
+The selector needs no physical register assignment or native calling convention.
+Reserve the local types before the interval tables. Rewind the tables after assignment.
+If the module and the program share an arena, a refusal can store its diagnostic after the tables.
+Keep that storage until the caller consumes the diagnostic.
+
 ## WebAssembly label stack
+
+The stackifier walks the dominator tree with an explicit work stack. A sequence of 20,000 conditions can exhaust the host stack.
+A pending edge keeps the source and destination until its turn. Emit the phi copies before entering the child or writing a branch.
+The work stack and the label stack have different meanings. Only open WebAssembly frames contribute to a branch depth.
+Failure to grow either stack cancels the module.
+Use the same terminator selection for every graph. A single block can still jump back to itself.
+
+An explicit work stack alone still left 20,000 nested `if` instructions in the module.
+The [WABT reader](https://github.com/WebAssembly/wabt/blob/1.0.41/src/binary-reader-ir.cc) rejects a label stack deeper than 16,384 entries.
+Every emitted subtree ends in a return, a trap or an explicit transfer. It cannot fall through to the next arm.
+Put the smaller subtree inside `if`, close that frame and emit the other arm next. Invert the condition when necessary.
+An edge to an open label has no subtree. Count only the blocks that the arm dominates.
+Each nested conditional then covers at most half the remaining tree, even when the source always continues on the true edge.
+
+The ordering walk and the merge classification visit the same edges, including each repeated target of a switch.
+The predecessor list alone loses repetitions. Two forward edges require a merge even when both come from the same block.
 
 The reducible CFG emitter keeps one stack entry per open WebAssembly control frame that can enclose an SSA edge.
 Anonymous entries count toward relative branch depth, even when they have no SSA destination.
 A dense switch opens one frame per table entry plus one for the default.
-Many entries can share one SSA destination, so the stack grows with the open frames instead of the SSA block count.
-The irreducible dispatcher computes branch depths from its fixed nesting and does not use this stack.
+Many entries can share one SSA destination. Just 75 nested switches with 256 entries exceeded the WABT limit.
+Before emission, count the open frames along each dominator path. A merge closes its own frame before its body.
+Reserve the function label and one temporary `if` for a scalar instruction or a wide switch index.
+If the structured tree does not fit, use the same dispatcher as for a loop with several entries.
+
+The dispatcher selects a block by its reverse postorder index. One `br_table` for the whole function needed a label per block.
+A `#threaded switch` with 8,400 conditions exceeded the reader limit even without nested switches.
+Dispatch one byte of the index per level, starting with the highest byte the function needs.
+At most four tables of 256 labels can be open at once. Each child inherits the number of unclosed labels above the loop.
+All leaves transfer control explicitly. A transition performs the phi copies before setting the next index and jumping back to the loop.
 
 A loop label encloses the entire dominator subtree of its header, including the header's forward merge children.
 A merge child can lead back to the header, so closing the loop before that child makes a valid back edge unrepresentable.
@@ -472,6 +558,8 @@ Prove this in the shared IR so each backend can omit the rounding correction.
 - **A failed lowering reads no table at NO_VALUE.** A lowering that refuses a construct goes on to the end of its form with `NO_VALUE` in place of each value that it did not make (`lower_fail`, `lower_load`), and the code generator throws the function away. So a reader of the type of a value that can be `NO_VALUE` asks `ir_value_type` (`.Void` for `NO_VALUE`), and a flag goes on a value through `lower_flag_add`, which skips it. Each table of a function is read and written under `#no_bounds_check`, so `types[NO_VALUE]` read, and `flags[NO_VALUE] |=` wrote, 4 GiB past the table.
   - Decided on 2026-12-10, from `modus_modules`: the inliner of `--release` stops the lowering of a callee at its 512th value (`INLINE_LOWER_MAX_VALUES`), so the stop falls on any place of any form. On `drawing` and `text_rendering` of modus it fell on the load of the failure flag of `or_return` (`lower_failure_is_success`), and the compiler stopped with SIGSEGV.
   - The hidden flag `--lowering-sweep` lowers each procedure whole once to count its values, then once with each cap below that count, before its real lowering (`lower_sweep`). So one compile stops each lowering at each place of each form, as the inliner can.
+    Require the value limit itself to stop each attempt and require an empty result. An unrelated error or a successful attempt invalidates the sweep.
+    Closure adapters use the same emitter for their hidden parameters, contract checks, call and return. A direct IR insertion bypassed the limit.
     - A procedure of n values costs about n * n / 2 values: a test of the compiler, not a build.
     - The results are thrown away, so a sweep gives the same program.
   - Before the fix, a sweep of the first 300 caps of `src/driver` and of the first 100 of `tests/` found two places that crashed:
@@ -482,6 +570,56 @@ Prove this in the shared IR so each backend can omit the rounding correction.
     - `tests/` (507 passed): 5 min in debug and 8 min in release.
   - `tests/lowering_stops.fm` builds one program of these forms with `--lowering-sweep`, in each mode: one compiler for each mode, 0.2 s on Linux and 0.3 s under Wine. Refused: its first form, one compiler for each cap (`--lowering-values N`, 188 compilers), took 8 s on Linux and passed the bound of 120 s on the Windows runner of CI, where a process costs far more.
   - Refused: a test in each reader, at each of the 190 places that return `NO_VALUE`: the two accessors hold the rule, and the sweep finds a place that breaks it.
+- **Reserve storage before publishing an IR value.** The value columns share one capacity. Requested source positions belong to the same reservation.
+  A failed growth must preserve every column, the position mode, the count and the epoch. Check the required count before narrowing it.
+  The first write past a full column can overwrite another column inside the same allocation. A bounds check on the whole allocation cannot catch this.
+  An unreported failure for positions also lets a copy or a specialization lose its locations.
+- **An IR constructor reports failure before its caller uses an index.** No value, block, string or operand list has a spare index that can stand for failed storage.
+  Reserve the instruction list and the value before appending either. Keep the first rejection in the lowerer.
+  A caller that must fill a result checks the status first. A failed expression can return `NO_VALUE` under the rule above.
+  A Boolean that records a rewrite cannot also report a failed allocation. Carry the allocation status separately through the optimizer and register allocation.
+  If a rewrite fails after it starts, abandon that function before another pass or observer reads it.
+  An optional transformation can decline before it changes the function. An inliner can also discard a separate speculative copy.
+  Never replace the original with a failed copy. A worker can share a refusal based on the callee and the target.
+  It cannot share a refusal based on the space left in its own arena. Otherwise the first worker to publish changes the result of later calls.
+  The same restriction applies to a successful form. If promotion or dead code removal runs out of storage, the form cannot enter a shared cache.
+  A missed cache entry allows a local preparation. If that preparation lacks storage, stop the caller's optimization.
+  Skipping that call once left a `Call` with an empty cache and an `Add` with a populated cache under the same limit.
+  A successful inlining must also leave later passes the same work space, independent of which worker published a form.
+  The caller owns the bytes of its new literals. No reference can outlive a private preparation.
+  The cache owns the prepared body, the list of callees and their header together. A lost publication releases all three.
+  A rewrite can redirect an edge before cleanup removes the old predecessor. That cleanup is mandatory.
+  Widen a count before adding space for a sentinel. The largest count can fit the index type even when the allocation count cannot.
+  One instruction can use the same value several times. Count uses across the function in 64 bits.
+  When only a single use permits a rewrite, stop counting at two. A wrapping counter can turn many uses into one.
+  For SLP, a position fits the maximum block length. Only the roots and child links in one pairing can cover an operand.
+  A single phi column contributes at most one use per instruction in its block.
+  The interpreter caches completed procedures. It must allow another attempt after a storage refusal while lowering or preparing a frame.
+  A probe owns its temporary procedure until that run ends. Only published procedures can consume the cache arena permanently.
+  Rolling back one preparation must keep any procedures published during a nested evaluation.
+  A cached address belongs to one run. Invalidate the run stamp before changing any address, even for a probe.
+  Otherwise a failed probe can leave its first address in the parent and keep the parent's stamp.
+  Zero marks an invalid table. When the interpreter exhausts its stamps, recompute the entries on each call.
+  Reusing a stamp can select an uninitialized table or addresses from a suspended run.
+  If a reservation fails before activation, report E7057 on the evaluation that requested it. Leave the parent intact.
+  Compute each slot end before narrowing its offset. Wrapping a frame size can give different locals the same address.
+  The interpreter owns the argument table, registers and frames of `#run` and `#modify`. A refusal there is E7057.
+  A request through the program's allocator has its own error result. Return `Out_Of_Memory` there when the request cannot fit.
+  The interpreter must align the addresses that the program sees. Aligning the host pointers makes the result depend on address space placement.
+  Register allocation can add values when it splits live intervals. Read the current columns after a split, including the types of reloaded values.
+  Selection must reserve each jump, return, jump table and deferred stub before it can publish the procedure.
+  A missing fixup leaves valid instruction bytes with an invalid destination. Neither the image nor the procedure cache can use them.
+  Treat cache restoration as emission. Reserve the entire list of call patches before copying the first cached instruction.
+  A cache miss can continue through selection. A refused buffer cannot. Roll back the procedure's counts, frame and cache result on every refusal.
+  The worker can retry with a larger buffer. A failed serial buffer stops the image because earlier constants can already refer to it.
+  A refused worker task contributes only its report. Discard its bytes, patches, data requests and source positions.
+  Reserve space for the report before starting the procedure. If a second jump exhausts the code buffer after the first jump lost its patch,
+  keep the selection error. Only a worker buffer failure that came first can request a serial retry.
+  Stop padding as soon as the buffer refuses a byte. A failed write cannot advance its length.
+  Keep the type references in constant aggregates until the descriptor pass. A missing root can leave a valid type ID without its descriptor.
+  If the root list cannot grow, reject the image before writing the type ID.
+  After a selection refusal, skip later position records. A second failure must not turn a refusal into a retry.
+  Record the machine that rejected an operation before restoring the worker's default machine.
 - **One writer of the results of `return`** (`lower_return_results`) serves a procedure and an `#expand` frame: a scalar in a register or in the slot of the frame, a record in the return buffer, a 128-bit pair, the bare `return` of named results, the tuple of a call and the spread of a call (`tests/return_forms.fm`). Each caller keeps its exit: the sync of the named results, the defers and `Return`; or the defers and the jump out of the expansion.
 
 ## Subtleties
@@ -545,6 +683,9 @@ On 2026-12-11, `check src/driver` (the frozen corpus of `cg.sh`) costs 2,305 mil
   Procedure addresses use a separate range. One encoding serves calls, stores and relocation. The decoder recovers and validates the symbol in constant time.
 - **The executed path determines first use.** For `#run`, the lowerer emits `Global_Address` in the block that takes the address, reads the value or writes it. An `@(static)` declaration alone does nothing. Preparing all addresses at procedure entry ran initializers in skipped branches and before earlier writes. The interpreter reserves the address before evaluating the initializer, so recursive uses see the same storage. A nested call can move the registers. Publish the address through the current register table. Native and Wasm code keep their blockless addresses and startup order.
 - **A projection is a value read.** The interpreter passes the checked source path and the evaluated indices to the checker.
+  A call in a constant initializer can run before the checker has recorded its call binding.
+  Keep the dependency on the requested field. Checking the entire aggregate at this point can report a false cycle.
+  For a call through a procedure value, the checked signature supplies omitted arguments. A name match cannot replace that signature.
   The checker uses the shared constant requests to read a selected initializer without materializing its siblings.
   Write the typed result into a temporary slot. The ordinary loads and copies read it, regardless of its size.
   If the base is not active, materialize it before evaluating the first index. This preserves first-use effects.
@@ -612,6 +753,9 @@ On 2026-12-11, `check src/driver` (the frozen corpus of `cg.sh`) costs 2,305 mil
   Indexing and concatenation read the bytes or elements they need. The same rules apply to immediate views and named constants.
   A content query leaves the relocation intact. Emission only uses effects already resolved during checking.
   A `cstring` length scans the backing allocation from the pointer's byte offset to the first NUL.
+  If a constant length has known storage without a NUL, reject the declaration before lowering.
+  For a projected constant text view, use the same terminator and storage rules as for a named view, including in executable conversions.
+  A dynamic view or pointer still supplies its address at execution.
   Keep the result of reading stored bytes or comparing relocations in a constant initializer.
   A concatenation owns its result. A copied descriptor still names the original storage.
   The static writer cannot recover those bytes after a later run changes the allocation.
@@ -656,6 +800,8 @@ On 2026-12-11, `check src/driver` (the frozen corpus of `cg.sh`) costs 2,305 mil
   Pop the values in reverse order to assign the scalar locals and write the vector slots. A vector address alone would still refer to bytes another phi can overwrite.
   This uses one reusable word local when vectors occur. It needs no additional shadow-stack slots or SIMD instructions.
   Refuse an edge with a missing input or an incompatible representation. Do not emit a zero value or leave its destination unchanged.
+- **Check the full shift count before a Wasm shift.** Wasm masks the count to the operand width. Formula compares the unsigned count with the width.
+  For a 32-bit operand and a 64-bit count, narrowing before that comparison changes a shift by `2^32` into a shift by zero.
 - **Each run maps a constant object once.** Copies of distinct headers can refer to the same backing object. Materialization reserves the address before it patches relocations so cycles can refer back to that address. A nested run has its own mapping.
 - **The commit walks typed addresses with a worklist.** It reuses existing constant objects and copies each private allocation at most once. A view keeps its offset and length. Views of input text need only the bytes they expose. The commit rejects an address outside live storage.
 - **An empty slice keeps its backing address.** A nil slice has no relocation. An empty view can point inside live storage or exactly at its end. The commit records that address without walking any elements. Interpreter allocations leave distinct addresses for the end of one allocation and the start of the next. Constant projections preserve the relocation of an empty view, including a byte slice.
@@ -667,6 +813,7 @@ On 2026-12-11, `check src/driver` (the frozen corpus of `cg.sh`) costs 2,305 mil
   Preserve its offset so equal literals still share an address. An unchanged loaded file already has stable storage and its own identity.
 - **The walk reads unchanged bytes.** Different types can reach the same address slot. Validate each typed view and follow its pointee before clearing any slot. Finish in object and byte order, publishing one relocation per slot. Clear at the width of the slot. Materialization patches only the target pointer width.
 - **Retained allocations keep their object IDs.** A `#no_reset` graph keeps the types needed to scan its backing allocations again. The run stages replacement bytes and relocations. The checker publishes them with the retained roots after the result succeeds. A root can change its pointer without moving or discarding a backing object that an earlier result still names.
+- **Merge retained storage before scanning it.** Materialize the latest snapshot at the addresses that the caller already knows. Decode each relocation to a virtual address before restoring any of its unclaimed bytes. Then scan the complete pointer or descriptor. Reject invalid addresses and incompatible relocation ranges before publication.
 - **The walk follows the storage layout.** An ordinary array or slice has one sequence of elements. A SoA slice has one target-width pointer per column and a length of the same width. A fixed array gives each column its offset, including tile padding. A nonempty view must have a valid address, including when its elements have zero size.
 - **One visit rule covers extensions, overlaps and cycles.** A map links each visited object, byte offset and underlying type to its successor. Queue only new spans. Shorten links across visited elements so shifted views do not walk the same prefix again. Retained plans replay through the same rule, and the queue reuses consumed slots.
 - **Commit scratch follows the commit lifetime.** Without a caller limit, use the existing heap allocator and release the containers when the commit ends. This keeps large relocation graphs out of the expression arena and lets containers release old storage as they grow. If a caller sets a scratch limit, use the bounded expression arena and report allocation failure.
@@ -694,6 +841,9 @@ The old cell representation and its native-frame accounting disappeared with the
        Read the result with that same representation, then restore its checked type for conversions at the use site.
        An untyped integer needs both words of an `i128`. Lower the selected value at that width before joining the arms.
        Keep both words through arithmetic around a choice. A call in the condition prevents folding the whole expression.
+       An untyped rotation or saturation without an integer context still operates on `int`.
+       Apply that operation at its own width, then sign-extend its result for the next untyped operation.
+       The temporary result slot cannot supply the width. Otherwise a condition with a call changes the result of a saturation.
        Using the default `int` first loses the high word. The interpreter must never retry an expression to recover its type.
      - The value of a module constant and the condition of an `#assert` of the module reach the interpreter with no check, so nothing types them. The AST evaluates such an expression, and each call that it meets outside a procedure that it runs goes to the IR (`ct_eval_call_on_ir`), as does a nested `#run`. A call that the IR gave up on is not tried again (`Ct_Eval.ir_gave_up_node`). Within a procedure that the AST runs, a call stays there: it can take the address of a local.
      - Refused: a check of such an expression before its run, with its errors suppressed, as `#if` guesses do. It ran the `#run` and the bodies that the expression reaches as a guess, under the rules of a guess (`const_eval.fm`: an error of a constant under suppression leaves it unevaluated), and `#assert(#run check_text_in_body() == 0)` of `tests/string_value_parameters.fm` failed; the errors of those bodies also came twice. The check of each `#run` before it runs, with its own errors, is sub-step 3. An expression that no check typed never lowers: `#location(target)` as a module constant lowered with no symbol and gave line 1.

@@ -1,0 +1,359 @@
+#module checker
+
+#import "std:memory"
+#import "std:lang/parser"
+
+// Only the selected use can take a decision out of the signature check.
+Group_Phase :: enum u8 { Inspect, Decide, Apply }
+Group_Match :: enum u8 { Rejected, Accepted, Unresolved }
+
+Group_Constraint :: struct {
+	phase:    Group_Phase,
+	deferred: bool,
+	direct_expansion:    bool,
+	direct_inquiry:      bool,
+	operator_result:     bool,
+	operator_can_reject: bool,
+	pending_result:      Type_Id,
+	pending_destination: Type_Id,
+	site:         Modify_Site,
+	concrete:     bool,
+	modification: ^Modify_Decision,
+	effects:      ^Group_Effects,
+	declarations: ^Probe_Declarations,
+}
+
+// A checked body can refer to a new symbol without adding locals or instances.
+// Keep its complete prefix. The signature trial starts after this checkpoint.
+@(private)
+retain_constraint_declarations :: proc(p: ^Program, group: ^Group_Constraint) {
+	if group == nil || group.declarations == nil do return
+	group.declarations^ = probe_declarations(p)
+}
+
+Group_Effects :: struct {
+	dependency, first_private: u32,
+	host:     Constraint_Host,
+	globals:  ^Retained_Global,
+	objects:  ^Group_Object,
+	reserved: bool,
+	pending_predicate: ^Modify_Decision,
+}
+
+Group_Object :: struct {
+	index:    u32,
+	previous: Constant_Object,
+	next:     ^Group_Object,
+}
+
+// Argument inference and signature checks always run outside the constraint's execution scope.
+@(private)
+group_constraint_scope :: proc(p: ^Program, group: ^Group_Constraint) -> ^Group_Constraint {
+	previous := p.group_constraint
+	p.group_constraint = group
+	p.constraint_host  = &group.effects.host if group != nil && group.effects != nil else nil
+	return previous
+}
+
+Constraint_Check :: struct {
+	outer:      ^Group_Constraint,
+	inspection: Group_Constraint,
+	errors:     u32,
+	suppressed: bool,
+}
+
+// Only the constraint itself can fail a decision. A mismatch in the trial signature stays private.
+@(private)
+begin_constraint :: proc(p: ^Program, group: ^Group_Constraint, scope: ^Constraint_Check) {
+	scope.outer      = p.group_constraint
+	scope.errors     = p.error_count
+	scope.suppressed = p.suppress_errors
+	if group != nil {
+		_ = group_constraint_scope(p, group)
+		// An unavailable run can leave local names in the constraint unbound.
+		if group.direct_expansion && group.phase == .Inspect do p.suppress_errors = true
+		if group.phase == .Decide do p.suppress_errors = false
+	} else if p.checking_probe && scope.outer == nil {
+		_ = group_constraint_scope(p, &scope.inspection)
+	}
+}
+
+@(private)
+end_constraint :: proc(p: ^Program, scope: ^Constraint_Check) {
+	if scope.inspection.deferred do p.probe_failed_binding = true
+	if p.error_count != scope.errors && !procedure_body_waiting(p) do defer_group_constraint(p)
+	p.suppress_errors = scope.suppressed
+	_ = group_constraint_scope(p, scope.outer)
+}
+
+// An explicit probe can borrow a completed value, but cannot ask its caller to execute a constraint.
+@(private)
+defer_group_constraint :: proc(p: ^Program) {
+	if group := p.group_constraint; group != nil && group.phase == .Inspect do group.deferred = true
+}
+
+@(private)
+deciding_constraint :: proc(p: ^Program) -> bool #force_inline {
+	return p.group_constraint != nil && p.group_constraint.phase == .Decide
+}
+
+@(private)
+constraint_needs_run :: proc(p: ^Program) -> bool {
+	if query := ordered_operand_request(p.active_bc); query != nil && query.replay != nil do return true
+	if !p.checking_probe || deciding_constraint(p) do return false
+	defer_group_constraint(p)
+	return true
+}
+
+// The evaluator sees the effects of earlier runs within this decision. The caller still owns publication.
+comptime_can_retain :: proc(p: ^Program) -> bool {
+	return comptime_can_publish(p) || (deciding_constraint(p) && p.codegen_mode == .None && !p.parallel_mode &&
+		!(p.waiting_mode && p.waiting_hit) && !constant_dependency_blocked(p))
+}
+
+@(private)
+remember_group_objects :: proc(p: ^Program, file: File_Id, token: u32, updates: ^Retained_Object_Update) -> bool {
+	effects := p.group_constraint.effects
+
+	for item := updates; item != nil; item = item.next {
+		entry, ready := memory.arena_allocate(p.arena, Group_Object)
+		if !ready {
+			storage_error(p, file, token, "the checker cannot save retained storage for a group decision", "E5004")
+			return false
+		}
+		entry^ = {index = item.object, previous = p.constant_objects[item.object], next = effects.objects}
+		effects.objects = entry
+	}
+
+	return true
+}
+
+@(private = "file")
+discard_group_effects :: proc(p: ^Program, group: ^Group_Constraint, previous: ^Group_Object) {
+	effects := group.effects
+	if effects.reserved do discard_modify_decision(p, group.site, group.modification)
+	if effects.pending_predicate != nil do discard_modify_decision(p, predicate_site(group.site), effects.pending_predicate)
+
+	for item := effects.objects; item != previous; item = item.next do p.constant_objects[item.index] = item.previous
+
+	if effects.globals == p.retained_globals do return
+
+	// Each snapshot includes the old roots as well as newly reached globals.
+	for item := p.retained_globals; item != nil; item = item.next {
+		if item.symbol < p.symbol_count do p.symbols[item.symbol].kind_data.global.retained_value = 0
+	}
+
+	p.retained_globals = effects.globals
+
+	for item := p.retained_globals; item != nil; item = item.next {
+		p.symbols[item.symbol].kind_data.global.retained_value = item.value
+	}
+}
+
+// A direct call has no trial signature. Keep the modifier and all predicates in one decision.
+@(private)
+Direct_Constraint :: struct {
+	walk:    ^Constant_Walk,
+	group:   Group_Constraint,
+	effects: Group_Effects,
+	entry:   Probe_Declarations,
+	parent:  ^Group_Constraint,
+	changes: ^Probe_Change,
+	context_calls: u32,
+	context_use:   bool,
+	failed_binding, needs_context: bool,
+}
+
+@(private)
+begin_direct_constraint :: proc(p: ^Program, direct: ^Direct_Constraint, file: File_Id, token: u32, site: Modify_Site) {
+	if !comptime_can_publish(p) || p.no_project_execution do return
+	direct.entry         = probe_declarations(p)
+	direct.context_calls = p.context_call_count
+	direct.context_use   = p.has_context_use
+	direct.failed_binding  = p.probe_failed_binding
+	direct.needs_context   = p.probe_needs_context
+	p.probe_failed_binding = false
+	p.probe_needs_context  = false
+	direct.changes         = p.probe_changes
+	// Private runs can be undone. They must not mark the caller's body as executed.
+	direct.walk     = p.constant_walk
+	p.constant_walk = nil
+	direct.effects.first_private = p.symbol_count
+	direct.effects.globals       = p.retained_globals
+	constraint_host_begin(p, &direct.effects.host, file, token)
+	direct.effects.host.direct = true
+	direct.group  = {phase = .Decide, .site, effects = &direct.effects}
+	direct.parent = group_constraint_scope(p, &direct.group)
+	// Child calls share this decision. Neither their code nor their keys can outlive a rollback.
+	p.checking_probe = true
+}
+
+@(private)
+finish_direct_constraint :: proc(p: ^Program, direct: ^Direct_Constraint, selected: bool) -> bool {
+	if direct.group.effects == nil do return true
+	p.constant_walk = direct.walk
+	accept         := selected && !constant_dependency_blocked(p)
+	p.checking_probe       = false
+	needs_context         := p.probe_needs_context
+	p.probe_needs_context  = direct.needs_context
+	p.probe_failed_binding = direct.failed_binding
+	_ = group_constraint_scope(p, direct.parent)
+	defer direct.group.effects = nil
+	if !constraint_host_finish(p, &direct.effects.host, accept && !needs_context) || !accept || needs_context {
+		discard_group_effects(p, &direct.group, nil)
+		probe_restore_changes(p, direct.changes)
+		restore_probe_declarations(p, &direct.entry, false)
+		p.context_call_count = direct.context_calls
+		p.has_context_use    = direct.context_use
+		if needs_context do layout_cycle_error(p, p.context_type)
+		return false
+	}
+	errors := p.error_count
+	probe_restore_changes(p, direct.changes, direct.entry.symbols, p.symbol_count, true)
+	commit_decision_changes(p, direct.changes)
+	complete_retained_declarations(p, &direct.entry)
+	return p.error_count == errors && !p.table_full && !p.parallel_abort
+}
+
+// Inspection cannot distinguish a failed initializer from an unavailable value.
+// Only the enclosing decision can pass a surviving declaration to its caller.
+@(private)
+constraint_dependency :: proc(p: ^Program, symbol: u32) {
+	defer_group_constraint(p)
+	if !deciding_constraint(p) do return
+	effects := p.group_constraint.effects
+	if symbol < effects.first_private && effects.dependency == 0 do effects.dependency = symbol
+}
+
+// The ordinary walk queues this read before execution. After an effect it resolves
+// the read synchronously, so only the decision needs another attempt.
+@(private)
+retry_constraint :: proc(p: ^Program, dependency: u32) -> bool {
+	if dependency == 0 || p.table_full || p.parallel_abort || procedure_body_waiting(p) do return false
+	if deciding_constraint(p) {
+		p.group_constraint.effects.dependency = dependency
+		return false
+	}
+	if !comptime_can_publish(p) do return false
+	errors := p.error_count
+	cycles := p.cycle_count
+	_       = eval_const_symbol(p, dependency)
+	symbol := &p.symbols[dependency]
+	if p.cycle_count != cycles || symbol.const_reference_cycle || (symbol.const_evaluated && symbol.type_id == TYPE_INVALID) {
+		if p.active_bc != nil do body_read_failed_binding(p.active_bc)
+		return false
+	}
+	return symbol.const_evaluated && p.error_count == errors && !procedure_body_waiting(p)
+}
+
+// A caller with a pending argument key needs agreement before any member can execute its constraints.
+@(private)
+match_group_signature :: proc(bc: ^Body_Checker, candidate, node, token: u32, expected: Type_Id,
+	selection: ^Group_Constraint, borrow: ^Call_Borrow_Check = nil, argument: ^Run_Argument_Probe = nil,
+	iterator: ^Iterator_Expansion = nil, key_pending := false) -> Group_Match {
+	for {
+		dependency: u32
+		match := try_group_signature(bc, candidate, node, token, expected, selection, borrow, argument, iterator, key_pending, &dependency)
+		if !retry_constraint(bc.program, dependency) do return match
+	}
+}
+
+@(private = "file")
+try_group_signature :: proc(bc: ^Body_Checker, candidate, node, token: u32, expected: Type_Id,
+	selection: ^Group_Constraint, borrow: ^Call_Borrow_Check, argument: ^Run_Argument_Probe,
+	iterator: ^Iterator_Expansion, key_pending: bool, dependency: ^u32) -> Group_Match {
+	p       := bc.program
+	group   := Group_Constraint {site = {caller = {file = bc.file_index, .node}, template = candidate}}
+	inquiry := argument != nil && inquiry_call_decision(bc, candidate)
+	// A direct call reports the constraint's error. A group can try another candidate.
+	group.direct_inquiry  = inquiry && argument.computed != nil && argument.computed.direct
+	group.operator_result = selection.operator_result
+	if inquiry {
+		if site, concrete := comptime_run_site(p, bc.file_index, node); concrete {
+			group.site.caller = site
+			group.concrete    = true
+		}
+	}
+	group.direct_expansion = argument != nil && argument.computed != nil && argument.computed.direct && p.symbols[candidate].is_expand
+	signature     := Group_Signature_Probe {constraint = &group, .expected, .borrow, .argument, .iterator}
+	request       := Expression_Probe_Request {kind = .Group, signature = &signature}
+	errors        := p.error_count
+	entry         := probe_declarations(p)
+	answer, ready := probe_expression(p, bc.file_index, bc, node, token, request)
+	if !ready || p.table_full || p.parallel_abort || p.error_count != errors do return .Unresolved
+	if group.operator_result {
+		if group.deferred do return .Unresolved
+		selection.operator_can_reject = group.operator_can_reject
+		return .Accepted if answer != 0 else .Rejected
+	}
+	if !group.deferred {
+		if answer == 0 do return .Rejected
+		if !key_pending && (borrow == nil || !borrow.deferred) && !computed_operand(bc) {
+			complete_retained_declarations(p, &entry)
+			if p.error_count != errors || p.table_full || p.parallel_abort do return .Unresolved
+		}
+		group.phase = .Apply
+		selection^  = group
+		return .Accepted
+	}
+	parent := p.group_constraint if deciding_constraint(p) else nil
+	if ((p.checking_probe || p.suppress_errors) && parent == nil) || p.no_project_execution || computed_operand(bc) {
+		if query := ordered_operand_request(bc, node); inquiry && query != nil && group.concrete && !p.no_project_execution {
+			if key_pending do return .Accepted
+			if argument.key != nil && argument.key.node != parser.NO_NODE do return .Rejected
+			request_ordered_decision(query, node)
+			return .Unresolved
+		}
+		if computed_signature_check(bc) {
+			if argument != nil && argument.computed != nil do argument.computed.pending = true
+			if bc.frame_input.computed_run do bc.frame_input.pending_signature = true
+		}
+		// A call can have a known result type even when its callback has no binding.
+		if !bc.frame_input.signature_trial {
+			defer_group_constraint(p)
+			if p.checking_probe do body_read_failed_binding(bc)
+		}
+		return .Unresolved
+	}
+	if key_pending do return .Accepted
+	if argument != nil && argument.key != nil && argument.key.node != parser.NO_NODE do return .Rejected
+	group.concrete = false
+	if site := modify_site(p, bc.file_index, node, candidate, false); site.template != 0 {
+		group.site     = site
+		group.concrete = true
+	}
+	// Child updates remain reversible until the outermost signature matches.
+	previous := parent.effects.objects if parent != nil else nil
+	changes  := p.probe_changes
+	effects  := Group_Effects {globals = p.retained_globals, objects = previous, first_private = p.symbol_count}
+	if parent != nil do effects.first_private = parent.effects.first_private
+	constraint_host_begin(p, &effects.host, bc.file_index, token)
+	group.phase    = .Decide
+	group.effects  = &effects
+	group.deferred = false
+	answer, ready  = probe_expression(p, bc.file_index, bc, node, token, request)
+	if effects.dependency != 0 {
+		dependency^ = effects.dependency
+		ready       = false
+	}
+	accept := ready && answer != 0 && !p.table_full && !p.parallel_abort
+	if !constraint_host_finish(p, &effects.host, accept) || !accept {
+		discard_group_effects(p, &group, previous)
+		probe_restore_changes(p, changes)
+		restore_probe_declarations(p, &entry, false)
+		if !ready || p.table_full || p.parallel_abort || p.error_count != errors do return .Unresolved
+		return .Rejected
+	}
+	if effects.pending_predicate != nil do effects.pending_predicate.complete = true
+	if parent != nil {
+		parent.effects.objects = effects.objects
+	} else {
+		commit_decision_changes(p, changes)
+		complete_retained_declarations(p, &entry)
+		if p.error_count != errors || p.table_full || p.parallel_abort do return .Unresolved
+	}
+	group.phase   = .Apply
+	group.effects = nil
+	selection^    = group
+	return .Accepted
+}

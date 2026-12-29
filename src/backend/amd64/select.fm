@@ -4,10 +4,10 @@
 // `backend.Register_Allocation`, and writes deterministic machine code with `std:arch/amd64` directly into
 // `codegen.Codegen.code` and `codegen.Codegen.patches`.
 
+#import "std:bytes"
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
-#import "std:lang/parser"
 encoder :: #import "std:arch/amd64"
 #import "../../backend"
 #import "../../checker"
@@ -71,6 +71,11 @@ Ssa_Jtab :: struct {
 	tcount: u32,
 }
 
+Ssa_Jump_Patch :: struct {
+	position: u32,
+	target:   ir.Block_Id,
+}
+
 Ssa_Emitter :: struct {
 	cg:        ^backend.Codegen,
 	function:  ^ir.Ir_Function,
@@ -85,35 +90,24 @@ Ssa_Emitter :: struct {
 	// An aggregate result that the convention returns in registers: the procedure writes it to a frame buffer.
 	aggregate_return_in_registers: bool,
 	aggregate_return_buffer:       i32,
+	call_context_slot: i32,
 	// The place of each parameter with independent slots, one for each parameter.
 	sysv_params: []Ssa_Sysv_Param_Loc,
 	// Offsets into `cg.code` for every block and forward branch patches.
-	block_offsets:    []u32,
-	block_forward:    []u32, // Destination plus one for a block that only jumps.
-	dispatch_select:  ir.Value_Id,
-	spill_value:      ir.Value_Id,
-	spill_end:        u32,
-	block_emitted:    []bool,
-	jump_patches_pos: []u32,
-	jump_patches_blk: []ir.Block_Id,
-	jump_patch_count: u32,
-	jump_patch_cap:   u32,
-	// Epilogue jump patches (from `Return` instructions)
-	ret_patches:     []u32,
-	ret_patch_count: u32,
-	ret_patch_cap:   u32,
-	// PIC .rodata jump tables (materialized at function end with i32 offsets relative to base_pos)
-	jtabs:      []Ssa_Jtab,
-	jtab_count: u32,
-	jtab_cap:   u32,
-	jtab_area_size:   u32, // the bytes of the jump tables so far
-	dispatch_copies:  u32,
-	shift_stubs:      []Ssa_Shift_Stub,
-	shift_stub_count: u32,
+	block_offsets:   []u32,
+	block_forward:   []u32, // Destination plus one for a block that only jumps.
+	dispatch_select: ir.Value_Id,
+	spill_value:     ir.Value_Id,
+	spill_end:       u32,
+	block_emitted:   []bool,
+	jump\ _patches:  collections.Array(Ssa_Jump_Patch),
+	ret\  _patches:  ir.U32_List,
+	jtabs: collections.Array(Ssa_Jtab),
+	jtab_area_size:  u32, // the bytes of the jump tables so far
+	dispatch_copies: u32,
+	shift_stubs:     collections.Array(Ssa_Shift_Stub),
 	// Each dispatch site needs a patch, even when several sites share a table.
-	area_patches:     []u32,
-	area_patch_count: u32,
-	area_patch_cap:   u32,
+	area_patches: ir.U32_List,
 	// Value use counts (for fused compare+branch)
 	use_counts:         []u32,
 	select_flags:       u8,
@@ -315,63 +309,19 @@ ssa_emit_test_ri8 :: proc(buf: ^encoder.Byte_Buffer, reg: u8, imm: u8) {
 // Jump Patch Management
 // ============================================================================
 
-ssa_add_jump_patch :: proc(em: ^Ssa_Emitter, patch_pos: u32, target_blk: ir.Block_Id) #no_bounds_check {
-	if em.jump_patch_count >= em.jump_patch_cap {
-		new_cap    := u32(32) if em.jump_patch_cap == 0 else em.jump_patch_cap * 2
-		raw_p, ok1 := memory.arena_allocate_bytes_uninitialized(&em.cg.ssa_arena, int(new_cap) * 4, 4)
-		raw_b, ok2 := memory.arena_allocate_bytes_uninitialized(&em.cg.ssa_arena, int(new_cap) * 4, 4)
-		if !ok1 || !ok2 do return
-		np := ([^]u32)(raw_data(raw_p))[:new_cap]
-		nb := ([^]ir.Block_Id)(raw_data(raw_b))[:new_cap]
-
-		for i in u32(0)..<em.jump_patch_count {
-			np[i] = em.jump_patches_pos[i]
-			nb[i] = em.jump_patches_blk[i]
-		}
-
-		em.jump_patches_pos = np
-		em.jump_patches_blk = nb
-		em.jump_patch_cap   = new_cap
-	}
-	em.jump_patches_pos[em.jump_patch_count] = patch_pos
-	em.jump_patches_blk[em.jump_patch_count] = target_blk
-	em.jump_patch_count += 1
+ssa_add_jump_patch :: proc(em: ^Ssa_Emitter, patch_pos: u32, target_blk: ir.Block_Id) {
+	if em.jump_patches.capacity == 0 do em.jump_patches.allocator = memory.arena_allocator(&em.cg.ssa_arena)
+	patch := Ssa_Jump_Patch {position = patch_pos, target = target_blk}
+	if collections.array_append(&em.jump_patches, patch) != .None do _ = backend.storage_refuse(em.cg, .Selection)
 }
 
-ssa_add_ret_patch :: proc(em: ^Ssa_Emitter, patch_pos: u32) #no_bounds_check {
-	if em.ret_patch_count >= em.ret_patch_cap {
-		new_cap   := u32(32) if em.ret_patch_cap == 0 else em.ret_patch_cap * 2
-		raw_p, ok := memory.arena_allocate_bytes_uninitialized(&em.cg.ssa_arena, int(new_cap) * 4, 4)
-		if !ok do return
-		np := ([^]u32)(raw_data(raw_p))[:new_cap]
-
-		for i in u32(0)..<em.ret_patch_count {
-			np[i] = em.ret_patches[i]
-		}
-
-		em.ret_patches   = np
-		em.ret_patch_cap = new_cap
-	}
-	em.ret_patches[em.ret_patch_count] = patch_pos
-	em.ret_patch_count += 1
+ssa_add_ret_patch :: proc(em: ^Ssa_Emitter, patch_pos: u32) {
+	if !ir.u32_list_push(&em.cg.ssa_arena, &em.ret_patches, patch_pos) do _ = backend.storage_refuse(em.cg, .Selection)
 }
 
-ssa_add_shift_stub :: proc(em: ^Ssa_Emitter, stub: Ssa_Shift_Stub) #no_bounds_check {
-	if int(em.shift_stub_count) == len(em.shift_stubs) {
-		new_cap := 8 if len(em.shift_stubs) == 0 else len(em.shift_stubs) * 2
-		raw, ok := memory.arena_allocate_bytes_uninitialized(&em.cg.ssa_arena, new_cap * size_of(Ssa_Shift_Stub), align_of(Ssa_Shift_Stub))
-		if !ok {
-			em.cg.failed = true
-			return
-		}
-		next := ([^]Ssa_Shift_Stub)(raw_data(raw))[:new_cap]
-
-		for i in u32(0)..<em.shift_stub_count do next[i] = em.shift_stubs[i]
-
-		em.shift_stubs = next
-	}
-	em.shift_stubs[em.shift_stub_count] = stub
-	em.shift_stub_count += 1
+ssa_add_shift_stub :: proc(em: ^Ssa_Emitter, stub: Ssa_Shift_Stub) {
+	if em.shift_stubs.capacity == 0 do em.shift_stubs.allocator = memory.arena_allocator(&em.cg.ssa_arena)
+	if collections.array_append(&em.shift_stubs, stub) != .None do _ = backend.storage_refuse(em.cg, .Selection)
 }
 
 // Writes the rare path of each shift whose count can pass the width, after the procedure: 0, or the sign of the value
@@ -380,52 +330,84 @@ ssa_add_shift_stub :: proc(em: ^Ssa_Emitter, stub: Ssa_Shift_Stub) #no_bounds_ch
 ssa_flush_shift_stubs :: proc(em: ^Ssa_Emitter) #no_bounds_check {
 	code := &em.cg.code
 
-	for i in u32(0)..<em.shift_stub_count {
-		stub := em.shift_stubs[i]
+	for stub in em.shift_stubs.data[:em.shift_stubs.count] {
 		encoder.patch_rel32(code, stub.jump, code.length)
 		if stub.signed do encoder.emit_shift_immediate(code, 7, stub.register, 63)
 		else do encoder.emit_mov_immediate(code, stub.register, 0)
 		encoder.patch_rel32(code, encoder.emit_jmp(code), stub.back)
 	}
 
-	em.shift_stub_count = 0
+	em.shift_stubs.count = 0
 }
 
-ssa_add_area_patch :: proc(em: ^Ssa_Emitter, patch: u32) #no_bounds_check {
-	if em.area_patch_count == em.area_patch_cap {
-		new_cap := u32(8) if em.area_patch_cap == 0 else em.area_patch_cap * 2
-		raw, ok := memory.arena_allocate_bytes_uninitialized(&em.cg.ssa_arena, int(new_cap) * 4, 4)
-		if !ok {
-			em.cg.failed = true
-			return
-		}
-		next := ([^]u32)(raw_data(raw))[:new_cap]
-
-		for i in u32(0)..<em.area_patch_count do next[i] = em.area_patches[i]
-
-		em.area_patches   = next
-		em.area_patch_cap = new_cap
-	}
-	em.area_patches[em.area_patch_count] = patch
-	em.area_patch_count += 1
+ssa_add_area_patch :: proc(em: ^Ssa_Emitter, patch: u32) {
+	if !ir.u32_list_push(&em.cg.ssa_arena, &em.area_patches, patch) do _ = backend.storage_refuse(em.cg, .Selection)
 }
 
-ssa_add_jtab :: proc(em: ^Ssa_Emitter, jt: Ssa_Jtab) #no_bounds_check {
-	if em.jtab_count == em.jtab_cap {
-		new_cap := u32(16) if em.jtab_cap == 0 else em.jtab_cap * 2
-		raw, ok := memory.arena_allocate_bytes_uninitialized(&em.cg.ssa_arena, int(new_cap) * size_of(Ssa_Jtab), align_of(Ssa_Jtab))
-		if !ok do return
-		next := ([^]Ssa_Jtab)(raw_data(raw))[:new_cap]
-
-		for i in u32(0)..<em.jtab_count {
-			next[i] = em.jtabs[i]
-		}
-
-		em.jtabs    = next
-		em.jtab_cap = new_cap
+ssa_add_jtab :: proc(em: ^Ssa_Emitter, jt: Ssa_Jtab) {
+	// Only the table start is an immediate displacement. The index selects an entry at run time.
+	width := u64(8) if em.cg.release && em.cg.fixed_image else u64(4)
+	end   := u64(em.jtab_area_size) + u64(jt.tcount) * width
+	if em.jtab_area_size > u32(max(i32)) || end > u64(max(u32)) {
+		_ = backend.allocation_refuse(em.cg, .Jump_Table)
+		return
 	}
-	em.jtabs[em.jtab_count] = jt
-	em.jtab_count += 1
+	if em.jtabs.capacity == 0 do em.jtabs.allocator = memory.arena_allocator(&em.cg.ssa_arena)
+	if collections.array_append(&em.jtabs, jt) != .None {
+		_ = backend.storage_refuse(em.cg, .Selection)
+		return
+	}
+	em.jtab_area_size = u32(end)
+}
+
+// A relative entry includes the compensation for its place in the area. An absolute entry has no compensation.
+@(require_results)
+jump_table_entry :: proc(start, target, compensation: u32) -> (u32, bool) {
+	if target < start || target - start > max(u32) - compensation do return 0, false
+	return target - start + compensation, true
+}
+
+@(private = "file", require_results)
+ssa_emit_jump_tables :: proc(em: ^Ssa_Emitter, symbol, start: u32) -> bool {
+	cg       := em.cg
+	fn       := em.function
+	absolute := cg.release && cg.fixed_image
+	width    := u32(8) if absolute else u32(4)
+	raw := memory.arena_allocate_bytes(cg.arena, int(em.jtab_area_size), int(width)) or {
+		cg.failed = true
+		return false
+	}
+
+	for table in em.jtabs.data[:em.jtabs.count] {
+		if table.tlist >= fn.extra.count || table.tcount > fn.extra.count - table.tlist - 1 do return backend.allocation_refuse(cg, .Jump_Table)
+
+		for index in u32(0)..<table.tcount {
+			target := ir.Block_Id(fn.extra.items[table.tlist + 1 + index])
+			if cg.release {
+				// Stop bypassing jumps on a cycle. The remaining target is itself a valid jump.
+				for _ in 0..<8 {
+					if u32(target) >= fn.block_count || em.block_forward[target] == 0 do break
+					target = ir.Block_Id(em.block_forward[target] - 1)
+				}
+			}
+			if u32(target) >= fn.block_count || !em.block_emitted[target] do return backend.allocation_refuse(cg, .Jump_Table)
+			place := table.offset + index * width
+			entry := jump_table_entry(start, em.block_offsets[target], 0 if absolute else place) or {
+				return backend.allocation_refuse(cg, .Jump_Table)
+			}
+			if !bytes.put_u32(raw[place:], entry, .Little) do return backend.allocation_refuse(cg, .Jump_Table)
+		}
+	}
+
+	area := backend.rodata_add_jump_tables(cg, transmute(string) raw, symbol, absolute)
+	if ssa_stopped(cg) do return false
+
+	for patch in em.area_patches.items[:em.area_patches.count] {
+		if patch >= cg.patch_count do return backend.allocation_refuse(cg, .Jump_Table)
+		cg.patches[patch].target = area
+	}
+
+	return true
 }
 
 ssa_emit_jump_to :: proc(em: ^Ssa_Emitter, target_blk: ir.Block_Id) #no_bounds_check {
@@ -481,7 +463,7 @@ ssa_materialize_gpr :: proc(em: ^Ssa_Emitter, value_in: ir.Value_Id, dst: u8) #n
 		if literal.loaded_file != 0 {
 			emit_addr_patchable(em.cg, dst, .Loaded_File, literal.loaded_file, literal.file_offset)
 		} else {
-			emit_addr_patchable(em.cg, dst, .Rodata, backend.rodata_add_string(em.cg, literal.text))
+			emit_addr_patchable(em.cg, dst, backend.rodata_patch_target(em.cg), backend.rodata_add_string(em.cg, literal.text))
 		}
 		return
 	}
@@ -1058,16 +1040,30 @@ ssa_invert_cc :: proc(cc: u8) -> u8 {
 SSA_PAIR_MARK :: u64(1) << 31
 SSA_PAIR_VALUE_MASK :: u32(SSA_PAIR_MARK - 1)
 
+// A wrapped count can make the prologue omit a used parameter.
+@(private = "file")
+ssa_count_operands :: proc(operands: [^]ir.Value_Id, count, value_count: u32, uses: []u32) -> bool #force_inline #no_bounds_check {
+	for index in u32(0)..<count {
+		value := operands[index]
+		if u32(value) >= value_count do continue
+		if #unlikely(uses[value] == ir.IR_NO_INDEX) do return false
+		uses[value] += 1
+	}
+
+	return true
+}
+
 // Counts the uses of each value of the blocks of the allocation. In release, also writes into `pairs` each comparison
 // just after a load or a bitwise and, each select just after a comparison, scalar arithmetic just after its right
 // operand load, and each bitwise and just after a shift to the right, as `user << 32 | value`. The uses decide which values their user writes
 // (`Ssa_Emitter.folded`). Debug has a loop of its own: a test of the mode for each of its
 // many instructions cost 0.2% of a debug build of `src/driver`.
-ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation, release, legacy_scalar_float: bool, use_counts: []u32, pairs: []u64) -> int #no_bounds_check {
+ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation, release, legacy_scalar_float: bool, use_counts: []u32, pairs: []u64) -> (int, bool) #no_bounds_check {
 	operand_storage: [ir.IR_MAX_OPERANDS]ir.Value_Id = ---
-	operands := ir.ir_operand_buffer(fn, &operand_storage)
+	operands := ir.ir_operand_buffer(fn, &operand_storage) or_return
 	defer ir.ir_operand_buffer_end(fn)
-	if !release {
+	// Pair descriptors reserve the high bit of the operand. Large functions keep separate instructions.
+	if !release || u64(fn.value_count) > SSA_PAIR_MARK {
 		for oi in u32(0)..<alloc.block_order_count {
 			list := &fn.block_instructions[alloc.block_order[oi]]
 
@@ -1076,13 +1072,11 @@ ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 				if fn.ops[v] == .Nop do continue
 				operand_count := ir.ir_value_operands(fn, v, operands)
 
-				for j in u32(0)..<operand_count {
-					if u32(operands[j]) < fn.value_count do use_counts[operands[j]] += 1
-				}
+				ssa_count_operands(operands, operand_count, fn.value_count, use_counts) or_return
 			}
 		}
 
-		return 0
+		return 0, true
 	}
 	pair_count := 0
 
@@ -1095,9 +1089,7 @@ ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 			if op == .Nop do continue
 			operand_count := ir.ir_value_operands(fn, v, operands)
 
-			for j in u32(0)..<operand_count {
-				if u32(operands[j]) < fn.value_count do use_counts[operands[j]] += 1
-			}
+			ssa_count_operands(operands, operand_count, fn.value_count, use_counts) or_return
 
 			// An add of 64 bits records each operand that is a product or a left shift, with the bit 31 of the value
 			// when that operand comes just before it (`ssa_scaled_add`).
@@ -1141,7 +1133,7 @@ ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 		}
 	}
 
-	return pair_count
+	return pair_count, true
 }
 
 // The comparison of the two operands in the other order: `a < b` is `b > a`.
@@ -1435,7 +1427,8 @@ ssa_emit_compare_flags :: proc(em: ^Ssa_Emitter, cmp_v: ir.Value_Id) -> (cc: u8,
 // rule passes the address of a copy, as a pointer argument. The arguments of a C variadic call follow the fixed ones,
 // each in the class of its promoted IR type in `vararg_types`. `locs` has one place for each of them
 // (`ssa_param_locs`).
-ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_type: checker.Type_Id, uses_sret: bool, locs: []Ssa_Sysv_Param_Loc, vararg_types: []ir.Ir_Type = nil) -> (int_used: u32, flt_used: u32, stack_words: u32, agg_reg_count: u32) #no_bounds_check {
+@(require_results)
+ssa_plan_sysv_params :: proc(cg: ^backend.Codegen, p: ^checker.Program, abi: ^Abi_Descriptor, proc_type: checker.Type_Id, uses_sret: bool, locs: []Ssa_Sysv_Param_Loc, vararg_types: []ir.Ir_Type = nil) -> (int_used: u32, flt_used: u32, stack_words: u32, agg_reg_count: u32, ok: bool) #no_bounds_check {
 	pt        := &p.types[proc_type]
 	max_int   := u32(abi.integer_argument_count)
 	max_flt   := u32(abi.float_argument_count)
@@ -1444,8 +1437,14 @@ ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_typ
 	stack_idx := u32(0)
 	agg_regs  := u32(0)
 	fixed_count := pt.field_count - 1 if pt.is_c_vararg else pt.field_count
+	max_words   := u32((MAX_STACK_ARGUMENT_BYTES - int(abi.shadow_space)) / 8)
 
 	for i in u32(0)..<fixed_count + u32(len(vararg_types)) {
+		// One argument adds at most 2^29 words and one alignment word.
+		if #unlikely(stack_idx > max_words) {
+			_ = backend.allocation_refuse(cg, .Stack_Frame)
+			return
+		}
 		if i >= u32(len(locs)) do break
 		if i >= fixed_count {
 			if ir.ir_type_is_float(vararg_types[i - fixed_count]) {
@@ -1484,10 +1483,13 @@ ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_typ
 				stack_idx += 1
 			}
 		} else {
-			info := sysv_classify_type(p, pf.type_id)
+			info := checker.abi_classify_eightbytes(p, pf.type_id) or {
+				_ = backend.storage_refuse(cg, .Selection)
+				return
+			}
 			if info.count == 0 {
 				locs[i] = Ssa_Sysv_Param_Loc {kind = .Agg_Empty}
-			} else if sysv_aggregate_fits_in_registers(info, int_idx, max_int, flt_idx, max_flt) {
+			} else if checker.abi_eightbytes_fit(info, int_idx, max_int, flt_idx, max_flt) {
 				loc := Ssa_Sysv_Param_Loc {
 					kind     = .Agg_Reg,
 					slot     = agg_regs,
@@ -1497,7 +1499,7 @@ ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_typ
 
 				for eb in u8(0)..<info.count {
 					loc.eb_size[eb] = info.sizes[eb]
-					if info.classes[eb] == .Sse {
+					if info.classes[eb] == .Float {
 						loc.eb_is_sse[eb] = true
 						loc.eb_slot[eb]   = flt_idx
 						flt_idx += 1
@@ -1511,16 +1513,20 @@ ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_typ
 				locs[i] = loc
 			} else {
 				type_align := p.types[pf.type_id].align
-				if type_align >= 16 && (stack_idx & 1) != 0 do stack_idx += 1
+				if type_align >= 16 && ((stack_idx + u32(abi.shadow_space) / 8) & 1) != 0 do stack_idx += 1
 				locs[i]     = Ssa_Sysv_Param_Loc {kind = .Agg_Stack, slot = stack_idx}
-				slot_count := (backend.type_size_safe(p, pf.type_id) + 7) / 8
+				slot_count := u32((int(backend.type_size_safe(p, pf.type_id)) + 7) / 8)
 				if slot_count == 0 do slot_count = 1
 				stack_idx += slot_count
 			}
 		}
 	}
 
-	return int_idx, flt_idx, stack_idx, agg_regs
+	if #unlikely(stack_idx > max_words) {
+		_ = backend.allocation_refuse(cg, .Stack_Frame)
+		return
+	}
+	return int_idx, flt_idx, stack_idx, agg_regs, true
 }
 
 // The places of the parameters of a procedure or of the arguments of a call that the frame of the caller holds. The
@@ -1531,7 +1537,7 @@ SSA_FRAME_PARAM_PLACES :: 64
 // no limit. An exhausted arena refuses the procedure.
 ssa_param_locs :: proc(cg: ^backend.Codegen, count: u32) -> (locs: []Ssa_Sysv_Param_Loc, ok: bool) {
 	raw, allocated := memory.arena_allocate_bytes(&cg.ssa_arena, int(count) * size_of(Ssa_Sysv_Param_Loc), align_of(Ssa_Sysv_Param_Loc))
-	if !allocated do return nil, ssa_refuse(cg)
+	if !allocated do return nil, backend.storage_refuse(cg, .Selection)
 	return ([^]Ssa_Sysv_Param_Loc)(raw_data(raw))[:count], true
 }
 
@@ -2074,87 +2080,91 @@ ssa_store_call_result :: proc(em: ^Ssa_Emitter, v: ir.Value_Id, abi: ^Abi_Descri
 	ssa_store_gpr(em, v, result_register)
 }
 
-// Stores 1..8 low bytes of `source_gpr` into `[base + disp]` without writing past `byte_count`.
-emit_store_eightbyte_from_gpr :: proc(cg: ^backend.Codegen, base: u8, disp: i32, source_gpr: u8, scratch_gpr: u8, byte_count: u32) {
-	if byte_count == 0 do return
-	if byte_count == 1 || byte_count == 2 || byte_count == 4 || byte_count == 8 {
-		encoder.emit_store(&cg.code, base, disp, source_gpr, byte_count)
-		return
-	}
-	if source_gpr != scratch_gpr {
-		encoder.emit_mov(&cg.code, scratch_gpr, source_gpr)
-	}
+// Stores 1..8 low bytes of a dead result register without writing past the destination.
+emit_store_eightbyte_from_gpr :: proc(cg: ^backend.Codegen, base: u8, disp: i32, source_gpr: u8, byte_count: u32) {
 	remaining := byte_count
 	offset    := disp
-	if remaining >= 4 {
-		encoder.emit_store(&cg.code, base, offset, scratch_gpr, 4)
-		encoder.emit_shift_immediate(&cg.code, encoder.SHIFT_SHR, scratch_gpr, 32)
+	if remaining > 4 && remaining < 8 {
+		encoder.emit_store(&cg.code, base, offset, source_gpr, 4)
+		encoder.emit_shift_immediate(&cg.code, encoder.SHIFT_SHR, source_gpr, 32)
 		offset    += 4
 		remaining -= 4
 	}
-	if remaining >= 2 {
-		encoder.emit_store(&cg.code, base, offset, scratch_gpr, 2)
-		encoder.emit_shift_immediate(&cg.code, encoder.SHIFT_SHR, scratch_gpr, 16)
+	if remaining == 3 {
+		encoder.emit_store(&cg.code, base, offset, source_gpr, 2)
+		encoder.emit_shift_immediate(&cg.code, encoder.SHIFT_SHR, source_gpr, 16)
 		offset    += 2
 		remaining -= 2
 	}
-	if remaining >= 1 {
-		encoder.emit_store(&cg.code, base, offset, scratch_gpr, 1)
-	}
+	if remaining != 0 do encoder.emit_store(&cg.code, base, offset, source_gpr, remaining)
 }
 
 // Writes an aggregate result from the return registers of the callee to its buffer, whose address the call saved at
-// `[rsp + buffer_offset]`. The pointer and the scratch register are registers that the call destroys anyway.
-ssa_store_aggregate_result :: proc(em: ^Ssa_Emitter, abi: ^Abi_Descriptor, info: Sysv_Aggregate_Info, buffer_offset: i32, clobbered: u32) #no_bounds_check {
+// `[rsp + buffer_offset]`. A register outside the call's clobber set can still hold a live value.
+ssa_store_aggregate_result :: proc(em: ^Ssa_Emitter, abi: ^Abi_Descriptor, info: checker.Abi_Eightbytes, buffer_offset: i32, clobbered: u32) #no_bounds_check {
 	if info.count == 0 do return
 	cg := em.cg
 	result_gprs   := u32(0)
 	integer_count := u32(0)
 
 	for eb in u8(0)..<info.count {
-		if info.classes[eb] != .Sse {
+		if info.classes[eb] != .Float {
 			result_gprs   |= u32(1) << register_hardware_index(abi.integer_returns[integer_count])
 			integer_count += 1
 		}
 	}
 
-	free    := clobbered &~ result_gprs
+	// The frame and the implicit context do not have allocator-tracked lifetimes.
+	fixed   := (u32(1) << encoder.RSP) | (u32(1) << encoder.RBP) | (u32(1) << encoder.R15)
+	free    := clobbered &~ (result_gprs | fixed)
 	pointer := encoder.NO_REGISTER
 
-	for candidate in ([8]u8 { encoder.RDI, encoder.RCX, encoder.R10, encoder.R11, encoder.RSI, encoder.RDX, encoder.R8, encoder.R9 }) {
+	for candidate in u8(0)..<16 {
 		if (free & (u32(1) << candidate)) != 0 {
 			pointer = candidate
 			break
 		}
 	}
 
-	scratch := encoder.NO_REGISTER
-
-	for candidate in ([8]u8 { encoder.RCX, encoder.R11, encoder.R10, encoder.RDX, encoder.R8, encoder.R9, encoder.RSI, encoder.RDI }) {
-		if candidate != pointer && (free & (u32(1) << candidate)) != 0 {
-			scratch = candidate
-			break
-		}
+	if pointer == encoder.NO_REGISTER {
+		// Calls always clobber RAX and RCX. If neither is free, both hold integer parts of this result.
+		first  := register_hardware_index(abi.integer_returns[0])
+		second := register_hardware_index(abi.integer_returns[1])
+		encoder.emit_rex(&cg.code, true, first, 0, encoder.RSP)
+		encoder.emit_u8(&cg.code, encoder.OPCODE_XCHG_RM_R)
+		encoder.emit_memory_operand(&cg.code, first, encoder.RSP, buffer_offset)
+		emit_store_eightbyte_from_gpr(cg, first, 8, second, u32(info.sizes[1]))
+		encoder.emit_load(&cg.code, second, encoder.RSP, buffer_offset, 8, false)
+		encoder.emit_store(&cg.code, encoder.RSP, buffer_offset, first, 8)
+		emit_store_eightbyte_from_gpr(cg, first, 0, second, u32(info.sizes[0]))
+		return
 	}
 
-	assert(pointer != encoder.NO_REGISTER && scratch != encoder.NO_REGISTER, "no free register for an aggregate result")
 	encoder.emit_load(&cg.code, pointer, encoder.RSP, buffer_offset, 8, false)
-	int_ret_idx := u32(0)
-	flt_ret_idx := u32(0)
+	integer_index := u32(0)
 
-	for eb in u8(0)..<info.count {
-		eb_off := i32(eb) * 8
-		eb_sz  := u32(info.sizes[eb])
-		if info.classes[eb] == .Sse {
-			flt_ret_reg := register_hardware_index(abi.float_returns[flt_ret_idx])
-			flt_ret_idx += 1
-			if eb_sz <= 4 do encoder.emit_movd_gpr_xmm(&cg.code, scratch, flt_ret_reg)
-			else do encoder.emit_movq_gpr_xmm(&cg.code, scratch, flt_ret_reg)
-			emit_store_eightbyte_from_gpr(cg, pointer, eb_off, scratch, scratch, eb_sz)
+	for eightbyte in u8(0)..<info.count {
+		if info.classes[eightbyte] == .Float do continue
+		source        := register_hardware_index(abi.integer_returns[integer_index])
+		integer_index += 1
+		emit_store_eightbyte_from_gpr(cg, pointer, i32(eightbyte) * 8, source, u32(info.sizes[eightbyte]))
+	}
+
+	// Any integer results in RAX or RCX are now in the buffer, so one register can unpack a partial XMM result.
+	scratch     := encoder.RCX if pointer == encoder.RAX else encoder.RAX
+	float_index := u32(0)
+
+	for eightbyte in u8(0)..<info.count {
+		if info.classes[eightbyte] != .Float do continue
+		source      := register_hardware_index(abi.float_returns[float_index])
+		offset      := i32(eightbyte) * 8
+		size        := u32(info.sizes[eightbyte])
+		float_index += 1
+		if size == 4 || size == 8 {
+			encoder.emit_scalar_float_store(&cg.code, pointer, offset, source, size == 8)
 		} else {
-			int_ret_reg := register_hardware_index(abi.integer_returns[int_ret_idx])
-			int_ret_idx += 1
-			emit_store_eightbyte_from_gpr(cg, pointer, eb_off, int_ret_reg, scratch, eb_sz)
+			encoder.emit_movq_gpr_xmm(&cg.code, scratch, source)
+			emit_store_eightbyte_from_gpr(cg, pointer, offset, scratch, size)
 		}
 	}
 }
@@ -2194,6 +2204,55 @@ ssa_copy_stack_argument :: proc(em: ^Ssa_Emitter, argument: ir.Value_Id, offset:
 	}
 }
 
+@(require_results)
+prepare_call_frame :: proc(cg: ^backend.Codegen, callee: u32, bytes: int, alignment: u8, context_slot: i32 = 0) -> (Call_Frame, bool) {
+	frame := call_frame(bytes, alignment) or {
+		_ = backend.allocation_refuse(cg, .Stack_Frame)
+		return {}, false
+	}
+	backend.stack_call(cg, callee, frame.peak)
+	if frame.peak != frame.bytes {
+		// RAX is selector scratch until the argument moves. RBP still addresses every incoming value.
+		encoder.emit_mov(&cg.code, encoder.RAX, encoder.RSP)
+	}
+	emit_sub_rsp_probed(cg, frame.bytes)
+	if frame.peak != frame.bytes {
+		encoder.emit_alu_immediate(&cg.code, encoder.ALU_EXTENSION_AND, encoder.RSP, -i32(alignment))
+		encoder.emit_store(&cg.code, encoder.RSP, i32(frame.bytes) - 8, encoder.RAX, 8)
+	}
+	// The context slot belongs to the caller's frame, outside the outgoing block.
+	if context_slot != 0 do encoder.emit_store(&cg.code, encoder.RBP, context_slot, encoder.R15, 8)
+	return frame, true
+}
+
+restore_call_frame :: proc(cg: ^backend.Codegen, frame: Call_Frame, context_slot: i32 = 0) {
+	if context_slot != 0 do encoder.emit_load(&cg.code, encoder.R15, encoder.RBP, context_slot, 8, false)
+	if frame.peak != frame.bytes {
+		encoder.emit_load(&cg.code, encoder.RSP, encoder.RSP, i32(frame.bytes) - 8, 8, false)
+	} else if frame.bytes != 0 {
+		encoder.emit_add_immediate(&cg.code, encoder.RSP, i32(frame.bytes))
+	}
+}
+
+emit_call_target :: proc(cg: ^backend.Codegen, callee: u32, indirect: bool, target: u8, saved_offset: int) {
+	if !indirect {
+		at := encoder.emit_call_rel32(&cg.code)
+		backend.add_patch(cg, .Relative_32, .Procedure, at, callee)
+	} else if target != encoder.NO_REGISTER {
+		encoder.emit_call_register(&cg.code, target)
+	} else {
+		encoder.emit_call_memory(&cg.code, encoder.RSP, i32(saved_offset))
+	}
+}
+
+// A scalar relative pointer carries an absolute address. Only storage uses the offset width.
+@(private = "file")
+ssa_scalar_call_width :: proc(program: ^checker.Program, type_id: checker.Type_Id, kind: ir.Ir_Type) -> u32 {
+	parameter := &program.types[checker.type_unwrap_distinct(program, type_id)]
+	if parameter.kind == .Rel_Pointer do return ir.ir_type_size(kind)
+	return parameter.size
+}
+
 ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	cg       := em.cg
 	p        := cg.program
@@ -2224,6 +2283,15 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 
 	cpt        := &p.types[callee_type]
 	callee_abi := abi_descriptor_for_proc_type(cg, callee_type)
+	result     := checker.abi_result(p, &callee_abi, cpt)
+	if #unlikely(result.kind == .Storage) {
+		_ = backend.storage_refuse(cg, .Selection)
+		return
+	}
+	if #unlikely(result.kind == .Impossible || result.kind == .Unresolved) {
+		cg.report.lowering = {reason = .Construct, place = #location(), file_index = checker.NO_FILE}
+		return
+	}
 	// The arguments of a C variadic call after the fixed ones carry their promoted IR types.
 	fixed_count := cpt.field_count - 1 if cpt.is_c_vararg else cpt.field_count
 	if fixed_count > arg_count do fixed_count = arg_count
@@ -2232,7 +2300,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	if arg_count - fixed_count > SSA_FRAME_PARAM_PLACES {
 		raw_vararg_types, vararg_types_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(arg_count - fixed_count) * size_of(ir.Ir_Type), align_of(ir.Ir_Type))
 		if !vararg_types_ok {
-			_ = ssa_refuse(cg)
+			_ = backend.storage_refuse(cg, .Selection)
 			return
 		}
 		vararg_types = ([^]ir.Ir_Type)(raw_data(raw_vararg_types))[:arg_count - fixed_count]
@@ -2247,31 +2315,25 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	shadow_mirror := cpt.is_c_vararg && callee_abi.variadic_arguments_rule == .Win64_Shadow_Mirror
 	sret_v        := ir.Value_Id(fn.operand_b[v])
 	has_ret_buf   := sret_v != ir.NO_VALUE
-	uses_sret     := has_ret_buf && abi_uses_indirect_return(p, &callee_abi, callee_type)
-	aggregate_in_registers := has_ret_buf && !uses_sret
-	ret_info    := abi_aggregate_return_registers(p, &callee_abi, callee_type) if aggregate_in_registers else Sysv_Aggregate_Info {}
+	uses_sret     := has_ret_buf && result.kind == .Indirect
+	aggregate_in_registers := has_ret_buf && result.kind == .Aggregate
+	ret_info    := result.parts
 	ret_ir      := fn.types[v]
 	has_ret     := !has_ret_buf && ret_ir != .Void
 	result_type := cpt.kind_data.procedure_returns.type_id
-	ret_size    := p.types[result_type].size if has_ret else u32(0)
-	// The offset width is the memory layout. A scalar result carries the resolved address.
-	if has_ret && p.types[checker.type_unwrap_distinct(p, result_type)].kind == .Rel_Pointer do ret_size = ir.ir_type_size(ret_ir)
-	call_reg := abi_indirect_call_register(&callee_abi)
+	ret_size    := ssa_scalar_call_width(p, result_type, ret_ir) if has_ret else u32(0)
+	call_reg    := abi_indirect_call_register(&callee_abi)
 	clobber_gprs, clobber_xmms := abi_call_clobbers(&callee_abi, is_indirect)
+	context_slot := em.call_context_slot if (clobber_gprs & (u32(1) << encoder.R15)) != 0 else 0
 
 	if !abi_uses_register_arguments(&callee_abi) {
 		// Stack_Block ABI: a result through the dedicated register points into the block, after the arguments.
-		scalar_via_pointer := has_ret && abi_uses_indirect_return(p, &callee_abi, callee_type)
+		scalar_via_pointer := has_ret && result.kind == .Indirect
 		return_register    := register_hardware_index(callee_abi.indirect_return_register)
-		arg_total  := backend.param_block_total(p, callee_type)
-		ret\ _off  := u32(memory.align_forward(int(arg_total), 8))
-		fn\  _off  := ret_off + (u32(8) if (scalar_via_pointer || has_ret_buf) else u32(0))
-		raw_size   := fn_off + (u32(8) if is_indirect else u32(0))
-		total_push := u32(memory.align_forward(int(raw_size), 16))
-		backend.stack_call(cg, callee_sym, total_push)
-		if total_push > 0 {
-			encoder.emit_sub_immediate(&cg.code, encoder.RSP, i32(total_push))
-		}
+		ret\ _off := parameter_block_offset(p, &callee_abi, callee_type, cpt.field_count)
+		fn\  _off := ret_off + (8 if scalar_via_pointer || has_ret_buf else 0)
+		raw_size  := fn_off + (8 if is_indirect else 0)
+		frame     := prepare_call_frame(cg, callee_sym, raw_size, callee_abi.stack_alignment, context_slot) or { return }
 		if is_indirect {
 			fr := ssa_use_gpr(em, fn_ptr_v, encoder.RAX)
 			encoder.emit_store(&cg.code, encoder.RSP, i32(fn_off), fr, 8)
@@ -2284,14 +2346,14 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		for i in u32(0)..<fixed_count {
 			pf := &p.fields[cpt.first_field + i]
 			if !ir.type_is_scalar(p, pf.type_id) do continue
-			off   := i32(backend.param_block_offset(p, callee_type, i))
+			off   := i32(parameter_block_offset(p, &callee_abi, callee_type, i))
 			arg_v := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[arg_base + i]))
 			if ir.ir_type_is_float(fn.types[arg_v]) {
 				xr := ssa_use_xmm(em, arg_v, encoder.XMM0)
 				encoder.emit_scalar_float_store(&cg.code, encoder.RSP, off, xr, fn.types[arg_v] == .Float_64)
 			} else {
 				gr := ssa_use_gpr(em, arg_v, encoder.RAX)
-				sz := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
+				sz := ssa_scalar_call_width(p, pf.type_id, fn.types[arg_v])
 				if sz == 0 do sz = 8
 				encoder.emit_store(&cg.code, encoder.RSP, off, gr, sz)
 			}
@@ -2300,7 +2362,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		for i in u32(0)..<fixed_count {
 			pf := &p.fields[cpt.first_field + i]
 			if ir.type_is_scalar(p, pf.type_id) do continue
-			off   := i32(backend.param_block_offset(p, callee_type, i))
+			off   := i32(parameter_block_offset(p, &callee_abi, callee_type, i))
 			arg_v := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[arg_base + i]))
 			sz    := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
 			ssa_copy_stack_argument(em, arg_v, off, sz)
@@ -2312,13 +2374,10 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 			encoder.emit_lea(&cg.code, return_register, encoder.RSP, i32(ret_off))
 		}
 		if em.uses_ymm do encoder.emit_vzeroupper(&cg.code)
-		if is_indirect {
+		if is_indirect && call_reg != encoder.NO_REGISTER {
 			encoder.emit_load(&cg.code, call_reg, encoder.RSP, i32(fn_off), 8, false)
-			encoder.emit_call_register(&cg.code, call_reg)
-		} else {
-			at := encoder.emit_call_rel32(&cg.code)
-			backend.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
 		}
+		emit_call_target(cg, callee_sym, is_indirect, call_reg, fn_off)
 		if scalar_via_pointer {
 			if ir.ir_type_is_float(ret_ir) {
 				dst_x := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.XMM0
@@ -2334,35 +2393,30 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		} else if aggregate_in_registers {
 			ssa_store_aggregate_result(em, &callee_abi, ret_info, i32(ret_off), clobber_gprs)
 		}
-		if total_push > 0 {
-			encoder.emit_add_immediate(&cg.code, encoder.RSP, i32(total_push))
-		}
+		restore_call_frame(cg, frame, context_slot)
 		return
 	}
 
 	if callee_abi.slot_pairing == .Shared {
 		// Shared slots: slot k is integer register k or float register k, then the stack after the shadow space. The
 		// register arguments stage in the shadow space when it holds them, else after the stack arguments.
-		sret_shift  := u32(1) if uses_sret else u32(0)
-		reg_limit   := u32(callee_abi.integer_argument_count)
-		total_slots := arg_count + sret_shift
-		extra_stack := u32(0)
-		if total_slots > reg_limit {
-			extra_stack = (total_slots - reg_limit) * 8
+		sret_shift := u32(1) if uses_sret else u32(0)
+		reg_limit  := u32(callee_abi.integer_argument_count)
+		stack_bytes := shared_argument_bytes(&callee_abi, arg_count, uses_sret) or {
+			_ = backend.allocation_refuse(cg, .Stack_Frame)
+			return
 		}
 		shadow      := u32(callee_abi.shadow_space)
 		stage_base  := u32(0)
 		stage_bytes := u32(0)
 		if shadow < reg_limit * 8 {
-			stage_base  = shadow + extra_stack
+			stage_base  = stack_bytes
 			stage_bytes = reg_limit * 8
 		}
-		fn\     _off := shadow + extra_stack + stage_bytes
+		fn\     _off := stack_bytes + stage_bytes
 		ret_save_off := fn_off + (u32(8) if is_indirect else u32(0))
 		raw_size     := ret_save_off + (u32(8) if aggregate_in_registers else u32(0))
-		total_push   := u32(memory.align_forward(int(raw_size), 16))
-		backend.stack_call(cg, callee_sym, total_push)
-		if total_push > 0 do encoder.emit_sub_immediate(&cg.code, encoder.RSP, i32(total_push))
+		frame        := prepare_call_frame(cg, callee_sym, int(raw_size), callee_abi.stack_alignment, context_slot) or { return }
 
 		if is_indirect {
 			fr := ssa_use_gpr(em, fn_ptr_v, encoder.RAX)
@@ -2439,7 +2493,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 			gr0 := abi_integer_argument_register(&callee_abi, 0)
 			encoder.emit_load(&cg.code, gr0, encoder.RSP, i32(stage_base), 8, false)
 		}
-		if is_indirect {
+		if is_indirect && call_reg != encoder.NO_REGISTER {
 			encoder.emit_load(&cg.code, call_reg, encoder.RSP, i32(fn_off), 8, false)
 		}
 
@@ -2460,8 +2514,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 				xr := abi_float_argument_register(&callee_abi, slot)
 				encoder.emit_scalar_float_load(&cg.code, xr, encoder.RSP, stage_off, p.types[checker.type_unwrap_distinct(p, param_tid)].size != 4)
 			} else if ir.type_is_scalar(p, param_tid) {
-				parameter := &p.types[checker.type_unwrap_distinct(p, param_tid)]
-				sz        := ir.ir_type_size(arg_t) if parameter.kind == .Rel_Pointer else parameter.size
+				sz := ssa_scalar_call_width(p, param_tid, arg_t)
 				if sz == 1 || sz == 2 || sz == 4 {
 					encoder.emit_load(&cg.code, gr, encoder.RSP, stage_off, sz, backend.scalar_load_signed(p, param_tid))
 				} else {
@@ -2473,18 +2526,13 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		}
 
 		if em.uses_ymm do encoder.emit_vzeroupper(&cg.code)
-		if is_indirect {
-			encoder.emit_call_register(&cg.code, call_reg)
-		} else {
-			at := encoder.emit_call_rel32(&cg.code)
-			backend.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
-		}
+		emit_call_target(cg, callee_sym, is_indirect, call_reg, int(fn_off))
 		if has_ret {
 			ssa_store_call_result(em, v, &callee_abi, ret_size)
 		} else if aggregate_in_registers {
 			ssa_store_aggregate_result(em, &callee_abi, ret_info, i32(ret_save_off), clobber_gprs)
 		}
-		if total_push > 0 do encoder.emit_add_immediate(&cg.code, encoder.RSP, i32(total_push))
+		restore_call_frame(cg, frame, context_slot)
 		return
 	}
 
@@ -2497,12 +2545,11 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		param_locs = grown
 	}
 	param_locs = param_locs[:arg_count]
-	int_used, flt_used, stack_words, agg_reg_count := ssa_plan_sysv_params(p, &callee_abi, callee_type, uses_sret, param_locs, vararg_types)
+	int_used, flt_used, stack_words, agg_reg_count := ssa_plan_sysv_params(cg, p, &callee_abi, callee_type, uses_sret, param_locs, vararg_types) or { return }
 	shadow := u32(callee_abi.shadow_space)
 
-	// Fast path: all arguments fit in registers (including `.Slot`-backed 8B/16B slices, strings, and structs)
-	// with no stack overflow args and no register-returned aggregate. Uses parallel register moves with ZERO `sub rsp`!
-	can_fast_reg := stack_words == 0 && shadow == 0 && !aggregate_in_registers
+	// Exhaustion needs the general path's saved target even when every argument fits in a register.
+	can_fast_reg := stack_words == 0 && shadow == 0 && !aggregate_in_registers && (!is_indirect || call_reg != encoder.NO_REGISTER)
 	if can_fast_reg && agg_reg_count > 0 {
 		for i in u32(0)..<arg_count {
 			loc := param_locs[i]
@@ -2525,6 +2572,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		}
 	}
 	if can_fast_reg {
+		frame := prepare_call_frame(cg, callee_sym, 0, callee_abi.stack_alignment, context_slot) or { return }
 		moves: [24]Phi_Move
 		mcount := u32(0)
 		if uses_sret {
@@ -2595,31 +2643,21 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		ssa_emit_parallel_reg_moves(em, moves[:mcount], mcount, clobber_gprs, clobber_xmms)
 		// The SysV variadic rule: al counts the vector registers that hold arguments.
 		if sysv_al do encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(flt_used))
-		backend.stack_call(cg, callee_sym, 0)
 		if em.uses_ymm do encoder.emit_vzeroupper(&cg.code)
-		if is_indirect {
-			encoder.emit_call_register(&cg.code, call_reg)
-		} else {
-			at := encoder.emit_call_rel32(&cg.code)
-			backend.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
-		}
+		emit_call_target(cg, callee_sym, is_indirect, call_reg, 0)
 		if has_ret do ssa_store_call_result(em, v, &callee_abi, ret_size)
+		restore_call_frame(cg, frame, context_slot)
 		return
 	}
 
-	// General path: handles aggregate args (register & stack), stack overflow args after the shadow space,
-	// register-returned aggregates (`<= 16B`), and indirect calls cleanly in one 16-byte aligned frame.
+	// Stage registers after the shadow space and stack arguments.
 	stack_bytes     := shadow + stack_words * 8
 	gpr_stage\ _off := stack_bytes
 	xmm_stage\ _off := gpr_stage_off + int_used * 8
 	ret_save\  _off := xmm_stage_off + flt_used * 8
 	fn_save\   _off := ret_save_off + (u32(8) if aggregate_in_registers else u32(0))
 	raw_bytes       := fn_save_off + (u32(8) if is_indirect else u32(0))
-	total_push      := u32(memory.align_forward(int(raw_bytes), 16))
-	backend.stack_call(cg, callee_sym, total_push)
-	if total_push > 0 {
-		encoder.emit_sub_immediate(&cg.code, encoder.RSP, i32(total_push))
-	}
+	frame := prepare_call_frame(cg, callee_sym, int(raw_bytes), callee_abi.stack_alignment, context_slot) or { return }
 
 	if is_indirect {
 		fr := ssa_use_gpr(em, fn_ptr_v, encoder.RAX)
@@ -2652,7 +2690,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 			gr := ssa_use_gpr(em, arg_v, encoder.RAX)
 			encoder.emit_store(&cg.code, encoder.RSP, i32(gpr_stage_off + loc.slot * 8), gr, 8)
 			if i < fixed_count && ir.type_is_scalar(p, param_tid) {
-				usz := backend.type_size_safe(p, param_tid)
+				usz := ssa_scalar_call_width(p, param_tid, fn.types[arg_v])
 				if usz == 1 || usz == 2 || usz == 4 {
 					gpr_sz[loc.slot]     = usz
 					gpr_signed[loc.slot] = backend.scalar_load_signed(p, param_tid)
@@ -2723,7 +2761,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	}
 
 	// Load the indirect target (never an argument register), then load XMM and GPR arg registers.
-	if is_indirect {
+	if is_indirect && call_reg != encoder.NO_REGISTER {
 		encoder.emit_load(&cg.code, call_reg, encoder.RSP, i32(fn_save_off), 8, false)
 	}
 
@@ -2741,12 +2779,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	if sysv_al do encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(flt_used))
 
 	if em.uses_ymm do encoder.emit_vzeroupper(&cg.code)
-	if is_indirect {
-		encoder.emit_call_register(&cg.code, call_reg)
-	} else {
-		at := encoder.emit_call_rel32(&cg.code)
-		backend.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
-	}
+	emit_call_target(cg, callee_sym, is_indirect, call_reg, int(fn_save_off))
 
 	// Unpack return value.
 	if aggregate_in_registers {
@@ -2755,9 +2788,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		ssa_store_call_result(em, v, &callee_abi, ret_size)
 	}
 
-	if total_push > 0 {
-		encoder.emit_add_immediate(&cg.code, encoder.RSP, i32(total_push))
-	}
+	restore_call_frame(cg, frame, context_slot)
 }
 
 ssa_emit_fma_op_rrr :: proc(buf: ^encoder.Byte_Buffer, kind: ir.Ir_Type, is_f64: bool, fma_kind: u8, is_213: bool, dst: u8, src1: u8, src2: u8) {
@@ -3014,6 +3045,7 @@ ssa_emit_header_copy :: proc(em: ^Ssa_Emitter, header: ir.Block_Id, next_block: 
 			}
 		}
 		ssa_emit_instruction(em, header, v, next_block, compare, shared_switch = dispatch)
+		if #unlikely(ssa_stopped(em.cg)) do return
 	}
 }
 
@@ -3049,7 +3081,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		param_tid := p.fields[pt.first_field + pi].type_id
 		in_mem    := (fl & ir.FLAG_PARAM_IN_MEMORY) != 0
 		if em.is_stack_block {
-			off := i32(16 + backend.param_block_offset(p, fn.proc_type, pi))
+			off := i32(16 + parameter_block_offset(p, &em.proc_abi, fn.proc_type, pi))
 			if in_mem {
 				dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.RAX
 				encoder.emit_lea(&cg.code, dst, encoder.RBP, off)
@@ -3253,7 +3285,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 					place   := backend.rodata_emit_comptime_value_aligned(cg, checker.TYPE_F64, literal)
 					ssa_materialize_xmm(em, a, dst_x)
 					displacement := encoder.emit_sse_scalar_rip(&cg.code, opc, dst_x)
-					backend.add_patch(cg, .Relative_32, .Rodata, displacement, place)
+					backend.add_patch(cg, .Relative_32, backend.rodata_patch_target(cg), displacement, place)
 					ssa_store_xmm(em, v, dst_x)
 					return
 				}
@@ -4612,7 +4644,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 	case .Jump:
 		target := ir.Block_Id(fn.operand_a[v])
 		if !ssa_emit_phi_copies(em, blk, target, false) {
-			cg.failed = true
+			_ = backend.storage_refuse(cg, .Selection)
 			return
 		}
 		if target != next_blk && em.block_emitted[target] && ssa_header_rotates(em, target) {
@@ -4736,15 +4768,22 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		// cost more registers and cycles than a local lea.
 		offset := em.jtab_area_size
 		if shared_switch {
-			for table in em.jtabs[:em.jtab_count] {
+			for table in em.jtabs.data[:em.jtabs.count] {
 				if table.tlist == tlist {
 					offset = table.offset
 					break
 				}
 			}
 		}
-		emit_addr_patchable(cg, encoder.RCX, .Rodata, 0)
-		ssa_add_area_patch(em, cg.patch_count - 1)
+		if offset == em.jtab_area_size {
+			ssa_add_jtab(em, Ssa_Jtab {.offset, .tlist, .tcount})
+			if ssa_stopped(cg) do return
+		}
+		patch := cg.patch_count
+		emit_addr_patchable(cg, encoder.RCX, backend.rodata_patch_target(cg), 0)
+		if ssa_stopped(cg) do return
+		ssa_add_area_patch(em, patch)
+		if ssa_stopped(cg) do return
 		if absolute {
 			encoder.emit_jmp_indexed(&cg.code, encoder.RCX, ri, i32(offset))
 		} else {
@@ -4752,11 +4791,6 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			encoder.emit_alu(&cg.code, encoder.ALU_ADD, encoder.RAX, encoder.RCX)
 			encoder.emit_jmp_register(&cg.code, encoder.RAX)
 		}
-		if offset == em.jtab_area_size {
-			ssa_add_jtab(em, Ssa_Jtab {.offset, .tlist, .tcount})
-			em.jtab_area_size += tcount * (8 if absolute else 4)
-		}
-
 	case .Return:
 		ret_v := ir.Value_Id(fn.operand_a[v])
 		if ret_v != ir.NO_VALUE {
@@ -4810,6 +4844,10 @@ Cold_Bounds_Stub :: struct {
 cg_push_bounds_stub :: proc(cg: ^backend.Codegen, stub: Cold_Bounds_Stub) {
 	c := int(cg.bounds_stub_count)
 	if c >= len(cg.bounds_stubs) {
+		if cg.bounds_stub_count >= 0x8000_0000 {
+			cg.failed = true
+			return
+		}
 		new_cap := 64 if len(cg.bounds_stubs) == 0 else len(cg.bounds_stubs) * 2
 		raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(Cold_Bounds_Stub), align_of(Cold_Bounds_Stub))
 		if !ok {
@@ -4853,7 +4891,7 @@ emit_bounds_failure_call :: proc(cg: ^backend.Codegen, stub: Cold_Bounds_Stub, c
 	emit_failure_frame(cg, callee_abi)
 	backend.stack_call(cg, cg.program.bounds_failed_symbol, u32(memory.align_forward(int(callee_abi.shadow_space), STACK_ALIGNMENT)))
 	encoder.emit_mov_immediate(&cg.code, abi_integer_argument_register(callee_abi, 2), 1 if stub.is_slice else 0)
-	emit_addr_patchable(cg, abi_integer_argument_register(callee_abi, 3), .Rodata, place)
+	emit_addr_patchable(cg, abi_integer_argument_register(callee_abi, 3), backend.rodata_patch_target(cg), place)
 	if stub.default_context do emit_default_context(cg)
 	at := encoder.emit_call_rel32(&cg.code)
 	backend.add_patch(cg, .Relative_32, .Procedure, at, cg.program.bounds_failed_symbol)
@@ -4885,14 +4923,19 @@ flush_bounds_stubs :: proc(cg: ^backend.Codegen) #no_bounds_check {
 	if count == 0 do return
 	cg.bounds_stub_count = 0
 	callee_abi := abi_descriptor_for(.Formula, cg.target)
-	capacity   := u32(16)
+	// The hash table needs a power of two with at least two slots per stub.
+	if count > 0x4000_0000 {
+		_ = backend.storage_refuse(cg, .Selection)
+		return
+	}
+	capacity := u32(16)
 
 	for capacity < count * 2 do capacity *= 2
 
 	raw_firsts, firsts_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(capacity) * 4, 4)
 	raw_starts, starts_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(count) * 8, 4)
 	if !firsts_ok || !starts_ok {
-		cg.failed = true
+		_ = backend.storage_refuse(cg, .Selection)
 		return
 	}
 	// The first stub of each place, found by the hash of the place, and the start and the entry of the body of each first.
@@ -4999,9 +5042,9 @@ emit_trap_report :: proc(cg: ^backend.Codegen, message: string, file_index: chec
 	text       := backend.rodata_add_string(cg, message)
 	emit_failure_frame(cg, &callee_abi)
 	backend.stack_call(cg, handler, u32(memory.align_forward(int(callee_abi.shadow_space), STACK_ALIGNMENT)))
-	emit_addr_patchable(cg, abi_integer_argument_register(&callee_abi, 0), .Rodata, text)
+	emit_addr_patchable(cg, abi_integer_argument_register(&callee_abi, 0), backend.rodata_patch_target(cg), text)
 	encoder.emit_mov_immediate(&cg.code, abi_integer_argument_register(&callee_abi, 1), u64(len(message)))
-	emit_addr_patchable(cg, abi_integer_argument_register(&callee_abi, 2), .Rodata, place)
+	emit_addr_patchable(cg, abi_integer_argument_register(&callee_abi, 2), backend.rodata_patch_target(cg), place)
 	if default_context do emit_default_context(cg)
 	at := encoder.emit_call_rel32(&cg.code)
 	backend.add_patch(cg, .Relative_32, .Procedure, at, handler)
@@ -5017,8 +5060,8 @@ SSA_INTRINSIC_CLOBBER_GPRS :: u32((1 << encoder.RAX) | (1 << encoder.RCX) | (1 <
 
 // What each call and intrinsic of `fn` does, for the allocator: the registers that it destroys, and the bytes that a
 // call writes to its result buffer. A call takes them from the type and the descriptor of its callee; an intrinsic
-// writes no XMM register and has no buffer.
-ssa_call_effects :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, convention: ^backend.Register_Convention) -> bool #no_bounds_check {
+// writes no XMM register and has no buffer. The selector uses the union of call clobbers to size its frame.
+ssa_call_effects :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, convention: ^backend.Register_Convention) -> (call_clobbers: u32, accepted: bool) #no_bounds_check {
 	p         := cg.program
 	vcount    := fn.value_count
 	ops       := fn.ops
@@ -5031,9 +5074,9 @@ ssa_call_effects :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, convention: 
 		op := ops[v]
 		if op != .Call && op != .Intrinsic do continue
 		if !allocated {
-			n       := int(vcount + 1)
+			n       := int(vcount) + 1
 			raw, ok := memory.arena_allocate_bytes(fn.arena, n * 12, 4)
-			if #unlikely(!ok) do return false
+			if #unlikely(!ok) do return 0, false
 			words    := ([^]u32)(raw_data(raw))
 			gprs      = words[:vcount]
 			xmms      = words[n:n + int(vcount)]
@@ -5045,6 +5088,7 @@ ssa_call_effects :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, convention: 
 			callee_type     := checker.Type_Id(fn.constants[v]) if is_indirect else p.symbols[fn.operand_a[v]].type_id
 			callee_abi      := abi_descriptor_for_proc_type(cg, callee_type)
 			gprs[v], xmms[v] = abi_call_clobbers(&callee_abi, is_indirect)
+			call_clobbers   |= gprs[v]
 			if ir.Value_Id(fn.operand_b[v]) != ir.NO_VALUE {
 				ct := callee_type
 				if p.types[ct].kind == .Distinct do ct = checker.type_unwrap_distinct(p, ct)
@@ -5062,31 +5106,30 @@ ssa_call_effects :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, convention: 
 	convention.call_general      = gprs
 	convention.call_float        = xmms
 	convention.call_result_bytes = results
-	return true
+	return call_clobbers, true
 }
 
 // Apply the same ABI and per-call constraints for selection and inspection.
-ssa_allocate :: proc(cg: ^backend.Codegen, program: ^checker.Program, fn: ^ir.Ir_Function, proc_abi: ^Abi_Descriptor, uses_sret: bool, observer: ^backend.Register_Observer = nil) -> (backend.Register_Allocation, bool) {
-	procedure_type := program.symbols[fn.symbol_id].type_id
-	convention     := backend.Register_Convention {}
+ssa_allocate :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, proc_abi: ^Abi_Descriptor, result: checker.Abi_Result, observer: ^backend.Register_Observer = nil, needs_call_context_slot: ^bool = nil) -> (backend.Register_Allocation, bool) {
+	convention := backend.Register_Convention {}
 	convention.preserved_general, convention.preserved_float = abi_register_masks(proc_abi.preserved_registers)
-	convention.return_general, convention.return_float       = abi_result_registers(program, proc_abi, procedure_type)
+	convention.return_general, convention.return_float       = abi_result_registers(proc_abi, result)
 	if cg.is_entry_main && cg.has_ctx_runtime do convention.fixed_general = u32(1) << encoder.R15
 	convention.no_simd = cg.no_simd
-	if !ssa_call_effects(cg, fn, &convention) do return {}, false
-	return backend.register_allocate(fn, fn.arena, &convention, uses_sret, cg.machine, cg.release, observer)
+	call_clobbers, ok := ssa_call_effects(cg, fn, &convention)
+	if !ok do return {}, false
+	if needs_call_context_slot != nil do needs_call_context_slot^ = (call_clobbers & (u32(1) << encoder.R15)) != 0
+	return backend.register_allocate(fn, fn.arena, &convention, result.kind == .Indirect, cg.machine, cg.release, observer)
 }
 
-// Records why the selection refuses a procedure, for its internal error (`codegen.procedure_refusal_report`).
-@(cold)
-ssa_refuse :: proc(cg: ^backend.Codegen, place := #caller_location) -> bool {
-	cg.refusal = ir.Lower_Failure {refused = true, .place, node = parser.NO_NODE}
-	return false
-}
-
-ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds_check {
-	p   := cg.program
-	sym := &p.symbols[sym_id]
+ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> (accepted: bool) #no_bounds_check {
+	p    := cg.program
+	sym  := &p.symbols[sym_id]
+	mark := backend.procedure_mark(cg)
+	defer if !accepted do backend.discard_procedure(cg, sym_id, mark)
+	if ssa_stopped(cg) do return false
+	sym.code_offset = mark.code
+	sym.code_size   = 0
 	// The entry procedure takes the arguments of the program by the C convention and returns its status in the first
 	// integer return register of that convention.
 	proc_abi := abi_descriptor_for(.C, cg.target) if cg.is_entry_main else abi_descriptor_for_proc_type(cg, sym.type_id)
@@ -5094,13 +5137,13 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 
 	// One arena holds the work of one procedure and is reset after it, so thousands of procedures never grow
 	// `cg.arena`.
-	if !backend.procedure_arena_reserve(cg) do return ssa_refuse(cg)
+	if !backend.procedure_arena_reserve(cg) do return backend.storage_refuse(cg, .Lowering)
 	ssa_mark := memory.arena_mark(&cg.ssa_arena)
 	defer memory.arena_reset(&cg.ssa_arena, ssa_mark)
 
 	machine: backend.Machine = ---
 	p = backend.procedure_program(p, sym_id, &cg.ssa_arena, &machine)
-	if p == nil do return ssa_refuse(cg)
+	if p == nil do return backend.storage_refuse(cg, .Lowering)
 	saved_machine := cg.machine
 	cg.machine     = p.machine
 	defer cg.machine = saved_machine
@@ -5110,7 +5153,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	if cg.is_entry_main {
 		startup_ok: bool
 		startup, startup_ok = backend.startup_plan(&cg.ssa_arena, cg.program, cg.reachable, cg.has_ctx_runtime)
-		if !startup_ok do return ssa_refuse(cg)
+		if !startup_ok do return backend.storage_refuse(cg, .Lowering)
 		startup_pointer = &startup
 	}
 	checked_calls: Procedure_Calls = ---
@@ -5120,64 +5163,59 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 			sym.code_size = cg.code.length - sym.code_offset
 			return true
 		}
+		if ssa_stopped(cg) do return false
 		memory.arena_reset(&cg.ssa_arena, proof_mark)
 	}
 	measured    := p.procedure_spans != nil
 	phase_start := os.monotonic_nanoseconds() if measured else 0
 	if measured do cg.phase_lower_start_ns = phase_start
-	if p.lowering_sweep do ir.lower_sweep(&cg.ssa_arena, p, sym_id, startup_pointer)
-	fn, lower_failure := ir.lower_procedure(&cg.ssa_arena, p, sym_id, 0, startup_pointer, record_source_places = cg.source_places.allocator.procedure != nil)
+	fn, lower_failure := ir.lower_for_codegen(&cg.ssa_arena, p, sym_id, startup_pointer, record_source_places = cg.source_places.allocator.procedure != nil)
 	if measured {
 		now := os.monotonic_nanoseconds()
 		cg.phase_lower_ns = now - phase_start
 		phase_start       = now
 	}
-	if lower_failure.refused {
-		cg.refusal = lower_failure
+	if lower_failure.reason != .None {
+		cg.report.lowering = lower_failure
 		return false
 	}
 	cache_eligible := false
 	cache_calls: Procedure_Calls = ---
-	cache_first_patch := cg.patch_count
 	if cg.procedure_result != nil && !cg.code.overflowed {
 		restored: bool
 		cache_eligible, restored = procedure_cache_restore(cg, &fn, proc_abi, &checked_calls, &cache_calls)
+		if ssa_stopped(cg) do return false
 		if restored {
 			sym.code_size = cg.code.length - sym.code_offset
 			return true
 		}
 	}
-	// The legalization rewrites what the machine has no instruction for, before the passes clean what it writes. Its
-	// refusal names the operation and the machine (`codegen.refusal_record`).
-	backend.explanation_begin(cg, &fn)
-	if legalization := backend.legalize(&fn, cg.machine); legalization.refused {
-		cg.legalization = legalization
-		return false
-	}
-
-	// Release runs the passes (SROA, inlining, folding, GVN, rotates, SIB, load fwd, LICM, IVSR, vectorize, SLP);
-	// debug selects the IR as legalized.
-	if cg.release {
-		ir.optimize_release(&fn, p, cg.no_simd, backend.codegen_inline_cache(cg))
-	}
-	backend.explanation_finish(cg, &fn)
+	optimized := backend.optimize_procedure(cg, p, &fn)
 	if measured {
 		now := os.monotonic_nanoseconds()
 		cg.phase_optimize_ns = now - phase_start
 		phase_start = now
 	}
+	if !optimized do return false
 
 	is_stack_block := !abi_uses_register_arguments(&proc_abi)
 	is_win64       := !is_stack_block && proc_abi.slot_pairing == .Shared
 	is_sysv        := !is_stack_block && proc_abi.slot_pairing == .Independent
-	uses_sret      := abi_uses_indirect_return(p, &proc_abi, sym.type_id)
-	// An aggregate result that the convention returns in registers goes through a buffer in the frame.
-	aggregate_return_in_registers := fn.return_slot != ir.NO_VALUE && !uses_sret
+	result         := checker.abi_result(p, &proc_abi, pt)
+	if #unlikely(result.kind == .Storage) do return backend.storage_refuse(cg, .Selection)
+	if #unlikely(result.kind == .Impossible || result.kind == .Unresolved) {
+		cg.report.lowering = {reason = .Construct, place = #location(), file_index = sym.file_index, node = sym.decl_node}
+		return false
+	}
+	uses_sret := result.kind == .Indirect
+	// The IR writes through a local buffer for a register aggregate, including an empty aggregate.
+	aggregate_return_in_registers := fn.return_slot != ir.NO_VALUE && (result.kind == .Aggregate || result.kind == .Empty)
 	is_naked := proc_abi.return_kind == .Naked
 
-	alloc, aok := ssa_allocate(cg, p, &fn, &proc_abi, uses_sret)
+	needs_call_context_slot: bool
+	alloc, aok := ssa_allocate(cg, &fn, &proc_abi, result, needs_call_context_slot = &needs_call_context_slot)
 	if measured do cg.phase_allocate_ns = os.monotonic_nanoseconds() - phase_start
-	if !aok do return ssa_refuse(cg)
+	if !aok do return backend.allocation_refuse(cg, alloc.frame.limit)
 	defer if measured do cg.phase_select_end_ns = os.monotonic_nanoseconds()
 
 	uses_ymm := false
@@ -5191,21 +5229,24 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	}
 
 	// Compute value use counts early (needed both for fused compare+branch and SysV prologue param moves).
-	raw_uses, uok         := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1) * 4, 4)
-	raw_boff, bok1        := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.block_count + 1) * (8 if cg.release else 4), 4)
-	raw_bemit, bok2       := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.block_count + 1), 1)
-	raw_fused, fused_ok   := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(fn.block_count + 1) * size_of(ir.Value_Id), align_of(ir.Value_Id))
-	raw_folded, folded_ok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1), 1)
+	value_slots         := int(fn.value_count) + 1
+	block_slots         := int(fn.block_count) + 1
+	raw_uses, uok       := memory.arena_allocate_bytes(&cg.ssa_arena, value_slots * 4, 4)
+	raw_boff, bok1      := memory.arena_allocate_bytes(&cg.ssa_arena, block_slots * (8 if cg.release else 4), 4)
+	raw_bemit, bok2     := memory.arena_allocate_bytes(&cg.ssa_arena, block_slots, 1)
+	raw_fused, fused_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, block_slots * size_of(ir.Value_Id), align_of(ir.Value_Id))
+	raw_folded, folded_ok := memory.arena_allocate_bytes(&cg.ssa_arena, value_slots, 1)
 	// Each instruction gives at most one pair, and an add two (`ssa_count_uses`).
-	raw_pairs, pairs_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, 2 * int(fn.value_count + 1) * 8, 8)
-	if !uok || !bok1 || !bok2 || !fused_ok || !folded_ok || !pairs_ok do return ssa_refuse(cg)
+	raw_pairs, pairs_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, 2 * value_slots * 8, 8)
+	if !uok || !bok1 || !bok2 || !fused_ok || !folded_ok || !pairs_ok do return backend.storage_refuse(cg, .Selection)
 
-	use_counts         := ([^]u32)(raw_data(raw_uses))[:fn.value_count + 1]
-	load_compare_pairs := ([^]u64)(raw_data(raw_pairs))[:2 * (fn.value_count + 1)]
-	pair_count         := ssa_count_uses(&fn, &alloc, cg.release, !level_v3(cg.machine), use_counts, load_compare_pairs)
-	fused_compares     := ([^]ir.Value_Id)(raw_data(raw_fused))[:fn.block_count + 1]
+	use_counts         := ([^]u32)(raw_data(raw_uses))[:value_slots]
+	load_compare_pairs := ([^]u64)(raw_data(raw_pairs))[:2 * value_slots]
+	pair_count, counted := ssa_count_uses(&fn, &alloc, cg.release, !level_v3(cg.machine), use_counts, load_compare_pairs)
+	if !counted do return backend.storage_refuse(cg, .Selection)
+	fused_compares := ([^]ir.Value_Id)(raw_data(raw_fused))[:block_slots]
 
-	for b in u32(0)..<fn.block_count + 1 do fused_compares[b] = ir.NO_VALUE
+	for b in 0..<block_slots do fused_compares[b] = ir.NO_VALUE
 
 	for oi in u32(0)..<alloc.block_order_count {
 		blk  := alloc.block_order[oi]
@@ -5221,7 +5262,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		}
 	}
 
-	folded := ([^]bool)(raw_data(raw_folded))[:fn.value_count + 1]
+	folded := ([^]bool)(raw_data(raw_folded))[:value_slots]
 
 	for index in 0..<pair_count {
 		user := ir.Value_Id(load_compare_pairs[index] >> 32)
@@ -5263,9 +5304,9 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	// the add takes the scale `2^s`. Only release reads `scaled`.
 	scaled: []u8
 	if cg.release {
-		raw_scaled, scaled_ok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1), 1)
-		if !scaled_ok do return ssa_refuse(cg)
-		scaled = ([^]u8)(raw_data(raw_scaled))[:fn.value_count + 1]
+		raw_scaled, scaled_ok := memory.arena_allocate_bytes(&cg.ssa_arena, value_slots, 1)
+		if !scaled_ok do return backend.storage_refuse(cg, .Selection)
+		scaled = ([^]u8)(raw_data(raw_scaled))[:value_slots]
 
 		for index in 0..<pair_count {
 			user := ir.Value_Id(load_compare_pairs[index] >> 32)
@@ -5290,9 +5331,9 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	// the frame when the convention gives too little; independent slots: only aggregates in registers, and every register
 	// when two live parameters share a home), and the buffer of an aggregate result in registers.
 	register_home_bytes := (u32(proc_abi.integer_argument_count) + u32(proc_abi.float_argument_count)) * 8
-	extra_home\  _bytes := u32(0)
-	param_home_base     := i32(0)
-	float_home_base     := i32(0)
+	frame := alloc.frame
+	param_home_base := i32(0)
+	float_home_base := i32(0)
 	// The integer argument registers that hold parameters: the prologue of a `.Shared` procedure stores only these.
 	integer_parameter_registers := u32(0)
 	aggregate_return_buffer     := i32(0)
@@ -5302,7 +5343,10 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	// The float argument registers that hold parameters: the prologue stores only these, so a procedure with no float
 	// parameter touches no XMM register (`--no-simd`).
 	float_parameter_registers := u32(0)
-	if is_win64 {
+	if is_stack_block {
+		if parameter_block_offset(p, &proc_abi, sym.type_id, pt.field_count) > MAX_STACK_ARGUMENT_BYTES do return backend.allocation_refuse(cg, .Stack_Frame)
+	} else if is_win64 {
+		_ = shared_argument_bytes(&proc_abi, pt.field_count, uses_sret) or { return backend.allocation_refuse(cg, .Stack_Frame) }
 		if uses_sret do integer_parameter_registers |= 1
 
 		for pi in u32(0)..<pt.field_count {
@@ -5321,9 +5365,8 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 			param_home_base = 16
 			float_home_base = 16
 		} else {
-			extra_home_bytes = register_home_bytes
-			param_home_base  = -i32(alloc.local_frame_bytes + extra_home_bytes)
-			float_home_base  = param_home_base + i32(u32(proc_abi.integer_argument_count) * 8)
+			param_home_base = backend.frame_slot(&frame, register_home_bytes, 8) or { return backend.allocation_refuse(cg, frame.limit) }
+			float_home_base = param_home_base + i32(u32(proc_abi.integer_argument_count) * 8)
 		}
 	} else if is_sysv {
 		sysv_params = sysv_storage[:]
@@ -5333,7 +5376,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 			if !locs_ok do return false
 		}
 		sysv_params = sysv_params[:pt.field_count]
-		_, flt_used, _, agg_reg_count := ssa_plan_sysv_params(p, &proc_abi, sym.type_id, uses_sret, sysv_params)
+		_, flt_used, _, agg_reg_count := ssa_plan_sysv_params(cg, p, &proc_abi, sym.type_id, uses_sret, sysv_params) or { return false }
 		float_parameter_registers      = (u32(1) << flt_used) - 1
 		// Check that all live scalar register parameters have pairwise distinct allocated homes so prologue moves are conflict-free.
 		seen_gpr_mask := u32(0)
@@ -5378,32 +5421,34 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		}
 
 		if !sysv_fast_params {
-			extra_home_bytes += register_home_bytes
-			param_home_base   = -i32(alloc.local_frame_bytes + extra_home_bytes)
+			param_home_base = backend.frame_slot(&frame, register_home_bytes, 8) or { return backend.allocation_refuse(cg, frame.limit) }
 		}
 		if agg_reg_count > 0 {
 			for pi in u32(0)..<pt.field_count {
 				if sysv_params[pi].kind == .Agg_Reg {
-					extra_home_bytes        += 16
-					sysv_params[pi].agg_home = -i32(alloc.local_frame_bytes + extra_home_bytes)
+					sysv_params[pi].agg_home = backend.frame_slot(&frame, 16, 8) or { return backend.allocation_refuse(cg, frame.limit) }
 				}
 			}
 		}
 	}
 	if aggregate_return_in_registers {
-		extra_home_bytes       += 16
-		aggregate_return_buffer = -i32(alloc.local_frame_bytes + extra_home_bytes)
+		aggregate_return_buffer = backend.frame_slot(&frame, 16, 8) or { return backend.allocation_refuse(cg, frame.limit) }
 	}
-	proc_local_frame := u32(memory.align_forward(int(alloc.local_frame_bytes + extra_home_bytes), 16))
+	call_context_slot := i32(0)
+	if needs_call_context_slot && !is_naked {
+		call_context_slot = backend.frame_slot(&frame, 8, 8) or { return backend.allocation_refuse(cg, frame.limit) }
+	}
+	_ = backend.frame_slot(&frame, 0, 16) or { return backend.allocation_refuse(cg, frame.limit) }
+	proc_local_frame := frame.local_frame_bytes
 	saved_aligned    := u32(memory.align_forward(int(alloc.saved_general_count * 8), 16))
+	saved_xmm_bytes  := alloc.saved_float_count * 16
+	_ = backend.frame_slot(&frame, saved_aligned + saved_xmm_bytes, 16) or { return backend.allocation_refuse(cg, frame.limit) }
 	// Only the entry extends writable data during selection. The ordered merge takes its final size.
 	static_slot_base := u32(0)
-	if alloc.static_slot_bytes > 0 {
-		cg.data_size     = u32(memory.align_forward(int(cg.data_size), 16))
-		static_slot_base = cg.data_size
-		cg.data_size    += alloc.static_slot_bytes
+	data_size        := cg.data_size
+	if alloc.frame.static_slot_bytes > 0 {
+		static_slot_base = backend.static_data_slot(&data_size, alloc.frame.static_slot_bytes, 16) or { return backend.allocation_refuse(cg, .Static_Data) }
 	}
-	saved_xmm_bytes := alloc.saved_float_count * 16
 	if cg.stack_frames != nil && !is_naked {
 		// Include the return address and saved frame pointer. A retry replaces the worker's entire record.
 		cg.stack_frames[sym_id] = backend.Stack_Frame {bytes = 16 + u64(proc_local_frame) + u64(saved_aligned) + u64(saved_xmm_bytes)}
@@ -5422,10 +5467,11 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		.uses_sret,
 		.aggregate_return_in_registers,
 		.aggregate_return_buffer,
+		.call_context_slot,
 		.sysv_params,
-		block_offsets = ([^]u32)(raw_data(raw_boff))[:fn.block_count + 1],
-		block_forward = ([^]u32)(raw_data(raw_boff))[fn.block_count + 1:(fn.block_count + 1) * 2] if cg.release else nil,
-		block_emitted = ([^]bool)(raw_data(raw_bemit))[:fn.block_count + 1],
+		block_offsets = ([^]u32)(raw_data(raw_boff))[:block_slots],
+		block_forward = ([^]u32)(raw_data(raw_boff))[block_slots:block_slots * 2] if cg.release else nil,
+		block_emitted = ([^]bool)(raw_data(raw_bemit))[:block_slots],
 		.use_counts,
 		.fused_compares,
 		.folded,
@@ -5575,68 +5621,34 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	} else {
 		ssa_emit_blocks(&em, use_counts, false)
 	}
+	if ssa_stopped(cg) do return false
 
 	// Patch all forward inter-block jumps.
-	for pi in u32(0)..<em.jump_patch_count {
-		target := em.jump_patches_blk[pi]
+	for patch in em.jump_patches.data[:em.jump_patches.count] {
+		target := patch.target
 		if u32(target) < fn.block_count && em.block_emitted[target] {
-			encoder.patch_rel32(&cg.code, em.jump_patches_pos[pi], em.block_offsets[target])
+			encoder.patch_rel32(&cg.code, patch.position, em.block_offsets[target])
 		}
 	}
 
-	// Each entry starts with the offset of its target in the procedure. A relative entry also carries its
-	// own offset in the area so the writer can reconstruct the distance from the start of that area.
-	if em.jtab_count > 0 {
-		absolute := cg.release && cg.fixed_image
-		width    := u32(8) if absolute else u32(4)
-		raw, rok := memory.arena_allocate_bytes(cg.arena, int(em.jtab_area_size), int(width))
-		if !rok {
-			cg.failed = true
-		} else {
-			for ji in u32(0)..<em.jtab_count {
-				jt := em.jtabs[ji]
-
-				for ti in u32(0)..<jt.tcount {
-					target := ir.Block_Id(fn.extra.items[jt.tlist + 1 + ti])
-					if cg.release {
-						for _ in 0..<8 {
-							if u32(target) >= fn.block_count || em.block_forward[target] == 0 do break
-							target = ir.Block_Id(em.block_forward[target] - 1)
-						}
-					}
-					place := jt.offset + ti * width
-					entry := 0 if absolute else place
-					if u32(target) < fn.block_count && em.block_emitted[target] do entry += em.block_offsets[target] - sym.code_offset
-					raw[place + 0] = u8(entry & 0xFF)
-					raw[place + 1] = u8((entry >> 8) & 0xFF)
-					raw[place + 2] = u8((entry >> 16) & 0xFF)
-					raw[place + 3] = u8((entry >> 24) & 0xFF)
-				}
-			}
-
-			area := backend.rodata_add_jump_tables(cg, transmute(string) raw, sym_id, absolute)
-
-			for pi in u32(0)..<em.area_patch_count {
-				if em.area_patches[pi] < cg.patch_count do cg.patches[em.area_patches[pi]].target = area
-			}
-		}
-	}
+	if ssa_stopped(cg) do return false
+	if em.jtabs.count > 0 && !ssa_emit_jump_tables(&em, sym_id, mark.code) do return false
 
 	// Emit Epilogue.
 	epilogue_pos := cg.code.length
 
-	for ri in u32(0)..<em.ret_patch_count {
-		encoder.patch_rel32(&cg.code, em.ret_patches[ri], epilogue_pos)
+	for position in em.ret_patches.items[:em.ret_patches.count] {
+		encoder.patch_rel32(&cg.code, position, epilogue_pos)
 	}
 
 	if aggregate_return_in_registers {
-		ret_info    := abi_aggregate_return_registers(p, &proc_abi, sym.type_id)
+		ret_info    := result.parts
 		int_ret_idx := u32(0)
 		flt_ret_idx := u32(0)
 
 		for eb in u8(0)..<ret_info.count {
 			eb_off := aggregate_return_buffer + i32(eb) * 8
-			if ret_info.classes[eb] == .Sse {
+			if ret_info.classes[eb] == .Float {
 				flt_ret_reg := register_hardware_index(proc_abi.float_returns[flt_ret_idx])
 				flt_ret_idx += 1
 				encoder.emit_scalar_float_load(&cg.code, flt_ret_reg, encoder.RBP, eb_off, ret_info.sizes[eb] > 4)
@@ -5646,15 +5658,15 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 				encoder.emit_load(&cg.code, int_ret_reg, encoder.RBP, eb_off, 8, false)
 			}
 		}
-	} else if proc_abi.integer_return_count > 0 && proc_abi.indirect_return_in_return_register && uses_sret {
+	} else if proc_abi.indirect_return_in_return_register && uses_sret {
 		// Win64 and SysV indirect `sret` ABI require returning the hidden `sret` pointer in `rax`.
 		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
 		encoder.emit_load(&cg.code, int_ret_reg, encoder.RBP, -8, 8, false)
-	} else if proc_abi.indirect_return_mode == .Dedicated_Register && pt.field_count == 0 && pt.kind_data.procedure_returns.count == 1 && backend.is_scalar_type(p, pt.kind_data.procedure_returns.type_id) && !checker.type_is_float(p, pt.kind_data.procedure_returns.type_id) {
+	} else if uses_sret && proc_abi.indirect_return_mode == .Dedicated_Register && pt.field_count == 0 && pt.kind_data.procedure_returns.count == 1 && backend.is_scalar_type(p, pt.kind_data.procedure_returns.type_id) && !checker.type_is_float(p, pt.kind_data.procedure_returns.type_id) {
 		// Mirror a 0-arg scalar Formula return into RAX as well as `[rdi]`, so the C-ABI entry wrappers of
 		// `elf.file_object` read the exact return value.
-		encoder.emit_load(&cg.code, encoder.RDI, encoder.RBP, -8, 8, false)
-		encoder.emit_load(&cg.code, encoder.RAX, encoder.RDI, 0, p.types[pt.kind_data.procedure_returns.type_id].size, backend.scalar_load_signed(p, pt.kind_data.procedure_returns.type_id))
+		encoder.emit_load(&cg.code, encoder.RAX, encoder.RBP, -8, 8, false)
+		encoder.emit_load(&cg.code, encoder.RAX, encoder.RAX, 0, p.types[pt.kind_data.procedure_returns.type_id].size, backend.scalar_load_signed(p, pt.kind_data.procedure_returns.type_id))
 	} else if cg.is_entry_main && pt.kind_data.procedure_returns.type_id == checker.TYPE_VOID {
 		// The startup code ends the process with the status in rax: an entry with no result gives 0.
 		encoder.emit_mov_immediate(&cg.code, encoder.RAX, 0)
@@ -5690,16 +5702,26 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		encoder.emit_sysretq(&cg.code)
 	case .Naked:
 	}
+	if ssa_stopped(cg) do return false
 	flush_bounds_stubs(cg)
+	if ssa_stopped(cg) do return false
 	ssa_flush_shift_stubs(&em)
+	if ssa_stopped(cg) do return false
+	cg.data_size  = data_size
 	sym.code_size = cg.code.length - sym.code_offset
-	if cache_eligible do procedure_cache_save(cg, &fn, &cache_calls, sym.code_offset, cache_first_patch)
+	if cache_eligible do procedure_cache_save(cg, &fn, &cache_calls, sym.code_offset, mark.patches)
 	return true
+}
+
+@(private = "file")
+ssa_stopped :: proc(cg: ^backend.Codegen) -> bool {
+	return cg.report.storage != .None || cg.report.layout != .None || backend.codegen_buffers_failed(cg)
 }
 
 @(private = "file")
 ssa_record_source_place :: proc(em: ^Ssa_Emitter, value: ir.Value_Id, code_start: u32) #no_bounds_check {
 	cg := em.cg
+	if #unlikely(ssa_stopped(cg)) do return
 	if code_start == cg.code.length do return
 	place := em.function.source_places[value]
 	if !place.valid do return
@@ -5749,6 +5771,7 @@ ssa_emit_blocks :: proc(em: ^Ssa_Emitter, use_counts: []u32, $record_source_plac
 		k := u32(0)
 
 		for k < list.count {
+			if #unlikely(ssa_stopped(cg)) do return
 			v  := list.items[k]
 			op := ops[v]
 			if v == skip_cmp_v || (u64(op) < 64 && ((SSA_NO_EMIT_OP_MASK >> u64(op)) & 1) != 0) {
@@ -5886,5 +5909,7 @@ ssa_emit_blocks :: proc(em: ^Ssa_Emitter, use_counts: []u32, $record_source_plac
 			}
 			k += 1
 		}
+
+		if #unlikely(ssa_stopped(cg)) do return
 	}
 }

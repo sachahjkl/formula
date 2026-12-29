@@ -9,7 +9,6 @@
 #import "std:memory"
 #import "std:os"
 #import "std:strings"
-#import "std:threads"
 #import "std:lang/lexer"
 #import "std:lang/parser"
 #import "std:sys/windows"
@@ -38,9 +37,6 @@ lookup_import :: proc(p: ^Program, file_index: File_Id, alias: string, mark_used
 }
 MODULE_SYM_INITIAL_BUCKETS :: 256
 MODULE_SLOTS_PER_SYMBOL :: 2
-ASM_MAX_OPERANDS :: 64
-ASM_MAX_GPR_COUNT :: 16
-ASM_MAX_LABELS :: 32
 PROC_GROUP_MAX_MEMBERS :: 64
 
 symbol_name_hash :: proc(name: string) -> u32 #no_bounds_check {
@@ -173,6 +169,7 @@ module_alloc_symbol_hashed :: proc(p: ^Program, module_index: Module_Id, name: s
 	return id, s
 }
 
+// Register a module name. Synthetic procedures use symbol_add and bind their syntax directly.
 module_add_symbol :: proc(p: ^Program, module_index: Module_Id, info: Symbol_Info) -> u32 {
 	if info.is_private_file do invalidate_shadowed_condition_aliases(p, module_index, info.name)
 	h     := symbol_name_hash(info.name)
@@ -192,6 +189,7 @@ module_add_symbol :: proc(p: ^Program, module_index: Module_Id, info: Symbol_Inf
 procedure_retire :: proc(p: ^Program, sid: u32) {
 	p.symbols[sid].removed = true
 	p.symbols[sid].checked = false
+	if p.symbols[sid].kind == .Proc do p.symbols[sid].kind_data.procedure.closure_body = nil
 }
 
 // A node of a walk over the code of a declaration and over the code that it generated.
@@ -209,6 +207,7 @@ Retire_Walk_Item :: struct {
 retire_lifted_procedures :: proc(p: ^Program, file_index: File_Id, node: u32) {
 	inline_items: [64]Retire_Walk_Item = ---
 	stack := walk_stack_make(inline_items)
+	defer collections.stack_release(&stack)
 	walk_push(&stack, Retire_Walk_Item {file = file_index, .node})
 	first := true
 
@@ -246,6 +245,19 @@ retire_lifted_procedures :: proc(p: ^Program, file_index: File_Id, node: u32) {
 		}
 
 		if n.attribute_metadata != parser.NO_NODE do walk_push(&stack, Retire_Walk_Item { file = item.file, node = n.attribute_metadata })
+	}
+}
+
+// The checker caches each procedure before its body can instantiate a local template.
+// Each retired copy exposes its own literals before the walk reaches their instances.
+@(private)
+retire_local_instances :: proc(p: ^Program) {
+	for instance in p.poly_instances[:p.poly_instance_count] {
+		if !instance.is_proc || !p.symbols[instance.template_sym].removed do continue
+		symbol := &p.symbols[instance.result_id]
+		if symbol.removed do continue
+		procedure_retire(p, instance.result_id)
+		retire_lifted_procedures(p, symbol.file_index, symbol.decl_node)
 	}
 }
 
@@ -299,6 +311,83 @@ symbol_declaration_place :: proc(p: ^Program, symbol: u32) -> (file: string, lin
 	offset   := f.ast.tokens[f.ast.nodes[s.decl_node].token].start
 	location := file_location_of(p, s.file_index, offset)
 	return f.output_path, int(location.line), int(location.column), s.name if s.kind == .Proc else ""
+}
+
+Source_Position :: struct {
+	file:        File_Id,
+	node, owner: u32,
+}
+
+Source_Place_Context :: struct {
+	owner:       u32,
+	caller:      Source_Position,
+	text_join:   bool,
+	text_bounds: ^Constant_Text_Bounds,
+}
+
+// A lowering context uses the bindings recorded by the checker, including for named targets.
+source_directive_place :: proc(p: ^Program, file: File_Id, node: u32, places: ^Source_Place_Context, use_caller: bool) -> (path: string, line, column: int, procedure: string, ok: bool) {
+	source     := p.files[file]
+	expression := source.ast.nodes[node]
+	if expression.kind == .Expr_Directive && expression.a != parser.NO_NODE {
+		entity := expression.a
+		symbol := source.node_symbols[entity] if places != nil || p.codegen_mode != .None else location_entity_symbol(p, file, entity)
+		if symbol == 0 || symbol >= p.symbol_count do return
+		path, line, column, procedure = symbol_declaration_place(p, symbol)
+		ok = true
+		return
+	}
+
+	position := Source_Position {.file, .node}
+	if places != nil {
+		position.owner = places.owner
+		if use_caller && places.caller.node != parser.NO_NODE do position = places.caller
+	} else {
+		position.owner = source_place_owner(p, file, node)
+	}
+	source    = p.files[position.file]
+	token    := source.ast.nodes[position.node].token
+	offset   := source.ast.tokens[token].start if token < u32(len(source.ast.tokens)) else 0
+	location := file_location_of(p, position.file, offset)
+	return source.output_path, int(location.line), int(location.column), source_place_procedure_name(p, position.owner), true
+}
+
+// A constant requested by a body can still belong to a declaration outside that body.
+@(private = "file")
+position_in_procedure :: proc(p: ^Program, file: File_Id, node, owner: u32) -> bool {
+	procedure := &p.symbols[owner]
+	// A fragment checked in the procedure can have its own file.
+	if procedure.file_index != file do return true
+	source      := p.files[file]
+	declaration := source.ast.nodes[procedure.decl_node]
+	position    := source.ast.tokens[source.ast.nodes[node].token].start
+	return position >= declaration.span_start && position < declaration.span_end
+}
+
+source_place_owner :: proc(p: ^Program, file: File_Id, node: u32) -> u32 {
+	initializer := p.initializer_position
+	body        := p.active_bc
+	// A check entered by the initializer can have a procedure of its own.
+	if initializer.owner != 0 && initializer.file == file &&
+	(body == initializer.body || body == nil || body.proc_symbol == 0) {
+		source := p.files[file]
+		offset := int(source.ast.tokens[source.ast.nodes[node].token].start)
+		if offset >= initializer.start && offset < initializer.end do return initializer.owner
+	}
+	if p.codegen_mode == .Static_Data do return 0
+	if body == nil || body.proc_symbol == 0 || body.file_index != file || !position_in_procedure(p, file, node, body.proc_symbol) do return 0
+	return body.proc_symbol
+}
+
+initializer_position_scope :: proc(p: ^Program, file: File_Id, node, owner: u32) -> Initializer_Position {
+	if owner == 0 || node == parser.NO_NODE do return {}
+	start, end := node_span(p, file, node, first_line_only = false)
+	return {.file, .owner, .start, .end, body = p.active_bc}
+}
+
+source_place_procedure_name :: proc(p: ^Program, owner: u32) -> string {
+	if owner == 0 do return ""
+	return p.symbols[replacement_source_procedure(p, owner)].name
 }
 
 lookup_module_symbol :: proc(p: ^Program, module_index: Module_Id, name: string) -> u32 #no_bounds_check {
@@ -384,199 +473,6 @@ lookup_file_declaration :: proc(p: ^Program, module_index: Module_Id, file_index
 	return lookup_module_declaration(p, module_index, name)
 }
 
-// Validates inline `asm` constraints (width match, flag bool result, no duplicate reg) and instruction operand names.
-validate_asm_proc :: proc(p: ^Program, sid: u32) {
-	sym  := p.symbols[sid]
-	f    := p.files[sym.file_index]
-	decl := f.ast.nodes[sym.decl_node]
-	if decl.c == parser.NO_NODE do return
-	body := f.ast.nodes[decl.c]
-	if body.kind != .Decl_Asm_Body do return
-	pt := p.types[sym.type_id]
-
-	op_names: [ASM_MAX_OPERANDS]string
-	op_types: [ASM_MAX_OPERANDS]Type_Id
-	op_is_ret: [ASM_MAX_OPERANDS]bool
-	op_count := 0
-
-	for pi in 0..<pt.field_count {
-		if op_count < ASM_MAX_OPERANDS {
-			pf := p.fields[pt.first_field + pi]
-			op_names[op_count]  = pf.name
-			op_types[op_count]  = pf.type_id
-			op_is_ret[op_count] = false
-			op_count += 1
-		}
-	}
-
-	for ri in 0..<pt.kind_data.procedure_returns.count {
-		if op_count < ASM_MAX_OPERANDS {
-			rf := p.fields[pt.kind_data.procedure_returns.first_field + ri]
-			op_names[op_count]  = rf.name
-			op_types[op_count]  = rf.type_id
-			op_is_ret[op_count] = true
-			op_count += 1
-		}
-	}
-
-	used_in\  _reg: [ASM_MAX_GPR_COUNT]bool
-	used_out\ _reg: [ASM_MAX_GPR_COUNT]bool
-	tok := body.a
-
-	for tok < body.b {
-		tk := f.ast.tokens[tok].kind
-		if tk == .Comma || tk == .Semicolon {
-			tok += 1
-			continue
-		}
-		if tk == .Directive {
-			tok += 1
-			if tok < body.b && f.ast.tokens[tok].kind == .Left_Paren {
-				depth := 1
-				tok   += 1
-
-				for tok < body.b && depth > 0 {
-					if f.ast.tokens[tok].kind == .Left_Paren do depth += 1
-					else if f.ast.tokens[tok].kind == .Right_Paren do depth -= 1
-					tok += 1
-				}
-			}
-			continue
-		}
-		if tk == .Identifier && tok + 2 < body.b && f.ast.tokens[tok + 1].kind == .Assign && f.ast.tokens[tok + 2].kind == .Percent {
-			oname     := node_tok_text(p, sym.file_index, tok)
-			found_idx := -1
-
-			for oi in 0..<op_count {
-				if op_names[oi] == oname {
-					found_idx = oi
-					break
-				}
-			}
-
-			if found_idx < 0 {
-				program_error(p, sym.file_index, tok, "unknown operand name in asm constraint", "E6045")
-			} else if tok + 3 < body.b && f.ast.tokens[tok + 3].kind == .Identifier {
-				rname := node_tok_text(p, sym.file_index, tok + 3)
-				ut    := type_unwrap_distinct(p, op_types[found_idx])
-				if rname == "flags" {
-					if p.types[ut].kind != .Bool {
-						program_error(p, sym.file_index, tok, "flag constraint requires a bool result", "E6046")
-					}
-					tok += 4
-					if tok + 1 < body.b && f.ast.tokens[tok].kind == .Dot do tok += 2
-					continue
-				}
-				rw, rid, rok := asm_reg_width_and_id(rname)
-				if rok {
-					if rw != p.types[ut].size {
-						program_error(p, sym.file_index, tok, "register width does not match parameter type", "E6047")
-					}
-					if op_is_ret[found_idx] {
-						if used_out_reg[rid] {
-							program_error(p, sym.file_index, tok, "register is already bound to another return", "E6048")
-						}
-						used_out_reg[rid] = true
-					} else {
-						if used_in_reg[rid] {
-							program_error(p, sym.file_index, tok, "register is already bound to another parameter", "E6049")
-						}
-						used_in_reg[rid] = true
-					}
-				}
-			}
-			tok += 4
-			continue
-		}
-		tok += 1
-	}
-
-	labels: [ASM_MAX_LABELS]string
-	label_count := 0
-
-	for bt := body.c; bt + 1 < body.d; bt += 1 {
-		if f.ast.tokens[bt].kind == .Identifier && f.ast.tokens[bt + 1].kind == .Colon && label_count < ASM_MAX_LABELS {
-			labels[label_count] = node_tok_text(p, sym.file_index, bt)
-			label_count        += 1
-		}
-	}
-
-	at_line_head := true
-	prev_tok     := u32(0)
-
-	for bt := body.c; bt < body.d; bt += 1 {
-		if bt > body.c {
-			s0        := f.ast.tokens[prev_tok].start + f.ast.tokens[prev_tok].length
-			s1        := f.ast.tokens[bt].start
-			src_bytes := transmute([]u8) f.ast.source
-
-			for k := s0; k < s1 && int(k) < len(src_bytes); k += 1 {
-				if src_bytes[k] == '\n' {
-					at_line_head = true
-					break
-				}
-			}
-		}
-		tk := f.ast.tokens[bt].kind
-		if tk == .Semicolon {
-			at_line_head = true
-			prev_tok     = bt
-			continue
-		}
-		if at_line_head {
-			if tk == .Identifier && bt + 1 < body.d && f.ast.tokens[bt + 1].kind == .Colon {
-				prev_tok = bt + 1
-				bt      += 1
-				continue
-			}
-			if tk == .Identifier {
-				mn := node_tok_text(p, sym.file_index, bt)
-				if mn == "lock" || mn == "rep" || mn == "repe" || mn == "repne" {
-					prev_tok = bt
-					continue
-				}
-			}
-			at_line_head = false
-			prev_tok     = bt
-			continue
-		}
-		if tk == .Percent {
-			prev_tok = bt
-			if bt + 1 < body.d && f.ast.tokens[bt + 1].kind == .Identifier {
-				bt      += 1
-				prev_tok = bt
-			}
-			continue
-		}
-		if tk == .Identifier {
-			iname := node_tok_text(p, sym.file_index, bt)
-			if iname != "byte" && iname != "word" && iname != "dword" && iname != "qword" && iname != "ptr" && iname != "rip" && iname != "fs" && iname != "gs" {
-				known := false
-
-				for oi in 0..<op_count {
-					if op_names[oi] == iname {
-						known = true
-						break
-					}
-				}
-
-				if !known {
-					for li in 0..<label_count {
-						if labels[li] == iname {
-							known = true
-							break
-						}
-					}
-				}
-				if !known {
-					program_error(p, sym.file_index, bt, "unknown operand name in asm instruction", "E6050")
-				}
-			}
-		}
-		prev_tok = bt
-	}
-}
-
 INSERT_MAX_DEPTH :: u32(32)
 
 // Allocates a synthetic `Source_File` backed by a parsed `#insert` fragment AST. `insert_file` and `insert_token` give the
@@ -586,6 +482,11 @@ make_generated_file :: proc(p: ^Program, module_index: Module_Id, origin_file: F
 		p.parallel_abort = true
 		return NO_FILE, false
 	}
+	if insert_file != NO_FILE && !source_places_fit(&ast) {
+		program_error(p, insert_file, insert_token, SOURCE_PLACE_ERROR, "E3224")
+		return NO_FILE, false
+	}
+	defer if !ok && insert_file != NO_FILE do storage_error(p, insert_file, insert_token, "file table exhausted during #insert", "E3206")
 	node_types, node_symbols, allocated := allocate_node_bindings(p.arena, ast.node_count)
 	if !allocated do return NO_FILE, false
 	origin\      _path := p.files[origin_file].path if u32(origin_file) < p.file_count else "<#insert>"
@@ -602,10 +503,33 @@ make_generated_file :: proc(p: ^Program, module_index: Module_Id, origin_file: F
 		.node_symbols,
 		.insert_file,
 		.insert_token,
+		insert_parent   = p.files[insert_file] if insert_file < gen_fi else nil,
 		code_offset     = u32(code_offset) if code_offset >= 0 else 0,
 		has_code_offset = code_offset >= 0,
 	}
 	return gen_fi, true
+}
+
+// Each insert owns its syntax. A later walk must use the recorded bindings, even if the caller now hides a name.
+inserted_expression :: proc(p: ^Program, file: File_Id, node: u32) -> (generated: File_Id, expression: u32, ok: bool) {
+	binding := p.files[file].node_symbols[node]
+	if binding == 0 || binding - 1 >= p.file_count do return NO_FILE, parser.NO_NODE, false
+	generated = File_Id(binding - 1)
+	tree     := &p.files[generated].ast
+	return generated, tree.nodes[tree.root].a, true
+}
+
+// Keep the checked name and its file together. An insertion's symbol slot names a file, not a binding.
+expression_source :: proc(p: ^Program, file: File_Id, node: u32) -> (source: File_Id, expression: u32) {
+	source, expression = file, node
+
+	for expression != parser.NO_NODE && p.files[source].ast.nodes[expression].kind == .Expr_Insert {
+		inserted: bool
+		source, expression, inserted = inserted_expression(p, source, expression)
+		if !inserted do return file, parser.NO_NODE
+	}
+
+	return source, expression
 }
 
 // Reuse a parsed fragment only when its text and source location match. A second check can then keep the procedures
@@ -641,13 +565,14 @@ eval_code_operand :: proc(p: ^Program, bc: ^Body_Checker, file_index: File_Id, e
 	saved := save_compile_bindings(p)
 	defer restore_compile_bindings(p, &saved)
 	if bc != nil {
+		if inherited := body_inherited_constants(bc); inherited != nil do p.inherited_constants = inherited
 		if !binding_room(p, file_index, tok, &p.local_consts, p.local_const_count, int(bc.local_const_count)) do return {}, true
 
 		for constant in bc.local_consts[:bc.local_const_count] {
 			scope := constant.scope_id if constant.scope_id != NO_SCOPE else Scope_Id(1)
 			if bc.has_hygienic_scopes && !body_scope_is_ancestor(bc, scope, bc.current_scope) do continue
 			integer := p.comptime_values[constant.comptime_id].int_val if constant.comptime_id < p.comptime_value_count else 0
-			push_program_constant(p, constant.name, integer, constant.comptime_id)
+			push_program_constant(p, constant.name, integer, constant.comptime_id, constant.order, constant.type_id)
 		}
 	}
 	ev.run_placed = true
@@ -699,9 +624,11 @@ eval_insert_source :: proc(p: ^Program, bc: ^Body_Checker, file_index: File_Id, 
 	return "", 0, -1, false
 }
 
-// A call can have checked a default before the declaration pass reaches it.
-check_proc_defaults :: proc(p: ^Program, sid: u32, retry := false) {
-	sym := p.symbols[sid]
+// An inquiry checks the signature at its declaration. Only a call checks its omitted values.
+check_proc_defaults :: proc(p: ^Program, sid: u32, retry := false, validate_inquiry := false) {
+	sym         := p.symbols[sid]
+	unevaluated := sym.procedure_inquiry != .None
+	if unevaluated && !validate_inquiry do return
 	if sym.alias_target != 0 || sym.type_id == TYPE_INVALID do return
 	pt := p.types[sym.type_id]
 	if pt.kind != .Proc do return
@@ -718,11 +645,14 @@ check_proc_defaults :: proc(p: ^Program, sid: u32, retry := false) {
 		if has_expression_flag(p.files[pf.file_index], pf.default_node, .Default_In_Progress) do continue
 		default_expression := p.files[pf.file_index].ast.nodes[pf.default_node]
 		if sym.is_expand && pf.type_id == TYPE_CODE && default_expression.kind == .Expr_Directive && node_tok_text(p, pf.file_index, default_expression.token) == "#caller_code" do continue
-		if p.checking_probe && !probe_default_save(p, pt.first_field + pi) do return
+		// A new clone is private to the probe. If replay publishes it, restoring
+		// this field would also erase the default evaluated by the required input.
+		private_signature := unevaluated && p.expression_probe != nil && u32(pf.file_index) >= p.expression_probe.entry.files
+		if p.checking_probe && !private_signature && !probe_default_save(p, field, sym.type_id) do return
 		if !enter_parameter_default(p, pf^) do continue
 		defer leave_parameter_default(p, pf^)
 		scope := nested_scope
-		if !sym.is_expand && pf.metadata != nil && pf.metadata.default_scope != nil do scope = pf.metadata.default_scope
+		if !sym.is_expand && pf.metadata != nil && pf.metadata.declaration_scope != nil do scope = pf.metadata.declaration_scope
 		saved: Saved_Nested_Scope = ---
 		replace_scope := !sym.is_expand || (retry && scope != nil)
 		if replace_scope {
@@ -738,23 +668,34 @@ check_proc_defaults :: proc(p: ^Program, sid: u32, retry := false) {
 		bc.owner_symbol = sid
 		bc.default_returns.collect = true
 		bc.in_expand_default       = sym.is_expand
-		bc.unevaluated_operand     = sym.is_expand
+		bc.unevaluated_operand     = sym.is_expand || unevaluated
+		bc.type_inquiry = unevaluated
+		choice: Skipped_Choice
+		if unevaluated do bc.skipped_choice = &choice
 		if scope != nil && !nested_scope_bind_constants(&bc, scope) do return
 		previous_body := p.active_bc
 		p.active_bc    = &bc
 		defer p.active_bc = previous_body
 		before := check_attempt_begin(p)
 		cycles := p.reported_default_cycle_hits
-		def_t  := check_expr(&bc, pf.default_node, pf.type_id)
+		def_t  := check_parameter_default_expression(&bc, pf)
 		if p.reported_default_cycle_hits != cycles && comptime_can_publish(p) {
 			_ = record_expression_flag(p, pf.file_index, pf.default_node, .Default_Cycle)
 		}
+		if unevaluated && p.waiting_hit do return
 		if !p.checking_probe && check_attempt_waited(p, before) {
 			pf.flags += {.Default_Waited}
 			p.symbols[sid].delivery += {.Value_Waited}
 			continue
 		}
 		if p.table_full || p.parallel_abort || (p.waiting_mode && p.waiting_hit) do return
+		if unevaluated {
+			// Use the same result diagnostic as an evaluated run in a parameter default.
+			if p.error_count == before.errors && def_t != TYPE_INVALID && default_expression.kind == .Expr_Run &&
+			!check_run_result(p, pf.file_index, pf.default_node, def_t, pf.type_id) do continue
+			_ = finish_parameter_default(&bc, pf^, def_t, before.errors, declaration = true)
+			continue
+		}
 		pf.flags -= {.Default_Waited}
 		if p.reported_default_cycle_hits != cycles do continue
 		if bc.saw_context_read {
@@ -832,22 +773,10 @@ check_proc_group_members :: proc(p: ^Program, sid: u32) {
 		}
 		// Yielding here would discard a terminal diagnostic before the dependency runs.
 		if p.error_count != errors || declaration_type_blocked(p) do continue
-		if member.kind == .Proc {
-			// A member supplied in a later wave can change the overload choice.
-			if !member.is_polymorphic && !require_declaration_type(p, msym) do return
-			if !proc_group_member_room(p, fi, mn.token, &members, member_count, 1) do return
-			members[member_count] = msym
-			member_count         += 1
-		} else {
-			if !require_declaration_type(p, msym) do return
-			sub := p.symbols[msym]
-			if !proc_group_member_room(p, fi, mn.token, &members, member_count, sub.kind_data.group.member_count) do return
-
-			for si in 0..<sub.kind_data.group.member_count {
-				members[member_count] = p.group_members[sub.kind_data.group.first_member + si]
-				member_count         += 1
-			}
-		}
+		if (member.kind == .Proc_Group || !member.is_polymorphic) && !require_declaration_type(p, msym) do return
+		if !proc_group_member_room(p, fi, mn.token, &members, member_count, 1) do return
+		members[member_count] = msym
+		member_count         += 1
 	}
 
 	if p.error_count != errors || declaration_type_blocked(p) do return
@@ -1203,7 +1132,7 @@ register_proc_symbol :: proc(f: ^Source_File, fi: File_Id, declaration: u32, spa
 }
 
 plain_procedure :: proc(node: ^parser.Ast_Node) -> bool {
-	return node.kind == .Decl_Proc && node.flags == 0 && node.attribute_metadata == parser.NO_NODE
+	return node.kind == .Decl_Proc && node.c != parser.NO_NODE && node.flags == 0 && node.attribute_metadata == parser.NO_NODE
 }
 
 @(private = "file")
@@ -1404,6 +1333,7 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 		}
 		if nk == .Decl_Proc {
 			register_proc_symbol(f, fi, decl, n.span_start, n.span_end, sid, s, &p.declares_builtin_type_name)
+			s.is_foreign = n.c == parser.NO_NODE || (n.flags & parser.NODE_FLAG_FOREIGN) != 0
 			if n.flags & parser.NODE_FLAG_OPERATOR != 0 do register_operator(p, sid, f.ast.tokens[n.token].kind, n.flags & parser.NODE_FLAG_SYMMETRIC != 0)
 			if plain_procedure(&f.ast.nodes[decl]) {
 				record_procedure_run(&p.plain_procedures, sid, sid + 1)
@@ -1422,7 +1352,6 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 			if n.flags != 0 {
 				s.is_polymorphic = (n.flags & parser.NODE_FLAG_POLYMORPHIC) != 0
 				s.is_expand      = (n.flags & parser.NODE_FLAG_EXPAND) != 0
-				s.is_foreign     = (n.flags & parser.NODE_FLAG_FOREIGN) != 0
 				s.is_export      = (n.flags & parser.NODE_FLAG_EXPORT) != 0
 				s.is_init        = (n.flags & parser.NODE_FLAG_INIT) != 0
 				s.is_asm         = (n.flags & parser.NODE_FLAG_ASM) != 0
@@ -1690,20 +1619,21 @@ expand_decl_when_node :: proc(p: ^Program, mi: Module_Id, fi: File_Id, node: u32
 		if !suppress_end(p, saved_sup) || !cok || (p.waiting_mode && p.waiting_hit) do return false
 	} else {
 		errors_before := p.error_count
+		cycles_before := p.cycle_count
 		cv, cok        = evaluate_declaration_condition(p, fi, n.a)
-		if p.waiting_mode && p.waiting_hit do return false
-		if !cok && p.error_count == errors_before && check_directive_condition(p, fi, n.a, .Static_If, nil) {
+		if !cok && !projection_interrupted(p, errors_before, cycles_before) &&
+		check_directive_condition(p, fi, n.a, .Static_If, nil) {
 			cid, _, ran := eval_comptime_run(p, fi, n.a, TYPE_BOOL)
 			if ran {
 				cv  = p.comptime_values[cid].int_val
 				cok = true
 			}
 		}
-		if p.waiting_mode && p.waiting_hit do return false
-		if !cok || p.error_count > errors_before {
+		if constant_dependency_blocked(p) || (p.waiting_mode && p.waiting_hit) do return false
+		if !cok || p.error_count > errors_before || p.cycle_count != cycles_before {
 			// The condition owns its failure, even when its parent is already active.
 			f.node_symbols[node] = 3
-			if p.error_count == errors_before {
+			if p.error_count == errors_before && p.cycle_count == cycles_before {
 				program_error(p, fi, n.token, "the top-level `#if` condition must be a constant boolean", "E6065")
 			}
 			return false
@@ -1770,9 +1700,7 @@ expand_decl_wave_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32
 						program_error(p, fi, n.token, ast.error_text, ast.error_id)
 					} else {
 						gen_fi, gok := make_generated_file(p, mi, orig_file, ast, fi, n.token, code_off)
-						if !gok {
-							storage_error(p, fi, n.token, "file table exhausted during #insert", "E3206")
-						} else {
+						if gok {
 							f.node_symbols[cur] = u32(gen_fi) + 1
 							register_file_decls(p, mi, gen_fi)
 							_ = expand_decl_when_list(p, mi, gen_fi, p.files[gen_fi].ast.nodes[p.files[gen_fi].ast.root].a, true)
@@ -1786,26 +1714,38 @@ expand_decl_wave_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32
 	return expanded_any
 }
 
-pending_directives_in_list :: proc(p: ^Program, fi: File_Id, head: u32) -> bool {
-	f    := p.files[fi]
-	decl := head
+pending_directives_in_list :: proc(p: ^Program, fi: File_Id, head: u32, wave: ^Declaration_Alias_Wave = nil, undecided := false) -> bool {
+	f       := p.files[fi]
+	pending := false
 
-	for decl != parser.NO_NODE {
+	for decl := head; decl != parser.NO_NODE; decl = f.ast.nodes[decl].next {
 		n := f.ast.nodes[decl]
 		if n.kind == .Decl_Insert && f.node_symbols[decl] == 0 {
+			if wave != nil {
+				wave.publishers[f.module_index].insertion = true
+				wave.has_builtin_publishers = true
+			}
 			return true
 		} else if n.kind == .Decl_When {
-			if f.node_symbols[decl] == 0 do return true
-			if f.node_symbols[decl] == 1 {
-				if pending_directives_in_list(p, fi, n.b) do return true
-			} else if f.node_symbols[decl] == 2 && n.c != parser.NO_NODE {
-				if pending_directives_in_list(p, fi, n.c) do return true
+			choice := f.node_symbols[decl]
+			if choice == 0 {
+				if wave == nil do return true
+				pending = true
+				if pending_directives_in_list(p, fi, n.b, wave, true) && wave.publishers[f.module_index].insertion do return true
+				if pending_directives_in_list(p, fi, n.c, wave, true) && wave.publishers[f.module_index].insertion do return true
+			} else if branch := selected_declaration_branch(f, decl); branch != parser.NO_NODE {
+				if pending_directives_in_list(p, fi, branch, wave, undecided) {
+					if wave == nil || wave.publishers[f.module_index].insertion do return true
+					pending = true
+				}
 			}
+		} else if undecided {
+			if n.kind == .Decl_Foreign do _ = pending_directives_in_list(p, fi, n.a, wave, true)
+			else if f.ast.tokens[n.token].kind == .Identifier do note_builtin_publisher(p, wave, fi, n.token)
 		}
-		decl = n.next
 	}
 
-	return false
+	return pending
 }
 
 // Returns the error of a failed `#assert`: the fixed words, then its message when that is a constant string. A
@@ -1900,13 +1840,9 @@ check_static_assertion :: proc(p: ^Program, file: File_Id, node: u32, body: ^Bod
 			p.parallel_abort = true
 			return false
 		}
-		operand_checked := check_directive_condition(p, file, assertion.a, .Static_Assert, body)
-		if p.error_count != errors_before || (p.waiting_mode && p.waiting_hit) do return false
-		// A failed constant supplies no boolean value for the assertion.
-		if !operand_checked && errors_before != 0 {
-			symbol := p.files[file].node_symbols[assertion.a]
-			if symbol != 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Const && p.symbols[symbol].type_id == TYPE_INVALID do return false
-		}
+		failed_dependency := false
+		operand_checked   := check_directive_condition(p, file, assertion.a, .Static_Assert, body, &failed_dependency)
+		if p.error_count != errors_before || failed_dependency || (p.waiting_mode && p.waiting_hit) do return false
 		constant, evaluated := u32(0), false
 		if operand_checked {
 			constant, _, evaluated = eval_comptime_run(p, file, assertion.a, TYPE_BOOL, body)
@@ -1999,8 +1935,8 @@ note_is_identity :: proc(p: ^Program, file_index: File_Id, note: u32) -> bool {
 
 // Evaluates an intrusive list of `.Note` AST nodes as pure compile-time constants,
 // committing values into `p.comptime_values` and appending contiguous `Comptime_Note` entries into `p.comptime_notes`.
-eval_note_list :: proc(p: ^Program, file_index: File_Id, note_head: u32, active_ev: ^Comptime_Eval) -> (first_note: u32, note_count: u32) {
-	if note_head == parser.NO_NODE || u32(file_index) >= p.file_count do return 0, 0
+eval_note_list :: proc(p: ^Program, file_index: File_Id, note_head: u32, owner: ^Body_Checker = nil, captured: ^Nested_Scope = nil) -> (first_note: u32, note_count: u32) {
+	if note_head == parser.NO_NODE || u32(file_index) >= p.file_count || p.checking_probe do return 0, 0
 	if p.parallel_mode {
 		p.parallel_abort = true
 		return 0, 0
@@ -2027,6 +1963,31 @@ eval_note_list :: proc(p: ^Program, file_index: File_Id, note_head: u32, active_
 		prev_errs       := p.error_count
 		bc: Body_Checker = ---
 		body_checker_init(&bc, p, file_index, f.module_index, 0, 0)
+		bc.in_note = true
+		if captured != nil && !nested_scope_bind_constants(&bc, captured) do return 0, 0
+		// Local constants are visible, but a note cannot capture a run-time variable.
+		if owner != nil && owner.file_index == file_index {
+			if inherited := body_inherited_constants(owner); inherited != nil {
+				body_ensure_root_scope(&bc)
+				body_lex_scopes(&bc)[bc.current_scope].constants = inherited
+			}
+			if !body_local_const_room(&bc, at_tok, int(owner.local_const_count)) do return 0, 0
+
+			for constant in owner.local_consts[:owner.local_const_count] {
+				if !body_constant_visible(owner, constant.scope_id) do continue
+				local         := &bc.local_consts[bc.local_const_count]
+				local^         = constant
+				local.scope_id = NO_SCOPE
+				local.depth    = 0
+				local.in_program      = false
+				bc.local_const_count += 1
+			}
+
+		}
+		// Types declared inside the expression capture this note's constants.
+		previous   := p.active_bc
+		p.active_bc = &bc
+		defer p.active_bc = previous
 		et := check_expr(&bc, expr, TYPE_INVALID)
 		if p.error_count > prev_errs || et == TYPE_INVALID {
 			if p.error_count == prev_errs {
@@ -2035,7 +1996,6 @@ eval_note_list :: proc(p: ^Program, file_index: File_Id, note_head: u32, active_
 			continue
 		}
 
-		_ = active_ev
 		nev := Comptime_Eval {
 			program        = p,
 			forbid_globals = true,
@@ -2084,13 +2044,14 @@ eval_note_list :: proc(p: ^Program, file_index: File_Id, note_head: u32, active_
 			program_error(p, file_index, at_tok, "note expression must be a compile-time constant", "E7063")
 			continue
 		}
+		// The note key must match the identity of its boxed value.
+		identity := canonical_proc_type(p, concrete_t)
+		if identity == TYPE_INVALID do return 0, 0
 		val.type_id = concrete_t
 		cid        := comptime_commit_value(p, val)
 		if cid == 0 do return 0, 0
-		// A note can hold a procedure, which `f.note(T)` of `#for` gives to the code.
-		run_value_record(p, 0, concrete_t, cid)
 		temp_notes[temp_count] = Comptime_Note {
-			type_id = concrete_t,
+			type_id = identity,
 			.file_index,
 			token       = at_tok,
 			comptime_id = cid,
@@ -2113,71 +2074,161 @@ eval_note_list :: proc(p: ^Program, file_index: File_Id, note_head: u32, active_
 	return first, temp_count
 }
 
-// Evaluates all typed notes attached to type `tid`, its struct fields / proc params, or its enum variants.
-ensure_type_notes :: proc(p: ^Program, tid: Type_Id, active_ev: ^Comptime_Eval) {
-	if tid == TYPE_INVALID || u32(tid) >= p.type_count do return
+@(private)
+member_notes :: proc(p: ^Program, owner: Type_Id, index: u32) -> ^Member_Notes {
+	if p.types[owner].kind == .Enum do return &p.enum_values[index].notes
+	metadata := p.fields[index].metadata
+	return &metadata.notes if metadata != nil else nil
+}
+
+// A reader can ask for a later member while another procedure owns the current bindings.
+@(private = "file")
+eval_declared_notes :: proc(p: ^Program, owner: Type_Id, file: File_Id, list: u32, captured: ^Nested_Scope = nil) -> (u32, u32) {
+	saved: Saved_Nested_Scope = ---
+	ready := nested_scope_enter(p, captured, &saved, parameter_default = true)
+	defer nested_scope_leave(p, &saved, parameter_default = true)
+	if !ready do return 0, 0
+	info := &p.types[owner]
+	if info.kind == .Proc || info.kind == .Closure do return eval_note_list(p, file, list, captured = captured)
+	metadata := info.declaration
+	if metadata != nil && metadata.poly_origin_sym != 0 {
+		depth := p.poly_depth
+		defer p.poly_depth = depth
+		p.poly_depth = max(depth, metadata.poly_depth) + 1
+		if !bind_layout_arguments(p, metadata) do return 0, 0
+		return eval_note_list(p, file, list)
+	}
+
+	for frame := p.active_note; frame != nil; frame = frame.parent {
+		if frame.owner != owner do continue
+		restore_compile_bindings(p, &frame.bindings)
+		return eval_note_list(p, file, list, frame.body)
+	}
+
+	return eval_note_list(p, file, list)
+}
+
+@(private)
+ensure_member_notes :: proc(p: ^Program, owner: Type_Id, index: u32) -> bool {
+	notes := member_notes(p, owner, index)
+	if notes == nil || notes.note_list == parser.NO_NODE || notes.note_check == .Complete do return true
+	if p.checking_probe do return false
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return false
+	}
+	if notes.note_check == .Active {
+		program_error(p, notes.note_file, error_place_node(notes.note_list), "the member's notes depend on themselves", "E6077")
+		return false
+	}
+	if p.table_full do return false
+	notes.note_check = .Active
+	errors := p.error_count
+	scope: ^Nested_Scope
+	if p.types[owner].kind != .Enum do scope = p.fields[index].metadata.declaration_scope
+	first, count := eval_declared_notes(p, owner, notes.note_file, notes.note_list, scope)
+	// A generic call in the note can declare an enum and move the variant table.
+	notes = member_notes(p, owner, index)
+	notes.first_note, notes.note_count = first, count
+	targets := notes.descriptor_targets
+	notes.descriptor_targets = nil
+	notes.note_check         = .Complete
+	if p.error_count != errors || p.table_full || p.parallel_abort do return false
+	return complete_descriptor_notes(p, targets, first, count)
+}
+
+@(private = "file")
+check_member_notes :: proc(p: ^Program, owner: Type_Id, first, count: u32) {
+	for index in first..<first + count {
+		_ = ensure_member_notes(p, owner, index)
+		if p.table_full || p.parallel_abort do return
+	}
+}
+
+// A declaration and each of its members have independent dependencies.
+@(private)
+ensure_declaration_notes :: proc(p: ^Program, tid: Type_Id) {
+	info := &p.types[tid]
+	if info.note_check == .Complete || info.note_check == .Provisional || p.checking_probe || p.table_full do return
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return
+	}
+	metadata := info.declaration
+	if info.note_check == .Active {
+		program_error(p, metadata.decl_file, error_place_node(metadata.decl_node), "the type's notes depend on themselves", "E6077")
+		return
+	}
+	info.note_check = .Active
+	defer info.note_check = .Complete
+	if metadata == nil || metadata.decl_node == parser.NO_NODE || u32(metadata.decl_file) >= p.file_count do return
+	nodes := p.files[metadata.decl_file].ast.nodes
+	list  := parser.attribute_notes(nodes, nodes[metadata.decl_node].attribute_metadata)
+	if list == parser.NO_NODE do return
+	first, count := eval_declared_notes(p, tid, metadata.decl_file, list)
+	if count == 0 do return
+	declaration := metadata^
+	declaration.first_note = first
+	declaration.note_count = count
+	data := type_declaration_create(p, declaration, error_place_node(metadata.decl_node))
+	if data != nil do info.declaration = data
+}
+
+ensure_type_notes :: proc(p: ^Program, tid: Type_Id, declaring_body: ^Body_Checker = nil) {
+	if !type_id_valid(p, tid) || p.types[tid].note_check == .Provisional || p.checking_probe || p.table_full do return
 	if p.parallel_mode {
 		p.parallel_abort = true
 		return
 	}
 	ensure_type_layout(p, tid)
-	if !p.types[tid].notes_evaluated {
-		p.types[tid].notes_evaluated = true
-		metadata := p.types[tid].declaration
-		if metadata != nil && metadata.decl_node != parser.NO_NODE && u32(metadata.decl_file) < p.file_count {
-			df    := metadata.decl_file
-			dn    := metadata.decl_node
-			nodes := p.files[df].ast.nodes
-			nlist := parser.attribute_notes(nodes, nodes[dn].attribute_metadata)
-			if nlist != parser.NO_NODE {
-				first, count := eval_note_list(p, df, nlist, active_ev)
-				if count != 0 {
-					declaration := metadata^
-					declaration.first_note = first
-					declaration.note_count = count
-					data := type_declaration_create(p, declaration, error_place_node(dn))
-					if data != nil do p.types[tid].declaration = data
-				}
-			}
-		}
+	info := &p.types[tid]
+	if !info.layout_done || info.kind == .Invalid do return
+	frame: Note_Frame = ---
+	if declaring_body != nil {
+		frame = Note_Frame {parent = p.active_note, owner = tid, body = declaring_body, bindings = save_compile_bindings(p)}
+		// A nested expression must not overwrite an enclosing scope's writable tail.
+		frame.bindings.poly_bindings = frame.bindings.poly_bindings[:frame.bindings.poly_count]
+		frame.bindings.constants     = frame.bindings.constants[:frame.bindings.const_count]
+		p.active_note = &frame
 	}
-	tk := p.types[tid].kind
-	if tk == .Struct || tk == .Proc {
-		ff := p.types[tid].first_field
-		fc := p.types[tid].field_count
-
-		for i in u32(0)..<fc {
-			fld := &p.fields[ff + i]
-			descriptor_field_notes(p, fld, active_ev)
-		}
-	} else if tk == .Enum {
-		fv := p.types[tid].first_field
-		vc := p.types[tid].field_count
-
-		for i in u32(0)..<vc {
-			index   := fv + i
-			ev_item := p.enum_values[index]
-			if !ev_item.notes_evaluated {
-				p.enum_values[index].notes_evaluated = true
-				if ev_item.note_list != parser.NO_NODE {
-					first, count := eval_note_list(p, ev_item.note_file, ev_item.note_list, active_ev)
-					p.enum_values[index].first_note = first
-					p.enum_values[index].note_count = count
-				}
-			}
+	defer if declaring_body != nil do p.active_note = frame.parent
+	ensure_declaration_notes(p, tid)
+	#partial switch info.kind {
+	case .Struct, .Bit_Field, .Union, .Enum, .Proc, .Closure:
+		check_member_notes(p, tid, info.first_field, info.field_count)
+		if info.kind == .Proc || info.kind == .Closure {
+			results := info.kind_data.procedure_returns
+			check_member_notes(p, tid, results.first_field, results.count)
 		}
 	}
 }
 
+// Reading a Parsed declaration cannot run user code before a possible replacement.
+@(private)
+declaration_note_count :: proc(p: ^Program, sid: u32) -> u32 {
+	symbol := &p.symbols[sid]
+	if symbol.notes_evaluated do return symbol.note_count
+	if symbol.is_polymorphic || symbol.alias_target != 0 || symbol.decl_node == parser.NO_NODE || u32(symbol.file_index) >= p.file_count do return 0
+	nodes := p.files[symbol.file_index].ast.nodes
+	first := parser.attribute_notes(nodes, nodes[symbol.decl_node].attribute_metadata)
+	count := u32(0)
+
+	for note := first; note != parser.NO_NODE; note = nodes[note].next {
+		if nodes[note].a != parser.NO_NODE && !note_is_identity(p, symbol.file_index, note) do count += 1
+	}
+
+	return count
+}
+
 // Evaluates all typed notes attached to declaration symbol `sid` (and any nested fields/variants/params).
-ensure_symbol_notes :: proc(p: ^Program, sid: u32, active_ev: ^Comptime_Eval) {
-	if sid == 0 || sid >= p.symbol_count do return
+ensure_symbol_notes :: proc(p: ^Program, sid: u32, owner: ^Body_Checker = nil) {
+	if sid == 0 || sid >= p.symbol_count || p.checking_probe do return
 	sym := &p.symbols[sid]
 	if sym.is_polymorphic || sym.alias_target != 0 do return
 	if sym.notes_evaluated do return
 	sym.notes_evaluated = true
 	if sym.kind == .Type && sym.type_id != TYPE_INVALID {
-		ensure_type_notes(p, sym.type_id, active_ev)
+		ensure_type_notes(p, sym.type_id)
 		declaration := type_declaration(&p.types[sym.type_id])
 		if declaration.decl_file == sym.file_index && declaration.decl_node == sym.decl_node {
 			sym.first_note = declaration.first_note
@@ -2189,13 +2240,13 @@ ensure_symbol_notes :: proc(p: ^Program, sid: u32, active_ev: ^Comptime_Eval) {
 		nodes := p.files[sym.file_index].ast.nodes
 		nlist := parser.attribute_notes(nodes, nodes[sym.decl_node].attribute_metadata)
 		if nlist != parser.NO_NODE {
-			first, count  := eval_note_list(p, sym.file_index, nlist, active_ev)
+			first, count  := eval_note_list(p, sym.file_index, nlist, owner)
 			sym.first_note = first
 			sym.note_count = count
 		}
 	}
 	if sym.kind == .Proc && sym.type_id != TYPE_INVALID {
-		ensure_type_notes(p, sym.type_id, active_ev)
+		ensure_type_notes(p, sym.type_id)
 	}
 }
 
@@ -2280,14 +2331,14 @@ check_single_proc_signature :: proc(p: ^Program, sid: u32) -> Type_Id {
 			f_abi_id = abi_id_for_convention(p, sym.calling_convention)
 		}
 		if f_abi_id == ABI_INVALID do return TYPE_INVALID
-		signature := resolve_proc_signature_abi(p, sym.file_index, n.a, n.b, sym.calling_convention, f_abi_id, false, sym.is_pure)
+		signature := resolve_proc_signature_abi(p, sym.file_index, n.a, n.b, sym.calling_convention, f_abi_id, false, sym.is_pure, parameter_owner = sid)
 		procedure_signature_set_declaration(p, signature, sid)
 		validate_proc_scope_rules(p, sym.file_index, n.token, signature, false)
 		return signature
 	}
 	p_abi_id, p_abi_ok := resolve_proc_abi(p, sym.file_index, n.flags, abi_expr, n.token)
 	if p_abi_ok && abi_definition_check(p, sym.file_index, &n, p_abi_id) {
-		signature := resolve_proc_signature_abi(p, sym.file_index, n.a, n.b, sym.calling_convention, p_abi_id, false, sym.is_pure)
+		signature := resolve_proc_signature_abi(p, sym.file_index, n.a, n.b, sym.calling_convention, p_abi_id, false, sym.is_pure, parameter_owner = sid)
 		procedure_signature_set_declaration(p, signature, sid)
 		validate_proc_scope_rules(p, sym.file_index, n.token, signature, sym.is_expand)
 		if sym.calling_convention == .Win64 && abi_expr == parser.NO_NODE && signature != TYPE_INVALID && p.types[signature].kind_data.procedure_returns.count > 1 {
@@ -2475,7 +2526,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 
 			for cur != parser.NO_NODE && ret_count < MAX_PROC_RETURNS {
 				fn := &f.ast.nodes[cur]
-				if fn.b != parser.NO_NODE {
+				if fn.b != parser.NO_NODE || parser.attribute_notes(f.ast.nodes, fn.attribute_metadata) != parser.NO_NODE {
 					deferred = true
 					break
 				}
@@ -2555,7 +2606,8 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 					.flags,
 					name_token = fn.token,
 					.file_index,
-					metadata = field_metadata(wp, file_index, fn.token, notes),
+					metadata = field_metadata(wp, file_index, fn.token, notes,
+						parameter_position_owner = sid if fn.b != parser.NO_NODE && !is_cloc && !is_scaller && !param_variadic[i] else 0),
 				}
 			}
 
@@ -2565,15 +2617,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 			}
 
 			for i in u32(0)..<ret_count {
-				fn    := &f.ast.nodes[ret_nodes[i]]
-				rname := ""
-				if (fn.flags & parser.NODE_FLAG_NAMED_RETURN) != 0 {
-					rname = node_tok_text(wp, file_index, fn.token)
-				}
-				fields[param_count + i] = Field_Info {
-					name    = rname,
-					type_id = ret_types[i],
-				}
+				fields[param_count + i] = signature_result_field(wp, file_index, &f.ast.nodes[ret_nodes[i]], ret_types[i])
 			}
 
 			copy(pending, scratch.entries[:scratch.count])
@@ -2594,10 +2638,8 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 	}
 }
 
-pass2_proc_worker_entry :: proc "contextless" (raw: rawptr) {
-	push_context () {
-		pass2_proc_worker_run((^Pass2_Proc_Worker)(raw))
-	}
+pass2_proc_worker_entry :: proc(raw: rawptr) {
+	pass2_proc_worker_run((^Pass2_Proc_Worker)(raw))
 }
 
 run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
@@ -2662,8 +2704,9 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 
 	for wi in 0..<worker_count {
 		w := &workers[wi]
-		w.next_index = &next_idx
-		w.wp.arena   = worker_arenas[wi]
+		w.next_index       = &next_idx
+		w.wp.arena         = worker_arenas[wi]
+		w.wp.integer_width = {}
 		clear_compile_bindings(&w.wp)
 		w.wp.parallel_mode = true
 		w.wp.allow_parallel_type_lock = false
@@ -2674,14 +2717,12 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 		#if TYPING_PROFILE_ENABLED do w.wp.typing_lane = wi + 1
 	}
 
-	handles: [MAX_COMPILER_THREADS]threads.Thread
+	worker_threads: [MAX_COMPILER_THREADS]Compiler_Worker
 	spawned := 0
 
 	for wi in 1..<worker_count {
-		th, tok := profile_spawn(p.native_profile, spawned, wi, pass2_proc_worker_entry, rawptr(&workers[wi]))
-		if tok {
-			handles[spawned] = th
-			spawned         += 1
+		if compiler_worker_spawn(&worker_threads[spawned], p.native_profile, spawned, wi, pass2_proc_worker_entry, rawptr(&workers[wi])) {
+			spawned += 1
 		} else {
 			pass2_proc_worker_run(&workers[wi])
 		}
@@ -2689,7 +2730,7 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 
 	main_start := profile_time(p.native_profile)
 	pass2_proc_worker_run(&workers[0])
-	profile_join(p.native_profile, .Check, handles[:spawned], main_start)
+	compiler_worker_join(worker_threads[:spawned], p.native_profile, .Check, main_start)
 
 	// Resolve pending types and replay deferred signatures in symbol order.
 	run_start := p.type_count
@@ -2801,7 +2842,7 @@ infer_constant_operand_type :: proc(p: ^Program, file: File_Id, node: u32) -> Ty
 }
 
 // Yield to the declaration walk. Do not retry a failed declaration from every use.
-require_declaration_type :: proc(p: ^Program, symbol: u32) -> bool {
+require_declaration_type :: proc(p: ^Program, symbol: u32, inferred: ^Type_Id = nil) -> bool {
 	info := &p.symbols[symbol]
 	if declaration_type_ready(info) do return true
 	if p.parallel_mode {
@@ -2814,7 +2855,7 @@ require_declaration_type :: proc(p: ^Program, symbol: u32) -> bool {
 		else if attempt.dependency == 0 do attempt.dependency = symbol
 		return false
 	}
-	resolve_declaration_types(p, symbol)
+	resolve_declaration_types(p, symbol, inferred)
 	return declaration_type_ready(info)
 }
 
@@ -3277,20 +3318,8 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32, first_type := u32(TYPE
 
 		for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
 			if p.table_full do return
-			sym := &p.symbols[sid]
-			if sym.kind != .Const || sym.is_polymorphic || sym.alias_target != 0 || sym.const_evaluated do continue
-			f := p.files[sym.file_index]
-			n := f.ast.nodes[sym.decl_node]
-			if n.b == parser.NO_NODE || f.ast.nodes[n.b].kind != .Expr_Bake_Arguments do continue
-			errors         := p.error_count
-			baked_sid, bok := resolve_bake_arguments(p, nil, sym.file_index, n.b, false)
-			if bok {
-				publish_alias(p, sid, baked_sid)
-				p.symbols[sid].const_evaluated = true
-				baked = true
-			} else if p.error_count != errors && !(p.waiting_mode && p.waiting_hit) {
-				p.symbols[sid].delivery += {.Failed}
-			}
+			_, resolved := resolve_baked_procedure_alias(p, sid)
+			baked        = baked || resolved
 		}
 
 		if baked do refresh_constant_aliases(p, first_other)
@@ -3319,7 +3348,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32, first_type := u32(TYPE
 					continue
 				}
 			}
-			ensure_symbol_notes(p, sid, nil)
+			ensure_symbol_notes(p, sid)
 		}
 	}
 	// Evaluate remaining constants (including top-level `#run` constants that inspect notes).

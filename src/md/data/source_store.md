@@ -833,6 +833,8 @@ An unchanged spelling alone cannot prove that the call still has the same target
 Ignore a change to the procedure's own declaration token when testing its span.
 For a complete operation trace, match changed call names against the saved dependencies.
 Exclude local capture before resolving each saved call. Require the same declaration and signature.
+A visible procedure named `compiles` or `is_constant` takes precedence over the expression probe.
+After a rename to either name, the fresh check and the replay must retain the procedure and its effects.
 If any change lies outside the covered calls, check the body again.
 A recursive rename changes both the declaration and its call. Recheck that body.
 
@@ -2334,7 +2336,8 @@ Do not evaluate the store in the checker. The executable performs the writes in 
 - store_alias copies left into destination. Its only use of destination is the store through that local.
   After writing 3 through destination and 7 through right, distinct targets contain 3 and 7. Reading left returns 3.
   With the same address for both arguments, the second store wins and the read returns 7.
-- store_warning overwrites pending = 93 before storing the replacement through target. Require the unread-write warning.
+- store_warning overwrites both `pending := value` and `pending = 93` before reading the replacement through `pending`.
+  Require A0002 on the first write only, as in [the full check](../features/diagnostics.md).
   Suppressing identifier uses in store_alias introduced a false A0001 on destination := left. The first comparison failed.
 - store_branch writes the argument on one arm and 11 on the other. Execute both paths. Count both static stores during checking.
 

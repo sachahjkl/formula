@@ -14,7 +14,13 @@ This file gives patterns in the cases of `switch`, a guard on a case, and a test
 ## What exists today
 
 - **Type switch**: `switch v in u` gives `v` a copy of the variant; `switch &v in u` names the variant in `u`. A case lists types (`case A, B:`) or `nil`. A case with two types gives `v` the type of the union.
+  Check the header before choosing how to test the cases. A guard or a record pattern cannot turn a record into a union.
+  The checker and lowering follow one pointer, including a `distinct` pointer. Only a union has the tag that a type switch reads.
+  Use the underlying union for tags and coverage. Keep the declared union type for a binding that denotes the whole value.
 - **Value switch**: constants, lists (`case 2, 3:`), ranges (`case 0..<10:`, `case 5..=8:`), `case:` as the default, `fallthrough`, and `switch { case cond: }`.
+  A switch has at most one default, even when its cases use patterns or bind a union variant.
+  A second default has no distinct selection rule. Reject it at its `case` token in statements and expressions.
+  Test ordinary cases before choosing the default, wherever it appears. Keep the written order for `fallthrough`.
 - **Completeness**: a switch on an enumeration or a union handles each member, or it says `#partial` (`tests/error_switch_incomplete.fm`). A type switch, `switch v in s`, too: each variant has a case, or the switch has a `case:` or says `#partial`; `nil` needs no case, as in a switch on the value. Until 2026-12-11 a type switch checked no variant (`tests/error_type_switch_cases.fm`); the compiler, the library, the tests and the 184 modules of modus that build held no incomplete one.
 - **Expressions**: `u.(T)` traps when `u` does not hold `T`, after the handler of the context gets "the union does not hold T" and the place; `m.?` on an empty union gives "the union holds no value". `v, ok := u.(T)`, `u.?`, `or_else` and `or_return` give the variant and a boolean.
 
@@ -152,6 +158,13 @@ if shape is Circle && count > 0 { ... }
 
 ### Completeness
 
+- **Use the union's actual tags.** In a nullable union, zero means `nil`. In a `#no_nil` union, zero names the first variant.
+  The first variant has the same payload tests, bindings and guards as any other variant. Reject a `nil` case for `#no_nil`.
+  Name a missing variant by its field, including the first field of a `#no_nil` union.
+- **A split covers one field of a record.** Track the field identity. Two fields of the same union type can hold different variants.
+  For `Pair{a, b}`, the cases `a = Left`, `b = Right` and `b = nil` leave `a = Right, b = Left` uncovered.
+  Include `nil` in a split only if the field's union admits `nil`.
+  Even when a statement can omit `nil`, a following catchall still handles `nil`.
 - **A switch on a union or an enumeration is complete**, or it says `#partial`. This rule exists today. It now looks inside the patterns: `Key{pressed = true}` alone does not cover `Key`.
 - **A split of a record variant on a union field covers each tag of that union, of any count of variants**: the checker keeps one entry for each tag in the arena (`covered_sub_union`). Before 2026-12-09 it kept 64 bits, and the mask of a union of 63 variants or more shifted by 64 or more, which x86-64 takes modulo 64: a split that left out a variant passed with no error (`tests/error_match_split_wide_union.fm`). Two splits of one variant on fields of two different union types cover nothing together.
 - **A switch on a record or a fixed array is complete**, or it says `#partial`.
@@ -162,24 +175,56 @@ if shape is Circle && count > 0 { ... }
 - **A case that earlier cases cover is an error**: "the case `Point{x = 0}` is never reached", with a note at the case that covers it.
 - **A missing case gives one example** of a value that no case matches: "the switch does not handle `Request{body = Binary}`".
 - **A value read from memory can name no member of an enumeration** ([language.md](language.md), "Enumerations"). A complete switch with no `case:` then runs no case, as today.
+- **Separate diagnostic coverage from control flow.** A switch statement can satisfy the check for missing variants
+  and still leave a path with no case. A nullable union needs a path for `nil` to close that gap.
+  Checking every named member of an enumeration leaves the path for an unnamed value.
+  A default or an unguarded catchall always covers this path. Both boolean values also cover their subject.
+  A guard does not satisfy the requirement for an unguarded case. For control flow, a guard that cannot fail closes the matched path.
+  Use the same proof for returns and closure captures. Never use a mutable boolean as a constant.
+  With reference bindings, a test or a rejected guard can replace the subject. Earlier tests cannot exclude values of the new subject.
+  A later case can then test the same variant again. An expression needs a value even after such a change.
+  Record whether the non-default cases cover the subject. If they do, no search reaches the default, wherever it appears.
+  An explicit `fallthrough` can still reach it. In that case, keep the bindings at the jump.
+  Check the tests before the bodies. A later test can close the last direct path to an earlier default.
+  Otherwise a jump in that default can publish a capture to an enclosing loop before coverage is known.
+  Preserve the checked bindings and the effects of the tests at each entry. A jump skips the test and guard of its destination.
+  Bind a callback with the environment of the matched field or variant. A reference also keeps the identity of its storage.
+  Changes to a case binding in a guard reach its body. A failed guard can carry writes to outer storage, never the case name.
+  Keep the values of other fields separate. Matching one field cannot attach its environment to another field.
+  The bodies still determine the result type in source order. Check the types of an unreachable body without publishing its captures.
+  A match stops the list of alternatives. Combine the states at each successful test before evaluating the guard.
+  A miss reaches the next case after all alternatives. A false guard also reaches it with the writes of the guard.
+  An irrefutable pattern has no miss. In that case every path to the next test passed through the guard.
 
 ### Bindings
 
 - **The scope of a binding is its case**: its guard and its body. It does not reach the next case.
+  Count a use when lookup resolves the binding, including in generated code or a nested scope.
+  A name with the same spelling in a different scope cannot use the binding. Do not search the source text of the case.
+  Keep the local identity across the selection and the body so that a read in either part counts.
 - **A binding by name is a copy** of the part, as `switch v in u` today.
 - **`&name` is a reference into the scrutinee**, as `switch &v in u` today. The scrutinee must be addressable. A write through the reference changes the scrutinee.
-  The choice of storage applies to the whole switch. A reference in a later case needs the original storage from the first test. If a guard writes to an array and returns false, that later case sees the updated elements. With only value bindings, later cases test the original array copy.
+  The choice of storage applies to the whole switch. A reference in a later case needs the original storage from the first test.
+  If a test or guard writes to an array and fails, that later case sees the updated elements.
+  With only value bindings, later cases test the original copy. Passing an address to a call in a test creates no pattern binding.
 - **The alternatives of one case bind the same names with the same types.** `case Circle{radius = r}, Square{side = r}:` is valid when both fields have one type.
   The first alternative defines the local slots. Every other alternative must supply each name once, with the same type and reference mode.
   Order can differ. The wildcard supplies no name. A guard must never read a slot left empty by the selected alternative.
   A reference stored in a slot for a copy can expose an address as the result. Reject this mismatch before lowering.
 - **A binding that the case does not use is an error**, with a help that proposes the closest constant name. Reason: a misspelled constant becomes a binding that matches anything, and the unused binding is how the author learns it.
+  An explicit `compiles`, `is_constant` or `typeid_of` operand can use a binding without evaluating its value.
+  A provisional operand check cannot use a caller's binding, even through a nested explicit query.
+  A binding created during the provisional check still follows the unused binding rule within that check.
 - **`switch v in u`** keeps its meaning with patterns: `v` has the type of the variant of the case, and the patterns of the case add their own bindings.
+  The default and a list of variants bind the whole union. This name hides an outer declaration in the default too.
 
 ### Control
 
 - **`break`** leaves the switch, as today.
 - **`fallthrough`** goes into the body of the next case in the order of the source, a `case:` in the middle included, as in Odin. The next case must have no bindings: their values do not exist on that path.
+  This includes a jump in a block or an `if` inside that case. The last case falls through to the end of the switch.
+  Reject a jump outside a case before lowering. A nested switch owns its own case targets.
+  An arm of a switch expression cannot fall through to a sibling arm or to a case of an enclosing switch.
 - **`defer`** in a case body runs at the end of that body, as in any block. A guard is an expression and holds no `defer`.
 - **The context** is not read by a pattern. A guard is an expression and reads the context as any expression does.
 
@@ -278,11 +323,13 @@ The owner answered the open questions of this design with the six decisions at t
 4. **`f` alone in a record pattern always binds**, even when a constant `f` exists: it is the short form of `f = f` for a binding.
 5. **A binding by name takes no value**, as the name of `switch v in u`: a write to the copy says nothing. A write goes through `&name`.
 6. **The tests read the value of the switch once.** With `&name`, they read the variable itself. Else, when a case has a guard and the value lives in memory, they read a copy: a guard can change the variable between two tests.
-7. **The name of `switch v in u` exists in the guard.** It is bound after the tests of the case and again at the start of the body, so a `fallthrough` into the case still binds it.
+7. **The name of `switch v in u` exists in the guard.** A named binding needs a successful test or the default selection.
+   Reject a `fallthrough` into such a case. The discard `_` introduces no name.
 8. **What covers what.** A constant of a boolean or a member of an enumeration is a constructor. Any other constant and each range cover nothing, also a range of an enumeration, so the check never counts values. Two such constants never cover each other: an unreachable case among them is not found. The default case `case:` is never unreachable: a value of an enumeration read from memory can name no member.
 9. **A variable in a pattern covers nothing** after its error, so no case after it is reported as unreachable too.
 10. **The help of an unused binding** names the closest name in scope, a constant or not.
 11. **A switch of today with one variant twice is an error**: "another case has this variant", as Odin.
 12. **A switch with no value has no guard**: its cases are conditions already.
+    Reject the guard in the checker for both inputs. Dropping it would also drop its effects.
 13. **The diagnostics** ([diagnostics.md](diagnostics.md), "Suggestions and notes"): "the switch on `Message` does not handle each value" with the note "no case handles `Request{body = Binary}`" and ``help: add a case, a `case:` for the other values, or `#partial` ``; "the case `int(0)` is never reached", at its pattern, with the note "the case at line N matches each of its values", or "the cases above match each value" for a `_` after cases that cover each value; "a pattern compares constants", with `help: compare a variable in a guard`; "the case does not use the binding `MAX_DEPHT`", at the binding, with the help of the closest constant; "fallthrough goes into a case with bindings"; "x is P binds no name".
 14. **A pattern never waits on a missing name.** A name that no scope declares binds, also in a round where the build program can still add declarations ([metaprogramming.md](metaprogramming.md)). A name that a later round declares as a constant changes nothing in a body that is checked already; the unused binding tells it.

@@ -1,0 +1,454 @@
+#module checker
+
+#import "std:collections"
+
+// A repeated self-copy of a window can move a capture by one element per
+// iteration. Solve its distance directly instead of visiting those elements.
+Closure_Loop_Shift :: struct {
+	step:     ^Closure_Source_Projection,
+	wrap:     ^Closure_Source_Projection,
+	injected: ^Closure_Copy,
+	reads_written: bool,
+}
+
+closure_evaluate_loop_shifts :: proc(bc: ^Body_Checker, graph: ^Closure_Array_Loop, state: []^Closure_Copy,
+	rounds: u64, exact: bool, input: Closure_Loop_Input) -> bool {
+	buffer: [8]Closure_Loop_Shift = ---
+	shifts := walk_stack_make(buffer)
+	defer collections.stack_release(&shifts)
+	count := graph.bindings.count
+
+	for binding in graph.bindings.items[:count] {
+		shift: Closure_Loop_Shift
+
+		for source := binding.sources; source != nil; source = source.next {
+			if source.local == binding.local {
+				step := source.projection
+				if shift.wrap != nil || step == nil || step.kind != .Clip || step.previous != nil do return false
+				if shift.step == nil do shift.step = step
+				else do shift.wrap = step
+			} else if _, written := collections.map_get(&graph.slots, source.local); written {
+				shift.reads_written = true
+			} else {
+				single        := source^
+				single.next    = nil
+				fields        := closure_evaluate_loop_sources(bc, graph, state, &single, input)
+				shift.injected = closure_copy_union(bc, shift.injected, fields)
+				if closure_transfer_refused(bc) do return false
+			}
+		}
+
+		if shift.step != nil && shift.reads_written do return false
+		if shift.wrap != nil {
+			if shift.step.place.first > shift.wrap.place.first do shift.step, shift.wrap = shift.wrap, shift.step
+			lower, upper := shift.step, shift.wrap
+			pitch        := upper.place.first - lower.place.first
+			if pitch == 0 || lower.size > pitch || upper.destination != lower.place.first ||
+			lower.destination != upper.destination + upper.size do return false
+			if lower.size != pitch && (upper.size % pitch != 0 ||
+				!closure_rotation_lanes(shift, state[shifts.count]) || !closure_rotation_lanes(shift, shift.injected)) do return false
+		}
+		if !closure_transfer_push(bc, &shifts, shift) do return false
+	}
+
+	depth, acyclic := closure_shift_reader_depth(bc, graph, shifts.items[:count])
+	if closure_transfer_refused(bc) do return false
+	if !acyclic do return closure_evaluate_affine_loop(bc, graph, state, rounds, exact, input)
+
+	// After this many transfers, every acyclic reader gets its value from
+	// an independent shift or an invariant input.
+	first := rounds - min(rounds, u64(depth))
+	first\  _buffer: [8]^Closure_Copy = ---
+	second\ _buffer: [8]^Closure_Copy = ---
+	previous := walk_stack_make(first_buffer)
+	next     := walk_stack_make(second_buffer)
+	defer collections.stack_release(&previous)
+	defer collections.stack_release(&next)
+
+	for fields in state {
+		if !closure_transfer_push(bc, &previous, fields) || !closure_transfer_push(bc, &next, fields) do return false
+	}
+
+	for generation := first;; generation += 1 {
+		for shift, index in shifts.items[:count] {
+			fields := state[index]
+			step   := shift.step
+			if generation != 0 {
+				if shift.reads_written && generation > first {
+					binding := graph.bindings.items[index]
+					fields   = closure_evaluate_loop_sources(bc, graph, previous.items[:count], binding.sources, input)
+					if !exact do fields = closure_copy_union(bc, fields, state[index])
+				} else if step != nil {
+					if !closure_shift_prefix_supported(shift, shift.injected, generation - 1) ||
+					(!exact && !closure_shift_prefix_supported(shift, fields, generation)) do return false
+					if exact do fields = closure_shift_exact(bc, shift, fields, generation)
+					else do fields = closure_shift_prefix(bc, shift, fields, generation)
+					if closure_transfer_refused(bc) do return false
+					injected := closure_shift_prefix(bc, shift, shift.injected, generation - 1)
+					fields    = closure_copy_union(bc, fields, injected)
+				} else if !shift.reads_written {
+					fields = shift.injected if exact else closure_copy_union(bc, fields, shift.injected)
+				}
+			}
+			if closure_transfer_refused(bc) do return false
+			next.items[index] = fields
+		}
+
+		if generation == rounds {
+			for index in u32(0)..<count do state[index] = next.items[index]
+
+			return true
+		}
+		previous, next = next, previous
+	}
+}
+
+@(private = "file")
+closure_shift_reader_depth :: proc(bc: ^Body_Checker, graph: ^Closure_Array_Loop, shifts: []Closure_Loop_Shift) -> (u32, bool) {
+	buffer: [8]bool = ---
+	ready := walk_stack_make(buffer)
+	defer collections.stack_release(&ready)
+	remaining := u32(0)
+
+	for shift in shifts {
+		if !closure_transfer_push(bc, &ready, !shift.reads_written) do return 0, false
+		if shift.reads_written do remaining += 1
+	}
+
+	depth := remaining
+
+	for remaining != 0 {
+		unresolved := remaining
+
+		for binding, index in graph.bindings.items[:graph.bindings.count] {
+			if ready.items[index] do continue
+			waiting := false
+
+			for source := binding.sources; source != nil; source = source.next {
+				slot, written := collections.map_get(&graph.slots, source.local)
+				if written && !ready.items[slot] {
+					waiting = true
+					break
+				}
+			}
+
+			if !waiting {
+				ready.items[index] = true
+				remaining         -= 1
+			}
+		}
+
+		if remaining == unresolved do return 0, false
+	}
+
+	return depth, true
+}
+
+@(private = "file")
+closure_shift_exact :: proc(bc: ^Body_Checker, transfer: Closure_Loop_Shift, fields: ^Closure_Copy, rounds: u64) -> ^Closure_Copy {
+	step  := transfer.step
+	start := step.place.first
+	if transfer.wrap != nil {
+		pitch    := transfer.wrap.place.first - start
+		width    := pitch + transfer.wrap.size
+		distance := u32(((rounds % u64(width)) * u64(pitch)) % u64(width))
+		result   := closure_copy_fields(bc, nil, fields, start + distance, width - distance, start)
+		if closure_transfer_refused(bc) do return nil
+		return closure_copy_fields(bc, result, fields, start, distance, start + width - distance)
+	}
+	shift := i64(step.destination) - i64(start)
+	// A capture must be inside the input window before every copy.
+	distance := u64(abs(shift))
+	if distance != 0 && rounds - 1 > u64(step.size - 1) / distance do return nil
+	travel      := i64(rounds - 1) * shift if shift != 0 else 0
+	first       := u32(i64(start) - min(travel, 0))
+	last        := u32(i64(start + step.size) - max(travel, 0))
+	destination := u32(i64(first) + travel + shift)
+	return closure_copy_fields(bc, nil, fields, first, last - first, destination)
+}
+
+@(private = "file")
+closure_rotation_lanes :: proc(transfer: Closure_Loop_Shift, fields: ^Closure_Copy) -> bool {
+	start := transfer.step.place.first
+	pitch := transfer.wrap.place.first - start
+	end   := transfer.wrap.place.first + transfer.wrap.size
+
+	for item := fields; item != nil; item = item.next {
+		span := closure_clip_span(closure_span(item, false), start, end)
+		if span.first == span.end do continue
+		if (span.first - start) % pitch >= transfer.step.size do return false
+
+		for axis := span.repeat; axis != nil; axis = axis.pattern.repeat {
+			if axis.stride % pitch != 0 do return false
+		}
+	}
+
+	return true
+}
+
+@(private = "file")
+closure_shift_prefix_supported :: proc(transfer: Closure_Loop_Shift, fields: ^Closure_Copy, rounds: u64) -> bool {
+	step  := transfer.step
+	start := step.place.first
+	if rounds == 0 || fields == nil do return true
+	if transfer.wrap != nil {
+		pitch := transfer.wrap.place.first - start
+		width := pitch + transfer.wrap.size
+		if width % pitch != 0 do return false
+
+		for item := fields; item != nil; item = item.next {
+			span := closure_clip_span(closure_span(item, false), start, start + width)
+			if span.repeat != nil && (span.repeat.stride != pitch || span.repeat.pattern.repeat != nil) do return false
+		}
+
+		return true
+	}
+	distance := max(step.destination, start) - min(step.destination, start)
+	if rounds == 0 || distance == 0 do return true
+
+	for item := fields; item != nil; item = item.next {
+		span := closure_clip_span(closure_span(item, false), start, start + step.size)
+		if span.repeat != nil && !closure_shift_prefix_connected(span, distance, rounds) do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+closure_shift_prefix :: proc(bc: ^Body_Checker, transfer: Closure_Loop_Shift, fields: ^Closure_Copy, rounds: u64) -> ^Closure_Copy {
+	result := fields
+	step   := transfer.step
+	start  := step.place.first
+	if rounds == 0 || fields == nil do return result
+	if transfer.wrap != nil {
+		pitch  := transfer.wrap.place.first - start
+		width  := pitch + transfer.wrap.size
+		length := width / pitch
+
+		for item := fields; item != nil; item = item.next {
+			span := closure_clip_span(closure_span(item, false), start, start + width)
+			if span.first == span.end do continue
+			lane  := start + (span.first - start) % pitch
+			first := (span.first - lane) / pitch
+			count := (closure_shift_last(span) - span.first) / pitch + 1
+			if rounds >= u64(length - count) {
+				result = closure_add_span(bc, result, item^, closure_repeat_span(bc, closure_point(0), lane, pitch, length), false)
+			} else {
+				steps    := u32(rounds)
+				position := first - steps if first >= steps else length - (steps - first)
+				moved    := min(length - position, count + steps)
+				head     := closure_repeat_span(bc, closure_point(0), lane + position * pitch, pitch, moved)
+				tail     := closure_repeat_span(bc, closure_point(0), lane, pitch, count + steps - moved)
+				result    = closure_add_span(bc, result, item^, head, false)
+				result    = closure_add_span(bc, result, item^, tail, false)
+			}
+			if closure_transfer_refused(bc) do return nil
+		}
+
+		return result
+	}
+	end   := start + step.size
+	shift := i64(step.destination) - i64(start)
+	if rounds == 0 || shift == 0 do return result
+	distance := u32(abs(shift))
+
+	for item := fields; item != nil; item = item.next {
+		span := closure_clip_span(closure_span(item, false), start, end)
+		if span.first == span.end do continue
+		first, last := span.first, closure_shift_last(span)
+		if shift > 0 {
+			steps := min(rounds, u64((end - 1 - last) / distance) + 1)
+			last  += u32(steps) * distance
+		} else {
+			steps := min(rounds, u64((first - start) / distance) + 1)
+			first -= u32(steps) * distance
+		}
+		moved := closure_repeat_span(bc, closure_point(0), first, distance, (last - first) / distance + 1)
+		result = closure_add_span(bc, result, item^, moved, false)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return result
+}
+
+@(private = "file")
+closure_shift_prefix_connected :: proc(span: Closure_Span, distance: u32, rounds: u64) -> bool {
+	axis := span.repeat
+	if axis.stride == distance && axis.pattern.repeat == nil do return true
+	if u64((span.end - 1 - span.first) / distance) > rounds do return false
+
+	for axis != nil {
+		if axis.stride % distance != 0 do return false
+		axis = axis.pattern.repeat
+	}
+
+	return true
+}
+
+@(private = "file")
+closure_shift_last :: proc(span: Closure_Span) -> u32 {
+	first := span.first
+	end   := span.end
+
+	for end - first > 1 {
+		middle := first + (end - first) / 2
+		if closure_span_intersects(span, middle, end - middle) do first = middle
+		else do end = middle
+	}
+
+	return first
+}
+
+// A cycle of affine copies can cross several bindings. Double the transfer
+// without creating one state per position through which a capture moves.
+Closure_Affine_Loop_Copy :: struct {
+	source: u32,
+	place:  Closure_Span,
+	size, destination: u32,
+	injected: ^Closure_Copy,
+}
+
+@(private = "file")
+closure_evaluate_affine_loop :: proc(bc: ^Body_Checker, graph: ^Closure_Array_Loop, state: []^Closure_Copy,
+	rounds: u64, exact: bool, input: Closure_Loop_Input) -> bool {
+	power_buffer, square_buffer: [8]Closure_Affine_Loop_Copy
+	power  := walk_stack_make(power_buffer)
+	square := walk_stack_make(square_buffer)
+	defer collections.stack_release(&power)
+	defer collections.stack_release(&square)
+
+	for binding in graph.bindings.items[:graph.bindings.count] {
+		edge := Closure_Affine_Loop_Copy {source = NO_INDEX_U32}
+
+		for source := binding.sources; source != nil; source = source.next {
+			if slot, written := collections.map_get(&graph.slots, source.local); written {
+				step := source.projection
+				if edge.source != NO_INDEX_U32 || step == nil || step.kind != .Clip || step.previous != nil do return false
+				edge.source      = slot
+				edge.place       = step.place
+				edge.size        = step.size
+				edge.destination = step.destination
+			} else {
+				single       := source^
+				single.next   = nil
+				fields       := closure_evaluate_loop_sources(bc, graph, state, &single, input)
+				edge.injected = closure_copy_union(bc, edge.injected, fields)
+				if closure_transfer_refused(bc) do return false
+			}
+		}
+
+		if !closure_transfer_push(bc, &power, edge) ||
+		!closure_transfer_push(bc, &square, Closure_Affine_Loop_Copy {}) do return false
+	}
+
+	if !exact do return closure_affine_loop_prefix(bc, power.items[:power.count], state, rounds)
+	buffer: [8]^Closure_Copy = ---
+	next := walk_stack_make(buffer)
+	defer collections.stack_release(&next)
+
+	for _ in state {
+		if !closure_transfer_push(bc, &next, (^Closure_Copy)(nil)) do return false
+	}
+
+	count := graph.bindings.count
+
+	for remaining := rounds; remaining != 0; remaining >>= 1 {
+		if remaining & 1 != 0 {
+			for edge, index in power.items[:count] {
+				fields := edge.injected
+				if edge.source != NO_INDEX_U32 {
+					fields = closure_copy_fields(bc, fields, state[edge.source], edge.place.first, edge.size, edge.destination)
+				}
+				if closure_transfer_refused(bc) do return false
+				next.items[index] = fields
+			}
+
+			for index in u32(0)..<count do state[index] = next.items[index]
+		}
+		if remaining == 1 do break
+
+		for outer, index in power.items[:count] {
+			square.items[index] = closure_affine_compose(bc, outer, power.items[outer.source]) if outer.source != NO_INDEX_U32 else outer
+			if closure_transfer_refused(bc) do return false
+		}
+
+		power, square = square, power
+	}
+
+	return true
+}
+
+@(private = "file")
+closure_affine_compose :: proc(bc: ^Body_Checker, outer, inner: Closure_Affine_Loop_Copy) -> Closure_Affine_Loop_Copy {
+	edge         := outer
+	edge.source   = NO_INDEX_U32
+	edge.injected = closure_copy_fields(bc, outer.injected, inner.injected, outer.place.first, outer.size, outer.destination)
+	if closure_transfer_refused(bc) do return {}
+	if inner.source != NO_INDEX_U32 {
+		first := max(outer.place.first, inner.destination)
+		end   := min(outer.place.first + outer.size, inner.destination + inner.size)
+		if first < end {
+			edge.source      = inner.source
+			edge.place       = closure_point(inner.place.first + (first - inner.destination))
+			edge.size        = end - first
+			edge.destination = outer.destination + (first - outer.place.first)
+		}
+	}
+	return edge
+}
+
+// Each residue within one lap has its own initial binding. Follow complete
+// laps with the same window calculation used for an independent shift.
+@(private = "file")
+closure_affine_loop_prefix :: proc(bc: ^Body_Checker, edges: []Closure_Affine_Loop_Copy,
+	state: []^Closure_Copy, rounds: u64) -> bool {
+	buffer: [8]^Closure_Copy = ---
+	results := walk_stack_make(buffer)
+	defer collections.stack_release(&results)
+
+	for root in u32(0)..<u32(len(edges)) {
+		lap    := edges[root]
+		period := u32(1)
+
+		for lap.source != NO_INDEX_U32 && lap.source != root && period < u32(len(edges)) {
+			lap = closure_affine_compose(bc, lap, edges[lap.source])
+			if closure_transfer_refused(bc) do return false
+			period += 1
+		}
+
+		if lap.source != root do return false
+		step     := Closure_Source_Projection {kind = .Clip, place = lap.place, size = lap.size, destination = lap.destination}
+		transfer := Closure_Loop_Shift {step = &step}
+		initial  := state[root]
+		result: ^Closure_Copy
+		prefix := edges[root]
+
+		for residue in u32(0)..<period {
+			if u64(residue) > rounds do break
+			times := (rounds - u64(residue)) / u64(period)
+			if !closure_shift_prefix_supported(transfer, initial, times) do return false
+			result = closure_copy_union(bc, result, closure_shift_prefix(bc, transfer, initial, times))
+			if closure_transfer_refused(bc) do return false
+			if times != 0 {
+				if !closure_shift_prefix_supported(transfer, lap.injected, times - 1) do return false
+				result = closure_copy_union(bc, result, closure_shift_prefix(bc, transfer, lap.injected, times - 1))
+				if closure_transfer_refused(bc) do return false
+			}
+			initial = prefix.injected
+			if prefix.source != NO_INDEX_U32 {
+				initial = closure_copy_fields(bc, initial, state[prefix.source], prefix.place.first, prefix.size, prefix.destination)
+				if closure_transfer_refused(bc) do return false
+			}
+			if residue + 1 < period && prefix.source != NO_INDEX_U32 {
+				prefix = closure_affine_compose(bc, prefix, edges[prefix.source])
+				if closure_transfer_refused(bc) do return false
+			}
+		}
+
+		if !closure_transfer_push(bc, &results, result) do return false
+	}
+
+	for index in 0..<len(state) do state[index] = results.items[index]
+
+	return true
+}

@@ -14,3 +14,34 @@ The position identifies each occurrence, including repeated targets. Keep its di
 Require the same value order and targets after optimization and one ordered relative patch per site.
 If the checked sequence disagrees, only the independent lowered key can qualify.
 On a hit, validate all offsets before copying bytes. Bind patch number N to the current target at position N.
+
+## Compile-time arguments in generic calls
+
+The specialization mask uses template parameter slots. Only a call that selects a template uses this mask.
+A call through a procedure value already uses the runtime signature.
+
+Positional arguments advance to the variadic slot. Each further positional argument uses that same slot.
+Named arguments use their declaration slots, including compile-time parameters after a variadic parameter.
+Use the variadic slot recorded during specialization to classify each positional argument in constant time.
+Lowering, effect analysis and completion use the same classification to visit runtime arguments in source order.
+
+An ordered type inquiry can keep a local template and its concrete signatures across required inputs.
+Publish a signature with its specialization key and the scope needed to check its body.
+A signature alone does not demand the body or any omitted default.
+Direct calls and calls through `#procedure_of_call` share the same default state for that key.
+Keep completed defaults when replay restores inspection state. A different key has its own default state.
+
+## Operator operands
+
+Each written operand keeps its node, its type for selection, and any remaining check.
+A contextual operand needs the selected parameter type. An inspected peer or store value still needs its value checked.
+A compound store uses the selected element type as an input with no value node.
+
+Inspect a later operand only when selection needs its type to check an earlier operand.
+An input that determines the later operand's type can run during inspection. Keep completed keys and branch choices for the value check.
+Bind the selected operands in written order, even when a symmetric signature reverses their parameter positions.
+Use the existing argument scope to keep completed runs and effects when binding checks an inspected operand.
+An unrelated overload must preserve the execution count of a primitive comparison at any depth in a constant.
+When the selected run needs a signature, keep the modifier decision at its call site.
+The result can identify a forbidden operator before the run executes. Discarding the decision repeats the modifier for a primitive comparison.
+Resolve a required choice in the scope that owns its names. Leave skipped operands and inactive branches untouched.

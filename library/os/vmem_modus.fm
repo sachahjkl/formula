@@ -1,0 +1,146 @@
+#module os
+
+#import "std:sys/modus"
+
+// Owns a reserved address range and its memory handles. The slices of `bytes` expire on release.
+Virtual_Memory :: struct {
+	bytes:   []u8,
+	objects: []modus.Handle,
+}
+
+@(private)
+OBJECT_BYTES :: modus.MEMORY_PAGE_LIMIT * modus.PAGE_SIZE
+
+@(private)
+vmem_unmap :: proc(base: uintptr, count: int) {
+	for index in 0..<count {
+		_, _ = modus.kernel_call(modus.command_memory_unmap(base + uintptr(index) * OBJECT_BYTES))
+	}
+}
+
+@(private)
+vmem_close :: proc(objects: []modus.Handle) {
+	for object in objects do _, _ = modus.kernel_call(modus.command_handle_close(object))
+
+	_, _ = modus.kernel_call(modus.command_memory_unmap(uintptr(raw_data(objects))))
+}
+
+// The kernel chooses a gap for one object. For a larger range, try disjoint gaps from the top of the same address space.
+@(private)
+vmem_map_objects :: proc(objects: []modus.Handle, pages: uint) -> uintptr {
+	if len(objects) == 1 {
+		mapped, status := modus.kernel_call(modus.command_memory_map(objects[0], flags = {.Write}))
+		if status != .Succeeded do return 0
+		return uintptr(mapped[0])
+	}
+	stride := (uintptr(pages) + 1) * modus.PAGE_SIZE
+	base   := modus.MODULE_BASE
+
+	for base - modus.CHOSEN_BASE >= stride {
+		base -= stride
+
+		for object, index in objects {
+			address   := base + uintptr(index) * OBJECT_BYTES
+			_, status := modus.kernel_call(modus.command_memory_map(object, address = address, flags = {.Write}))
+			if status != .Succeeded {
+				vmem_unmap(base, index)
+				if status != .Argument_Refused do return 0
+				break
+			}
+			if index + 1 == len(objects) do return base
+		}
+	}
+
+	return 0
+}
+
+@(private)
+platform_vmem_reserve :: proc(size: uint) -> (region: Virtual_Memory, err: Error) #allocates {
+	pages := (size - 1) / modus.PAGE_SIZE + 1
+	count := int((pages - 1) / modus.MEMORY_PAGE_LIMIT + 1)
+	// One more mapping holds the handles. It does not depend on the caller's allocator or on this reservation.
+	if count >= modus.MAPPING_REPORT_CAPACITY do return {}, .Out_Of_Memory
+	storage   := modus.memory_allocate(count * size_of(modus.Handle)) or { return {}, .Out_Of_Memory }
+	objects   := ([^]modus.Handle)(raw_data(storage))[:count]
+	budget    := modus.context_budget_handle()
+	remaining := pages
+
+	for &object, index in objects {
+		part := min(remaining, uint(modus.MEMORY_PAGE_LIMIT))
+		created, status := modus.kernel_call(modus.command_memory_create(budget, u64(part), {.Uncommitted}))
+		if status != .Succeeded {
+			vmem_close(objects[:index])
+			return {}, .Out_Of_Memory
+		}
+		object     = modus.Handle(created[0])
+		remaining -= part
+	}
+
+	base := vmem_map_objects(objects, pages)
+	if base == 0 {
+		vmem_close(objects)
+		return {}, .Out_Of_Memory
+	}
+	return {bytes = ([^]u8)(base)[:int(size)], .objects}, .None
+}
+
+@(private)
+Page_Change :: enum { Commit, Decommit, Protect }
+
+@(private)
+vmem_change :: proc(region: ^Virtual_Memory, offset, size: uint, change: Page_Change, permissions: Page_Permissions) -> Error {
+	budget    := modus.context_budget_handle()
+	total     := (uint(len(region.bytes)) - 1) / modus.PAGE_SIZE + 1
+	page      := offset / modus.PAGE_SIZE
+	remaining := (size - 1) / modus.PAGE_SIZE + 1
+
+	for remaining > 0 {
+		index := page / modus.MEMORY_PAGE_LIMIT
+		first := page % modus.MEMORY_PAGE_LIMIT
+		part  := min(remaining, min(uint(modus.RANGE_TABLE_PAGE_LIMIT), modus.MEMORY_PAGE_LIMIT - first))
+		// Lowering the rights of a whole mapping prevents restoring write access to one page.
+		if change == .Protect && first == 0 && part > 1 && part == min(total - page, uint(modus.MEMORY_PAGE_LIMIT)) {
+			part -= 1
+		}
+		if change != .Protect {
+			flags: modus.Commit_Flags
+			if change == .Decommit do flags = { .Decommit }
+			pages     := modus.Page_Range {first = u64(first), page_count = u64(part)}
+			_, status := modus.kernel_call(modus.command_memory_commit(region.objects[index], budget, &pages, 1, flags))
+			if status == .Budget_Or_Capacity_Exhausted do return .Out_Of_Memory
+			if status != .Succeeded do return .IO_Error
+		}
+		// A decommit keeps the previous protection marks. A commit must restore access even on a previously used page.
+		if change != .Decommit {
+			address := &region.bytes[page * modus.PAGE_SIZE]
+			if !modus.memory_protect(address, part * modus.PAGE_SIZE, .Read in permissions, .Write in permissions, .Execute in permissions) {
+				return .Permission_Denied
+			}
+		}
+		page      += part
+		remaining -= part
+	}
+
+	return .None
+}
+
+@(private)
+platform_vmem_commit :: proc(region: ^Virtual_Memory, offset, size: uint) -> Error #allocates {
+	return vmem_change(region, offset, size, .Commit, {.Read, .Write})
+}
+
+@(private)
+platform_vmem_decommit :: proc(region: ^Virtual_Memory, offset, size: uint) -> Error {
+	return vmem_change(region, offset, size, .Decommit, {})
+}
+
+@(private)
+platform_vmem_release :: proc(region: ^Virtual_Memory) {
+	vmem_unmap(uintptr(raw_data(region.bytes)), len(region.objects))
+	vmem_close(region.objects)
+}
+
+@(private)
+platform_vmem_protect :: proc(region: ^Virtual_Memory, offset, size: uint, permissions: Page_Permissions) -> Error {
+	return vmem_change(region, offset, size, .Protect, permissions)
+}

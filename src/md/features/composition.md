@@ -6,6 +6,17 @@
   Without a destination, [infer the element type](inferred_literals.md) or specify it with `Point.[...]`.
 - Scalar fill evaluates the source once before writing any element, even for an empty array.
   Nested arrays reuse that value at every leaf. Reading the scalar from the destination uses its original value.
+  A result projected from a tuple is still one scalar. Load it in its own type before filling the target.
+  Copying the target width from that result also copies the next field, or reads past the tuple.
+  Tuple expansion into arguments and assignment use the same conversion rules as separate values.
+  In `a, b: T = pair()`, the annotation applies to each binding. Check each result against `T` before lowering.
+  Preserve the tuple's own layout until the last projection, including the fields that a discard skips.
+  A projected field has no expression node of its own. Its address in the captured tuple can back an `any` value.
+  Use the concrete type of that field for its type ID. Never reuse one coercion record for two fields of different types.
+  Pack a union with its own tag. Adapt a returned procedure as a dynamic callback because its identity is a runtime value.
+  An `Atomic(T)` in a private result buffer holds a snapshot. A new binding can take that value directly.
+  Assignment to an existing `Atomic(T)` requires a sequentially consistent store, even in a list of targets.
+  Stage each source before the first store. This also preserves both old values when two atomics exchange places.
 - Element-wise arithmetic captures the left array before evaluating the right operand.
   Compound assignment selects the destination first and reads its elements after the right operand finishes.
   Rewriting one form as the other can change the result when a call writes through an alias.

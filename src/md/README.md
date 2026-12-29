@@ -34,6 +34,7 @@ The [bootstrap chain](infrastructure/bootstrap_seed.md) starts from hexadecimal 
 
 ## File Index
 
+- [features/closure_calls.md](features/closure_calls.md): how a captured environment crosses an argument, a result or shared storage.
 - [features/program_properties.md](features/program_properties.md): eight proposals for review and experiments on compilation and execution speed.
 - [infrastructure/program_properties.md](infrastructure/program_properties.md): integration, analysis algorithms, state ownership and delivery gates for the eight proposals.
 - [infrastructure/checked_index.md](infrastructure/checked_index.md): when a checked index cannot invoke the assertion hook.

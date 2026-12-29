@@ -10,6 +10,7 @@
 #import "std:strings"
 #import "std:lang/build_tags"
 #import "std:testing/annotations"
+#import "../backend"
 #import "../checker"
 #import "../codegen"
 #import "../trace"
@@ -38,7 +39,7 @@ write_place :: proc(run: ^Test_Run, file: string, line: int, column: int) {
 // Compares the errors of the check with the annotations, one to one (`annotations.compare`). A file with `fault` or
 // `missing` marks is a known fault while its errors are the output of today that its annotations describe: it passes
 // with the reasons of its marks. The fixed output and any other output fail the file. Each annotation is a check.
-check_errors_match_annotations :: proc(run: ^Test_Run, arena: ^memory.Arena, file_path: string, expectations: ^annotations.Expectations, output: string) -> trace.Test_Status {
+check_errors_match_annotations :: proc(run: ^Test_Run, arena: ^memory.Arena, file_path: string, expectations: ^annotations.Expectations, output: string, rewrite: ^Test_IR_Rewrite) -> trace.Test_Status {
 	allocator := memory.arena_allocator(arena)
 	record    := annotations.make_errors(allocator)
 	defer annotations.destroy_errors(&record)
@@ -69,6 +70,7 @@ check_errors_match_annotations :: proc(run: ^Test_Run, arena: ^memory.Arena, fil
 
 		if known do continue
 		if bytes, ok := checker.sys_read_file(arena, other); ok {
+			if rewrite != nil do test_rewrite_record_read(rawptr(rewrite), other, .Source)
 			annotations.read_comments(expectations, other, transmute(string) bytes, true)
 			if expectations.problem_line > 0 do break
 		}
@@ -184,12 +186,33 @@ write_differences :: proc(run: ^Test_Run, expectations: ^annotations.Expectation
 	if errors.diagnostics.count == 0 do test_write(run, "  the check succeeded\n")
 }
 
-// Writes the refusal of the procedure of IR patterns into the failure of the file, as `formula build` and `formula ir`
-// report it: the IR path refused it, so the patterns read nothing.
-write_ir_refusal :: proc(run: ^Test_Run, arena: ^memory.Arena, file_path: string, refusal: ^trace.Internal_Error) {
-	refusal.command = report_command(arena, &run.settings, file_path)
+// The patterns need standalone SSA. Report why it is absent or why its generation failed.
+write_ir_refusal :: proc(run: ^Test_Run, arena: ^memory.Arena, file_path, name: string, refusal: ^Ir_Dump_Failure) {
+	if refusal.unavailable != "" {
+		test_write(run, file_path)
+		test_write(run, ": IR unavailable for procedure `")
+		test_write(run, name)
+		test_write(run, "`: ")
+		test_write(run, refusal.unavailable)
+		test_write(run, "\n")
+		return
+	}
+	if refusal.storage != .None || refusal.layout != .None {
+		code, message := "E7057", backend.ir_storage_problem(refusal.storage)
+		if refusal.layout != .None do code, message = backend.layout_problem(refusal.layout)
+		test_write(run, file_path)
+		test_write(run, ": error[")
+		test_write(run, code)
+		test_write(run, "]: ")
+		test_write(run, message)
+		test_write(run, "`")
+		test_write(run, name)
+		test_write(run, "`\n")
+		return
+	}
+	refusal.internal.command = report_command(arena, &run.settings, file_path)
 	text := strings.builder_make(0, memory.arena_allocator(arena))
-	trace.internal_error_text(&text, refusal)
+	trace.internal_error_text(&text, &refusal.internal)
 	test_write(run, strings.to_string(&text))
 }
 
@@ -220,7 +243,8 @@ write_pattern_failure :: proc(run: ^Test_Run, file_path: string, pattern: annota
 pattern_procedure_symbol :: proc(run: ^Test_Run, program: ^checker.Program, file_path: string, expectations: ^annotations.Expectations, index: int) -> u32 {
 	pattern := expectations.patterns.data[index]
 	symbol  := checker.lookup_module_symbol(program, 0, pattern.procedure)
-	if symbol == 0 || program.symbols[symbol].kind != .Proc || program.symbols[symbol].is_polymorphic {
+	if symbol == 0 || program.symbols[symbol].kind != .Proc ||
+	(program.symbols[symbol].is_polymorphic && !(pattern.kind == .IR && program.symbols[symbol].is_expand)) {
 		test_write(run, file_path)
 		test_write(run, ":")
 		test_write_int(run, i64(pattern.line))
@@ -266,11 +290,97 @@ file_reads_mode :: proc(expectations: ^annotations.Expectations, kind: annotatio
 	return false
 }
 
+@(private = "file")
+Pattern_Program :: struct {
+	arena:   memory.Arena,
+	program: ^checker.Program,
+}
+
+// Keep program storage separate from the per-pattern lowering and disassembly scratch.
+@(private = "file")
+Pattern_Programs :: struct {
+	available: ^checker.Program,
+	loaded:    [2]Pattern_Program,
+	overrides: []checker.Source_Override,
+	replay:    bool,
+	rewrite:   ^Test_IR_Rewrite,
+}
+
+@(private = "file")
+destroy_pattern_programs :: proc(programs: ^Pattern_Programs) {
+	for &entry in programs.loaded {
+		destroy_test_program(entry.program)
+		os.arena_release(entry.arena)
+	}
+}
+
+@(private = "file")
+pattern_program_problem :: proc(run: ^Test_Run, file_path: string, mode: annotations.Mode, reason: string) {
+	test_write(run, file_path)
+	test_write(run, ": ")
+	test_write(run, reason)
+	test_write(run, " in release\n" if mode == .Release else " in debug\n")
+}
+
+@(private = "file")
+pattern_program_for :: proc(run: ^Test_Run, programs: ^Pattern_Programs, file_path: string, expectations: ^annotations.Expectations, mode: annotations.Mode) -> ^checker.Program {
+	release := mode == .Release
+	if programs.available != nil && programs.available.release_mode == release do return programs.available
+	entry := &programs.loaded[1 if release else 0]
+	if entry.program != nil do return entry.program
+
+	reserved: bool
+	entry.arena, reserved = os.arena_reserve(COMMAND_ARENA_RESERVE)
+	if !reserved {
+		pattern_program_problem(run, file_path, mode, "cannot reserve the arena of the code patterns")
+		return nil
+	}
+	if storage, allocated := memory.arena_allocate(&entry.arena, checker.Program); allocated do entry.program = storage
+	program := entry.program
+	if program == nil {
+		pattern_program_problem(run, file_path, mode, "cannot allocate the program of the code patterns")
+		return nil
+	}
+	initialized: bool
+	program^, initialized = checker.program_create(&entry.arena)
+	if !initialized {
+		pattern_program_problem(run, file_path, mode, "cannot initialize the program of the code patterns")
+		return nil
+	}
+	apply_cli_options(program, &run.settings)
+	program.release_mode       = release
+	program.explanation_trace  = nil
+	program.root_warnings_only = true
+	program.ast_cache = run.ast_cache
+	program.overrides = programs.overrides
+	observe_test_reads(program, programs.rewrite)
+
+	if !checker.load_program(program, file_path) || !checker.check_program(program) || program_failed(program) {
+		reason := "the rewritten source does not check" if programs.replay else "the source of the code patterns does not check"
+		pattern_program_problem(run, file_path, mode, reason)
+		test_write(run, checker.program_error_text(program, false))
+		return nil
+	}
+	if (programs.replay || (programs.rewrite != nil && programs.rewrite.written > 0)) &&
+	!test_rewrite_reads_safe(run, programs.rewrite, file_path) do return nil
+	if expectations.annotations.count > 0 || program.diagnostic_count > 0 {
+		checks, failed := run.checks, run.failed
+		status         := check_errors_match_annotations(run, &entry.arena, file_path, expectations, checker.program_error_text(program, false), programs.rewrite)
+		run.checks, run.failed = checks, failed
+		if status != .Passed {
+			reason := "the rewritten source changes the diagnostic checks" if programs.replay else "the source of the code patterns fails the diagnostic checks"
+			pattern_program_problem(run, file_path, mode, reason)
+			return nil
+		}
+	}
+	return program
+}
+
 // Checks the patterns of the file in each mode that they name: an IR pattern on the IR of its procedure, an assembly
-// pattern on the disassembly of its procedure in an image of the program, which compiles once for each mode. With
-// `--write-ir`, writes the current IR into the IR patterns of each procedure whose block has no negative pattern.
-code_patterns_hold :: proc(run: ^Test_Run, arena: ^memory.Arena, program: ^checker.Program, file_path: string, source: string, expectations: ^annotations.Expectations) -> bool {
-	if run.write_ir do return write_ir_patterns(run, arena, program, file_path, source, expectations)
+// pattern on the disassembly of its procedure in an image of the program, which compiles once for each mode.
+code_patterns_hold :: proc(run: ^Test_Run, arena: ^memory.Arena, available: ^checker.Program, file_path: string, expectations: ^annotations.Expectations, rewrite: ^Test_IR_Rewrite) -> bool {
+	programs := Pattern_Programs {.available, overrides = available.overrides, .rewrite}
+	defer destroy_pattern_programs(&programs)
 	all_hold := true
 	kinds    := [2]annotations.Pattern_Kind {.IR, .Assembly}
 	modes    := [2]annotations.Mode {.Debug, .Release}
@@ -278,11 +388,16 @@ code_patterns_hold :: proc(run: ^Test_Run, arena: ^memory.Arena, program: ^check
 	for kind in kinds {
 		for mode in modes {
 			if !file_reads_mode(expectations, kind, mode) do continue
+			program := pattern_program_for(run, &programs, file_path, expectations, mode)
+			if program == nil {
+				run.failed += 1
+				return false
+			}
 			mark := memory.arena_mark(arena)
 			image: checker.Workspace_Compile_Output
 			symbols: Code_Symbols
 			if kind == .Assembly {
-				image = codegen.compile_image(arena, program, mode == .Release, program.no_simd, .Workspace)
+				image = codegen.compile_image(arena, program, program.release_mode, program.no_simd, .Workspace)
 				if !image.ok {
 					test_write(run, file_path)
 					test_write(run, ": the code generation refuses the program of the assembly patterns\n")
@@ -299,13 +414,14 @@ code_patterns_hold :: proc(run: ^Test_Run, arena: ^memory.Arena, program: ^check
 				symbol := pattern_procedure_symbol(run, program, file_path, expectations, index)
 				if symbol == 0 {
 					memory.arena_reset(arena, mark)
+					run.failed += 1
 					return false
 				}
 				text_mark := memory.arena_mark(arena)
 				text      := strings.builder_make(0, memory.arena_allocator(arena))
 				if kind == .IR {
-					if refusal, refused := procedure_ir_text(program, symbol, mode == .Release, &text); refused {
-						write_ir_refusal(run, arena, file_path, &refusal)
+					if refusal, complete := procedure_ir_text(program, symbol, &text); !complete {
+						write_ir_refusal(run, arena, file_path, program.symbols[symbol].name, &refusal)
 						memory.arena_reset(arena, mark)
 						run.failed += 1
 						return false
@@ -364,56 +480,98 @@ block_is_rewritten :: proc(expectations: ^annotations.Expectations, index: int) 
 	return true
 }
 
-// `formula test --write-ir`: replaces the block of the IR patterns of each procedure with one positive pattern for
-// each line of its current IR, in each mode that the block names. A block with a negative pattern states a property
-// that a person writes: the command keeps it and says so. It keeps the assembly patterns.
 @(private = "file")
-write_ir_patterns :: proc(run: ^Test_Run, arena: ^memory.Arena, program: ^checker.Program, file_path: string, source: string, expectations: ^annotations.Expectations) -> bool {
-	out         := strings.builder_make(len(source), memory.arena_allocator(arena))
-	bytes       := transmute([]u8) source
-	pos         := 0
+has_ir_blocks_to_rewrite :: proc(run: ^Test_Run, expectations: ^annotations.Expectations) -> bool {
+	rewrite := false
+
+	for index in 0..<expectations.patterns.count {
+		pattern := expectations.patterns.data[index]
+		if pattern.kind != .IR || !first_pattern_of_procedure(expectations, index) do continue
+		if block_is_rewritten(expectations, index) {
+			rewrite = true
+		} else {
+			test_write(run, "kept: the IR patterns of ")
+			test_write(run, pattern.procedure)
+			test_write(run, " hold a negative pattern or more than one block\n")
+		}
+	}
+
+	return rewrite
+}
+
+@(private = "file")
+write_ir_parts :: proc(run: ^Test_Run, file_path: string, output: ^strings.Builder, parts: ..string) -> bool {
+	for part in parts {
+		if _, error := strings.builder_write_string(output, part); error != .None {
+			test_write(run, file_path)
+			test_write(run, ": cannot build the IR patterns\n")
+			return false
+		}
+	}
+
+	return true
+}
+
+@(private)
+ir_rewrite_problem :: proc(run: ^Test_Run, file_path, reason: string, subject: string = "") -> bool {
+	test_write(run, file_path)
+	test_write(run, ": cannot write the IR patterns: ")
+	test_write(run, reason)
+	test_write(run, subject)
+	test_write(run, "\n")
+	return false
+}
+
+// The output must outlive the temporary IR text and the program that produced it.
+@(private = "file")
+render_ir_patterns :: proc(run: ^Test_Run, arena: ^memory.Arena, programs: ^Pattern_Programs, file_path, source: string, expectations: ^annotations.Expectations, out: ^strings.Builder) -> (written: int, ok: bool) {
+	position    := 0
 	line_number := 0
-	written     := 0
+	index       := 0
 
-	for pos < len(bytes) {
-		line_start := pos
-
-		for pos < len(bytes) && bytes[pos] != '\n' do pos += 1
-
-		if pos < len(bytes) do pos += 1
+	for position < len(source) {
+		line_start  := position
+		end         := strings.index_byte(source[position:], '\n')
+		position     = len(source) if end < 0 else position + end + 1
 		line_number += 1
-		index       := -1
 
-		for k in 0..<expectations.patterns.count {
-			if expectations.patterns.data[k].line == line_number && expectations.patterns.data[k].kind == .IR do index = k
-		}
+		for index < expectations.patterns.count && expectations.patterns.data[index].line < line_number do index += 1
 
-		if index < 0 {
-			_, _ = strings.builder_write_string(&out, source[line_start:pos])
+		if index == expectations.patterns.count || expectations.patterns.data[index].line != line_number || expectations.patterns.data[index].kind != .IR {
+			if !write_ir_parts(run, file_path, out, source[line_start:position]) do return written, false
 			continue
 		}
-		first := first_pattern_of_procedure(expectations, index)
+		pattern := expectations.patterns.data[index]
 		if !block_is_rewritten(expectations, index) {
-			_, _ = strings.builder_write_string(&out, source[line_start:pos])
-			if first {
-				test_write(run, "kept: the IR patterns of ")
-				test_write(run, expectations.patterns.data[index].procedure)
-				test_write(run, " hold a negative pattern or more than one block\n")
-			}
+			if !write_ir_parts(run, file_path, out, source[line_start:position]) do return written, false
 			continue
 		}
-		// The first line of the block takes the whole IR; the other lines of the block go.
-		if !first do continue
-		symbol := pattern_procedure_symbol(run, program, file_path, expectations, index)
-		if symbol == 0 do return false
+
+		// This block has consecutive lines. Keep their line endings for the replacement.
+		for next in index + 1..<expectations.patterns.count {
+			other := expectations.patterns.data[next]
+			if other.kind != .IR || other.procedure != pattern.procedure do break
+			end      = strings.index_byte(source[position:], '\n')
+			position = len(source) if end < 0 else position + end + 1
+			line_number += 1
+		}
+
+		original_lines := source[line_start:position]
+		line_ending    := "\n"
 		modes := [2]annotations.Mode {.Debug, .Release}
 
 		for mode in modes {
 			if !procedure_reads_mode(expectations, index, mode) do continue
+			program := pattern_program_for(run, programs, file_path, expectations, mode)
+			if program == nil do return written, false
+			symbol := pattern_procedure_symbol(run, program, file_path, expectations, index)
+			if symbol == 0 do return written, false
+			mark := memory.arena_mark(arena)
+			defer memory.arena_reset(arena, mark)
 			text := strings.builder_make(0, memory.arena_allocator(arena))
-			if refusal, refused := procedure_ir_text(program, symbol, mode == .Release, &text); refused {
-				write_ir_refusal(run, arena, file_path, &refusal)
-				return false
+			if refusal, complete := procedure_ir_text(program, symbol, &text); !complete {
+				write_ir_refusal(run, arena, file_path, program.symbols[symbol].name, &refusal)
+				return written, false
 			}
 			ir_text  := strings.to_string(&text)
 			ir_bytes := transmute([]u8) ir_text
@@ -427,24 +585,88 @@ write_ir_patterns :: proc(run: ^Test_Run, arena: ^memory.Arena, program: ^checke
 				ir_line := trim_ws(ir_text[ir_start:at])
 				if at < len(ir_bytes) do at += 1
 				if len(ir_line) == 0 do continue
-				_, _ = strings.builder_write_string(&out, expectations.patterns.data[index].indent)
-				_, _ = strings.builder_write_string(&out, "// ir release: " if mode == .Release else "// ir debug: ")
-				_, _ = strings.builder_write_string(&out, ir_line)
-				_    = strings.builder_write_byte(&out, '\n')
+				if ending := strings.index_byte(original_lines, '\n'); ending >= 0 {
+					line_ending    = "\r\n" if ending > 0 && original_lines[ending - 1] == '\r' else "\n"
+					original_lines = original_lines[ending + 1:]
+				}
+				prefix := "// ir release: " if mode == .Release else "// ir debug: "
+				if !write_ir_parts(run, file_path, out, pattern.indent, prefix, ir_line, line_ending) do return written, false
 			}
 		}
 
 		written += 1
 	}
 
-	if written == 0 do return true
-	if !checker.sys_write_file(arena, file_path, transmute([]u8) strings.to_string(&out), false) {
-		test_write(run, file_path)
-		test_write(run, ": cannot write the IR patterns\n")
+	return written, true
+}
+
+@(private = "file")
+replay_ir_rewrite :: proc(run: ^Test_Run, arena: ^memory.Arena, file_path, canonical_path, source: string, written: int, out: ^strings.Builder, rewrite: ^Test_IR_Rewrite) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+	expectations := annotations.make_expectations(memory.arena_allocator(arena))
+	annotations.read_comments(&expectations, file_path, source, false)
+	if expectations.problem_line > 0 {
+		write_test_problem(run, &expectations)
 		return false
 	}
+	overrides := [1]checker.Source_Override {{path = file_path, .canonical_path, .source}}
+	programs  := Pattern_Programs {overrides = overrides[:], replay = true, .rewrite}
+	defer destroy_pattern_programs(&programs)
+	count := render_ir_patterns(run, arena, &programs, file_path, source, &expectations, out) or_return
+	if !test_rewrite_reads_safe(run, rewrite, file_path) do return false
+	if count != written do return ir_rewrite_problem(run, file_path, "the rewritten patterns describe different blocks")
+	return true
+}
+
+// Prepare an exact fixed point. A position change can need one correction.
+@(private = "file")
+prepare_ir_patterns :: proc(run: ^Test_Run, arena: ^memory.Arena, available: ^checker.Program, file_path: string, source: string, expectations: ^annotations.Expectations, rewrite: ^Test_IR_Rewrite) -> bool {
+	candidate := strings.builder_make(len(source), context.allocator)
+	defer strings.destroy(&candidate)
+	written: int
+	canonical: string
+	{
+		programs := Pattern_Programs {.available, overrides = available.overrides, .rewrite}
+		defer destroy_pattern_programs(&programs)
+		written = render_ir_patterns(run, arena, &programs, file_path, source, expectations, &candidate) or_return
+		if written == 0 || strings.to_string(&candidate) == source do return true
+		error: os.Error
+		canonical, error = os.canonical_path(file_path, memory.arena_allocator(arena))
+		if error != .None do return ir_rewrite_problem(run, file_path, os.error_string(error))
+		if !test_rewrite_reads_safe(run, rewrite, file_path) do return false
+	}
+
+	repeated := strings.builder_make(candidate.length, context.allocator)
+	defer strings.destroy(&repeated)
+
+	if !replay_ir_rewrite(run, arena, file_path, canonical, strings.to_string(&candidate), written, &repeated, rewrite) do return false
+	if strings.to_string(&repeated) != strings.to_string(&candidate) {
+		candidate, repeated = repeated, candidate
+		strings.clear(&repeated)
+		if !replay_ir_rewrite(run, arena, file_path, canonical, strings.to_string(&candidate), written, &repeated, rewrite) do return false
+		if strings.to_string(&repeated) != strings.to_string(&candidate) do return ir_rewrite_problem(run, file_path, "the IR changes again after correcting for the rewritten source")
+	}
+	if strings.to_string(&candidate) == source do return true
+	original, original_error := strings.clone(source, context.allocator)
+	if original_error != .None do return ir_rewrite_problem(run, file_path, "cannot keep the original source")
+	canonical_path, clone_error := strings.clone(canonical, context.allocator)
+	if clone_error != .None {
+		memory.free(transmute([]u8) original, context.allocator)
+		return ir_rewrite_problem(run, file_path, "cannot keep the verification path")
+	}
+	rewrite.original       = original
+	rewrite.canonical_path = canonical_path
+	rewrite.written        = written
+	rewrite.pattern_checks = expectations.patterns.count
+	rewrite.candidate, candidate = candidate, rewrite.candidate
+	return true
+}
+
+publish_ir_patterns :: proc(run: ^Test_Run, arena: ^memory.Arena, file_path: string, rewrite: ^Test_IR_Rewrite) -> bool {
+	if reason := publish_ir_file(arena, file_path, strings.to_string(&rewrite.candidate), &rewrite.original); reason != "" do return ir_rewrite_problem(run, file_path, reason)
 	test_write(run, "wrote the IR patterns of ")
-	test_write_int(run, i64(written))
+	test_write_int(run, i64(rewrite.written))
 	test_write(run, " procedures: ")
 	test_write(run, file_path)
 	test_write(run, "\n")
@@ -500,12 +722,12 @@ read_program_output :: proc(run: ^Test_Run, output: string, keep_lines: bool) ->
 // Runs one test file in the form of tests as code: its `#+build` tags, its annotations, its IR patterns, then its
 // `@(test)` procedures in an executable that `std:testing` runs. Its checks are its annotations, or its IR patterns and
 // its tests; `run` receives their counts and the failure in full.
-code_test_file_status :: proc(arena: ^memory.Arena, file_path: string, source: string, run: ^Test_Run, seq: int) -> trace.Test_Status {
+code_test_file_status :: proc(arena: ^memory.Arena, file_path: string, source: string, run: ^Test_Run, seq: int, rewrite: ^Test_IR_Rewrite = nil) -> trace.Test_Status {
 	mark := memory.arena_mark(arena)
 	defer memory.arena_reset(arena, mark)
 	program, ok := checker.program_create(arena)
 	if !ok do return .Failed
-	defer checker.program_destroy(&program)
+	defer destroy_test_program(&program)
 	apply_cli_options(&program, &run.settings)
 	program.root_warnings_only = true
 	// A file whose tags exclude this system tests nothing here, as a file of a module that they exclude. An unknown
@@ -529,18 +751,22 @@ code_test_file_status :: proc(arena: ^memory.Arena, file_path: string, source: s
 	}
 
 	if error_annotations == 0 do program.ast_cache = run.ast_cache
+	overrides := [1]checker.Source_Override {{path = file_path, .source}}
+	if rewrite != nil do overrides[0].canonical_path = rewrite.canonical_path
+	if rewrite != nil || (!run.patterns_done && expectations.patterns.count > 0) do program.overrides = overrides[:]
+	observe_test_reads(&program, rewrite)
 	checked := checker.load_program(&program, file_path) && checker.check_program(&program)
 
 	if error_annotations > 0 || !checked || program_failed(&program) {
 		// A file whose check must fail runs no test. An error in another file has its annotation there, so the
 		// comparison runs even when this file has none; the errors that no annotation names show as unexpected.
-		return check_errors_match_annotations(run, arena, file_path, expectations, checker.program_error_text(&program, false))
+		return check_errors_match_annotations(run, arena, file_path, expectations, checker.program_error_text(&program, false), rewrite)
 	}
 	// A program with warnings builds and runs: its warnings match their annotations, then its patterns and its tests
 	// run (src/md/features/diagnostics.md, "Warnings").
 	warning_checks := 0
 	if expectations.annotations.count > 0 || program.diagnostic_count > 0 {
-		status := check_errors_match_annotations(run, arena, file_path, expectations, checker.program_error_text(&program, false))
+		status := check_errors_match_annotations(run, arena, file_path, expectations, checker.program_error_text(&program, false), rewrite)
 		if status != .Passed do return status
 		warning_checks = expectations.annotations.count
 	}
@@ -548,14 +774,39 @@ code_test_file_status :: proc(arena: ^memory.Arena, file_path: string, source: s
 	// Each pattern names its mode, so the first run of the file checks them all.
 	patterns_hold := true
 	pattern_count := 0 if run.patterns_done else expectations.patterns.count
-	if pattern_count > 0 do patterns_hold = code_patterns_hold(run, arena, &program, file_path, source, expectations)
+	if rewrite != nil && rewrite.written > 0 && !test_rewrite_reads_safe(run, rewrite, file_path) {
+		run.checks = max(1, warning_checks + pattern_count)
+		run.failed = 1
+		return .Failed
+	}
+	if pattern_count > 0 {
+		if rewrite != nil && rewrite.written == 0 && has_ir_blocks_to_rewrite(run, expectations) {
+			rewrite.refused = !prepare_ir_patterns(run, arena, &program, file_path, source, expectations, rewrite)
+			if rewrite.written > 0 {
+				destroy_test_program(&program)
+				memory.arena_reset(arena, mark)
+				return code_test_file_status(arena, file_path, strings.to_string(&rewrite.candidate), run, seq, rewrite)
+			}
+		}
+		if rewrite != nil && rewrite.refused {
+			run.failed   += 1
+			patterns_hold = false
+		} else {
+			patterns_hold = code_patterns_hold(run, arena, &program, file_path, expectations, rewrite)
+		}
+	}
 	test_count := 0
 
 	for sid := u32(1); sid < program.symbol_count; sid += 1 {
 		if harness_lists_test(program.symbols[sid]) do test_count += 1
 	}
 
+	if pattern_count > 0 && rewrite != nil && rewrite.written > 0 do pattern_count = rewrite.pattern_checks
 	run.checks = warning_checks + pattern_count + test_count
+	if patterns_hold && pattern_count > 0 && rewrite != nil && rewrite.written > 0 && !test_rewrite_reads_safe(run, rewrite, file_path) {
+		run.failed = max(run.failed, 1)
+		return .Failed
+	}
 	if test_count == 0 {
 		if expectations.patterns.count > 0 do return .Passed if patterns_hold else .Failed
 		if warning_checks > 0 do return .Passed
@@ -577,7 +828,7 @@ code_test_file_status :: proc(arena: ^memory.Arena, file_path: string, source: s
 	}
 	if harness == "" do harness = test_harness_source(arena, &program, module_name, false)
 	// The checked program goes before the harness builds; the text of the harness moves out of the arena.
-	checker.program_destroy(&program)
+	destroy_test_program(&program)
 	harness_temp: []u8
 	defer sys_free_temp(harness_temp)
 	if slab, slab_ok := sys_alloc_temp(len(harness) + TEMP_HARNESS_SLACK_BYTES); slab_ok {
@@ -589,7 +840,8 @@ code_test_file_status :: proc(arena: ^memory.Arena, file_path: string, source: s
 	executable := make_temp_bin_path(arena, "test", seq)
 	image_mark := memory.arena_mark(arena)
 	closed     := run.closed.count > 0
-	if !build_test_harness(arena, file_path, harness, executable, run, source) {
+	harness_overrides := overrides[:] if rewrite != nil else nil
+	if !build_test_harness(arena, file_path, harness, executable, run, source, harness_overrides, rewrite) {
 		if closed && run.closed.count == 0 {
 			// A changed input invalidates both the selection and the proof.
 			// Reread it once with the ordinary runner.

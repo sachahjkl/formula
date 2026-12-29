@@ -92,6 +92,7 @@ case .Halt:
 - **Why:** Matches C's GNU computed-goto performance on bytecode VMs (`benchmarks/interp`, `benchmarks/expr_vm`, `src/checker/comptime.fm`) and DFA lexers without unsafe label pointers.
 
 The checker needs only the nearest threaded switch. Restore the enclosing subject when leaving a nested switch.
+An inserted iterator body uses the caller's threaded switch, not an internal switch of the expansion.
 A separate execution of `#run` has no enclosing switch. The statement nesting limit also bounds threaded switches.
 
 ## Wave C: Compile-time power and zero-copy data (implemented)
@@ -131,13 +132,23 @@ inspect_struct :: proc(ctx: ^ui.Context, v: ^$T) -> (changed: bool) {
 ### 9. `#bake_arguments` (partial specialization)
 
 - **Semantics:** `specialized :: #bake_arguments(generic_proc, flag = true, cmp = less_u64)` produces a specialized procedure with selected constant or procedure parameters folded into the body.
+- A named procedure can stay a direct binding for a procedure parameter. For `any` or a union, store the converted value.
+  Use the concrete procedure type and the same constant conversion as for a value returned by `#run`.
+  A typed null procedure keeps its payload type or union variant.
 - **Why:** Eliminates inner-loop mode branches and indirect callback calls in sorting, rendering, hashing, and codegen emitters without copy-pasting specialized functions.
 
 ### 10. `#modify` clauses on polymorphic procedures
 
 - **Semantics:** Runs a compile-time block at polymorphic instantiation time that inspects or rewrites bound `$T` parameters before typechecking the body (for example, collapsing same-sized integer types or normalizing `[N]T` to `[]T`).
+- **Two evaluation times:** A nested `#run` runs while the checker prepares the block. It sees the incoming specialization constants, subject to lexical shadowing. Ordinary expressions read writable slots when the interpreter runs the block. Only those reads can observe earlier assignments. A result type without an input binding and ordinary variables have no value for the nested run.
+- A dynamic `$$` argument has no name in the block. A constant `$$` argument supplies an input like `$`. A runtime parameter of an expansion remains a variable.
 - **Why:** Reduces monomorphization bloat and compile time while keeping call sites concise.
 - **A call of the procedure in its own block is a cycle**: the block runs before the instance exists, so the call needs the block again before it ends. It is an error at the call, `` the `#modify` block of `only_ints` calls `only_ints`, whose block is not done `` (`SYMBOL_MARK_MODIFY_RUNNING`), as a `#run` that calls the procedure of its body is. Until 2026-12-11 the check ran the block again until the stack of the compiler ended (`formulatool fuzz`, seed 480001533; `tests/error_modify_cycle.fm`).
+- **An active block counts as one instantiation level.** A block can request another template before the checker knows the final instance key.
+  Check reentry first (E6115). If a decision needs evaluation, use the existing depth limit (E6106).
+  Release the level before checking the resulting instance. Reusing a completed decision needs no level.
+  Borrow a checker from the same pool as a signature probe. Its inline scopes otherwise consume most of the stack
+  when each block also checks a `#bake_constants` expression.
 
 ### 11. Relative pointers and relative slices (`#rel(i32) ^T`, `#rel(i32) []T`)
 
@@ -172,12 +183,37 @@ A typed `nil` has no target address. Its stored offset is zero, and its stored l
 
 - **Semantics:** Packs hot fields into `N`-lane cache-line-aligned AoSoA tiles while routing `@(cold)` fields (`name`, `doc`, `debug_loc`) into a separate cold slab, preserving a single logical struct definition.
 
-### 15. Statically verified `#pure` and `for #parallel`
+### 15. Calls and writes in `for #parallel`
 
-- **Semantics:** Extends `"contextless"` call-graph verification to `#pure` (no global writes; mutations restricted to explicit parameters). Enables compiler-checked data-race-free `for #parallel` over `#no_alias` slices and stronger LICM/CSE/constant-folding in `src/ir/`.
+The checker requires `#pure` calls in the loop. It checks each named write target against each enclosing parallel loop.
+The destination of the builtin `copy` is a write target. Its source is a read.
+The backend currently emits a serial loop. The checks apply before lowering, independently of the execution strategy.
+
+Each iteration owns the storage of its local variables.
+A loop reference selects a separate element of the iterable evaluated at the loop header. This proves separation for the binding's own loop only.
+Follow the iterable even for the binding's own loop, so the reference cannot hide a global, a static or an unproven indirection.
+For an inner loop reference, the iterable itself must supply separation against each outer parallel loop.
+The local slot of a pointer or slice is separate from the storage that it names.
+A field or fixed array element keeps the separation of its storage. Following a stored pointer or slice can lose that separation.
+
+An assignment to an outer array or slice must select a separate element for each enclosing parallel loop.
+The proof uses each loop's resolved index. Assignment to that index or exposure of its address invalidates the proof.
+The checker verifies this condition after it checks the body, including nested loop conditions and post statements.
+A serial loop can return to an earlier write after it changes the index.
+A probe checks its own writes without adding obligations to the enclosing body.
+
+A slice expression over a separate fixed array keeps that array's separation.
+An explicit index into a slice expression needs a zero start to prove separation by itself.
+A reference to an element uses the loop's captured iterable, so a slice offset at that header does not invalidate the binding's own separation.
+Reject indirection when the checker cannot prove separation. Reject targets rooted at a global or static binding.
+Inserted expressions keep the bindings of their checked source.
+
+`#no_alias` separates parameters. It says nothing about two indices into one parameter.
+The proof follows the checked target expression and loop bindings. It does not trace a local slice descriptor back through its assignments.
+The checker does not compare distinct target paths or compare reads with writes.
+The caller must avoid overlap between iterations, including overlap through aliasing or calls.
 
 ## Refused forms
 
 - **Text-macro or preprocessor metaprogramming:** `#for type_info(T).fields` and `#bake_arguments` operate on typed AST/type tables, never unparsed token streams.
 - **Mandatory runtime RTTI for generic inspection:** `#for type_info(T).fields` generates static monomorphized code with zero `.rodata` reflection tables unless a runtime `type_info` lookup is reachable.
-- **Borrow-checker lifetime annotations:** Data-race freedom for `for #parallel` relies on `#pure` + `#no_alias` disjoint slices, not viral lifetime parameters.

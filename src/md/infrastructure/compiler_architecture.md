@@ -1,5 +1,12 @@
 # The architecture of the compiler
 
+## Assignment to a parameter
+
+Check each named target against the resolved local, including each target of a list or a returned tuple.
+The parameter flag belongs to that binding. A shadowing local can have the same name, and a probe can allocate different slots.
+Use the live local ranges in both allocation directions. An expansion binds its arguments to ordinary locals in the caller.
+Writing a field or a slice element leaves the binding intact. Classify bulk slice writes before checking for rebinding.
+
 ## Reuse of the body checker
 
 A declaration can borrow a stack slot that another check just used. Start each body with empty state.
@@ -25,6 +32,9 @@ This keeps a swap valid and prevents a deferred assignment from changing the cap
 A field default is a constant of the declaration, with the type arguments of that instance.
 Build the initial value in layout order using the constant object writer. It preserves relocations and column storage.
 A declaration without an initializer and an empty literal use the same value.
+Only a bare `{}` takes its type from the destination. `Item {}` still constructs an `Item`.
+Apply the declared conversion to that value before storing a field default.
+In particular, an `any` field initialized with `Item {}` exposes the type ID and data of `Item`, even when every member is zero.
 Explicit fields replace their defaults, including when the supplied value is zero.
 An uninitialized declaration skips this step. A field marked `---` suppresses the nested default.
 Thread-local storage must start at zero. Reject a type that requires a default object there.
@@ -90,6 +100,14 @@ Compare results on programs that meet their promises. Compare executable bytes w
 - **Declaration waves.** A pending top-level condition or insertion can supply a name to an earlier declaration.
   Choose the wait policy before resolving symbols. Changing it during a wave makes unrelated declarations depend on source order.
   A closed build uses the same waits as a workspace until no declaration advances. Then it reports unresolved dependencies.
+  An alias of a builtin can still name a declaration from a pending insertion in the same module.
+  Resolve the alias and its uses against that declaration when it arrives. Preserve aliases of unshadowed builtins.
+  Do not postpone the builtin calls that supply the insertion itself.
+  At a fixed point, a generator can need the builtin through an alias. Let it use that alias.
+  If the generator then replaces the alias target, report a circular dependency.
+  Rebinding an already evaluated alias can change an earlier constant and repeat the effects of a `#run`.
+  The program that resolves declarations owns the pending names for this wave. Nested checks must restore the previous wave.
+  Keep this state out of the implicit context. The seed must build the checker before that context can be extended.
   A workspace can still receive additions. Both branches of a condition are declaration lists. An `else #if` has one item.
   An `else` block that starts with `#if` can have more items, all in the same scope.
 - **Bodies on demand.** A build without a top-level `#run` checks the root module, owned modules, exports, initializers, tests and runtime roots. A graph walk finds dependencies with a Bloom filter of the names of each module. `formula check` still checks all concrete bodies.
@@ -102,11 +120,26 @@ Compare results on programs that meet their promises. Compare executable bytes w
   - After each wave, direct references use their existing symbol. Only alias references walk the alias chain.
 - **The build cache** (`src/commands/cache.fm`) skips the whole pipeline on a hit by key ([../features/modules.md](../features/modules.md)).
 
+## Host paths
+
+On Windows, lexical normalization reduces `D:.` to `D:`. Both name the current directory of drive D.
+Join the first child or search pattern directly after the colon. A slash after the colon selects the drive root.
+Use the same join for directory searches and for the source paths that test jobs open or rewrite.
+On Unix, the compiler still joins a folder named `D:` to its child with a slash.
+
 ## Call expressions
 
 - **A call identifies the callee before checking arguments.** A type conversion, a builtin and a procedure call each check their own arguments. Keep direct procedure lookup and builtin dispatch in their existing order.
 - **The expression checker owns the common finish.** Calls and references return a type and a separate flag to continue there. An invalid type alone does not determine whether to record it. A failed check can leave the call type untouched. Expansions and compile-time note calls write their own type. `compiles` uses the expression finish without the check for a call that gives no value.
 - **Check procedure effects after binding arguments.** An expansion returns before those checks. Keep the parser's expression depth limit and split call rules so unrelated argument checks do not share one stack frame.
+- **Isolate borrowed captures before expression dispatch.** A probe in a procedure borrows the caller's closure state.
+  Open its private journal in a small entry path. Only the checker that owns the journal enters the large expression switch.
+  Otherwise each nested call holds two dispatch frames for one node and exhausts a 2 MiB stack before the parser limit.
+- **Keep path-specific state out of expression dispatch.** A call can contain a unary or left arithmetic chain for each level the parser counts.
+  A chain keeps its dispatch frame live while it checks operands. Route calls from the entry path after capture isolation.
+  This avoids a second large dispatch frame per level and preserves deferred integer checks.
+  Keep the state for directives, procedure literals, runs and fallible expressions in the procedures that check them.
+  Test alternating probes and operators at the parser limit with a 2 MiB stack. A chain of calls alone misses the second frame.
 
 ## Memory
 
@@ -122,7 +155,12 @@ Compare results on programs that meet their promises. Compare executable bytes w
 - **Keep the `Program` header compact.** Workers copy the entire header. In each group, place table slices together and pair their counts to reduce padding. Keep flags together where their uses are related. Field offsets are internal to the compiler.
 - **Reserve stable addresses for types, fields, symbols and locals.** The checker retains pointers into these tables across nested checks.
   The tags of `Source_File.node_symbols` leave 28 bits for a type or symbol, 29 bits for a field and 31 bits for a local.
+  Zero means no symbol. Keep the all-ones index sentinel (`NO_INDEX_U32`) outside the tagged local range.
+  The last local index is 0x7FFF_FFFE. Workers use the same bound before the join.
+  Closure cells use untagged indices starting at the length of the local slice. Their exclusive end can equal `NO_INDEX_U32`.
   Reserve those ranges once. Commit pages on demand. A refused append must leave the count and every existing entry intact.
+  The program owns the virtual memory reservation. Its worker copies borrow it. Both dense and sparse commits use offsets in that reservation.
+  A Modus memory object holds at most 4 GiB. Keep that boundary in `std:os` so it cannot change the table layout or the index space.
   Never redirect a failed append to a spare slot. A caller can request many consecutive entries.
   Pass 4 keeps two disjoint waves of temporary types and fields outside the permanent ranges.
   A temporary type fits in `node_types` until the join rewrites it. In `node_symbols` it overlaps the expansion tag.
@@ -130,6 +168,9 @@ Compare results on programs that meet their promises. Compare executable bytes w
   The constant evaluator can then read the layout after the local scope has closed. Never cache an offset as a symbol.
   If a binding needs a temporary type, discard the attempt and check the body on the coordinator before publishing the binding.
   `program_destroy` releases the reservation and the program's private arenas.
+  A command destroys its local program on every return, including a failed load. Releasing the command arena alone leaves the tables mapped.
+  An observed build transfers ownership to its workspace. Keep its diagnostics and checked tables alive until the workspace owner releases them.
+  A build that replaces its program first releases the old one. The final cleanup applies to the current program.
 - **Grow the other tables by demand.** Reserving all possible 32-bit offsets for each table costs over 1 TiB of address space per program.
   Some hosts allocate bookkeeping memory for the whole reservation. Size the auxiliary tables from their live prefixes instead.
   Grow geometrically in an arena owned by the program. Old slices remain readable while a nested operation appends to the same table.
@@ -149,12 +190,17 @@ Compare results on programs that meet their promises. Compare executable bytes w
   Report the first such failure once. Do not start another analysis with incomplete input.
   Each nested probe saves the error count and the state of the preceding diagnostic. Discard its ordinary errors together.
   If the probe runs out of storage, keep one error at every enclosing level. Never retry a failed allocation as a missing name.
+  Each active expression probe borrows a separate checker. Keep its annotation, syntax and ABI buffers with that checker.
+  Save the enclosing procedure symbol there too. A nested call can change the same symbol before the outer probe resumes.
+  Nested probes keep all three buffers live until rollback. Restore annotations and release spills before returning the checker to the free list.
 - **Keep dense table growth aligned.** On Linux, align the base addresses of the type and symbol tables to 2 MiB. After the first 2 MiB, grow each committed prefix in 2 MiB steps. Request transparent huge pages only for newly committed, full 2 MiB spans beyond that threshold. Keep small tables, field slabs, sparse worker ranges and Windows on the original policy. A declined hint cannot change the contents or the capacity of a table.
-  - **A page that no add committed faults on Linux too.** The range is reserved with no access (`os.vmem_reserve`) and committed with `os.vmem_commit` on both systems, so an add that forgets to commit fails in each test on Linux, not only on Windows. A read past the count of a table faults too, where it read zeros before.
+  - **An uncommitted page faults on Linux too.** Reserve the range without access. Commit each page before the first write.
+    A read past the count can still reach unused space on a committed page. Check the index against the count before access.
   - **Keep sparse commits separate.** A pass 4 worker commits its own temporary pages through its copy of `Table_Memory`.
     It never advances the permanent prefix. A failed commit requests a serial retry before the worker touches a page.
     Pass 2 keeps temporary signatures in worker arenas. Only the coordinator adds their fields to the permanent table.
   - Refused: a commit at the first touch of a page, by a handler of the access fault (round of 2026-12-10). The kernel raises no fault for its own writes, so `ReadFile`, `recv` and each other call that writes into a buffer of an arena fail with `ERROR_NOACCESS` on a page that the program did not touch first; and a debugger stops at each first touch.
+- **Each compiler worker owns its allocators.** `Compiler_Worker` in `checker/profile_jobs.fm` is caller-owned storage, stable until the join, and holds the handle, a contextful `proc(rawptr)` callback, its data, an optional `Profile_Job` and an atomic `finished` flag. The contextless trampoline starts from a fresh program context, makes one `memory.Growing_Arena` per worker from `os.page_allocator()`, installs `os.heap_allocator()` and `memory.growing_arena_allocator()` for the callback, and destroys the arena on every exit. After that destruction and the last read of the worker, it publishes `finished` with a release store. A successful join publishes the callback writes; if the native join fails, `compiler_worker_join` consumes the handle and waits for `finished` before it releases borrowed worker storage. The same join path runs with and without a profile; the job stays in `Native_Profile.jobs` and measures only the callback. Worker entries and callbacks do not push a fresh context. This keeps workers safe when the image has neither context defaults nor thread-local storage, as the seed ([bootstrap_seed.md](bootstrap_seed.md)). Linux declaration pages and the reachability batches use the same worker storage. Do not add a pool or heap-allocate a worker or job.
 - **Each worker of the load and of passes 2 and 4 owns an arena of the `Program`** (`program_worker_arena`), reserved at its first use and released by `program_destroy`. What a worker makes there (trees, names, signatures) lives until the end of the program. A fixed window cut from the arena of the `Program` took its whole size at once, 24 MiB for each load worker, of which 0.06 to 10 MiB is used. The chunks of one large file still get a window of the arena, whose size comes from the length of the chunk.
 - **Each worker of code generation owns an arena** from the system (`codegen_worker_init`). A worker with less than 2 MiB left gives its next procedures to the main thread (`PARALLEL_WORKER_LOW_WATERMARK`).
 - **Size the ordered merge from the worker results.** Reserve code space for aligned worker output before copying it. Keep normal buffer growth for code emitted on the main thread. Size the read-only data remap for the largest worker result. Release worker SSA scratch before reserving merge space; keep the shared inline forms and cache input alive through merge and cache publication.
@@ -162,10 +208,13 @@ Compare results on programs that meet their promises. Compare executable bytes w
 - **Check procedure patches from the symbol first.** A checked procedure with emitted code already satisfies the target check. Read the declaration only to distinguish a missing body from a missing emission.
 - **Keep the ordered merge records compact.** The symbol walk consumes the next worker task for each checked procedure without an assembly body. Allocate a worker report only for a refusal, an explanation or a vectorization requirement. Replay read-only data operations directly from the worker log.
 - **Store only the operands of each deferred read-only data operation.** The operation kind selects the active fields. Large compile-time values live in the same worker arena as the log.
+- **Keep offsets distinct from worker indices.** A constant array already has its final read-only offset when the workers start.
+  A literal in the same procedure still needs an entry in the worker log. Use the patch kind to identify that entry.
+  All 32 bits of an offset belong to the image. Only the writer can decide if a relative reference reaches its target.
 - **Reuse the last procedure name when writing check places.** Adjacent records often name the same procedure. Write each record as one block, and use an offset plus one to mark occupied table slots.
 - **Reserve worker output without touching unused pages.** Growing a buffer in an arena keeps each old copy until the merge. Size the initial code, patch and read-only data buffers together. The normal worker budget covers one MiB of code before growth. Small explicit budgets still exercise the serial retry path.
 - **The output walk keeps the current source file.** Most children stay in the same file. Change files for cross-file children and when resuming pending items from another file. Keep the same order of visits and marks.
-- **`ssa_arena` holds the work of one procedure.** `ssa_emit_procedure` marks it before the lowering and resets it after the selection. The IR, the CFG, the liveness and the allocation of a procedure live only while that procedure is generated. The inliner lowers a callee into the same arena, and rewinds the arena when it refuses the callee.
+- **`ssa_arena` holds the work of one procedure.** `ssa_emit_procedure` marks it before lowering and resets it after selection. The IR, CFG, liveness and allocation of a procedure live only while the compiler generates it. The inliner rewinds the work space of every shared preparation. Private preparations use their own arena.
 - **Indexes, not pointers.** A type, a symbol, a file, a module, a node, an IR value and a block is a `u32` index. `Type_Id`, `File_Id`, `Module_Id`, `Value_Id` and `Block_Id` are distinct types. Reason: half the memory of a pointer, and tables that grow by a copy.
 - **Structure of arrays** where a pass reads in a loop, as in `Ir_Function` ("The IR").
 - **The value arrays of a procedure take their size from its source** (one value for 4 bytes), so they grow once at most ([one_ir.md](one_ir.md), "Step 3, first round: debug through the IR").
@@ -255,6 +304,19 @@ The flag identifies a generic declaration. The checker still decides which argum
 - **A node index depends on the count of threads**: the count of chunks follows it, and the ranges leave holes. So no output and no order of work that reaches an output depends on a node index. The scheduler uses the parser's block count and the local count. Pack the inverse weight and task index into a numeric key so the in-place library sort can order it without reading the full task records. The merge still follows symbol order.
 
 ## Typecheck
+
+- **Compute simple comparison with the layout.** A record can repeat a field type at every level.
+  Following each path separately takes exponential time. A single path can exhaust the native stack.
+  Publish the result with each completed layout so workers only read it during code generation.
+  Ordinary arrays and distinct types inherit the result. A pointer ends the dependency.
+  A record qualifies only if every field used by equality qualifies and those fields cover its storage without gaps.
+  A placed field is a view. It does not contribute to this proof. A raw union has no ordinary equality.
+  For a column array, prove coverage over its columns and their actual alignment. Ignore padding between fields of the row type.
+  Record direct alignment padding during layout, so the padding query reads a flag too.
+  Count gaps before primary fields and the final alignment rounding. A placed field cannot hide a gap in primary storage.
+  Count gaps created by placed fields only where they extend past primary storage.
+  The prelude keeps eight-byte slots for allocator and logger pointers. On a target with narrower pointers, those slots contain padding.
+  A failed layout publishes no result.
 
 - **Compute the layout before publishing it.** A type records its size, alignment and offsets in bytes as `u32`.
   The count of an array also fits in `u32`, even if each element occupies zero bytes.
@@ -364,7 +426,12 @@ The flag identifies a generic declaration. The checker still decides which argum
   A worker that cannot finish requests a retry. The coordinator reports storage exhaustion instead of certifying the type.
 
 - **Keep the statement dispatch small.** A statement changes the active checker and invalidates local facts once. The large cases run in separate procedures so recursive calls do not reserve stack slots for unrelated statement kinds.
+- **Reuse the current body for nested `#run` operands in the same file.** Each operand still isolates its jump targets and checks its own inputs.
+  Only a check without a matching body needs a new `Body_Checker`. Keep its inline tables out of the recursive stack frame.
 - **Return local binding indices directly.** A negative index marks a miss. Expression checking and other local reads share the same search without a multiple-result return on the common path.
+- **Reserve a name before assigning its local slot.** A failed spill must consume neither a replay slot nor a binding order.
+  Callers use the newest binding to record a captured static's order or a variable's first write.
+  On refusal, stop the declaration with one E5004 and leave the previous binding intact. A discard needs no binding.
 - **Check bounds only for integer literals that can exceed them.** The token length bounds the magnitude before decoding. Longer tokens follow the full range check and keep its diagnostics.
 - **Limit closure registration to conversions.** Only closure types and distinct types can require this check. Equal types need no conversion.
 - **Read binary operands only when the expected type needs them.** Most destinations cannot require a check of the integer constant before checking the operands.
@@ -476,6 +543,10 @@ The flag identifies a generic declaration. The checker still decides which argum
   Check storage before changing a count. A missing entry can change a binding or skip a check.
   See `tests/checker_long_lists.fm` and `tests/error_context_after_many_assignments.fm`.
   Some fixed lists still reject inputs at their declaration. When replacing one, check every place that saves or restores its contents.
+- **A parameter check owns its work lists.** Calls, signature probes and baking release their work when the operation returns.
+  Nested checks can publish types, files and symbols in the program arena while their caller still reads its lists.
+  Use a scoped growing arena with a backing allocator that can free chunks. Never rewind the program arena to release these lists.
+  Copy masks and repeated inference keys when publishing them. Keep replay records, prepared expansions and baked scopes in storage that outlives the operation.
 - **A scope removes a constant only from lists that contain it.** `Body_Checker.local_consts` holds every local constant.
   `Program.local_consts` groups the name, value and compile-time ID that an array length or `#assert` needs outside a body.
   A procedure alias, a `#bake_arguments`, a procedure literal and a value parameter of `#expand` use only the first list.
@@ -488,14 +559,68 @@ The flag identifies a generic declaration. The checker still decides which argum
 
 ## The check guards the lowering
 
+- **Use one normal completion check.** A procedure with results and a failure handler both forbid a path to their closing brace.
+  Answer the same question for expanded bodies, `#modify`, closures and value blocks. Check after resolving calls and selecting compile-time branches.
+  The warning pass can stop before the body ends. Its reachability state cannot prove a mandatory return.
+- **Attach a jump to its lexical target.** A sequence visits its next statement only on a continuing path.
+  A reachable `break` marks the nearest matching loop or switch. A `continue` reaches the loop step, never the loop exit.
+  A jump to a target outside the region leaves it. A closure join can also need the outgoing bindings on a jump.
+  A later return cannot erase an earlier transfer. A `fallthrough` reaches the next case or the switch exit in the last case.
+  Track the active targets of this walk. No separate limit on labels or scan of each loop body is necessary.
+- **Count transfers during expression evaluation.** A return evaluates its operands first. `return read() or_break` can leave a loop.
+  A failure handler can jump, even inside another expression. Its success path skips the handler.
+  The read-only failure binding in `or err { ... }` already denotes failure. Ordinary operands can still succeed.
+  Shared default arguments form a graph. A default belongs to a concrete parameter and has its own control-flow scope.
+  Remember its normal exit once per walk. Reuse that result on each omission, including a non-returning default.
+  A repeated active field cannot prove divergence. Do not retain the result of a walk across a probe or a retry.
+  Read only checked values. A field index and a declaration can share a number. Check the qualifier before reading a constant.
+  A boolean conversion preserves truth on both sides of a switch comparison. Follow only checked boolean operands.
+  Keep the boolean result of a copied subject once per switch walk. Compare each value alternative on its normal paths.
+  Use the condition walk for negation and short-circuit operators. A skipped operand contributes neither writes nor transfers.
+  A mutable variable's initializer does not prove its value at a read. A reference can change between tests.
+  Keep these reads unknown. Bindings and wildcards still match independently of the subject's truth.
+  This selection proof does not change the coverage rules for a switch without a default.
+  A call with a boolean result can return either value. Leave its effects and transfers to the ordinary walk.
+  A generated iteration can bind a record from a constant array. Its checked field can supply a boolean or enum status.
+  Require the identity of the constant object and of each projected field. An ordinary local supplies neither proof.
+  Do not compute a layout, evaluate an annotation or publish a new constant to answer the question.
+  Join the values of reachable switch arms with the same rule as conditional expressions. Keep transfers from all evaluated arms.
+  Use the boolean polarity of a condition and the success polarity of a single status. A tuple can still take either path.
+  A value block runs its statements before its final expression. An unevaluated operand contributes no jump.
+  An expansion owns its returns. Only a checked `-> !` signature proves that an expansion call cannot continue.
+  An inserted statement runs in its caller. An iterator expansion evaluates its receiver once and owns its loop targets.
+  An internal switch of an expansion does not capture `fallthrough` or `continue switch` from the inserted body.
+  Follow the evaluated arguments of that expansion. Its original `Code` argument has no checked bindings at the call site.
+  Follow only the selected `#if` branch and generated code for `#for` or `#insert`. Never re-evaluate a compile-time condition.
+  Keep flat chains and long expression walks off the native call stack.
+- **Check a non-returning signature against its body.** Share the call classification between switch arms and normal completion.
+  A closure, indirect call or expansion can have the same `-> !` contract as a direct call.
+  Track a reachable return separately from the closing brace. Neither exit is valid for this signature.
+  Preserve the type and arity errors of a return that already failed checking.
+- **Use checked coverage.** The checker knows the actual cases, guards and bindings of a switch.
+  The normal completion check and closure analysis use this fact. The type alone cannot prove coverage.
+  Distinguish the path to the default from the existence of a default. Only the other cases can rule out the first path.
+  Preserve the edge from an explicit jump even if no direct search can reach the default.
+  See [switch completeness](../features/match.md#completeness).
+
 - **A compile-time conditional expression keeps its first completed choice.** Type inference, checking and constant folding share one choice per concrete expression.
   Reachability and IR use that choice without reading the condition or the discarded branch.
   Probes cannot publish a choice for the enclosing evaluation. An unresolved condition leaves no choice.
   A scalar initializer resolves its outer `#if` before it tries the value readers, even during a probe.
   Let a condition suspend on a pending declaration before the expression checker can diagnose it as nonconstant.
   A probe can need a scalar before it can publish a checked value. Preserve the scalar walk's operand order.
+  An operand type probe identifies the exact condition or key that prevents a type from settling.
+  A scoped replay follows the same declarations and selected branches before it settles that input.
+  A local procedure captures the initializer node of a deferred constant by value.
+  Only a read of the selected binding in a required call requests that initializer.
+  Replay it at its declaration, before the call. A shadowing name at the call cannot change the binding.
+  Never store a pointer to a probe or a body checker in the captured scope.
+  The probe exports no local binding or temporary type. A replay retains only its completed input.
+  Restore the replay's declarations with the operand probe. Repeated inputs must not add storage for the same block.
+  If execution publishes a body, preserve the declaration indices that its annotations reference.
   Outside probes, use the checked conditional type when storing the selected value.
-  Specializations, default copies and unrolled loop bodies have their own annotations. Computed array elements own only their current element's choice.
+  Specializations, default copies and unrolled loop bodies have their own annotations.
+  Each computed array element owns its choices, runs and bindings inside operands and expansions.
   A retry in the same compile-time evaluation keeps a completed choice. A discarded worker check clears its annotations.
   Ordinary conditionals retain runtime evaluation.
 
@@ -519,6 +644,8 @@ The flag identifies a generic declaration. The checker still decides which argum
   A value field adds an offset. A pointer field records a load and starts the next offset at zero.
   Keep the pending walk and the loads in storage that can grow. Restore both when a path fails.
   Use the same search order for a selector, a bare name from `using` and a field required by a structural interface.
+  A procedure field keeps its owner when called by its promoted name. Load its current value for each indirect call.
+  The builtin range ends before pattern tags. Use the same test for checking, semantic queries and lowering.
   Base conversions only follow embedded values at offset zero. Storage exhaustion must never mean that a field is absent.
 
 - **A range key selects consecutive elements of a fixed array.** The checker resolves both constant bounds and
@@ -621,14 +748,17 @@ The flag identifies a generic declaration. The checker still decides which argum
 ### Named results on `or_return` failure
 
 `or_return` zeros the return tuple before it writes the current named results and the failure value.
-If the body prescan finds no write or address use for a named result, its entry value is still zero.
-With no active defer, leave that field zero in the return tuple instead of copying the local.
+An ordinary procedure can leave a field zero when its result has no initializer and the prescan finds no write or address use.
+An initializer can set a nonzero value before the first statement. Preserve that value even when the body never reads the local.
+Use the declaration to distinguish named fields from unnamed ones. A group such as `first, second: int = 44` initializes both results.
+An unnamed result has no local. Skip that field without advancing the local index.
 The address check covers indirect writes through an alias.
 Record implicit borrows in the same prescan: `raw_data` on arrays, by-reference zip bindings and lvalues boxed into `any`.
 Visit both bounds of a switch range because a bound can call a procedure with an alias to the result.
 
 Keep the local initialization for reads in the body and for bare returns.
-Keep the existing copy path when there is an active defer or when lowering an expansion.
+Copy each named field for an active defer, a pending default argument or an expansion.
+The same default body can serve several exits with different active cleanups.
 
 ## The optimisations
 
@@ -715,8 +845,9 @@ The fold reuses each binary operand's opcode for replacement and constant checks
 - Measured on 2026-12-10 (`bench --cycles`, instructions): `bitfield_packet` −18.6%, its loop 144 instructions for each packet where it ran 185; `bitpack` −7.2%, `cfg_dfa` −6.7%, `simd_scan` −3.9%, `hash` −3.5%, `sha256` −1.8%; the geometric mean of the instructions of the 32 programs −1.5%. The cycles of the shared machine moved by up to 50% from one run to the next, so the instructions are the measure. The cost of a `--threads 1` build of `src/driver`, compilers built by the same compiler: debug +0.068%, release +0.023%, `check` +0.000%; the compiler that builds itself with it runs 0.47% fewer instructions in debug and 1.30% fewer in release.
 - Refused: **the fold of `Convert(Convert(x, M), T)` as `Convert(x, T)`**, when `M` keeps the value of `x`. It saved the instructions of the middle conversion, which a conversion that keeps its bits no longer costs. What it still changes is the life of the values: without a count of uses it kept both `x` and the middle conversion live (`cfg_dfa` +5.2%: `token := u32(stream[cursor])`, then `u64(token)`), and with one it would remove a value that the allocator already gives one register.
 - **Inlining prepares each callee once for a build** (`Inline_Cache`, `ir/opt_inline.fm`). A callee has two forms. The base form is lowered with 512 values at most, legalized for the machine, with its debug checks removed, then SROA, folding and devirtualization: depth 1 inlines it. The deep form is the base form with one level of inlining in it, then SROA and folding: depth 0 inlines it. Before, each caller lowered and optimized each of its callees again: that was 29% of the instructions of a release build of `src/driver`, of which 21% was the inlining inside the callee.
-- **Limit code growth around shared procedures.** The reverse edges of context propagation identify a callee reached from two distinct callers. Repeated calls from one body and self-recursion do not count as sharing. This is a cost estimate: indirect calls and calls under a pushed context need no extra analysis.
-- A shared procedure can duplicate its own callees in several callers. Apply the smaller budget on either side of such an edge. Use the local count to reject costly candidates before lowering them. Keep straight-line helpers eligible because inlining them exposes scalar operations. An explicit `#force_inline` keeps the original limits.
+- **Limit code growth around shared procedures.** In both build modes, the checker marks a callee when its recorded call edges come from two distinct callers. Repeated calls from one body and self-recursion do not count as sharing. This cost estimate uses the edges already recorded for context propagation.
+- A shared procedure can duplicate its own callees in several callers. Apply the smaller budget when either endpoint has the mark. Reject a callee with more than four locals, including parameters, before lowering it. This local limit also applies to straight-line callees. Apply the shared value limit only to forms with multiple blocks. An explicit `#force_inline` keeps the original limits.
+- The pass report replays release optimization on the bodies already checked for the build. It uses their sharing marks and does not check the other branch of a `target.DEBUG` condition. Register allocation still follows the build mode.
 - **A form is a function of its callee alone.** Its IR depends on the `Program` and on the symbol of the callee, not on the caller, the depth or the budget of the caller. The caller only decides if it inlines the form: a result buffer for a callee that returns through one, and `INLINE_MAX_CALLER_INSTS`. There is one exception: the inlining inside a callee skips each call to its caller, so recursion is never inlined. A deep form is made with no caller to skip, and keeps the callees whose calls its inlining met (`Inline_Form.met`). If that list holds the caller, the form of that caller would differ, so the caller prepares the callee itself, with itself skipped (43 times in a release build of `src/driver`). Else the inlining met no call to the caller, and made each decision that it makes for that caller: the output has the bytes of a preparation for each caller.
 - **An inline split gives the continuation the tail of the caller's instruction list.** The two lists have disjoint capacities, and only the moved values need new block IDs. Callee block IDs form a contiguous range in the caller, and the caller's value budget bounds the temporary value map.
   A split replaces the call in its list with a jump. Its replacement link is already outside the list. Only no-ops present on entry require a sweep.
@@ -728,7 +859,15 @@ The fold reuses each binary operand's opcode for replacement and constant checks
 - **Cloning grows the caller's value arrays only for values it creates.** Callee value IDs still count against the budget, even when the clone skips them.
 - **The workers share the forms with no lock and no wait.** A worker that finds no form prepares it in its own arena, then publishes its address in a table with one `Atomic(u64)` for each symbol (`compare_exchange`). If two workers prepare the same form, both use the one published first: it is the same IR. The code generation makes the tables before its workers start. A form lives in the cache arena of the `Codegen` that made it, released with its arena of procedures at the end of the code generation of the module, after the merge and the retries on the main thread. Its peak, for `src/driver`: 16 MB with 1 thread, 15.9 MB for all the workers with 16 threads.
 - **A deep form that does not fit keeps no IR**: no caller inlines it. These forms were 76 MB of the cache. A base form that does not fit keeps its IR, because its deep form and the callers that the deep form met start from it.
-- **The refusals of the inliner stay one byte for each symbol and each worker** (`Inline_Cache.refused`: `#force_no_inline`, `@(cold)`, `push_context`, foreign, `#asm`, and a lowering or a legalization that refuses). Each refusal is a fact of the callee alone. A missing refusal costs one more look at a form, never another result.
+- **The inliner keeps one byte of refusals per symbol and worker** (`Inline_Cache.refused`: `#force_no_inline`, `@(cold)`, `push_context`, foreign, `#asm`, the value limit and target restrictions). A refusal must hold for every caller.
+  A missing form costs another preparation. If local preparation runs out of storage, the caller cannot publish a different result.
+  Keep local preparations in a separate arena for the inlining pass. Reuse its space from one callee to the next.
+  Reserve it only for the first private form. Use the checker's worker reservation and apply the program's scratch limit.
+  With 4,096 bytes left in the caller, a published deep form once succeeded while the same private preparation failed.
+  The caller's remaining space must not limit private preparation. A failed publication must leave the same IR and space for later passes.
+  Copy each new literal into the caller, including literals from a cached form. Loaded files already belong to the program.
+  A local preparation once used the caller's remaining space. GVN then kept two multiplications on a cache miss and one on a hit.
+  An unsupported construct keeps its own diagnostic when the compiler lowers the callee.
   - Check the callee on its first call in each worker. The serial and parallel paths share the same eligibility rules. Prechecking every declaration reads bodies that no call reaches.
 - Measured on 2026-12-10 with `perf stat -e instructions:u`, a release build of `src/driver` at aa46883, the least wall time of 3 runs (5 with 16 threads) at a load of about 20 on 16 threads:
   - 1 thread: 23.60 G to 22.02 G instructions (−6.7%), 1.97 s to 1.91 s.
@@ -738,7 +877,7 @@ The fold reuses each binary operand's opcode for replacement and constant checks
   - The bytes do not change for `src/driver` with 1 and 16 threads, for the 32 programs of `benchmarks/`, and for `formulatool`, `http_server` and `image_gen`.
 - Refused: **no deep form for a callee whose base form does not fit.** It saves 16 points more: 18.3 G instructions for a release build of `src/driver` with 1 thread. But the deep form of 23 such callees fits, so they would never be inlined again. `src/driver` would lose 49 KB and change its bytes, and `ray_bvh`, the only benchmark whose bytes change, would run 37% more instructions (1.37 G to 1.87 G) and 9% more cycles.
 - Refused: **a cache for each worker, with no shared table.** Each worker prepares the same forms again: 29.4 G instructions with 16 threads, against 22.2 G.
-- **The stores of an argument move to its call** (`opt_slot_stores_sink`, `ir/opt_slot_stores.fm`). The lowering builds an aggregate argument, or the `Source_Place` of a `#caller_location` that the call leaves out, in a slot of its own (`FLAG_SLOT_ARGUMENT`) just before the call, and only that call reads it. After inlining, the call can stand on one path of the callee: the call through the allocator of `allocate_bytes_non_zeroed`, which the short path of an arena never takes. When one block writes the slot and one other block that it dominates, in no deeper loop, reads it, the stores move to the front of the reader, so the place costs nothing on the short path (`tests/stdlib_memory.fm`). A store reads only values, which dominate the reader; a `Copy` reads memory when it runs, so it never moves. The pass runs only in a procedure that inlined a callee, the only place where the stores and the call part, and it computes the CFG only for a slot whose stores and reader are in two blocks: a release build of `src/driver` costs what it cost (21,486 M instructions with 1 thread, 2026-12-11), where the same pass on each procedure cost 1.2%.
+- **The stores of an argument move to its call** (`opt_slot_stores_sink`, `ir/opt_slot_stores.fm`). Lowering builds an aggregate argument, including an omitted `#caller_location`, in a slot of its own (`FLAG_SLOT_ARGUMENT`). If inlining puts the only reader on one path, the stores can move to that path. One block must write the slot and dominate the block that reads it. The reader must not be in a deeper loop. A store reads SSA values that dominate the reader; a `Copy` reads memory when it runs, so it never moves. The pass runs only after a procedure inlines a callee and computes the CFG only if a candidate slot spans two blocks. If a call stays shared, its caller still builds the place before the call. `tests/ir_caller_location.fm` isolates the optimization with a forced-inline helper and checks both callers in release mode. In the 2026-12-11 measurement, a release build of `src/driver` took 21,486 million instructions with one thread. Running the pass for every procedure added 1.2%.
   - Refused: **the place as a constant in the read-only data**, whose address the call passes. It costs one instruction on each path, also where no inlining happens, but each writer of the image needs a constant record with the addresses of two strings, and `#run` a cell for it.
 - **Recursion is not inlined.** A call to the procedure itself, or to the caller from depth 1, stays a call. `opt_tail_recursion` turns a self tail call into a loop.
 - **If-conversion waits for inlining.** Phase A folds with no if-conversion. Before inlining, a flag is the result of a call, and a `select` hides the branch that jump threading needs after inlining.
@@ -765,6 +904,8 @@ The fold reuses each binary operand's opcode for replacement and constant checks
   - a read of some bits of a word that a later write masks (a mask, a shift, a mask after a shift, a shift after a shift) passes under an `or` or a `xor` whose other operand holds none of them, and under a mask that keeps them all: the read of `meta.flags` between two writes of `bitfield_packet` reads the word from before them, so the word between the writes has one use;
   - a mask over an `or` that only it reads, whose other operand keeps its bits under the mask, passes under the `or`, and the masks merge: `(((m & c1) | x1) & c2) | x2` is `((m & (c1 & c2)) | x1) | x2`. The lowest mask holds them all, each other mask gives way to the `or` that it read, and each `or` keeps its place. A conversion to a narrower unsigned type and back that keeps each bit passes: the lowering writes a `bit_field u32` in 64 bits.
   - When a signed read bypasses an insertion, both shifts must use the right shift count to sign-extend the original field. Reuse its constant. Creating a constant can move the operand columns and invalidate a pending write to the left shift count.
+  - A merge can remove the first mask below the result. Transfer the result's uses to the surviving instruction after following all replacements.
+    Counting them on the removed mask left a shared word with one use. A second merge then cleared bits for both readers.
   - A pass of the IR, and not the folding: both changes need the count of the uses of each value, which the folding does not keep. The pass counts them only in a procedure where an `or` reads a constant mask of a word that an `or` made (`field_chain_exists`).
   - Refused: **reading each field from the value that its write set**, after the last write too. The final word lives anyway for its store; the written values then lived to the end of the loop of `bitfield_packet`, which moved its counter and two other values to the frame. Refused: **new `or` values at the place of the last mask**: each written value then lived up to it, with the same effect.
   - Measured on 2026-12-10: `bitfield_packet` runs 115 instructions for each packet where it ran 121 (C runs 111): one `and` with `movabs 0x3ffc00003ffffff`, the mask of C, where 5 `and` and 3 `movabs` were. It runs 4.9% fewer instructions and 9.2% fewer cycles (the least of 30 runs on one core); no other program of `benchmarks/` changes. The cost of a `--threads 1` release build of `src/driver`: 0.33% when the pass counted the uses in each procedure with an `or`, 0.012% with the test (the least of 5 builds); the code of `src/driver` does not change.
@@ -927,11 +1068,26 @@ The output is a function of the inputs. The rules:
 
 7. **No path of the host in an output** (decided by the owner on 2026-12-10). An output names a source file by its output path (`Source_File.output_path`), never by the folder that the compiler resolved. A file of a collection is `<collection>:<path in it>` (`std:os/file.fm`, `base:target/target.fm`, `modus:kernel/boot.fm` for `--collection modus=...`), so moving the library or the compiler changes no byte. A file of the program keeps the path as the command named it: a relative root stays relative, and an absolute root is an input that the user gave. The loader gives each module its output path once (`module_find_or_add`): a collection import gives `<collection>:<rest>`, a relative import joins the output path of the importing module, and the root keeps its path. Each output reads it: the source places of `#caller_location`, `#location` and `#file` (at run time and in `#run`), the messages of bounds checks, asserts and traps, the order of the WASM symbols, the debug information and `formula docs`. A diagnostic keeps the real path, so an editor opens the file. Before 2026-12-10 a library file was named by its absolute folder, so `formula.exe` built from Linux differed from `formula.exe` built by itself under Wine in 104 strings and in their offsets. `tests/output_names_no_host_path.fm` builds one program with the library in two folders of different lengths, for Linux and Windows in debug and release, as objects with debug information, for WASM and for modus, and compares the bytes; the compiler before the change fails each case. The cost is about 1.8 million instructions for a build of `src/driver` (+0.04 % in debug, +0.01 % in release): the output path of each file.
 8. **A procedure that the checker makes is named by what it is, never by a count** (decided on 2026-12-10; thunks, `#bake_arguments` and types with no name on 2026-12-11). A count of the program renames a procedure when a declaration is added elsewhere, and a count of earlier lifts follows the order of the check. Each name below is a function of the source of the procedure and of the declarations that it names.
+   - **A name must be complete before publication.** A failed write stops the current declaration or instance and reports one storage error. A probe cannot treat this error as a mismatch.
+     The loader completes the relative module qualifier before publishing the module or its import. A failed write is a storage error. An incompatible pair of paths still uses the original output path.
+   - **A parametric module has a separate qualifier namespace.** Its qualifier starts with `///instance/`. Normalized source paths start with at most two separators, and an absolute import does not name a collection. The rest of the qualifier holds a domain marker and a BLAKE3 fingerprint of the source qualifier and the arguments.
+     On first observation during binding, use the completed prefix of the effective key. Equal prefixes can publish equal `#procedure` strings. Preserve these strings.
+     For output, wait for every import. Use completed qualifiers for acyclic dependencies. For roots that reach cycles, walk the entire reachable graph.
+     Queue vertices in first encounter order while mangling types. The root is `///self`. Other references use `///instance/r` and their local queue position.
+     Write each vertex once: its source, bound parameter count and typed values in declaration order. Repeated edges reuse their local reference.
+     Use the same walk for a binding observation, with the prefixes available then. No traversal number survives the walk.
+     Rebuild output names of early specializations from their cached arguments after binding. An external template has no instance qualifier of its own to distinguish these calls.
+     For a local type, retain its owner, source place and loop members during binding. Replay them in the current naming context.
+     If the checker cannot save the loop members, report one E5004 at the local type token. Publish no name.
+     A cached binding string can hide a module edge or give two external specializations the same output symbol.
+     A procedure signature also uses the owner's specialization arguments for its output name. Keep the original declaration name for `#procedure`.
+     Frame text by byte count. Compare exact values for lookup. Reject collisions between final qualifiers.
+     FMDB freezes the unchecked source graph. It retains source qualifiers and reconstructs instance qualifiers during binding. It does not store the reserved instance namespace as source data. Clones keep the original file output path.
    - **A procedure literal** (`procedure_literal_name`; `procedure_literal_lift`, the closures of `check_expr`, and `ct_eval_expr` for a literal that `#run` meets first) is `<owner>$literal<place>`, then `$<member>` for each `#for` around it, outer first.
      - **`<owner>`** is the name of the declaration whose code holds the literal: the procedure of the body, the variable or the constant whose value holds it, the procedure of a default value, or the procedure whose `#modify` block holds it. An instance has its mangled name (`swap$int`), and a lifted literal has its own, so a literal in a literal is `main$literal120$literal180`. Where the checker has no declaration (a note, a default of `#add_context`, the expression of a module `#run`, a literal that `#run` lifts), the owner is the name of the module.
      - **`<place>`** is the byte offset of the `proc` token in the text of its file. Text that stands at another place writes that place first, then `.`: the text of an `#insert` stands at its directive (`Source_File.insert_file`), the body of an `#expand` procedure at its call, and the text of a declaration that a build program replaces at the declaration that it replaces (`Source_File.place_file`). `main$literal300.42` is the literal at byte 42 of the text that the `#insert` or the `#expand` at byte 300 put in `main`.
      - **`<member>`** is the member of `#for type_info(T).fields` or `#for type_info(E).variants` that the copy of the body serves: the name of the field or of the variant, the mangled name of the type of a variant of a union, and the index of a field with no name of its own (`_`).
-   - **A thunk that makes a closure of a procedure** (`ensure_closure_thunk`) is `<module>.<target>$closure`, and `<module>.<target>$closure$<type>` when the closure type is not the one of the target's own signature, with the module of its target: the thunk is in the module of its first use, so its name holds the module that the outputs write (below). A thunk for any procedure value of a closure type is `closure$<type>`, with no module: its type names the module of each named type that it holds, and the program has one such thunk for each type.
+   - **A thunk that makes a closure of a procedure** (`ensure_closure_thunk`) is `<module>.<target>$closure`. Append the closure type if its signature differs from the target's signature. A thunk for a dynamic procedure value is `closure$<closure-type>$<procedure-type>`. Append the operand's source place when defaults or notes can distinguish types with the same structural name.
    - **An instance of `#bake_arguments`** is `<procedure>$bake`, then `$<parameter>.<value>` for each baked parameter in the order of the parameters: an integer `v<value>`, a type its mangled name, a procedure `<module>.<name>` (below), a string `s<hash>`, and another value `h<hash>` of its type and its bytes.
    - **A type in a mangled name** (`append_type_mangle`, for the instances of procedures and of records): a type of the language by its name (`int`); a named type of a module by its module and its name, `<module>.<name>`; an instance of a polymorphic record by its template and its arguments (`<module>.Pair$int`); a type declared in a body by `<module>.<owner>.<name>.<place>` and its members, as a literal (`Type_Info.mangled_name_index`, an index in the padding of the record, which keeps its size, as the frames of the interpreter of `#run` copy it: `CT_FRAME_*`); a pointer, a slice, an array or a vector by its form (`ptr_`, `mptr_` for `[^]`, `v` before a `volatile` one, `slice_`, `arr4_`, `arr3_<enum>_` for `[Enum]T`, `simd4_`); any other type with no name by `h` and the 16 hexadecimal digits of the FNV-1a hash of its structure: its kind, its flags, the names of the fields of a record, the convention of a procedure and the mangled names of the types that it holds, never its sizes or its offsets, which its layout can compute after the name (`append_type_structure`). Before 2026-12-11 a type with no name wrote its number, a named type its name alone, so two types `Node` of two procedures gave two instances one name, and `[Color]int` and `[3]int`, or `^int` and `[^]int`, gave one name.
    - **`<module>`** (`append_module_qualifier`) names the module of a type, of a type declared in a body, of a procedure that `#bake_arguments` bakes, of the target of a thunk, and of each procedure in an output (below), so that no two modules give one name (decided by the owner on 2026-12-11): the root module by its `#module` name, as a program has one root; a module of a collection by its collection path (`std:media/image`, `std:binary/image`), which does not depend on the folder of the library (rule 7); a module of the program by its folder relative to the folder of the root, after `./` or `../` (`./image`, `../commands`), which does not depend on the working folder or on how the command names the root, as the output path of each module of the program joins its import to the output path of the root. A module name never starts with `.`, and a collection path holds a `:`, so the three forms never meet. A module that the program imports by an absolute path keeps that path, which its source writes. Refused: the `#module` name alone, which two modules can share (the library has two `image` and two `modus`): two instances then had one name, so in an object with no entry the writer kept one of the two global and made the other local, a library lost an instance of its interface, and a symbol table and a backtrace could not tell them apart. Refused: the output path of a module of the program, which holds the root as the command named it (`src/driver`, `.`, `/home/...`).
@@ -946,7 +1102,7 @@ The output is a function of the inputs. The rules:
    - **A body that a build program replaces in its `Typechecked` window**: the procedures of the literals of its old text and of the code that it generated leave the program (`retire_lifted_procedures`), and the literals of the new text are checked with it. Before 2026-12-11 they were never checked, so they had no code, and the build of the workspace stopped with an internal error.
    - A procedure that leaves the program (`procedure_retire`) gets no check of its body and no code, and no lookup finds it.
 
-   **Each output names a procedure by its module** (decided by the owner on 2026-12-11, as Go writes `fmt.Println` and Odin `package.proc`; `procedure_output_name`, `src/checker/output_names.fm`). The symbol tables of ELF, COFF and `.module`, the names of DWARF and CodeView, which debuggers and profilers show in a backtrace, and the procedures of an image that a build program writes (`compiler.procedure_output_name`, which `image.from_workspace` reads) write `<module>.<name>`, with `<module>` as above: `program.parse`, `../checker.check_program`, `std:strings.clone`, `./named.run$literal120`, `std:media/image.load$u8`. So no two modules give two procedures one name, nor their literals, thunks and instances. A name that the program gives keeps its exact form: a foreign procedure, an `@(export)`, the entry, an export of a module of modus, and each procedure that the image makes a global symbol (`procedure_is_global`): in a library object with no `@(export)`, the public procedures of the root module, its interface, which another program links by name (`library.both` is no name of C). A procedure with `@(link_name)` has its link name in each output, where before its symbol in an executable had the name of its declaration, so the image gives one name to each procedure (`image.Procedure.name` and `link_name` are the same). Within a module the name of the declaration stays: `#procedure`, `#location`, the errors, `formula ir <file> <procedure>`, `formula code`, `compiler.procedure_name` and `procedure_place`, which finds a procedure of an image by the name of its declaration (`main`, the bindings of Windows). A build program compares the name of a declaration with `procedure_name` (`modustool` finds `entry` and its import stubs so), and writes a symbol table with `procedure_output_name`. Refused: `procedure_name` with the module, which broke each build program that finds a procedure by the name of its declaration. Each module computes its qualifier once (`Module_Info.qualifier`, the root its `#module` name when it is read). Refused: `<module>` in `#procedure`, which Odin does not write either: the code knows its module, and `#location` gives its file. Before 2026-12-11 each output wrote the name of the declaration: two procedures of one name in two modules had one name, and so had their literals at one offset, their thunks and their instances with the same arguments, and a build program that wrote an object made two global symbols of one name. A name is never changed by a count to tell two apart: the count would follow the order of the check.
+   **Each output names a procedure by its module** (decided by the owner on 2026-12-11, as Go writes `fmt.Println` and Odin `package.proc`; `procedure_output_name`, `src/checker/output_names.fm`). The symbol tables of ELF, COFF and `.module`, the names of DWARF and CodeView, which debuggers and profilers show in a backtrace, and the procedures of an image that a build program writes (`compiler.procedure_output_name`, which `image.from_workspace` reads) write `<module>.<name>`, with `<module>` as above: `program.parse`, `../checker.check_program`, `std:strings.clone`, `./named.run$literal120`, `std:media/image.load$u8`. So no two modules give two procedures one name, nor their literals, thunks and instances. A name that the program gives keeps its exact form: a foreign procedure, an `@(export)`, the entry, an export of a module of modus, and each procedure that the image makes a global symbol (`procedure_is_global`): in a library object with no `@(export)`, the public procedures of the root module, its interface, which another program links by name (`library.both` is no name of C). A procedure with `@(link_name)` has its link name in each output, where before its symbol in an executable had the name of its declaration, so the image gives one name to each procedure in `image.Procedure.name`. Within a module the name of the declaration stays: `#procedure`, `#location`, the errors, `formula ir <file> <procedure>`, `formula code`, `compiler.procedure_name` and `procedure_place`, which finds a procedure of an image by the name of its declaration (`main`, the bindings of Windows). A build program compares the name of a declaration with `procedure_name` (`modustool` finds `entry` and its import stubs so), and writes a symbol table with `procedure_output_name`. Refused: `procedure_name` with the module, which broke each build program that finds a procedure by the name of its declaration. The loader computes the source qualifier once (`Module_Info.qualifier`, the ordinary root its `#module` name). A parametric instance starts with a reserved qualifier and can replace it before any reader uses it. Refused: `<module>` in `#procedure`, which Odin does not write either: the code knows its module, and `#location` gives its file. Before 2026-12-11 each output wrote the name of the declaration: two procedures of one name in two modules had one name, and so had their literals at one offset, their thunks and their instances with the same arguments, and a build program that wrote an object made two global symbols of one name. A name is never changed by a count to tell two apart: the count would follow the order of the check.
 
    The form is short and readable in a symbol table and a backtrace: the owner says where to look, `literal` says what it is, and the offset finds the literal in the file of the owner. `$` is no byte of a name that a program writes, so no source name and no suggestion of a name (`name_is_written`) reaches the procedure, and `$` already separates the arguments of an instance. Refused: the output path in the name (`std:os/file.fm`), which is long and which the owner already gives; a line and a column, which the debug information already gives for the procedure; and a count of the literals of the owner (`main.func1` of Go), which follows the order of the check.
 
@@ -1004,6 +1160,7 @@ The unit, the workspace, the wave, the windows of modification, a run of the int
 - **Declaration blocks share the statement nesting limit.** Each declaration `#if` opens one level, including `else #if`: both branches contain declaration lists that later passes visit recursively. A `#foreign` block also contains declarations. Siblings and ordinary `else if` clauses consume no additional levels. Older graphs bypass the parser. Check declaration lists at snapshot installation before any checker pass can recurse, without reading expressions or procedure bodies.
 - **A walk recurses while it is shallow, then goes on with its list.** Past a fixed depth of 64 levels (`PARSE_RECURSION_DEPTH`, `CHECK_RECURSION_DEPTH`, `LOWER_RECURSION_DEPTH`, `DCE_RECURSION_DEPTH`), a walk hands the rest of the nest to its list form, so the native stack of a walk holds at most 64 of its levels and the common, shallow code costs what it cost before. The list form is the reference: both forms visit in the same order. The hidden flag `--list-walks` starts each count of depth at its limit, so each walk takes its list from the first level: the parser (`parser.list_walks_from_first_level`), the checker and the constants (`program_list_walks`), the lowering, the reads of variables and reachability. The step `list_walks` of `formulatool test` builds `src/driver` both ways, in debug and in release, compares the bytes, and runs `tests/` with the flag, so each expected error holds in the list form too. Reason for a start, not a threshold in a field: each count is compared with a constant at each level of the hottest walks, where a field would cost a load each time; the start costs nothing. The pre-scan of the lowering stays out: it only sets marks, and a floor at its first frame would put each of its items back on its list. Both forms share the code of a level: the recursive form calls the same enter and leave as the list form, around a recursive check of the operand (`check_unary_enter` and `check_unary_leave`, `check_binary_enter` and `check_binary_arithmetic`, `check_compound_enter` and `check_compound_resume`; `lower_unary_enter` and `lower_unary_leave` in the lowering). Refused: a copy of each level for the recursive form, which drifts from the list form with each change of the language. The pre-scan of the lowering only sets marks, so the point where it goes to its list changes nothing: it tests the stack address against `PRESCAN_STACK_BYTES`, because the code generator keeps a count of depth in memory across each call and that cost 10% of the walk. The read of a variable in SSA form (`lower_read_variable_recursive`, Braun et al. 2013) recurses on the predecessors of a block, as deep as a chain of join blocks is long (a chain of `else if`, a long run of `if`); past `LOWER_READ_STACK_BYTES` of the stack it goes on with `lower_read_from_predecessors`, which makes the same values in the same order, so the stack address decides the point for the same reason (a count cost 4 million instructions in a debug build of `src/driver`). Reason: a walk that always used its list cost 8% more instructions in a debug build of `src/driver`; the hybrid costs 0.3%. Refused: a depth that the stack address decides for a walk that reports errors or makes nodes, as its output would then depend on the build of the compiler.
 - **A walk of a chain of n terms costs n.** `eval_const_int` reads the right operand of a level first, the short one in a chain that the parser builds to the left, and its type only when the operator needs it, so a chain that is no constant fails at each level at once. A walk that asks a question of each level of a chain takes the answer of a level from the level below it: `check_expr` learns on its way up whether each level is an untyped integer constant (`Untyped_Answer`, kept with its node and its file, as an `#insert` checks the nodes of another file with the same indexes, and cleared at each statement), `expr_is_untyped_const_int` keeps the spine that its last walk proved, and the lowering computes the constant of each level of a deep chain once, from the bottom up (`lower_chain_constant`, `checker.eval_const_int_level`). A chain of 1,000,000 terms whose right operands are constants (`x + 1 + 2 + ...`) checks in 0.24 seconds and builds in 0.8 seconds; before, 10,000 terms took 7.7 seconds to build in debug and 14 in release. A chain of floats (`x + 1.0 + 2.0 + ...`) also runs in O(n) time and constant stack space: `is_untyped_const_numeric_expr` and `eval_const_float` use explicit stacks past `CHECK_RECURSION_DEPTH`, and `lower_arithmetic_enter` propagates `float_non_const_node` down the left spine in O(1) per term.
+- **Default saturation checks share completed operands within one validation range.** Checks run in their original order so the first failing operator reports both operands. In `1 + 1 +| 1 + 1 +| 1`, the second check must stop at the ordinary sum that the first check evaluated. A direct saturating child already has its own check. Keep complete `Constant_Int` results of successful compound operands in a temporary index by file and node. Only the integer chain walk for that range can read it, with no expected type and deferred saturation. Calls into probes, specializations, other computed elements and typed folds never inherit the index. A global node cache loses binding and width information. Folding the outermost expression first can skip a failing operand or reverse diagnostics.
 - **The evaluation of a constant expression gives the type of each operand with its value** (`Constant_Int`, `eval_const_typed`), from the bottom up, in the pass that computes the value, so each operator checks the type of its operands at once, at every level of the recursive form, of the list form and of the levels that the lowering asks (src/md/features/language.md, "A condition takes a boolean"). A leaf searches for its type only when an operator asks for it. A constant of 100,000 signs over a string gives its one error at the bottom in 0.15 seconds, and 400,000 signs cost four times the instructions of 100,000. `infer_const_explicit_type` recurses while it is shallow and goes on with a list, and `check_const_module_selectors` walks a list. Decided on 2026-12-10: refused, a walk down the operators from each level to find the type of its operand, bounded at 32 levels so that a long chain stayed linear, because a wrong operand below the bound passed the check.
 - **A value of `#run` has no nesting limit** (decided on 2026-12-11, sub-step 2 of [one_ir.md](one_ir.md)): results commit iteratively into flat `Program.constant_objects` (bytes, alignment, and relocations), and reachability, `.rodata`/`.data` emission, WASM emission, and IR lowering read them iteratively with zero recursion. Chains of 30,000 records (`tests/run_deep_values.fm`) and cyclic pointer graphs (`tests/run_pointers_and_cycles.fm`) compile cleanly, and `COMPTIME_VALUE_NEST_LIMIT` and the `interpreter_frames` check are removed.
 - **A procedure reserves 4 GiB of address space for its work** (`SSA_ARENA_SIZE`, `os.arena_reserve`): a page gets memory when it is first touched, so the reservation is the worst case of one procedure and costs nothing. A debug build needs about 500 bytes for each term of an expression: 256 MiB refused a chain of 600,000 terms.

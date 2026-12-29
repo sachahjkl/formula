@@ -1,0 +1,166 @@
+#module ir_pass_storage
+
+#import "formula:backend"
+#import "formula:checker"
+#import "formula:ir"
+#import "std:memory"
+#import "std:testing"
+
+@(test)
+fusion_uses :: proc(test: ^testing.T) {
+	storage: [8192]u64 = ---
+
+	for copies in [1, 257] {
+		arena    := memory.arena_make(memory.slice_to_bytes(storage[:]))
+		function := ir.ir_function_init(&arena, 0, 0, false)
+		block, created := ir.ir_block_add(&function)
+		if !testing.expect(test, created) do return
+		list := &function.block_instructions[block]
+		input, parameter := ir.ir_emit_to_list(&function, list, block, .Parameter, .Integer_64, 0, 0, 0, 0)
+		if !testing.expect(test, parameter) do return
+		inverted, known := ir.ir_emit_to_list(&function, list, block, .Bit_Not, .Integer_64, u32(input), 0, 0, 0)
+		if !testing.expect(test, known) do return
+
+		for _ in 0..<copies {
+			_, emitted := ir.ir_emit_to_list(&function, list, block, .Bit_And, .Integer_64, u32(inverted), u32(input), 0, 0)
+			if !testing.expect(test, emitted) do return
+		}
+
+		// One byte per value distinguishes a single use even after 256 more uses.
+		arena.buffer = arena.buffer[:arena.used + int(function.value_count)]
+		changed     := ir.opt_operations_fuse(&function, {.And_Not})
+		testing.expect_value(test, changed, copies == 1)
+		testing.expect_value(test, function.ops[list.items[2]], ir.Ir_Op.And_Not if copies == 1 else ir.Ir_Op.Bit_And)
+		testing.expect_value(test, memory.arena_remaining(&arena), 0)
+	}
+}
+
+@(test)
+pair_validation :: proc(test: ^testing.T) {
+	storage: [1024]u64
+	arena    := memory.arena_make(memory.slice_to_bytes(storage[:]))
+	function := ir.ir_function_init(&arena, 0, 0, false)
+	block, created := ir.ir_block_add(&function)
+	if !testing.expect(test, created) do return
+	list := &function.block_instructions[block]
+	base, have_base   := ir.ir_emit_to_list(&function, list, block, .Parameter, .Integer_64, 0, 0, 0, 0)
+	value, have_value := ir.ir_emit_to_list(&function, list, block, .Parameter, .Float_64, 1, 0, 0, 0)
+	if !testing.expect(test, have_base && have_value) do return
+
+	for lane in 0..<2 {
+		store, emitted := ir.ir_emit_to_list(&function, list, block, .Store, .Void, u32(base), u32(value), u32(ir.NO_VALUE), 0)
+		if !testing.expect(test, emitted) do return
+		function.constants[store] = i64(lane * 8)
+	}
+
+	// Leave room for the four tables of values_pair, but none for pair_settle.
+	space       := int(function.value_count) * (size_of(u64) + 2 * size_of(u16) + size_of(u8))
+	arena.buffer = arena.buffer[:memory.align_forward(arena.used, align_of(u64)) + space]
+	machine: backend.Machine
+	accepted := ir.values_pair(&function, &machine)
+	testing.expect(test, !accepted, "Reject pairing when validation cannot allocate its tables")
+	testing.expect_value(test, list.count, 4)
+}
+
+Phase_State :: struct {
+	phases:  int,
+	limited: bool,
+}
+
+limit_after_inlining :: proc(data: rawptr, function: ^ir.Ir_Function, label: string) -> bool {
+	state        := (^Phase_State)(data)
+	state.phases += 1
+	if state.phases != 2 do return true
+	arena := function.arena
+	mark  := memory.arena_mark(arena)
+	cfg, available := ir.ir_cfg_compute(function, arena)
+	if !available || cfg.loop_count != 1 || cfg.loop_outside_count[0] != 2 do return true
+	// The preheader needs two predecessor lists and one instruction list.
+	limit := memory.align_forward(arena.used, align_of(u32)) + 3 * int(ir.IR_LIST_INIT_CAP) * size_of(u32)
+	memory.arena_reset(arena, mark)
+	arena.buffer  = arena.buffer[:limit]
+	state.limited = true
+	return true
+}
+
+@(test)
+refresh_after_preheader :: proc(test: ^testing.T) {
+	storage: [4096]u64
+	arena    := memory.arena_make(memory.slice_to_bytes(storage[:]))
+	function := ir.ir_function_init(&arena, 0, 0, false)
+
+	for _ in 0..<4 {
+		_, created := ir.ir_block_add(&function)
+		if !testing.expect(test, created) do return
+	}
+
+	entry := &function.block_instructions[0]
+
+	for index in 0..<3 {
+		_, emitted := ir.ir_emit_to_list(&function, entry, 0, .Parameter, .Unsigned_8, u32(index), 0, 0, 0)
+		if !testing.expect(test, emitted) do return
+	}
+
+	// Both entry paths reach block 2. Its back edge makes it a loop header.
+	for index in u32(0)..<3 {
+		other      := u32(1) if index == 0 else u32(3)
+		_, emitted := ir.ir_emit_to_list(&function, &function.block_instructions[index], ir.Block_Id(index), .Branch, .Void, index, 2, other, 0)
+		if !testing.expect(test, emitted) do return
+
+		for target in u32.[2, other] {
+			if !testing.expect(test, ir.block_list_push(&arena, &function.block_predecessors[target], ir.Block_Id(index))) do return
+		}
+	}
+
+	_, returned := ir.ir_emit_to_list(&function, &function.block_instructions[3], 3, .Return, .Void, u32(ir.NO_VALUE), 0, 0, 0)
+	if !testing.expect(test, returned) do return
+	symbols: [1]checker.Symbol_Info
+	machine: backend.Machine
+	program := checker.Program {arena = &arena, symbols = symbols[:], symbol_count = 1, machine = &machine}
+	state: Phase_State
+	observer := ir.Optimize_Observer {data = &state, phase = limit_after_inlining}
+	accepted := ir.optimize_release(&function, &program, true, observer = &observer)
+	testing.expect(test, state.limited, "Reach the loop with two outside predecessors")
+	if !testing.expect(test, function.block_count == 5, "Insert the preheader before the refusal") do return
+	testing.expect_value(test, function.block_predecessors[2].items[0], ir.Block_Id(4))
+	testing.expect_value(test, function.block_instructions[4].count, 1)
+	testing.expect(test, !accepted, "Reject the function if the new CFG does not fit")
+	testing.expect_value(test, state.phases, 2)
+}
+
+@(test)
+field_mask_uses :: proc(test: ^testing.T) {
+	for full in bool.[false, true] do merge_field_mask(test, full)
+}
+
+merge_field_mask :: proc(test: ^testing.T, full: bool) {
+	storage: [1024]u64
+	arena    := memory.arena_make(memory.slice_to_bytes(storage[:]))
+	function := ir.ir_function_init(&arena, 0, 0, false)
+	block, created := ir.ir_block_add(&function)
+	if !testing.expect(test, created) do return
+	list := &function.block_instructions[block]
+	word, parameter := ir.ir_emit_to_list(&function, list, block, .Parameter, .Integer_64, 0, 0, 0, 0)
+	one, have_one   := ir.ir_constant_new(&function, .Integer_64, 1)
+	mask, have_mask := ir.ir_constant_new(&function, .Integer_64, -3)
+	if !testing.expect(test, parameter && have_one && have_mask) do return
+
+	for _ in 0..<2 {
+		set, written := ir.ir_emit_to_list(&function, list, block, .Bit_Or, .Integer_64, u32(word), u32(one), 0, 0)
+		if !testing.expect(test, written) do return
+		clear, cleared := ir.ir_emit_to_list(&function, list, block, .Bit_And, .Integer_64, u32(set), u32(mask), 0, 0)
+		if !testing.expect(test, cleared) do return
+		word = clear
+	}
+
+	// Fit the existing reserve for use counts, flags and masks. A full instruction list needs one more allocation.
+	if full do list.capacity = list.count
+	count       := function.value_count
+	end         := memory.align_forward(arena.used, align_of(u64)) + (2 * int(count) + 16) * size_of(u64) + int(count) * size_of(bool)
+	arena.buffer = arena.buffer[:memory.align_forward(end, align_of(ir.Value_Id)) + int(ir.IR_LIST_INIT_CAP) * size_of(ir.Value_Id)]
+	changed, accepted := ir.opt_field_writes(&function)
+	testing.expect_value(test, function.value_count, count + 2)
+	testing.expect_value(test, list.count, u32(5) if full else u32(6))
+	testing.expect_value(test, accepted, !full)
+	if !full do testing.expect(test, changed, "Reuse the reserved counts for the new mask")
+}

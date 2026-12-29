@@ -11,7 +11,6 @@
 #import "std:os"
 #import "std:slice"
 #import "std:strings"
-#import "std:threads"
 #import "std:lang/lexer"
 #import "std:lang/parser"
 #import "../trace"
@@ -120,6 +119,17 @@ warn_deprecated_calls :: proc(found: ^Found_Diagnostics) {
 	}
 }
 
+@(private = "file")
+observe_configuration_read :: proc(data: rawptr, resolved_path: string) {
+	observe_host_read((^Program)(data), resolved_path, .Source)
+}
+
+@(private = "file")
+configuration_read_observer :: proc(p: ^Program) -> editorconfig.Read_Observer {
+	if p.host_read == nil do return {}
+	return {read = observe_configuration_read, data = rawptr(p)}
+}
+
 // The text check and all copies of the snapshot must see the same EditorConfig values.
 @(private)
 capture_analysis_settings :: proc(p: ^Program) -> bool {
@@ -132,7 +142,7 @@ capture_analysis_settings :: proc(p: ^Program) -> bool {
 		return false
 	}
 	if p.source_table == nil && !p.sealed_inputs {
-		configuration: editorconfig.Cache
+		configuration := editorconfig.Cache {observer = configuration_read_observer(p)}
 		defer editorconfig.destroy(&configuration)
 		cache := p.analysis_configuration
 		if cache == nil do cache = &configuration
@@ -197,7 +207,7 @@ prepare_analysis :: proc(p: ^Program) -> bool {
 		storage_error(p, file, 0, "cannot allocate file analysis policies", "E5004")
 		return false
 	}
-	configuration: editorconfig.Cache
+	configuration := editorconfig.Cache {observer = configuration_read_observer(p)}
 	defer editorconfig.destroy(&configuration)
 	cache := p.analysis_configuration
 	if cache == nil do cache = &configuration
@@ -246,27 +256,24 @@ Analysis_Worker :: struct {
 }
 
 @(private = "file")
-analysis_worker :: proc "contextless" (data: rawptr) {
-	push_context () {
-		worker  := (^Analysis_Worker)(data)
-		scratch := memory.growing_arena_make(os.page_allocator(), ANALYSIS_SCRATCH_BYTES)
-		defer memory.growing_arena_destroy(&scratch)
+analysis_worker :: proc(data: rawptr) {
+	worker  := (^Analysis_Worker)(data)
+	scratch := memory.growing_arena_make(os.page_allocator(), ANALYSIS_SCRATCH_BYTES)
+	defer memory.growing_arena_destroy(&scratch)
 
-		for {
-			index := worker.next_file.add(1, .Relaxed)
-			if int(index) >= len(worker.files) do break
-			file_index := File_Id(index)
-			program    := worker.program
-			policy     := program.files[index].analysis
-			if policy == nil || !file_gets_warnings(program, file_index) do continue
-			found  := Found_Diagnostics {.program, items = {allocator = worker.allocator}}
-			result := &worker.files[index]
-			result.callbacks_ran = analyze_rules(&found, file_index, policy, memory.growing_arena_allocator(&scratch), &result.deferred)
-			result.items         = found.items.data[:found.items.count]
-			memory.growing_arena_clear(&scratch)
-		}
+	for {
+		index := worker.next_file.add(1, .Relaxed)
+		if int(index) >= len(worker.files) do break
+		file_index := File_Id(index)
+		program    := worker.program
+		policy     := program.files[index].analysis
+		if policy == nil || !file_gets_warnings(program, file_index) do continue
+		found  := Found_Diagnostics {.program, items = {allocator = worker.allocator}}
+		result := &worker.files[index]
+		result.callbacks_ran = analyze_rules(&found, file_index, policy, memory.growing_arena_allocator(&scratch), &result.deferred)
+		result.items         = found.items.data[:found.items.count]
+		memory.growing_arena_clear(&scratch)
 	}
-
 }
 
 // Only the command that assembled a built-in-only registry enables this path.
@@ -290,7 +297,7 @@ analyze_files_parallel :: proc(program: ^Program, scratch: ^memory.Growing_Arena
 	if !allocated do return nil
 	next_file: Atomic(u32)
 	workers: [MAX_COMPILER_THREADS]Analysis_Worker
-	handles: [MAX_COMPILER_THREADS]threads.Thread
+	worker_threads: [MAX_COMPILER_THREADS]Compiler_Worker
 
 	for index in 0..<worker_count {
 		arena, ready := program_worker_arena(program, index)
@@ -303,15 +310,14 @@ analyze_files_parallel :: proc(program: ^Program, scratch: ^memory.Growing_Arena
 	spawned := 0
 
 	for index in 1..<worker_count {
-		handle := profile_spawn(profile, spawned, index, analysis_worker, rawptr(&workers[index])) or_break
-		handles[spawned] = handle
-		spawned         += 1
+		if !compiler_worker_spawn(&worker_threads[spawned], profile, spawned, index, analysis_worker, rawptr(&workers[index])) do break
+		spawned += 1
 	}
 
 	main_start := profile_time(profile)
 	candidates := quality_index_private_procedures(program, memory.growing_arena_allocator(scratch))
 	analysis_worker(rawptr(&workers[0]))
-	profile_join(profile, .Check, handles[:spawned], main_start)
+	compiler_worker_join(worker_threads[:spawned], profile, .Check, main_start)
 	quality_mark_private_procedures(program, candidates)
 	return files
 }
@@ -531,8 +537,7 @@ warn_unread_variables :: proc(found: ^Found_Diagnostics, sym: ^Symbol_Info) {
 }
 
 // Gives "the value written to `flags` is never read" for each variable of the body of `sym` with a write that no path
-// reads (`Local_Info.dead_write`, src/checker/flow.fm), at the name that the write writes, with the line of the next
-// write of the variable when the body has one.
+// reads. Only a replacement recorded on a path through that write can supply its note.
 @(private = "file")
 warn_dead_writes :: proc(found: ^Found_Diagnostics, sym: ^Symbol_Info) {
 	p := found.program
@@ -540,15 +545,14 @@ warn_dead_writes :: proc(found: ^Found_Diagnostics, sym: ^Symbol_Info) {
 
 	for lid := sym.kind_data.procedure.first_local; lid < sym.kind_data.procedure.first_local + sym.kind_data.procedure.local_count; lid += 1 {
 		local := &p.locals[lid]
-		if local.dead_write == 0 || int(local.dead_write) >= len(f.ast.nodes) do continue
-		// A pointer to the variable can read the write.
-		if variable_address_taken(f, local.name, sym.span_start, sym.span_end) do continue
+		if local.dead_write == 0 || local.dead_write == FLOW_EXPOSED_LOCAL || int(local.dead_write) >= len(f.ast.nodes) do continue
 		token_index := f.ast.nodes[local.dead_write].token
 		if int(token_index) >= len(f.ast.tokens) do continue
 		token := f.ast.tokens[token_index]
 		note  := ""
-		if next := next_write_token(f, token_index, local.name, sym.span_end); next != 0 {
-			note = line_note(p, "the next write is at line ", file_location_of(p, sym.file_index, f.ast.tokens[next].start).line)
+		if local.dead_write_replacement != 0 && local.dead_write_replacement != FLOW_UNPROVEN_REPLACEMENT {
+			next := f.ast.nodes[local.dead_write_replacement].token
+			note  = line_note(p, "the next write is at line ", file_location_of(p, sym.file_index, f.ast.tokens[next].start).line)
 		}
 		found_add(found, sym.file_index, .Dead_Write, token.start, token.length, named_message(p, "the value written to ", local.name, " is never read"), note)
 	}
@@ -569,31 +573,6 @@ line_note :: proc(p: ^Program, before: string, line: int) -> string {
 	_, _  = strings.builder_write_string(&note, before)
 	_, _  = strings.builder_write_bytes(&note, digits[len(digits) - count:])
 	return strings.to_string(&note)
-}
-
-// True when a token of the kind `kind` assigns the name before it: `=`, `+=` and the other compound assignments.
-@(private = "file")
-token_kind_assigns :: proc(kind: lexer.Token_Kind) -> bool {
-	#partial switch kind {
-	case .Assign, .Plus_Assign, .Minus_Assign, .Star_Assign, .Slash_Assign, .Percent_Assign, .Percent_Percent_Assign, .Ampersand_Assign, .Pipe_Assign, .Tilde_Assign, .Ampersand_Tilde_Assign, .Shift_Left_Assign, .Shift_Right_Assign, .Logical_And_Assign, .Logical_Or_Assign:
-		return true
-	}
-	return false
-}
-
-// The first token after `after` and before the byte `end` that names `name` as the target of an assignment
-// (`name =`, `name +=`), or 0. It reads the text: a variable of the same name in an inner scope can be the one.
-@(private = "file")
-next_write_token :: proc(file: ^Source_File, after: u32, name: string, end: u32) -> u32 {
-	tokens := file.ast.tokens
-
-	for index := int(after) + 1; index + 1 < len(tokens) && tokens[index].start < end; index += 1 {
-		token := tokens[index]
-		if token.kind != .Identifier || !token_kind_assigns(tokens[index + 1].kind) do continue
-		if lexer.token_value(file.ast.source, token, file.ast.names) == name do return u32(index)
-	}
-
-	return 0
 }
 
 // The count of the names `name` in the tokens of `file` between the bytes `start` and `end`.

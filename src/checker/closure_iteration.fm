@@ -1,0 +1,1014 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+
+Closure_Iteration :: struct {
+	graph: ^Closure_Array_Loop,
+	depth, local_limit, post: u32,
+	limit, first_index:       u64,
+	skip, enter, fixed, full, normal, range_loop, condition_loop, ordered_elements: bool,
+}
+
+@(private = "file")
+Closure_Iteration_Local :: struct {
+	local: u32,
+	current, checkpoint, continued, exited: Closure_Value,
+}
+
+@(private = "file")
+Closure_Iteration_Arenas :: struct {
+	arenas:  [2]memory.Growing_Arena,
+	current: int,
+}
+
+@(private = "file")
+closure_iteration_arenas_make :: proc() -> Closure_Iteration_Arenas {
+	return {arenas = [2]memory.Growing_Arena {
+			memory.growing_arena_make(os.page_allocator()),
+			memory.growing_arena_make(os.page_allocator()),
+		}}
+}
+
+@(private = "file")
+closure_iteration_arenas_destroy :: proc(pair: ^Closure_Iteration_Arenas) {
+	for &arena in pair.arenas do memory.growing_arena_destroy(&arena)
+}
+
+@(private = "file")
+closure_iteration_rotate :: proc(pair: ^Closure_Iteration_Arenas) -> ^memory.Growing_Arena {
+	pair.current = 1 - pair.current
+	next        := &pair.arenas[pair.current]
+	memory.growing_arena_clear(next)
+	return next
+}
+
+@(private = "file")
+Closure_Iteration_Reference :: struct {
+	local:    u32,
+	previous: bool,
+}
+
+Closure_Iteration_State :: struct {
+	parent: ^Closure_Iteration_State,
+	depth, index_symbol: u32,
+	file: File_Id,
+	first_index, generation, boundary: u64,
+	reverse, ordered_elements, stopped, back_edge: bool,
+	origins:        collections.Stack(Closure_Iteration_Origin),
+	origin_storage: ^memory.Growing_Arena,
+	locals:         []Closure_Iteration_Local,
+	has_continue, has_exit: bool,
+	continues, exits:       Closure_Iteration_Arenas,
+	references:     collections.Stack(Closure_Iteration_Reference),
+	returns:        collections.Stack(Closure_Loop_Exit),
+	return_storage: Closure_Iteration_Arenas,
+}
+
+LOCAL_EXPOSURE_FLAGS :: Local_Flags {.Stable_Range_Index, .Exposed_Condition}
+
+closure_expose_local :: proc(bc: ^Body_Checker, local: u32) {
+	info  := closure_local(bc, local)
+	flags := info.flags - {.Stable_Range_Index}
+	if type_id_valid(bc.program, info.type_id) && bc.program.types[info.type_id].kind == .Bool do flags += { .Exposed_Condition }
+	if flags == info.flags do return
+	// A nested probe borrows even the locals created by its parent.
+	if probe := bc.program.expression_probe; probe != nil && bc.closure_frame == nil &&
+	(local < probe.entry.locals || (int(local) >= probe.local_ceiling && int(local) < probe.local_ceiling + probe.borrowed_slots)) {
+		if !collections.stack_push(&probe.local_changes, { .local, exposure = info.flags & LOCAL_EXPOSURE_FLAGS }) {
+			p := bc.program
+			storage_error(p, bc.file_index, p.place_token, "the checker cannot save a borrowed local's exposure", "E5004")
+			return
+		}
+	}
+	info.flags = flags
+}
+
+// An indirect write can change a range index or a Boolean argument.
+closure_expose_scalar :: proc(bc: ^Body_Checker, expression: u32) {
+	p := bc.program
+	file, node := expression_source(p, bc.file_index, expression)
+	if node == parser.NO_NODE || p.files[file].ast.nodes[node].kind != .Expr_Ident do return
+	symbol := p.files[file].node_symbols[node]
+	if symbol >= LOCAL_SYMBOL_BASE && closure_valid_local(bc, symbol - LOCAL_SYMBOL_BASE) {
+		closure_expose_local(bc, symbol - LOCAL_SYMBOL_BASE)
+	}
+}
+
+closure_stable_index :: proc(bc: ^Body_Checker, file: File_Id, node: u32, required := TYPE_INVALID) -> u32 {
+	f := bc.program.files[file]
+	if node == parser.NO_NODE || f.ast.nodes[node].kind != .Expr_Ident do return 0
+	index := f.node_symbols[node]
+	if index < LOCAL_SYMBOL_BASE || index - LOCAL_SYMBOL_BASE >= bc.program.local_count do return 0
+	info := closure_local(bc, index - LOCAL_SYMBOL_BASE)
+	if info == nil || .Stable_Range_Index not_in info.flags do return 0
+	if required != TYPE_INVALID && info.type_id != required do return 0
+	return index
+}
+
+closure_range_owner :: proc(bc: ^Body_Checker, file: File_Id, node: u32) -> ^Closure_Iteration_State {
+	if bc.closure_iteration == nil do return nil
+	expansion: ^Closure_Expansion
+	if bc.closure_run != nil do expansion = bc.closure_run.expansion
+	owner_file, operand := file, node
+
+	for {
+		index := closure_stable_index(bc, owner_file, operand)
+		if index == 0 do return nil
+
+		for state := bc.closure_iteration; state != nil; state = state.parent {
+			if state.file == owner_file && state.index_symbol == index do return state
+		}
+
+		// Only an active expansion can identify its parameter with the caller's index.
+		if expansion == nil do return nil
+
+		for argument in expansion.arguments {
+			if argument.local_id != index - LOCAL_SYMBOL_BASE do continue
+			if argument.is_default || argument.is_var_elem || argument.arg_node == parser.NO_NODE do return nil
+			owner_file, operand = argument.arg_file, argument.arg_node
+			break
+		}
+
+		expansion = expansion.parent
+	}
+}
+
+closure_parameter_truth :: proc(bc: ^Body_Checker, view: Semantic_View, node: u32) -> Completion_Truth {
+	if bc.closure_run == nil || bc.closure_frame == nil || semantic_node(view, node).kind != .Expr_Ident do return .Unknown
+	symbol := semantic_symbol(view, node)
+	if symbol < LOCAL_SYMBOL_BASE do return .Unknown
+	info := closure_local(bc, symbol - LOCAL_SYMBOL_BASE)
+	if info == nil || info.is_ref || .Exposed_Condition in info.flags do return .Unknown
+	return info.condition
+}
+
+closure_branch_test :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step) -> Completion_Truth {
+	if bc.closure_iteration == nil && bc.closure_run == nil do return .Unknown
+	p := bc.program
+	f := p.files[step.file]
+	if step.expected_truth != .Unknown && bc.closure_run != nil {
+		truth := completion_truth(semantic_view(p, step.file), step.source, replay = bc)
+		return completion_case_truth(step.expected_truth, truth)
+	}
+	clause := f.ast.nodes[step.node]
+	if clause.kind != .Stmt_If && clause.kind != .If_Clause do return .Unknown
+	if clause.a == parser.NO_NODE do return .Unknown
+	if bc.closure_run != nil {
+		truth := completion_truth(semantic_view(p, step.file), clause.a, replay = bc)
+		if truth != .Unknown do return truth
+	}
+	return closure_range_truth(bc, step.file, clause.a)
+}
+
+// A cycle can repeat only until the first equality that changes its answer.
+closure_range_truth :: proc(bc: ^Body_Checker, file: File_Id, node: u32) -> Completion_Truth {
+	if bc.closure_iteration == nil do return .Unknown
+	p    := bc.program
+	f    := p.files[file]
+	test := f.ast.nodes[node]
+	if test.kind != .Expr_Binary || f.ast.tokens[test.token].kind != .Equal_Equal || f.node_symbols[node] != 0 do return .Unknown
+	state    := closure_range_owner(bc, file, test.a)
+	compared := test.b
+	if state == nil {
+		state = closure_range_owner(bc, file, test.b)
+		if state == nil do return .Unknown
+		compared = test.a
+	}
+	local := closure_local(bc, state.index_symbol - LOCAL_SYMBOL_BASE)
+	value := loop_checked_bound(p, file, compared)
+	if !closure_loop_bound_fits(p, value, type_is_signed(p, local.type_id)) do return .Unknown
+	match := state.first_index - u64(value.value) if state.reverse else u64(value.value) - state.first_index
+	if match >= state.generation do state.boundary = min(state.boundary, match)
+	return .True if state.generation == match else .False
+}
+
+@(private = "file")
+Closure_Iteration_Origin :: struct {
+	file:   File_Id,
+	node:   u32,
+	origin: Closure_Copy,
+}
+
+// The same reslice can advance on each back edge. Cover all remaining
+// starts with one range. A snapshot of the old header must stay exact.
+closure_iteration_origin :: proc(bc: ^Body_Checker, node: u32, copy: Closure_Copy, stride: u32) -> Closure_Copy {
+	state     := bc.closure_iteration
+	back_edge := state.back_edge
+
+	for state.parent != nil {
+		state      = state.parent
+		back_edge |= state.back_edge
+	}
+
+	if !back_edge do return copy
+
+	for entry in state.origins.items[:state.origins.count] {
+		if entry.node != node || entry.file != bc.file_index do continue
+		origin := entry.origin
+		if closure_copy_equal(&origin, &copy) do return copy
+		if origin.local != copy.local || origin.offset >= copy.offset do continue
+		distance := u64(copy.offset - origin.offset)
+		if !closure_span_equal(closure_shift_span(closure_alias_span(&origin), i64(distance)), closure_alias_span(&copy)) do continue
+		if distance % u64(stride) != 0 || distance / u64(stride) + u64(copy.view.extent) > u64(origin.view.extent) do continue
+		result := origin
+		result.view.start_range  = origin.view.extent - 1
+		result.view.length       = origin.view.extent
+		result.view.uncertain    = true
+		result.view.exact_length = false
+		return result
+	}
+
+	saved := bc.closure_scratch
+	bc.closure_scratch = state.origin_storage
+	defer bc.closure_scratch = saved
+	origin     := copy
+	origin.next = nil
+	origin.span = closure_retain_span(bc, copy.span)
+	origin.projection = closure_retain_projection(bc, copy.projection)
+	if !closure_transfer_refused(bc) {
+		_ = closure_transfer_push(bc, &state.origins, Closure_Iteration_Origin {bc.file_index, node, origin})
+	}
+	return copy
+}
+
+closure_record_return :: proc(bc: ^Body_Checker, kind: Closure_Deferred_Kind, node, token, index: u32,
+	projection := u32(0), place := NO_INDEX_U32) {
+	recording := bc.closure_defer_recording
+	if recording == nil || recording.owner != bc do return
+	if recording.procedure {
+		if !closure_records_procedure(bc) do return
+	} else if !recording.iterations do return
+	// A later operand can start another return before this one reaches cleanup.
+	target := &bc.closure_return
+	slot   := NO_INDEX_U32
+	if recording.procedure || target.depth != 0 {
+		slot = target.pending
+		target.pending += 1
+		target.peak     = max(target.peak, target.pending)
+	}
+	_ = closure_defer_append(bc, {file = bc.file_index, .node, .kind, source = token, result_index = index, pending_slot = slot,
+			result = projection, expansion_depth = target.depth, return_place = place if recording.procedure else token }, false)
+}
+
+closure_record_return_values :: proc(bc: ^Body_Checker, node, token, index: u32, actual: Type_Id, place := NO_INDEX_U32) {
+	info  := &bc.program.types[actual]
+	count := info.field_count if info.kind == .Tuple else u32(1)
+
+	for projection in 0..<count {
+		closure_record_return(bc, .Return_Value, node, token, index + projection, projection, place)
+	}
+}
+
+closure_iteration_return :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step) {
+	// A procedure slot reaches the escape check only through its return end.
+	if step.pending_slot != NO_INDEX_U32 || step.return_place == NO_INDEX_U32 do return
+	if step.kind == .Return_Value {
+		// The first projection checks the entire operand. Implicit values have no operand.
+		if step.result != 0 do return
+		check_return_value_captures(bc, step.node, step.return_place, step.result_index)
+	} else if closure_value_escapes(bc.program, closure_local(bc, step.node).type_id, closure_iteration_value(bc, step.node)) {
+		program_error(bc.program, step.file, step.source, "cannot return closure that captures local variables", "E5051")
+	}
+}
+
+@(private)
+closure_iteration_value :: proc(bc: ^Body_Checker, local: u32) -> Closure_Value {
+	storage, _ := collections.map_get(&bc.closure_storage, local)
+	return {holds = closure_local(bc, local).holds_local_closure, .storage}
+}
+
+closure_iteration_jump :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step) {
+	state := bc.closure_iteration
+
+	for state != nil && state.depth != step.source do state = state.parent
+
+	if state == nil do return
+	work := bc.closure_scratch
+	memory.growing_arena_scope(work)
+	defer bc.closure_scratch = work
+	next := closure_iteration_rotate(&state.continues if step.if_exit else &state.exits)
+
+	for &slot in state.locals {
+		bc.closure_scratch = work
+		value  := closure_iteration_value(bc, slot.local)
+		target := &slot.continued if step.if_exit else &slot.exited
+		if (state.has_continue if step.if_exit else state.has_exit) {
+			value = closure_join_values(bc, target^, value, closure_local(bc, slot.local).type_id)
+		}
+		bc.closure_scratch = next
+		value.storage      = closure_retain_captures(bc, value.storage, replay = true)
+		if closure_transfer_refused(bc) do return
+		target^ = value
+	}
+
+	if step.if_exit do state.has_continue = true
+	else do state.has_exit = true
+}
+
+// A return from a nested replay still belongs to the surrounding checked loop.
+closure_iteration_save_return :: proc(bc: ^Body_Checker, site: Closure_Loop_Exit) {
+	state := bc.closure_iteration
+
+	for state.parent != nil do state = state.parent
+
+	work := bc.closure_scratch
+	memory.growing_arena_scope(work)
+	defer bc.closure_scratch = work
+	index := 0
+
+	for index < int(state.returns.count) {
+		entry := &state.returns.items[index]
+		if entry.file == site.file && entry.token == site.token do break
+		index += 1
+	}
+
+	if index == int(state.returns.count) &&
+	!closure_transfer_push(bc, &state.returns, Closure_Loop_Exit {file = site.file, token = site.token}) do return
+	stored  := &state.returns.items[index].sources
+	sources := closure_copy_union(bc, stored^, site.sources)
+	if closure_transfer_refused(bc) || sources == stored^ do return
+	stored^ = sources
+	bc.closure_scratch = closure_iteration_rotate(&state.return_storage)
+
+	for &entry in state.returns.items[:state.returns.count] {
+		entry.sources = closure_retain_captures(bc, entry.sources, replay = true)
+		if closure_transfer_refused(bc) do return
+	}
+}
+
+closure_iteration_save_reference :: proc(bc: ^Body_Checker, local: u32, previous: bool) -> bool {
+	return closure_transfer_push(bc, &bc.closure_iteration.references, Closure_Iteration_Reference {.local, .previous})
+}
+
+@(private = "file")
+closure_iteration_restore_references :: proc(bc: ^Body_Checker, state: ^Closure_Iteration_State) {
+	for state.references.count != 0 {
+		state.references.count -= 1
+		change := state.references.items[state.references.count]
+		info   := closure_local(bc, change.local)
+		if change.previous do info.flags += { .Capture_Reference }
+		else do info.flags -= { .Capture_Reference }
+	}
+}
+
+@(private = "file")
+Closure_Iteration_Input :: struct {
+	node:  u32,
+	value: Closure_Value,
+}
+
+Closure_Iteration_Bounds :: struct {
+	minimum, maximum: u64,
+}
+
+// Each replay snapshots the input headers again. Their backing fields remain live.
+closure_iteration_inputs :: proc(bc: ^Body_Checker, node: u32, limit: u64,
+	inputs: ^collections.Stack(Closure_Iteration_Input) = nil) -> Closure_Iteration_Bounds {
+	p         := bc.program
+	f         := p.files[bc.file_index]
+	statement := f.ast.nodes[node]
+	zip       := statement.kind == .Stmt_For_Zip
+	bounds    := Closure_Iteration_Bounds {limit, limit}
+
+	for input := statement.b; input != parser.NO_NODE; input = f.ast.nodes[input].next {
+		layout       := &p.types[type_unwrap_distinct(p, f.node_types[input])]
+		input_bounds := Closure_Iteration_Bounds {maximum = ~u64(0)}
+		views: ^Closure_Copy
+		if layout.kind == .Slice || layout.kind == .Pointer {
+			if layout.kind == .Slice || inputs != nil do views = closure_indirect_storage(bc, input)
+			if closure_transfer_refused(bc) do return {}
+			if inputs != nil && !closure_transfer_push(bc, inputs, Closure_Iteration_Input { input, { storage = views } }) do return {}
+			if layout.kind == .Pointer {
+				pointee := &p.types[type_unwrap_distinct(p, layout.element_type)]
+				if pointee.kind == .Array do layout = pointee
+			}
+		}
+		// The snapshot keeps all columns. Only the length header counts turns.
+		if layout.kind == .Slice && layout.is_soa {
+			views = closure_column_lengths(bc, layout, views)
+			if closure_transfer_refused(bc) do return {}
+		}
+		if layout.kind == .Slice && views != nil {
+			input_bounds = {minimum = ~u64(0)}
+
+			for view := views; view != nil; view = view.next {
+				maximum := u64(view.view.length) if closure_valid_local(bc, view.local) || view.view.bounded else ~u64(0)
+				minimum := maximum if view.view.exact_length else 0
+				input_bounds.minimum = min(input_bounds.minimum, minimum)
+				input_bounds.maximum = max(input_bounds.maximum, maximum)
+			}
+		} else if layout.kind == .Array {
+			length      := u64(layout.array_length)
+			input_bounds = {length, length}
+		}
+		bounds.minimum = min(bounds.minimum, input_bounds.minimum)
+		bounds.maximum = min(bounds.maximum, input_bounds.maximum)
+		if !zip do break
+	}
+
+	return bounds
+}
+
+@(private = "file")
+closure_iteration_equal :: proc(left, right: Closure_Value) -> bool {
+	return left.holds == right.holds && closure_copies_equal(left.storage, right.storage)
+}
+
+// Keep the incoming journal live until the last allocation succeeds.
+@(private = "file")
+closure_iteration_stage_stack :: proc(source: ^collections.Stack($Item), extra: u32, staged: ^collections.Stack(Item)) -> bool {
+	if source.capacity - source.count >= extra do return true
+	requested := u64(source.count) + u64(extra)
+	if requested > u64(U32_MAX) do return false
+	doubled   := u64(source.capacity) * 2 if source.capacity != 0 else u64(collections.STACK_FIRST_CAPACITY)
+	capacity  := max(requested, min(doubled, u64(U32_MAX)))
+	allocator := source.allocator
+	if allocator.procedure == nil do allocator = context.allocator
+	items, error := memory.make_slice_non_zeroed(Item, int(capacity), allocator)
+	if error != .None do return false
+
+	for index in 0..<source.count do items[index] = source.items[index]
+
+	staged^ = {items = raw_data(items), capacity = u32(capacity), count = source.count, .allocator, grown = true}
+	return true
+}
+
+@(private = "file")
+closure_iteration_publish :: proc(bc: ^Body_Checker, state: ^Closure_Iteration_State,
+	locals: []Closure_Iteration_Local, output: ^memory.Growing_Arena, token: u32) {
+	if closure_transfer_refused(bc) do return
+	p := bc.program
+	storage_slots := 0
+	changes       := u32(0)
+
+	for &slot in locals {
+		incoming, stored := collections.map_get(&bc.closure_storage, slot.local)
+		if closure_copies_equal(incoming, slot.current.storage) do slot.current.storage = incoming
+		info := closure_local(bc, slot.local)
+		sources: ^Closure_Copy
+		if bc.closure_loop != nil {
+			previous, _ := collections.map_get(&bc.closure_loop.locals, slot.local)
+			sources      = previous.sources
+		}
+		if !stored && slot.current.storage != nil do storage_slots += 1
+		if incoming != slot.current.storage || info.holds_local_closure != slot.current.holds ||
+		info.closure_write_depth != 0 || sources != nil do changes += 1
+	}
+
+	returns := state.returns.items[:state.returns.count]
+
+	temporary         := bc.closure_scratch
+	bc.closure_scratch = output
+	defer bc.closure_scratch = temporary
+	program\ _mark := memory.arena_mark(p.arena)
+	output\  _mark := memory.growing_arena_mark(output)
+	journal: collections.Stack(Closure_Change)
+	exits: collections.Stack(Closure_Loop_Exit)
+	published := false
+	defer if !published {
+		collections.stack_release(&journal)
+		collections.stack_release(&exits)
+		if output != nil do memory.growing_arena_reset(output, output_mark)
+		memory.arena_reset(p.arena, program_mark)
+	}
+
+	for &slot in locals {
+		incoming := closure_iteration_value(bc, slot.local)
+		if incoming.storage != slot.current.storage do slot.current.storage = closure_retain_captures(bc, slot.current.storage, replay = true)
+		if closure_transfer_refused(bc) do return
+	}
+
+	for &entry in returns {
+		entry.sources = closure_retain_captures(bc, entry.sources, replay = true)
+		if closure_transfer_refused(bc) do return
+	}
+
+	if (bc.closure_branches != nil && !closure_iteration_stage_stack(&bc.closure_journal, changes, &journal)) ||
+	(len(returns) != 0 && !closure_iteration_stage_stack(&bc.closure_loop.exits, state.returns.count, &exits)) {
+		storage_error(p, bc.file_index, token, "the checker cannot retain the loop journal", "E5004")
+		return
+	}
+	// Reserve the caller's map last. There are no allocations after it succeeds.
+	if !closure_reserve_bindings(bc, storage_slots, 0, 0, token) do return
+	if journal.grown {
+		collections.stack_release(&bc.closure_journal)
+		bc.closure_journal = journal
+	}
+	if exits.grown {
+		collections.stack_release(&bc.closure_loop.exits)
+		bc.closure_loop.exits = exits
+	}
+	published = true
+
+	for slot in locals do closure_set(bc, slot.local, slot.current.holds, 0, nil, slot.current.storage)
+
+	for entry in returns do _ = collections.stack_push(&bc.closure_loop.exits, entry)
+}
+
+// A generation borrows the checker bindings. Roll it back before installing
+// the next input, so declarations and references never survive a back edge.
+closure_replay_iteration :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, fallback := false) {
+	head := steps[0]
+	loop := head.iteration
+	if !loop.enter || closure_transfer_refused(bc) do return
+	p := bc.program
+	saved_file   := bc.file_index
+	bc.file_index = head.file
+	defer bc.file_index = saved_file
+	node := &p.files[head.file].ast.nodes[head.node]
+	back_edge_only := false
+	if loop.condition_loop && bc.closure_run != nil && !fallback {
+		condition := completion_truth(semantic_view(p, head.file), node.b, replay = bc)
+		if condition == .False do return
+		back_edge_only = condition == .True
+		loop.skip     &= !back_edge_only
+	}
+	token      := node.token
+	invocation := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&invocation)
+	output := bc.closure_scratch
+	bc.closure_scratch = &invocation
+	defer bc.closure_scratch = output
+	inputs := walk_stack_make([]Closure_Iteration_Input {})
+	defer collections.stack_release(&inputs)
+	if loop.post > 1 && steps[1].kind == .Loop_Elements {
+		bounds: Closure_Iteration_Bounds
+		push_context (temp_allocator = os.page_allocator()) {
+			bounds = closure_iteration_inputs(bc, head.node, loop.limit, &inputs)
+		}
+		loop.limit = bounds.maximum
+		loop.fixed = bounds.minimum == bounds.maximum
+		loop.skip  = !loop.fixed
+		if loop.limit == 0 || closure_transfer_refused(bc) do return
+	}
+
+	buffer := walk_stack_make([]Closure_Iteration_Local {})
+	defer collections.stack_release(&buffer)
+	first := loop.local_limit
+	cells := u32(0)
+	if frame := bc.closure_frame; frame != nil {
+		first = frame.first
+		cells = u32(len(frame.cells))
+	} else {
+		for binding in body_bindings(bc)[:bc.scope_count] {
+			if !binding.is_scope_param do first = min(first, binding.local_id)
+		}
+
+		for entry in bc.closure_storage.entries {
+			if entry.state == .Occupied do first = min(first, entry.key)
+		}
+	}
+
+	// Cells belong to the caller and survive every back edge.
+	for index in first..<loop.local_limit + cells {
+		local := index
+		if index >= loop.local_limit do local = closure_cell_base(p) + (index - loop.local_limit)
+		if !closure_value_type(p, closure_local(bc, local).type_id) do continue
+		value := closure_iteration_value(bc, local)
+		if !closure_transfer_push(bc, &buffer, Closure_Iteration_Local { .local, current = value, checkpoint = value, exited = value }) do return
+	}
+
+	// A temporary column array stays live across turns, unlike the row binding.
+	if loop.post > 1 && steps[1].kind == .Loop_Elements && node.kind != .Stmt_For_Zip {
+		input := &p.types[type_unwrap_distinct(p, p.files[head.file].node_types[node.b])]
+		if input.kind == .Array && input.is_soa && !expr_is_lvalue(p, head.file, node.b) {
+			iterator := loop.local_limit + 2
+			value    := closure_iteration_value(bc, iterator)
+			if !closure_transfer_push(bc, &buffer, Closure_Iteration_Local { local = iterator, current = value, checkpoint = value, exited = value }) do return
+		}
+	}
+	// The enclosing expression can skip even a nonempty range.
+	loop.skip |= head.optional || fallback
+	state     := Closure_Iteration_State {parent = bc.closure_iteration, depth = loop.depth, locals = buffer.items[:buffer.count], has_exit = loop.skip}
+	state.file = head.file
+	state.first_index = loop.first_index
+	state.reverse     = (node.flags & parser.NODE_FLAG_REVERSE) != 0
+	if loop.range_loop {
+		state.index_symbol = p.files[head.file].node_symbols[head.node]
+	} else if loop.ordered_elements {
+		state.index_symbol     = LOCAL_SYMBOL_BASE + loop.local_limit + 1
+		state.ordered_elements = true
+		if state.reverse do state.first_index = loop.limit - 1
+	}
+	state.origin_storage = &invocation
+	state.origins        = walk_stack_make([]Closure_Iteration_Origin {})
+	state.references     = walk_stack_make([]Closure_Iteration_Reference {})
+	state.returns        = walk_stack_make([]Closure_Loop_Exit {})
+	state.continues      = closure_iteration_arenas_make()
+	state.exits = closure_iteration_arenas_make()
+	state.return_storage = closure_iteration_arenas_make()
+	defer collections.stack_release(&state.origins)
+	defer collections.stack_release(&state.references)
+	defer collections.stack_release(&state.returns)
+	defer closure_iteration_arenas_destroy(&state.continues)
+	defer closure_iteration_arenas_destroy(&state.exits)
+	defer closure_iteration_arenas_destroy(&state.return_storage)
+	bc.closure_iteration = &state
+	defer bc.closure_iteration = state.parent
+	current := closure_iteration_arenas_make()
+	defer closure_iteration_arenas_destroy(&current)
+
+	completes_turn := closure_iteration_evaluate(bc, steps, &state, &loop, inputs.items[:inputs.count], &invocation, &current, token)
+	if closure_transfer_refused(bc) do return
+	// A back edge cannot leave a loop with an immutable true condition.
+	completes_turn &= !back_edge_only
+	if !completes_turn && !state.has_exit {
+		if state.parent != nil do state.parent.stopped = true
+		else if bc.closure_run != nil do bc.closure_run.stopped = true
+		closure_iteration_publish(bc, &state, nil, output, token)
+		return
+	}
+
+	for &slot in state.locals {
+		if !completes_turn do slot.current = slot.exited
+		else if state.has_exit do slot.current = closure_join_values(bc, slot.current, slot.exited, closure_local(bc, slot.local).type_id)
+	}
+
+	closure_iteration_publish(bc, &state, state.locals, output, token)
+}
+
+closure_copy_map :: proc(bc: ^Body_Checker, source: collections.Map($Key, $Value), target: ^collections.Map(Key, Value)) -> bool {
+	if collections.map_reserve(target, source.count) == .None {
+		ready := true
+
+		for entry in source.entries {
+			if entry.state == .Occupied && collections.map_set(target, entry.key, entry.value) != .None {
+				ready = false
+				break
+			}
+		}
+
+		if ready do return true
+	}
+	storage_error(bc.program, bc.file_index, 0, "the checker cannot store replay bindings", "E5004")
+	return false
+}
+
+@(private = "file")
+closure_iteration_operand :: proc(bc: ^Body_Checker, node: u32) -> bool {
+	if node == parser.NO_NODE do return false
+	p := bc.program
+	f := p.files[bc.file_index]
+	expression := f.ast.nodes[node]
+	if expression.kind == .Expr_Transmute {
+		layout := &p.types[type_unwrap_distinct(p, f.node_types[node])]
+		return layout.kind == .Array && !layout.is_soa && p.types[type_unwrap_distinct(p, layout.element_type)].kind == .Closure &&
+		f.ast.nodes[expression.b].kind == .Expr_Compound && p.types[type_unwrap_distinct(p, f.node_types[expression.b])].kind == .Struct
+	}
+	base := node
+	if expression.kind == .Expr_Index {
+		if !loop_checked_bound(p, bc.file_index, expression.b, array_index = true).ok do return false
+		base = expression.a
+	}
+	if f.ast.nodes[base].kind != .Expr_Ident || f.node_symbols[base] < LOCAL_SYMBOL_BASE do return false
+	local := closure_local(bc, f.node_symbols[base] - LOCAL_SYMBOL_BASE)
+	if local == nil || local.is_ref || .Capture_Reference in local.flags do return false
+	layout := &p.types[type_unwrap_distinct(p, local.type_id)]
+	if layout.kind == .Array do return !layout.is_soa && p.types[type_unwrap_distinct(p, layout.element_type)].kind == .Closure
+	return layout.kind == .Closure && base == node
+}
+
+// Only a stable local Boolean can select the same exits at every entry.
+@(private = "file")
+closure_iteration_guard :: proc(bc: ^Body_Checker, condition, limit: u32) -> bool {
+	f    := bc.program.files[bc.file_index]
+	node := condition
+
+	for node != parser.NO_NODE && f.node_symbols[node] == 0 {
+		test     := f.ast.nodes[node]
+		operator := f.ast.tokens[test.token].kind
+		if test.kind == .Expr_Unary && operator == .Bang do node = test.a
+		else if test.kind == .Expr_Binary && (operator == .Equal_Equal || operator == .Bang_Equal) {
+			if f.ast.nodes[test.b].kind == .Expr_Bool do node = test.a
+			else if f.ast.nodes[test.a].kind == .Expr_Bool do node = test.b
+			else do return false
+		} else do return false
+	}
+
+	if node == parser.NO_NODE || f.ast.nodes[node].kind != .Expr_Ident || f.node_symbols[node] < LOCAL_SYMBOL_BASE do return false
+	local := f.node_symbols[node] - LOCAL_SYMBOL_BASE
+	if local >= limit do return false
+	info := closure_local(bc, local)
+	return info != nil && info.type_id == TYPE_BOOL && !info.is_ref &&
+	.Capture_Reference not_in info.flags && .Exposed_Condition not_in info.flags
+}
+
+// A field in an invariant record must already have its own edge. Rebuilding
+// that edge here can resurrect a projection discarded by the first analysis.
+@(private = "file")
+closure_iteration_field :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step, binding: Closure_Loop_Binding, limit: u32) -> bool {
+	p    := bc.program
+	f    := p.files[bc.file_index]
+	base := f.ast.nodes[step.source].a
+	if f.ast.nodes[base].kind != .Expr_Ident || f.node_symbols[base] < LOCAL_SYMBOL_BASE ||
+	p.types[type_unwrap_distinct(p, f.node_types[base])].kind != .Struct ||
+	p.types[type_unwrap_distinct(p, f.node_types[step.source])].kind != .Closure do return false
+	target := closure_write_target(bc, step.source)
+	if target.local >= limit || target.place.repeat != nil || target.pointers != nil do return false
+	info := closure_local(bc, target.local)
+	if info == nil || info.is_ref || .Capture_Reference in info.flags do return false
+
+	for source := binding.sources; source != nil; source = source.next {
+		if source.local == target.local && source.projection == nil && source.offset == target.place.first &&
+		source.destination == step.literal.start do return true
+	}
+
+	return false
+}
+
+// A returning arm can only read the entry and bind private copies. The
+// continuing path can only replace whole graph slots. A zero end skips observation.
+@(private = "file")
+closure_iteration_effects :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, graph: ^Closure_Array_Loop) -> (int, bool) {
+	loop := steps[0].iteration
+	if !loop.fixed || !loop.range_loop || !loop.normal || int(loop.post) != len(steps) do return 0, false
+	f := bc.program.files[bc.file_index]
+	observe, arm_end := 0, 0
+	writing := false
+	target  := NO_INDEX_U32
+
+	for step, index in steps {
+		if index == 0 do continue
+		if step.optional || step.repeated || step.file != bc.file_index || step.expansion_depth != 0 do return 0, false
+		inside := index < arm_end
+		#partial switch step.kind {
+		case .If:
+			if inside || writing || !step.if_exit || step.if_fallback || step.span < 2 || int(step.span) > len(steps) - index do return 0, false
+			arm := steps[index + 1]
+			if arm.kind != .If_Arm || arm.node != step.node || arm.span != step.span - 1 || arm.if_exit ||
+			!closure_iteration_guard(bc, f.ast.nodes[step.node].a, loop.local_limit) do return 0, false
+			arm_end = index + int(step.span)
+			if steps[arm_end - 1].kind != .Return_End do return 0, false
+			truth := closure_branch_test(bc, arm)
+			if truth == .True do return 0, false
+			if truth == .Unknown do observe = arm_end
+		case .If_Arm:
+			if !inside || steps[index - 1].kind != .If do return 0, false
+		case .Return_Value:
+			if !inside || !closure_iteration_operand(bc, step.node) do return 0, false
+		case .Return_End:
+			if index + 1 != arm_end do return 0, false
+		case .Declaration:
+			source := f.ast.nodes[step.node].c
+			if !closure_iteration_operand(bc, source) || f.ast.nodes[source].next != parser.NO_NODE do return 0, false
+		case .Write_Target, .Write_Single, .Resolve_Target:
+			if inside || f.ast.nodes[step.node].kind != .Expr_Ident || !closure_iteration_operand(bc, step.node) do return 0, false
+			slot, found := collections.map_get(&graph.slots, f.node_symbols[step.node] - LOCAL_SYMBOL_BASE)
+			if !found do return 0, false
+			writing = true
+			if step.kind == .Resolve_Target do target = slot
+			else if !closure_iteration_operand(bc, step.source) do return 0, false
+		case .Literal, .Snapshot:
+			if step.kind == .Literal && f.ast.nodes[step.source].kind == .Expr_Selector {
+				if target == NO_INDEX_U32 || !closure_iteration_field(bc, step, graph.bindings.items[target], loop.local_limit) do return 0, false
+			} else if !closure_iteration_operand(bc, step.source) do return 0, false
+		case:
+			return 0, false
+		}
+	}
+
+	return observe, writing
+}
+
+// The first graph tracks captures. A slot without an edge can still carry
+// a callable header at replay time. Check the partition without walking lanes.
+@(private = "file")
+closure_iteration_partition :: proc(bc: ^Body_Checker, binding: Closure_Loop_Binding, loop: Closure_Iteration) -> bool {
+	p      := bc.program
+	layout := &p.types[type_unwrap_distinct(p, closure_local(bc, binding.local).type_id)]
+	width  := layout.size
+	if layout.kind == .Array do width = p.types[layout.element_type].size
+	if width == 0 do return false
+	covered := u64(0)
+
+	for source := binding.sources; source != nil; source = source.next {
+		if source.local >= loop.local_limit || source.span.repeat != nil do return false
+		info := closure_local(bc, source.local)
+		if info == nil || info.is_ref || .Capture_Reference in info.flags do return false
+		if clip := source.projection; clip != nil {
+			// A scalar clip selects the position shared by the marker and header.
+			if clip.kind != .Clip || clip.previous != nil || clip.size == 0 || (clip.size != 1 && clip.size % width != 0) ||
+			clip.place.first % width != 0 || clip.destination % width != 0 do return false
+			covered += u64(max(width, clip.size))
+		} else {
+			if _, written := collections.map_get(&loop.graph.slots, source.local); written do return false
+			if source.destination % width != 0 do return false
+			covered += u64(width)
+		}
+	}
+
+	if covered != u64(layout.size) do return false
+	cursor := u32(0)
+
+	for cursor < layout.size {
+		start := cursor
+
+		for source := binding.sources; source != nil; source = source.next {
+			if clip := source.projection; clip != nil {
+				if clip.destination == cursor do cursor += max(width, clip.size)
+			} else if source.destination == cursor do cursor += width
+		}
+
+		if cursor == start do return false
+	}
+
+	return true
+}
+
+Closure_Iteration_Entries :: struct {
+	final, prefix: []^Closure_Copy,
+	observe:       int,
+}
+
+closure_iteration_entries :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, last: u64) -> Closure_Iteration_Entries {
+	graph := steps[0].iteration.graph
+	if graph == nil || last == 0 || graph.bindings.count == 0 || bc.closure_loop != nil do return {}
+	observe, proven := closure_iteration_effects(bc, steps, graph)
+	if !proven do return {}
+	count         := graph.bindings.count
+	buffer, ready := memory.growing_arena_allocate_slice(bc.closure_scratch, ^Closure_Copy, int(count) * 2)
+	if !ready {
+		storage_error(bc.program, bc.file_index, 0, "the checker cannot store loop entry captures", "E5004")
+		return {}
+	}
+	final, prefix := buffer[:count], buffer[count:]
+
+	for binding, index in graph.bindings.items[:count] {
+		if !closure_iteration_partition(bc, binding, steps[0].iteration) do return {}
+		value  := closure_iteration_value(bc, binding.local)
+		fields := value.storage
+		if value.holds do fields = closure_copy_add(bc, fields, 0)
+		final[index], prefix[index] = fields, fields
+	}
+
+	input := Closure_Loop_Input {replay = true}
+	if observe != 0 && last > 1 {
+		// Adjacent entries differ in header presence only where a copy moves
+		// a difference from the first pair. Preserve its unknown alternative.
+		for binding, index in graph.bindings.items[:count] {
+			next         := closure_evaluate_loop_sources(bc, graph, final, binding.sources, input)
+			prefix[index] = closure_join_storage(bc, prefix[index], next)
+		}
+
+		if !closure_evaluate_loop_shifts(bc, graph, prefix, last - 2, false, input) do return {}
+	}
+	if !closure_evaluate_loop_shifts(bc, graph, final, last, true, input) do return {}
+	if observe == 0 do return { .final }
+	return {.final, .prefix, .observe}
+}
+
+// Each generation uses private maps and a private journal. The caller's slots
+// and journal only grow when the iteration has results to publish.
+@(private = "file")
+closure_iteration_evaluate :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, state: ^Closure_Iteration_State,
+	loop: ^Closure_Iteration, inputs: []Closure_Iteration_Input, invocation: ^memory.Growing_Arena, current: ^Closure_Iteration_Arenas,
+	token: u32) -> bool {
+	storage, journal, saw_capture := bc.closure_storage, bc.closure_journal, bc.saw_capture
+	bc.closure_storage = {allocator = os.page_allocator()}
+	bc.closure_journal = walk_stack_make([]Closure_Change {})
+	defer {
+		collections.map_destroy(&bc.closure_storage)
+		collections.stack_release(&bc.closure_journal)
+		bc.closure_storage, bc.closure_journal, bc.saw_capture = storage, journal, saw_capture
+	}
+	if !closure_copy_map(bc, storage, &bc.closure_storage) do return false
+	frame := bc.closure_loop
+	outer: collections.Map(u32, Closure_Loop_Local)
+	if frame != nil {
+		outer        = frame.locals
+		frame.locals = {allocator = os.page_allocator()}
+	}
+	defer if frame != nil {
+		collections.map_destroy(&frame.locals)
+		frame.locals = outer
+	}
+	if frame != nil && !closure_copy_map(bc, outer, &frame.locals) do return false
+
+	work       := memory.growing_arena_make(os.page_allocator())
+	checkpoint := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&work)
+	defer memory.growing_arena_destroy(&checkpoint)
+	// The last ordinal fits even when the count is 2^64.
+	final_generation := loop.limit - 1 + u64(loop.full)
+	state.boundary    = final_generation if loop.range_loop else loop.limit
+	// A break can leave with the first binding before any index test runs.
+	if loop.ordered_elements do state.boundary = 0
+	distance, interval := u64(0), u64(1)
+	completes_turn     := true
+	plan := closure_iteration_entries(bc, steps, final_generation)
+	final, prefix := plan.final, plan.prefix
+	generation    := final_generation if final != nil && prefix == nil else u64(0)
+
+	for (generation < loop.limit || loop.full) && !closure_transfer_refused(bc) {
+		bc.closure_scratch = &work
+		defer {
+			bc.closure_scratch = invocation
+			memory.growing_arena_clear(&work)
+		}
+		saved := closure_replay_begin(bc)
+		defer closure_replay_end(bc, saved)
+		branches: Closure_Branches = ---
+		closure_begin_branches(bc, &branches, token)
+		defer {
+			bc.closure_branches = branches.parent
+			closure_merge_branches(bc, &branches, 0)
+			closure_iteration_restore_references(bc, state)
+		}
+
+		for slot in state.locals do closure_write(bc, slot.local, slot.current.holds, nil, slot.current.storage)
+
+		if final != nil {
+			entries := final if generation == final_generation else prefix
+
+			for binding, index in loop.graph.bindings.items[:loop.graph.bindings.count] {
+				type_id := closure_local(bc, binding.local).type_id
+				value   := closure_project_value(bc, {storage = entries[index]}, type_id, 0)
+				closure_write(bc, binding.local, value.holds, nil, value.storage)
+			}
+		}
+
+		for input in inputs {
+			if !closure_store_snapshot(bc, input.node, input.value, 0) do return false
+		}
+
+		state.has_continue = false
+		state.stopped      = false
+		state.generation   = generation
+		state.back_edge    = generation < final_generation
+		if final != nil && state.back_edge {
+			// Roll back private temporaries before installing the exact final entry.
+			push_context (temp_allocator = os.page_allocator()) {
+				closure_defer_apply_steps(bc, steps[1:plan.observe])
+			}
+			generation = final_generation
+			continue
+		}
+		push_context (temp_allocator = os.page_allocator()) {
+			closure_defer_apply_steps(bc, steps[1:loop.post])
+		}
+		if closure_transfer_refused(bc) do return false
+		normal        := loop.normal && !state.stopped
+		completes_turn = normal || state.has_continue
+		state.stopped  = false
+		if !completes_turn do break
+		if state.has_continue {
+			for slot in state.locals {
+				if normal do closure_merge_loop_jump(bc, slot.local, slot.continued)
+				else do closure_write(bc, slot.local, slot.continued.holds, nil, slot.continued.storage)
+			}
+
+			state.has_continue = false
+		}
+		push_context (temp_allocator = os.page_allocator()) {
+			closure_defer_apply_steps(bc, steps[loop.post:])
+		}
+		if closure_transfer_refused(bc) do return false
+		if state.stopped && !state.has_continue {
+			completes_turn = false
+			break
+		}
+		matched      := generation == state.boundary
+		same         := !matched
+		next_storage := closure_iteration_rotate(current)
+
+		for &slot in state.locals {
+			bc.closure_scratch = &work
+			next := closure_iteration_value(bc, slot.local)
+			if !loop.fixed do next = closure_join_values(bc, slot.current, next, closure_local(bc, slot.local).type_id)
+			same &= closure_iteration_equal(next, slot.checkpoint if loop.fixed else slot.current)
+			bc.closure_scratch = next_storage
+			next.storage       = closure_retain_captures(bc, next.storage, replay = true)
+			if closure_transfer_refused(bc) do return false
+			slot.current = next
+		}
+
+		if generation == final_generation do break
+		generation += 1
+		distance   += 1
+		if same {
+			if !loop.fixed do break
+			// A whole period leaves the bindings unchanged. Keep the actual ordinal.
+			generation = state.boundary - (state.boundary - generation) % distance
+		} else if matched || distance == interval {
+			bc.closure_scratch = &checkpoint
+			memory.growing_arena_clear(&checkpoint)
+
+			for &slot in state.locals {
+				slot.checkpoint         = slot.current
+				slot.checkpoint.storage = closure_retain_captures(bc, slot.current.storage, replay = true)
+				if closure_transfer_refused(bc) do return false
+			}
+
+			distance = 0
+			if matched {
+				state.boundary = final_generation
+				interval       = 1
+			} else do interval += min(interval, ~u64(0) - interval)
+		}
+	}
+
+	return completes_turn
+}

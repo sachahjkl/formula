@@ -1,0 +1,222 @@
+#module checker
+
+#import "std:collections"
+#import "std:memory"
+
+@(private)
+closure_record_body :: proc(bc: ^Body_Checker, recording: ^Closure_Defer_Recording) {
+	recording^ = {owner = bc, iterations = true, procedure = true, steps = {allocator = memory.arena_allocator(bc.program.arena)}}
+	bc.closure_defer_recording = recording
+}
+
+// Nested statements account for their own errors. A parent rejects only
+// transfers that failed outside those statements, such as a condition.
+Closure_Checkpoint :: struct {
+	first, last_assignment: u32,
+	failures, rejected:     u64,
+}
+
+closure_checkpoint :: proc(bc: ^Body_Checker) -> Closure_Checkpoint {
+	recording := bc.closure_defer_recording
+	if recording == nil || recording.owner != bc do return {}
+	return {recording.steps.count, recording.last_assignment, body_failure_count(bc), recording.rejected}
+}
+
+closure_check_failures :: proc(bc: ^Body_Checker, before: Closure_Checkpoint) -> u64 {
+	accounted := before.failures + (bc.closure_defer_recording.rejected - before.rejected)
+	failures  := body_failure_count(bc)
+	return failures - accounted if failures > accounted else 0
+}
+
+closure_account_failures :: proc(bc: ^Body_Checker, before: Closure_Checkpoint) -> bool {
+	recording := bc.closure_defer_recording
+	if recording == nil || recording.owner != bc || !(recording.procedure || recording.cleanup) do return false
+	failures := closure_check_failures(bc, before)
+	if failures == 0 do return false
+	recording.rejected += failures
+	return true
+}
+
+closure_finish_check :: proc(bc: ^Body_Checker, node: u32, before: Closure_Checkpoint) -> bool {
+	if !closure_account_failures(bc, before) {
+		recording := bc.closure_defer_recording
+		if recording == nil || recording.owner != bc || before.first >= recording.steps.count do return false
+		kind := bc.program.files[bc.file_index].ast.nodes[node].kind
+		if kind == .Stmt_Assign || kind == .Stmt_Expr || kind == .Stmt_Var_Decl {
+			recording.steps.items[before.first].statement_span = recording.steps.count - before.first
+		}
+		return false
+	}
+	if bc.closure_dead || bc.unevaluated_operand || bc.hit_polymorphic_call || bc.closure_iteration != nil || closure_transfer_refused(bc) do return true
+	// No valid continuation can read the operands of this step.
+	recording := bc.closure_defer_recording
+	recording.steps.count     = before.first
+	recording.last_assignment = before.last_assignment
+	_ = closure_defer_append(bc, {file = bc.file_index, .node, kind = .Rejected}, false)
+	return true
+}
+
+closure_signature :: proc(p: ^Program, type_id: Type_Id) -> bool {
+	if !type_id_valid(p, type_id) do return false
+	signature := &p.types[type_id]
+	if signature.kind != .Proc && signature.kind != .Closure do return false
+	stable  := signature.note_check != .Provisional && signature.layout_check == .Idle
+	results := signature.kind_data.procedure_returns
+
+	for index in u32(0)..<results.count {
+		if closure_carrier(p, p.fields[results.first_field + index].type_id, stable) != .Clean do return true
+	}
+
+	for index in u32(0)..<signature.field_count {
+		argument := p.fields[signature.first_field + index].type_id
+		if closure_carrier(p, argument, stable) >= .Value do return true
+	}
+
+	return false
+}
+
+Closure_Carrier :: enum u8 { Unknown, Clean, Erased, Value, Address }
+
+@(private = "file")
+Closure_Node :: struct {
+	type:         Type_Id,
+	first_parent: u32,
+	next:         u32,
+	carrier:      Closure_Carrier,
+	queued:       bool,
+}
+
+@(private = "file")
+closure_inherit :: proc(p: ^Program, node: ^Closure_Node, child: Closure_Carrier) -> bool {
+	if child <= node.carrier do return false
+	node.carrier = .Address if closure_alias_kind(p.types[node.type].kind) else child
+	return true
+}
+
+@(private = "file")
+Closure_Parent :: struct {
+	index, next: u32,
+}
+
+@(private = "file")
+Closure_Search :: struct {
+	nodes:    collections.Stack(Closure_Node),
+	parents:  collections.Stack(Closure_Parent),
+	indices:  collections.Map(u32, u32),
+	complete: bool,
+}
+
+@(private = "file")
+closure_edge :: proc(p: ^Program, search: ^Closure_Search, parent: u32, child: Type_Id) -> bool {
+	if !type_id_valid(p, child) {
+		search.complete = false
+		return true
+	}
+	info := &p.types[child]
+	if info.kind == .Invalid || !info.layout_done || info.layout_check != .Idle || info.note_check == .Provisional {
+		search.complete = false
+	}
+	switch info.kind {
+	case .Closure, .Any:
+		closure_inherit(p, &search.nodes.items[parent], .Value if info.kind == .Closure else .Erased)
+		return true
+	case .Pointer, .Slice, .Array, .Distinct, .Struct, .Union, .Tuple:
+	case: return true
+	}
+	if search.complete && info.closure_state != .Unknown {
+		closure_inherit(p, &search.nodes.items[parent], info.closure_state)
+		return true
+	}
+	index, found := collections.map_get(&search.indices, u32(child))
+	if !found {
+		index = search.nodes.count
+		if collections.map_set(&search.indices, u32(child), index) != .None ||
+		!collections.stack_push(&search.nodes, Closure_Node {type = child, carrier = .Clean}) do return false
+	}
+	node := &search.nodes.items[index]
+	if !collections.stack_push(&search.parents, Closure_Parent { index = parent, next = node.first_parent }) do return false
+	node.first_parent = search.parents.count
+	return true
+}
+
+@(private)
+closure_carrier :: proc(p: ^Program, root: Type_Id, stable_signature := true) -> Closure_Carrier {
+	if !type_id_valid(p, root) do return .Clean
+	layout := &p.types[root]
+	switch layout.kind {
+	case .Closure: return .Value
+	case .Any: return .Erased
+	case .Pointer, .Slice, .Array, .Distinct, .Struct, .Union, .Tuple:
+	case: return .Clean
+	}
+	stable := stable_signature && !p.checking_probe && !p.suppress_errors && p.abi_signature_scope.probe == nil &&
+	layout.layout_done && layout.layout_check == .Idle && layout.note_check != .Provisional
+	if stable && layout.closure_state != .Unknown do return layout.closure_state
+
+	mark := memory.arena_mark(p.arena)
+	defer memory.arena_reset(p.arena, mark)
+	allocator := memory.arena_allocator(p.arena)
+	nodes: [16]Closure_Node     = ---
+	parents: [16]Closure_Parent = ---
+	search := Closure_Search {
+		nodes    = collections.stack_make(nodes, allocator),
+		parents  = collections.stack_make(parents, allocator),
+		indices  = collections.map_make(u32, u32, 0, allocator),
+		complete = stable,
+	}
+	if !closure_graph(p, &search, root) {
+		storage_error(p, p.place_file, p.place_token, "the checker cannot store the closure type graph", "E5004")
+		return .Clean
+	}
+	return search.nodes.items[0].carrier
+}
+
+@(private = "file")
+closure_graph :: proc(p: ^Program, search: ^Closure_Search, root: Type_Id) -> bool {
+	if collections.map_set(&search.indices, u32(root), u32(0)) != .None ||
+	!collections.stack_push(&search.nodes, Closure_Node {type = root, carrier = .Clean}) do return false
+	pending := u32(0)
+
+	for cursor := u32(0); cursor < search.nodes.count; cursor += 1 {
+		info := &p.types[search.nodes.items[cursor].type]
+		switch info.kind {
+		case .Pointer, .Slice, .Array, .Distinct:
+			if !closure_edge(p, search, cursor, info.element_type) do return false
+		case .Struct, .Union, .Tuple:
+			for index in u32(0)..<info.field_count {
+				if !closure_edge(p, search, cursor, p.fields[info.first_field + index].type_id) do return false
+			}
+		case:
+		}
+		node := &search.nodes.items[cursor]
+		if node.carrier != .Clean {
+			node.queued = true
+			node.next   = pending
+			pending     = cursor + 1
+		}
+	}
+
+	// A back edge is positive only if the cycle reaches a carrier.
+	for pending != 0 {
+		node       := &search.nodes.items[pending - 1]
+		pending     = node.next
+		node.queued = false
+
+		for edge := node.first_parent; edge != 0; {
+			parent := search.parents.items[edge - 1]
+			edge    = parent.next
+			target := &search.nodes.items[parent.index]
+			if !closure_inherit(p, target, node.carrier) || target.queued do continue
+			target.queued = true
+			target.next   = pending
+			pending       = parent.index + 1
+		}
+	}
+
+	if search.complete && !p.parallel_mode {
+		for node in search.nodes.items[:search.nodes.count] {
+			p.types[node.type].closure_state = node.carrier
+		}
+	}
+	return true
+}

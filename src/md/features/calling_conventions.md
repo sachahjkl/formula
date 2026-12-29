@@ -16,7 +16,15 @@ Every procedure and procedure type carries a single typed `Calling_Convention` e
 - `integer_returns`, `float_returns`: return register sequences.
 - `preserved_registers`: callee-saved register `bit_set` covering both general-purpose and XMM registers.
 - `shadow_space`: caller-allocated home space in bytes (`32` on Win64, `0` on SysV).
-- `stack_alignment`: required stack alignment at call entry (`16`).
+- `stack_alignment`: required alignment of the stack pointer immediately before the call. AMD64 provides at least 16 bytes.
+  A call that needs 32 or 64 bytes must align its outgoing block even when all arguments fit in registers.
+  The caller restores the exact stack pointer after reading results. The stack budget includes the largest possible alignment adjustment.
+  All three argument layouts use this rule. The incoming alignment of the caller alone gives no stronger guarantee.
+  Windows and Modus grow the stack one page at a time. Probe outgoing blocks like local frames before the first argument store.
+  A large aggregate from global storage can cross several guard pages even when the caller has no local arrays.
+- An indirect call needs its target until the last argument is in place. Exclude the dedicated result address, all argument registers and the variadic count.
+  If they occupy every available scratch register, call through a saved address in the outgoing block.
+  Choosing a busy register on exhaustion can turn the callee address into the destination of a result store.
 - `aggregate_rule`: `.Power_Of_Two_Or_Indirect` (Win64), `.SysV_Eightbyte` (SysV AMD64 classification of mixed float/integer eightbytes), `.Stack_Block`, `.Always_Indirect`, or `.Aapcs64` (a homogeneous aggregate of up to 4 floats in the float registers, another composite of at most 16 bytes in up to two integer registers, a larger one by the address of a copy).
 - `indirect_return_mode`: `Indirect_Return_Mode` — `.Hidden_First_Integer_Argument` (consumes slot 0; shifts shared slots on Win64, shifts only integer slots on SysV), `.Dedicated_Register`, or `.None`, plus `indirect_return_in_return_register: bool`.
 - `context_mode`: `Context_Mode` — `.Implicit_Register` (`r15` when the call graph uses context) or `.None`.
@@ -38,12 +46,83 @@ Size the descriptor table from the distinct conventions in the program. Keep a p
 A worker can read an existing ID. If it needs a new descriptor, retry the body on the coordinator in source order.
 The calling convention at index zero is valid. A failed allocation must stop checking before a different type takes that convention.
 
+## Check the register lists and the signature separately
+
+The checker rejects a repeated register within one list. Two live arguments or two parts of one result cannot share a register.
+An argument and a result can use the same register. The argument dies before the result arrives.
+A result register can also appear in the preserved set. The result takes precedence at the return.
+
+On AMD64, the implicit context occupies `r15`. A convention that receives this context cannot also assign `r15` to an operand.
+If a call can overwrite `r15`, save the caller's context before placing the arguments. Restore it after reading all results.
+This applies even when the callee takes no context. A leaf procedure can allocate the register for an ordinary value.
+The preserved set alone cannot describe this risk. The argument moves at the call can also overwrite the context.
+
+The result type determines whether the caller supplies storage. Use one classification for the signature, the call and the procedure.
+Keep the classification independent of the instruction encoding. The selector still owns the register numbers and the stack layout.
+The IR represents aggregate destinations as addresses even for a result that crosses the call in registers.
+A machine-specific IR representation makes the interpreter depend on the target.
+
+- A procedure with no result needs no result register. An empty aggregate has no bytes to deliver.
+- A direct scalar needs a register of its class. Unused array entries in the descriptor have no meaning.
+- A direct aggregate needs registers for all its parts. If the result needs memory, `.None` cannot carry it.
+  A 24-byte result once reached a 16-byte temporary because the selector treated an impossible result as an empty aggregate.
+- `.Hidden_First_Integer_Argument` needs its first integer register only for an indirect result.
+  On AMD64 the stack block uses `.Dedicated_Register` for indirect results, including scalars.
+  The two layouts with argument registers implement the hidden first argument. Reject a dedicated result pointer in those layouts.
+  AAPCS64 has its own rule for the dedicated register.
+- A shared slot uses the integer list to determine the boundary between registers and the stack.
+  Only a floating-point parameter in a register slot needs the corresponding entry in the float list.
+  Count the hidden first argument before checking this slot. A floating-point parameter on the stack needs no float register.
+- For a variadic call, the vector count in `al` and an integer argument in `rax` overlap.
+  The Windows mirror needs both registers of each variadic register slot.
+
+Check concrete signatures after their result layouts are known. A forward reference to a record with an unfinished layout is not an empty result.
+Keep the source of a refusal with its signature. An invalid convention must fail before the selector can write an image.
+Resolve an explicit convention in the instance's scope, including for a nested or polymorphic `#expand`.
+Expansion removes the call instruction. It cannot change the declared parameter and result contract or select a different variadic rule.
+For a closure, account for the environment argument before assigning shared slots.
+Keep one diagnostic per offending declaration and field, even when the procedure type also supplies the closure's entry signature.
+
+A `compiles` probe owns the signature checks it starts. Finish these checks within the probe, even inside another record's layout.
+An invalid recursive signature makes the probe false. Leaving the probe must neither consume enclosing checks nor publish a deferred diagnostic.
+An ordinary use after the probe still gets its own check.
+The enclosing layout can already own an instance when the probe first resolves one of its fields.
+The signature of that field belongs to the instance. Its allocation time alone cannot identify its owner.
+If the field depends on the active layout, the probe cannot decide its validity.
+Keep the field available for ordinary validation when the layout finishes. A valid callback must remain callable.
+An impossible result must still report the original error at the field, even when the probe used an interface constraint.
+
+An adapter for a procedure value calls that value with its own signature. Its closure entry takes the hidden environment argument.
+The hidden argument can move a floating-point parameter out of a shared register slot. The two calls need separate validation.
+An explicit conversion can bridge two calling conventions when their contexts agree and the adapter can forward the signature.
+The existing static adapter for a known contextless procedure can supply the Formula closure entry check.
+An adapter forwards the declared arguments and results. It cannot forward an open C variadic list or change the ABI of an existing closure.
+Key a dynamic thunk by its closure type and the checked procedure type of its operand. For a static thunk, also keep the concrete procedure.
+Keep thunks out of the source name index. A probe can discard them with its temporary symbols.
+Interning a synthetic type cannot certify a later source signature. A missing field token affects the position of a diagnostic, never its verdict.
+
+The two eightbytes bound the number of bytes, not the depth of a record or the number of paths to a field.
+A chain of 80,000 named records can wrap one integer. A raw union can repeat both paths to the same nested record at each level.
+Walk pending parts explicitly. For overlapping storage, merge each type at a given byte offset once per classification.
+The offset matters: the same field type can contribute to different eightbytes or violate alignment at only one position.
+Do not store the walk in the checked program. Workers can classify different calls at the same time.
+If the walk runs out of storage, report the refusal. Passing the value in memory instead changes the calling convention.
+
 ## Selection in the IR
 
 The selector (`src/backend/amd64/select.fm`) reads the descriptor of the procedure and of each callee; no code path names a convention. It emits each descriptor that the checker accepts.
 
+For independent argument slots, align the address after the home space. Stack slot zero starts at `rsp + shadow_space`.
+An eight-byte home area reverses the parity of the slots. Ignoring it misaligns a 16-byte aggregate and can reject a block that fits.
+
+With no argument registers, the caller reserves `shadow_space` at the start of the stack block, even with no arguments.
+The callee can write there without changing an argument. Named inputs in Formula procedures and `#asm` start after this space, at `rbp + 16 + shadow_space`.
+The caller puts result storage and any saved call target after the argument slots. The home space counts toward the stack frame limit.
+
 - **Three forms of arguments.** No argument register: the stack block. `.Shared` pairing: slot `k` is integer register `k` or float register `k`, then the stack after the shadow space; an aggregate passes by value only under `.Power_Of_Two_Or_Indirect`. `.Independent` pairing: integer and float registers advance apart; `.SysV_Eightbyte` splits an aggregate in eightbytes, and another rule passes the address of a copy as a pointer argument.
-- **One form of aggregate result in registers** (`abi_aggregate_return_registers`): the SysV eightbytes, or one integer register for a Win64 power of two. The callee writes the result to a buffer in its frame and loads the registers at the epilogue; the caller stores the registers into its destination after the call.
+- **One form of aggregate result in registers**: the SysV eightbytes, or one integer register for a Win64 power of two. The callee writes the result to a buffer in its frame and loads the registers at the epilogue; the caller stores the registers into its destination after the call.
+  - The caller needs one free general-purpose register for the destination address. It stores each integer part before reusing its register. It can store 4 or 8 bytes directly from an XMM register.
+  - If both available general-purpose registers hold results, exchange the first result with the saved destination address. Store the second result, then use its register to reload the first. Restore the address slot without moving the stack pointer.
 - **The allocator knows no convention by name** (`backend.Register_Convention`). It takes the registers that the procedure preserves, and for each call the registers that the call destroys: each register that the callee does not preserve, and each register that the call writes (rax, rcx, the argument and result registers, the target of an indirect call, rsi and rdi when there is no slot pairing). A value lives across a call only in a register outside that set.
 - **The prologue saves each preserved register that the code writes**: the allocation, the scratch of the selection (rax, rcx, rdx, xmm0, xmm1), rsi and rdi when a string instruction runs, and what each call destroys. A register that holds the result at the epilogue is not restored. So `Preserve_All` and `.Interrupt_Return` save what they use, and a SysV procedure that calls a convention with arguments in r12 saves r12.
 - **A cycle of register moves at a call breaks through a register that the call destroys**, or by an exchange (`xchg`, or three `xorps`) when none is free. A temporary outside that set can hold a value that lives across the call.

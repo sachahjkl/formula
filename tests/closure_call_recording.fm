@@ -1,0 +1,178 @@
+#module closure_call_recording
+
+#import "formula:checker"
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+SOURCE :: `#module app
+Callback :: proc [..]() -> int
+relay :: proc(value: Callback) -> Callback { return value }
+pair :: proc(first, second: Callback) -> (Callback, Callback) { return first, second }
+take :: proc(first, second: Callback, omitted: Callback = nil) {}
+reject :: proc(value: int) {}
+choose :: proc {reject, take}
+store :: proc(destination: ^Callback, value: Callback) { destination^ = value }
+baked :: proc($Label: int, first, second: $T) {}
+forward :: proc(first, second: Callback) -> Callback #expand { take(first, second); return first }
+gather :: proc(marker: int, values: ..Callback) #expand {}
+
+example :: proc() {
+	number := 7
+	captured := proc [number]() -> int { return number }
+	empty: Callback
+	current := captured
+	defer store(&empty, current)
+	#assert(compiles(choose(relay(captured), empty)))
+	#assert(!compiles(choose(relay(captured), 4)))
+	_ = size_of(type_of(relay(captured)))
+	if false { take(relay(captured), empty) }
+	choose(relay(current), { current = empty; empty })
+	take(pair(captured, empty))
+	baked(second = empty, Label = 1, first = captured)
+	choose(forward(second = empty, first = captured), empty)
+	alias: proc(target: ^Callback, source: Callback) = store
+	alias(source = captured, target = &empty)
+	gather(1, empty, captured, captured)
+}
+`
+
+@(test)
+record_runtime_calls :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	files := checker.Source_Override.[{path = "app/main.fm", source = SOURCE}]
+	table := checker.Source_Table {files = files[:]}
+	program.thread_count = 1
+	if !testing.expect(test, checker.source_table_bind(&program, &table)) do return
+	if !testing.expect(test, checker.load_program(&program, "app") && checker.prepare_analysis(&program)) do return
+	checker.register_declarations(&program)
+	checker.prepare_declarations(&program)
+	checker.resolve_declarations(&program, 1)
+	owner := checker.lookup_module_symbol(&program, 0, "example")
+	if !testing.expect(test, owner != 0, checker.program_error_text(&program, false)) do return
+	procedure := program.symbols[owner]
+	file      := program.files[procedure.file_index]
+	body: checker.Body_Checker
+	checker.body_checker_init(&body, &program, procedure.file_index, file.module_index, owner, procedure.type_id)
+	recording := checker.Closure_Defer_Recording {owner = &body, steps = {allocator = memory.arena_allocator(&arena)}}
+	body.closure_defer_recording = &recording
+	checker.check_stmt(&body, file.ast.nodes[procedure.decl_node].c)
+	if !testing.expect(test, program.error_count == 0, checker.program_error_text(&program, false)) do return
+	body.closure_defer_recording = nil
+
+	expected := [11]struct { name: string, count: int } {
+		{"relay", 1}, {"take", 3}, {"pair", 2}, {"take", 3}, {"baked", 2},
+		{"forward", 2}, {"take", 3}, {"take", 3}, {"", 2}, {"gather", 2}, {"store", 2},
+	}
+	index := 0
+	saved := checker.closure_replay_begin(&body)
+	defer checker.closure_replay_end(&body, saved)
+	first := 0
+
+	for step, position in recording.steps.items[:recording.steps.count] {
+		if step.kind != .Call do continue
+		checker.closure_defer_apply_steps(&body, recording.steps.items[first:position])
+		first = position + 1
+		if !testing.expect(test, index < len(expected)) do return
+		name  := program.symbols[step.source].name if step.source != 0 else ""
+		entry := expected[index]
+		if entry.name == "baked" {
+			head     := program.files[step.file].ast.nodes[step.node].a
+			template := program.files[step.file].node_symbols[head]
+			testing.expect_value(test, program.symbols[template].name, entry.name)
+			testing.expect(test, step.source != 0 && step.source != template)
+		} else {
+			testing.expect_value(test, name, entry.name)
+		}
+		inputs: [3]checker.Closure_Value
+		variadic: checker.Closure_Variadic
+		if !testing.expect(test, checker.closure_bind_arguments(&body, step, step.source, inputs[:entry.count], &variadic), name) do return
+		if index < 6 do testing.expect(test, inputs[0].holds && !inputs[1].holds && !inputs[2].holds, name)
+		// This test binds arguments without running the solver. Supply the two callees' results.
+		if name == "relay" do checker.closure_save_value(&body, step.node, inputs[0], keep_empty = true)
+		if name == "pair" {
+			testing.expect(test, checker.closure_store_snapshot(&body, step.node, inputs[0], 1))
+			testing.expect(test, checker.closure_store_snapshot(&body, step.node, inputs[1], 2))
+		}
+		if name == "gather" {
+			origin := inputs[1].storage
+			if !testing.expect(test, origin != nil && origin.view.exact_length && origin.view.length == 3) do return
+			stored, found := collections.map_get(&body.closure_storage, origin.local)
+			if !testing.expect(test, found && stored != nil && stored.next != nil) do return
+			stride := program.types[program.types[program.locals[origin.local].type_id].element_type].size
+			testing.expect(test, stored.local == 2 * stride && stored.next.local == stride && stored.next.next == nil)
+		} else if index >= 8 {
+			testing.expect(test, inputs[0].storage != nil && inputs[1].holds == (index == 8), name)
+		}
+		index += 1
+	}
+
+	testing.expect_value(test, index, len(expected))
+}
+
+@(test)
+wide_arguments :: proc(test: ^testing.T) {
+	for count in [16, 4096] {
+		testing.expect(test, check_width(count, false))
+		testing.expect(test, check_width(count, true))
+	}
+}
+
+check_width :: proc(count: int, pairs: bool) -> bool {
+	arena := os.arena_reserve(32 << 20) or_return
+	defer os.arena_release(arena)
+	width      := 2 if pairs else 1
+	size       := count / width + 2
+	nodes      := memory.arena_allocate_slice(&arena, parser.Ast_Node, size) or_return
+	node_types := memory.arena_allocate_slice(&arena, checker.Type_Id, size) or_return
+	symbols    := memory.arena_allocate_slice(&arena, u32, size) or_return
+	fields     := memory.arena_allocate_slice(&arena, checker.Field_Info, count) or_return
+	inputs     := memory.arena_allocate_slice(&arena, checker.Closure_Value, count) or_return
+	file       := checker.Source_File {ast = {.nodes}, .node_types, node_symbols = symbols}
+	files      := [1]^checker.Source_File {&file}
+	types      := [4]checker.Type_Info {{}, {kind = .Proc, field_count = u32(count)}, {kind = .Closure}, {kind = .Tuple, field_count = 2}}
+	program := checker.Program {arena = &arena, files = files[:], file_count = 1, types = types[:], type_count = 4,
+		.fields, field_count = u32(count), symbol_count = 1}
+	body: checker.Body_Checker
+	checker.body_checker_init(&body, &program, 0, 0)
+	nodes[0]      = {kind = .Expr_Call, a = 1, b = 2}
+	node_types[1] = 1
+
+	for index in 0..<count do fields[index].type_id = 2
+
+	for index in 2..<size {
+		nodes[index]      = { kind = .Expr_Ident, next = u32(index + 1) if index + 1 < size else parser.NO_NODE }
+		node_types[index] = 3 if pairs else 2
+
+		for offset in 0..<width {
+			projection := u32(offset + 1) if pairs else u32(0)
+			holds      := ((index - 2) * width + offset) % 3 == 0
+			if !checker.closure_store_snapshot(&body, u32(index), { .holds }, projection) do return false
+		}
+	}
+
+	cursor    := checker.callback_arguments_begin(&program, {}, 0, replay = true) or_return
+	remaining := size - 2
+
+	for index in 0..<size - 2 {
+		item := checker.callback_argument_next(&program, &cursor, &remaining) or_return
+		if item.slot != u32(index * width) do return false
+	}
+
+	if remaining != 0 || cursor.argument != parser.NO_NODE do return false
+	variadic: checker.Closure_Variadic
+	if !checker.closure_bind_arguments(&body, { kind = .Call }, 0, inputs, &variadic) do return false
+
+	for value, index in inputs {
+		if value.holds != (index % 3 == 0) do return false
+	}
+
+	return true
+}

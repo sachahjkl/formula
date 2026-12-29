@@ -34,3 +34,18 @@ the absence of type evidence from a check failure. Propagate this result
 through nested literals without scanning each subtree again. Revisit deferred
 elements only after the checker has a destination type. Constants, `#run`,
 and runtime lowering then use the same fixed array type.
+
+An ordered operand inspection visits type-bearing elements in source order.
+Keep the array's accumulated type evidence while a probe asks for a key or a
+condition. Retry only the element that needs that input. Each probe restores
+its annotations before the caller supplies the input in the same scope.
+Values that need the inferred destination do not supply type evidence.
+
+An array can resume at a single element only in its original scope. A key
+inside a block needs the declarations that precede it. Replay the block
+before resuming its array. A temporary type number cannot identify an
+element type after the checker restores the type table.
+
+The syntax index for a probe comes from the annotations it saves. Use the
+same membership test for ordered inputs and for source references. An
+internal type inquiry cannot publish a source reference.

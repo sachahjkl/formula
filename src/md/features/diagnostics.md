@@ -2,12 +2,24 @@
 
 A diagnostic helps the author fix the program: it says where, what, and when it can, what was meant.
 
+An assertion that reads a failed declaration has no value to test. Keep the dependency failure from the operand check,
+even when the name occurs inside a comparison, index or call. A pending check must wait for its input.
+An independent false condition, including a short-circuit result, still gets E6058. So does a runtime condition
+that cannot supply a compile-time value.
+
+An expression can retain a recovery type after a range error. A failed value argument cannot supply a specialization key.
+After free operator selection, primitive arithmetic needs a type from each operand.
+If an operand has no type or its deferred conversion fails, the operation has no result type.
+Keep checking independent operands, even if they report the same error. A waiting initializer retains its operand order.
+
 ## Stable error IDs
 
 A mandatory diagnostic identifies a failed language constraint, independent of its text,
 the offending name and its location. Assign the ID at the reporting site. Related forms
 of one error share an ID. Never derive it from a message, line number or table index.
 Keep IDs after a wording change. Never reuse a retired ID.
+Type queries use E4135 for the same argument count error in a type, a directive or an expression.
+This retires E6011 and E6014. E6012 and E6013 still distinguish an invalid index type from an invalid position.
 
 Use an ASCII letter prefix and at least four decimal digits. The suffix is text,
 not an integer. It can grow past 9999. Only the exact prefixes E (mandatory errors)
@@ -28,6 +40,12 @@ Keep independent operand errors. Use E6065 only if no operand explains why the c
 For `#foreign`, name the missing library alias at its block and the invalid path constant at its list entry.
 An unresolved binding gives no information about the Windows version that exports a procedure.
 Explain how to resolve the binding separately from the runtime check for a weak import.
+
+In a type switch, keep the binding token for name lookup. A missing case belongs to the whole switch.
+Point E5208 at `switch`, even when `&` precedes the binding. Point E5060 at the subject after `in`.
+Use the keyword as the start of the expression span. Token positions are the same in text and captured syntax.
+If a switch lacks a required case or default, still report E5051 for a reachable return of a local capture.
+The coverage error gives no additional case a path to its body.
 
 If a procedure body fails its check, keep the error at the declaration.
 Its `#run` callers depend on that check. A second error at each call hides the cause.
@@ -107,8 +125,60 @@ its result. Rolling back the caller must not erase the only report of that failu
 When a declaration reads an invalid binding, propagate the failure to its own
 names. A later use can then find each intermediate name. A missing binding still
 reports its own error. A pending declaration has no published failure.
+This includes local type aliases. A rejected procedure signature or array bound leaves
+the alias in scope as a failed binding. Neither a type position nor a value use of
+that alias can fall through to an outer declaration or report a missing name.
 
 ## Internal errors
+
+The first failed stage owns the diagnostic. An IR storage failure during legalization cannot imply that the target lacks a legalization.
+Report the stage even when it produced no operation. Keep its elapsed time in the profile.
+Only a completed optimization can explain its result or check a vectorization assertion.
+If any procedure fails, the command must keep the previous IR file intact. A successful write proves nothing about the completeness of the dump.
+Use E7057 for exhausted IR storage. The test runner must distinguish it from a compiler bug, as the build and IR commands do.
+Use E7097 when a native stack frame exceeds the signed range of its offsets. Static slots use the image limit E7094.
+Use E7098 when CodeView cannot encode a source line or record. Name the value that does not fit.
+Use E3008 when the source end cannot fit a token offset. Use E3224 for a token outside the signed coordinates of `Source_Place`.
+Report the path without quoting the source line. That line can contain more than two billion bytes.
+An assembly error belongs to the constraint or instruction that cannot be encoded. Distinguish an exhausted register set
+from an invalid register name and from an allocation failure. A larger arena helps only with the allocation failure.
+Use E7099 for an export that cannot use the Modus word calling convention. Name the export and the reason.
+Use E7100 if a procedure group constraint tries to change an existing workspace. The constraint cannot undo such a change.
+Suppress only the failures of a speculative match. Keep every diagnostic emitted by a constraint that the caller actually evaluates.
+Restore the speculative error count at each boundary. Count the errors with records in the enclosing check, including a nested decision.
+If checking an argument has already failed, stop selection. A number inferred from that argument does not prove that its value is available.
+This refusal belongs to the source program. Reserve E7044 for a writer failure after the compiler accepted the exports.
+Only a complete type name, instruction or phase can contribute to a published dump. A failed line observer invalidates the associated text.
+An inspection can keep a missing snapshot with a diagnostic. Do not compare it with a neighboring snapshot.
+`test --write-ir` edits a source file. Reject an incomplete replacement before opening the destination.
+Only Linux and Windows can publish an IR file. On a host without file operations, reject the path before creating a temporary file.
+Keep file identity separate from publication. A compiler built for a host without files still checks cache policy and disables disk reuse.
+Check the original path before normalization can hide a link followed by a parent component.
+The loader recognizes both separators. A native output name follows the host rules.
+Before dispatching any test in a folder, require each discovered name to be a single component in the loader's syntax.
+A drive prefix can discard the folder during the join. A lock on that path then protects the wrong file.
+Remove trailing separators from each parent before testing for a link. On Linux, `lstat("link/")` follows the link.
+On Windows, check the directories below the volume. `GetFileAttributesW` cannot query the UNC share itself.
+For a name relative to a drive, stage and reserve the replacement in that drive's current directory.
+Count a rewrite failure in the test result even when every assertion passed.
+For a source rewrite or `build --emit ir`, stage the complete file next to the destination.
+If a write, sync or close fails, keep the old file. A rename replaces a directory entry, so another hard link keeps its contents.
+Reserve an existing regular file without truncation. Hold the reservation through the rename and check the file identity again before replacing it.
+On Windows, an open handle can prevent the rename even when it shares delete access.
+Reserve the file index in the same folder before closing that handle. The system releases the reservation when the process exits.
+Create the staged file with the original security descriptor. Verify its owner, group, DACL protection and ordered access entries before writing.
+Two descriptors can store the same fields at different offsets. Their layout and unused capacity do not determine access.
+An absent DACL, a null DACL and an empty DACL are distinct. Refuse any change of the access entries or their order.
+Test both inherited and protected permissions on Windows. The parent can supply access entries when Windows creates the replacement.
+If a source has changed since the test read it, refuse the rewrite. If the destination was absent, publish only under a free name.
+An editor outside this protocol can still rename a file between the last check and replacement. Writers must have exclusive access.
+Replacing an existing file must not grant access to new users. Preserve the owner, group and access control list.
+On Linux, mode bits alone can turn a named user's access into access for the entire group.
+Remove an inherited access list if the original had none. Refuse special mode bits on a replacement.
+Check the staged file after removing an inherited list. A missing attribute and an unsupported operation must agree on both files.
+The same mode bits can describe different access when the stage still has a named user.
+An inode replacement also discards user metadata. Copy every `user.*` attribute as bytes, including empty values.
+If enumeration or copying fails, preserve the original file. Never transfer executable capabilities or integrity signatures to different content.
 
 Decided on 2026-12-10: `formula ir` printed "legalization refused" and "lowering refused at src/ir/lower_expr.fm:3528", which named no procedure, no operation, no machine, no place in the program and no next step.
 
@@ -138,7 +208,7 @@ vectors.fm:7:47: error: formula can't compile the division of `#simd[4]i32` valu
 - **The machine is the one that the user chose**: the processors of its level (`x86-64`, `x86-64-v3`), or WebAssembly, and the options that chose it (`--cpu baseline`, `--cpu native`, `--target freestanding-wasm64p32`, `backend.Machine.choice`). `--cpu native` names the level that it found: `x86-64-v3 processors (--cpu native)`. A machine with no legalization is a missing part, not a bug in what exists: `formula can't compile for arm64 processors yet. Your code is not the cause.`
 - **The notes, in this order**: where the place is (`the call is in the procedure fill`; none when the place is the declaration of the procedure); how to report the bug, as help: the command of `formula report` with the flags of the compile ([command_line.md](command_line.md), step 5), what it saves, and the address where a user opens an issue (`trace.ISSUES_URL`); then the facts for the developers of formula: the part of the compiler that stopped, its line, and the kind of the node of a construct, or the fault of the verifier of the allocation with the values as `formula ir` names them (`the verifier of the allocation stopped at src/backend/allocation_verify.fm:254: v12 and v9 hold the general register 9 at one point`).
 - **One record, three readers.** `trace.Internal_Error` holds the facts (the procedure, the place and its line of source, the construct, or the operation, the type of its vectors, the machine and its choice, the fault of the verifier, the line of the compiler, the command); `trace.internal_error_text` writes this text, the terminal draws the box of scene 10 of [recordings.md](recordings.md), and JSON writes the fields. `formula build`, `formula ir` and the IR patterns of `formula test` make the record with `codegen.refusal_record`, so each gives the same text; `formula ir` exits with 1, as a build does. The header of the case of `formula report` says the same problem.
-- **A trap of the compiler is an internal error too.** A failed check of the compiler (an `assert`, a bound, a division, `unreachable()`) calls the handler of its context, `driver_assertion_failed`. The driver gives it to each context of the process with `#context_default assertion_failed` ([context.md](context.md)): the main thread, and each worker, whose entry pushes a fresh context (`push_context()`). A check where no context is in force, as in the procedures with no context of the library that the compiler calls (the slices of `std:strings.has_prefix` and `trim_prefix`), calls the same handler, the one of the default context ([context.md](context.md), "A check with no context"). The handler writes its report once for the process, then ends the process with the exit code 1, as an internal error of a build, so the check never traps:
+- **A trap of the compiler is an internal error too.** A failed check of the compiler (an `assert`, a bound, a division, `unreachable()`) calls the handler of its context, `driver_assertion_failed`. The driver gives it to each context of the process with `#context_default assertion_failed` ([context.md](context.md)): the main thread, and each worker, whose trampoline pushes a fresh context (`push_context()`) before installing its allocators. A check where no context is in force, as in the procedures with no context of the library that the compiler calls (the slices of `std:strings.has_prefix` and `trim_prefix`), calls the same handler, the one of the default context ([context.md](context.md), "A check with no context"). The handler writes its report once for the process, then ends the process with the exit code 1, as an internal error of a build, so the check never traps:
 
 ```
 error: formula can't finish the command because of a bug in formula. Your code is not the cause.
@@ -226,11 +296,127 @@ Decided on 2026-12-10, when steps 1 and 2 were built.
 | the code after `return` never runs | A statement that runs follows `return`, `break`, `continue`, `trap()`, `unreachable()`, `panic()` or `panic_contextless()` in the same block. The warning stands at the first such statement, once for each block, and names the statement before it as the source writes it. A declaration of a constant, a procedure or a type, `using` and `#insert` run nothing | The branch of an `#if` that is false: the checker does not check it | none |
 | the import `os` is never used | No name of the file reads the import. The warning stands at the path of the `#import` | The imported module has an `@(init)` procedure, which runs because of the import. An import named `_`. A token of the file names the import before a `.`, as in a branch of `#if` that the check skipped | none |
 | the variable `count` is never read | A variable is declared (`count := 3`, `count: int`, the names of a `for`), and no expression reads it. A write is no read: `count = 2` and `count += 1` only write. A name in a type (`type_of(count)`), an address (`&count`), a capture and a `using` read | A parameter or a named result: a callback takes the parameters of its type. A name `_`. A `@(static)` local, which a nested procedure reads. A binding of a pattern or of a type switch. A body whose check gives an error, which can stop before the read. In a body with an `#if` that skips a branch, a name that the tokens of the body hold more than once | none |
-| the value written to `flags` is never read | A write of a variable (`x = e`, `x += e`, a declaration with a value) that no path reads before the next write or the end of the procedure. The warning stands at the name that the write writes, the first such write of each variable | A variable that nothing reads at all (the warning above names it). A variable whose address the body takes (`&x`, a slice of `x`, `using x`, a `for` or a `switch` by reference over it), a reference, a `@(static)` local, a variable that a `defer` reads, a parameter, a named result. A declaration with no value or with a value that is zero (`0`, `false`, `nil`, `""`, `{}`, `---`, a constant that is zero). A write under `#secure`. A body with an `#if` that skips a branch, `fallthrough`, `continue switch`, a switch on patterns, `#for` or an `#expand` | `note: the next write is at line N`, when a later write of the variable follows |
+| the value written to `flags` is never read | A write of a variable (`x = e`, `x += e`, a declaration with a value) that no path reads before the next write or the end of the procedure. The warning stands at the name that the write writes, the first such write of each variable | A variable that nothing reads at all (the warning above names it). A variable whose address the body takes (`&x`, a slice of `x`, `using x`, a `for` or a `switch` by reference over it), a reference, a `@(static)` local, a variable that a `defer` reads, a parameter, a named result. A declaration with no value or with a value that is zero (`0`, `false`, `nil`, `""`, `{}`, `---`, a constant that is zero). A write under `#secure`. A body with an `#if` that skips a branch, a reachable `fallthrough`, `continue switch`, a switch with structural or reference patterns, `#for` or an `#expand` | `note: the next write is at line N`, when a tracked assignment replaces this value |
 
-- **"the value written to `x` is never read" follows the writes along the paths, in the walk of the check** (`src/checker/flow.fm`). The control flow of the language is structured (`if`, `for`, `switch`, labelled `break` and `continue`, `return`, `defer`), so the order of the source walks it. At each point each variable has its pending writes: those that no read met on the current path. A read marks them read; a write takes their place. An `if` and a switch start each branch from the state before them and join the ends of their branches; `return` ends a path; `break` and `continue` carry their state to the end of their loop and to its next turn. At the end of a loop, a write pending at the end of a turn is read when another name of the loop names its variable (the nodes of a loop lie between its leftmost operand and its own node), or when it is `x += e`, which reads the value of the turn before. At the end of the body, a write that no read met is dead (`Local_Info.dead_write`, `SYMBOL_MARK_DEAD_WRITE`). A construct that the walk does not follow turns it off for the body: the warning can be missing, never wrong.
-- **What the walk keeps, so that a branch costs what it writes.** The pending writes of a variable live in its binding (`Scope_Binding.value`, the last 4 bytes of the record, which were padding), and a read tests the same byte as the warning of a variable that nothing reads (`Scope_Binding.marks`). A write records the value that it replaces in a journal; the end of a branch reads the variables that the journal names since its start, then undoes it, so a branch that writes nothing costs a comparison in `check_stmt`. A read needs no entry: that a write is read holds on every path. A declaration makes no write: it is fresh (`FLOW_FRESH`) until a write takes its place unread or a join needs it, as a variable that only its declaration writes has no dead write. A write pending at the end of a turn of a loop is read against the loop at the end of the body, when no other read met it. `Flow_Storage` holds the inline entries for the body check. A probe that copies `Body_Checker` does not need these buffers. Refused: a backward walk of each body in the pass, the first design, which walks each node again where the check already meets each write and each read; and a copy of the pending writes at each branch, the first form, which cost 33.7 M instructions on `check src/driver` (+1.98 %), as the large bodies of the compiler keep many writes pending.
-- **What the walk does not follow, read in the text of the body at the end, for a dead write only**: a name after `&`, a slice of the name, `using` the name, a `for` or a `switch` by reference over it (`variable_address_taken`). A pointer can read a write of the variable, so it gets no warning. The text, not the names: a variable of the same name elsewhere in the body hides the warning too.
+- **A0002 follows resolved local bindings during type checking.** A pending write has no known read on its path.
+  A read consumes all pending writes of its binding. A new write replaces them on that path.
+  A join keeps the pending writes from every branch that can reach it.
+  A pending value is a write, a fresh declaration, or a node in a directed acyclic graph.
+  A join stores its two parents once. Parents can share ancestors without copying or enumerating writes.
+  A deferred address gives each touched outer binding one symbolic input.
+  Bind each input once to the pending value after the assignment sources and earlier targets, before applying this target.
+  The jump snapshots and the normal continuation share that binding. Capture the jumps before applying the continuation.
+  An inner address can bind to an outer input that has no parent yet. Node IDs do not define propagation order.
+  A read or replacement marks only the current value. At body end, propagate reads and the earliest replacement in source order toward the writes.
+  A node waits for all its users before propagating. An explicit ready stack visits each node and edge once without allocating.
+  A join validates both the slot and the local ID of each snapshot entry. A slot can hold a different local after a scope ends.
+  A join collects live entries once and accumulates their values by slot.
+  The write analysis reuses scratch space across joins in one body. It initializes slot storage only as the highest slot used by a join grows.
+  If optional storage cannot grow, stop the write analysis of the body without reporting A0002 or changing the closure analysis.
+  At the end of the body, a write that no path read is dead.
+  If a transfer cannot be represented, stop the warning pass for this body.
+- **Use the checked condition.** An inactive arm still needs a type. It cannot change the pending writes.
+  An `else if` condition runs only when the previous tests failed. An unknown condition keeps both paths.
+  A logical assignment stores only if its right operand runs and finishes. A skipped operand cannot supply a replacement.
+  Reuse the checked truth on a replay. Never run a predicate or generator for a warning.
+- **Record loop reads on their bindings.** Give each loop a number in check order. Record the highest number at each reachable read.
+  A read in the loop or a nested loop can consume a pending write on a back edge.
+  Include the repeated condition, the reachable post statement and the load of a compound assignment.
+  Keep the repeated condition in the read walk before activating the loop's jump target. During header evaluation, a jump can only reach an enclosing target.
+  A one-time initializer or iterable cannot read the next iteration's input.
+  A read in generated code counts for the same binding. A probe or a shadowing declaration cannot supply that read.
+  Keep the loop number separate from the scope of an expansion parameter. The seed must resolve both fields directly.
+  A body with no iterations can neither read a pending write nor expose its address.
+- **Choose the first dead write in the source.** The checker can visit switch tests before case bodies. At the end of a body, keep the eligible write with the lowest byte offset for each local. This takes one pass over the recorded writes.
+  Record the first assignment in source order that replaces each pending write on a tracked path.
+  A later assignment in another case or to a shadowing local gives no evidence for a note.
+  Keep A0002 without a note when no reachable assignment replaces the unread value.
+  The write analysis does not replay deferred stores at scope exits. If it cannot rule out a deferred store to a
+  resolved local, it suppresses that local's replacement notes. It keeps the dead-write finding and notes for other locals.
+  This limit applies even when the deferred store and a tracked replacement cannot run on the same path.
+  The checker needs the type of each target before checking its source. Execution reads all sources first.
+  In a multiple assignment, save the effects of each target on its incoming bindings during that type check.
+  Use the same branch joins as the rest of the body. Apply each target's effects and write in order after the sources.
+  This makes the index in `x, items[x] = 2, 5` read `2`. A target must never run a generator twice.
+  Use the same target recording inside a deferred statement so a target jump cannot hide an earlier source read.
+  A jump inside a nested deferred body uses its own targets, even when an enclosing assignment records address effects.
+  Publish address uses and deferred-store note exclusions only when execution reaches that target.
+  A deferred read stops recording new warning candidates for its binding. An already prepared target write can still supply a pending value.
+  A reachable store replaces that pending value even when the binding no longer records new warning candidates.
+  Record the replacement at the store itself, then clear the pending value. A later store cannot replace it again.
+  Record the same effect on an address input when a target is checked ahead of its sources.
+  Keep the conservative exclusion for new writes that a deferred read in an enclosing scope can still observe.
+  A jump out of an address saves the changes up to the jump. Substitute the actual incoming writes before recording the jump.
+  This includes changes from the sources and earlier targets, even when the address does not touch those bindings.
+  Resolve each enclosing address in turn. Discard its saved jumps when a source or earlier target ends the path.
+  If optional storage fails, stop A0002 for the body and continue checking types and closures.
+  Discard warning-only target records before refusing space for a required closure record.
+  On every address exit, restore each installed input, its tracking marks, and its previous loop read.
+  A jump owns its changes only after both records fit. Undo the temporary jump writes even if replay stops.
+  For a tuple, the source is already checked. Apply each write before checking the next target.
+  An interrupted source cannot replace a value. A secure erase replaces a value but cannot itself cause A0002.
+  A scalar compound operation reads after the source. A logical assignment tests its target before the optional source.
+  Attribute the write to the target in the enclosing assignment. A bulk write through a slice reads the descriptor.
+  Use the binding resolved at the target, including a caller-scope selector or an inserted expression.
+  A promoted field reads its receiver. A zip element can read a shared binding without writing that binding.
+  A scope parameter has no runtime local identity and cannot enter a read, write or closure transfer.
+  Use the checked statement's normal completion to stop tracking the rest of that path.
+  A branch join is also a successor. Check the last statement even when no statement follows it in the same list.
+  A single statement after `do` has the same exit as a block. A deferred call stops the path only at scope exit.
+  Use the same completion proof for a final call, assignment or declaration as for one with a successor.
+  An argument or initializer can stop before the enclosing operation finishes.
+  When an unconditional cleanup cannot return, remember which jump targets already exist at registration.
+  Only jumps to those targets leave the cleanup scope. Inner jumps and reads before exit remain reachable.
+  When a body gets its own jump targets, give it its own cleanup state and pending label.
+  Restore all three together. Keep sharing the tracked writes so a read in a deferred body can consume a caller's write.
+  A conditional jump keeps its normal path. An error-only cleanup does not block a normal jump.
+  Keep the writes made before a non-returning exit for diagnostics. Do not pass them to a common read or replacement.
+  Use the checked call signature to follow omitted arguments. An interrupted default stops the caller before its next operand.
+  Read the selected signature from the checked callee, including a group winner or a polymorphic instance.
+  Apply default completion after the supplied operands, including when a call resumes after argument inspection.
+  The completion pass reads checked nodes. It does not check the supplied operands again.
+  An assertion keeps the state after its condition on the success path. Its message runs only on the failure path.
+  Keep the reads and writes that can occur on failure. Never pass the message's writes to the success path.
+  The warning pass can inspect cleanup exits without replaying closure calls or changing the proof of required returns.
+  A value block reads its result before it runs its cleanups. Only then can it publish the value to the enclosing expression.
+  A selected `#if` block owns its cleanups. Statements from `#insert` share the caller's cleanup scope.
+  In both cases stop on the first statement with no normal exit, even if the remaining statements still need a type check.
+- **Join reachable loop exits.** A loop can reach the next statement through a matching break or a failed test.
+  Use the checked range bounds, fixed array lengths and condition proof to decide if the first iteration can be skipped.
+  A local initialized in a loop header is not a constant. If the checked condition remains unknown, keep the skip path.
+  Do not infer the induction variable's value or evaluate the condition again.
+  A skipped entry carries the writes of the first test or iterable, including a test that is always false.
+  Normal completion of an iteration and a surviving continue reach the post statement, if present.
+  Consume those continues at the post join. Only a path that completes the post statement reaches the next test.
+  A matching break reaches the loop exit without the post statement. A transfer stopped by cleanup reaches neither destination.
+  Keep the pending writes on a back edge if a later test or break can leave the loop.
+  These writes are conservative candidates for a later exit. The warning pass does not replay the loop.
+  Keep reads from the first test or iteration when a later join restores the pending writes.
+- **Keep switch paths separate.** Only a successful test reaches its guard. The body receives the writes after the guard.
+  A missed test bypasses the guard. Join that path with a false guard before the next test or the default.
+  Unreachable reads cannot consume a pending write. A break joins the switch exits, even when it carries no changed bindings.
+  Only a reachable `fallthrough` requires the write analysis to stop for the whole body.
+- **Argument inspection does not finish unread-variable analysis.** A block can close before a nested call checks its inputs or enters an expansion.
+  Record unread locals when the final check closes the block. The check of a complete compile-time operand can also finish its own bindings.
+  Keep the lexical reads that identify uses of a name. Only a read at its final position consumes a pending write.
+- **A borrowed scope does not own the caller's writes.** Stop flow in the borrowed checker before it checks any operand.
+  Stopping flow prevents reads as well as writes. The copied bindings still refer to the caller's write records.
+  An explicit `compiles` or `is_constant` query checks names without reading a pending value.
+  A value read or a direct type query such as `typeid_of` at its final position keeps the existing read rules.
+- **Keep changes in a journal.** `Scope_Binding.value` carries the pending writes. `Scope_Binding.marks` also tracks unused variables.
+  A branch saves the previous value on each change. At the join, read the changed bindings and undo the journal.
+  Once any path reads a write, the write stays read. A read needs no journal entry.
+  Keep a declaration as `FLOW_FRESH` until a write replaces it or a join needs it.
+  A0001 counts lexical reads. A0002 counts only reads that can reach the value.
+  A name used only in an inactive arm escapes A0001, but its initializer can still be dead.
+  After propagation, inspect unread declarations that have no graph node. Apply the same exclusions and source order as for graph writes.
+  A materialized declaration belongs to the graph alone. Its reads can come from a join.
+  Only consider declarations that execute. An unevaluated operand can declare and read a local while the checker determines its type.
+  Neither operation contributes to the write analysis. An incomplete binding cannot prove a dead write.
+  `Flow_Storage` belongs to the body check. A borrowed checker needs no inline buffers.
+  A second backward walk repeats the work of resolving reads. Copying all pending writes at each branch also proved costly.
+  The original copy added 33.7 million instructions to `check src/driver` (1.98%).
+- **A reachable address use excludes the bound local from A0002.** Follow the checked operand, including inserted expressions, fields and fixed-array elements. Stop at a pointer or slice that supplies access to other storage. Record the exclusion on the local so it survives the end of its lexical scope. A different local with the same spelling gets no exclusion. A borrowed or unevaluated check does not publish an address use.
 - **The cost is measured before each rule lands**: at most 5% of the time of `check` on `src/driver`, and nothing kept for a body with no warning. Step 4, measured on 2026-12-10 against the compiler of the commit before it, on the same source: `check src/driver` +12.06 M instructions (+0.71 %), the build of the compiler +0.24 % in debug and +0.05 % in release, the bytes the same. The owner asked for about +0.5 %. The work is about 100 instructions for each write or join of branches with this generator of code, which keeps each argument in the frame. It lies in the declarations (1.7 M for 20,600), the branches that write (3.5 M: their reads of the journal, joins and unions), the tests of the statements in `check_stmt` (2.8 M), the reads that meet a pending write (0.8 M), the assignments (1.5 M) and the loops (0.9 M).
 - Refused: **the warnings from the IR.** SSA gives dead writes almost for free, but `formula check` and the language provider do not lower, and a write that the optimizer removes is not a fault of the source.
 - Refused: **unused locals as errors**, as Go and Zig make them. A person trying a change would have to clean the code before each build.

@@ -1,0 +1,159 @@
+#module checker
+
+#import "std:memory"
+
+Closure_Expansion :: struct {
+	parent:    ^Closure_Expansion,
+	depth:     u32,
+	signature: Type_Id,
+	arena:     ^memory.Growing_Arena,
+	branches:  ^Closure_Branches,
+	limit:     u32,
+	end:       u32,
+	arguments: []Expand_Arg_Bind,
+	pending, outputs: []Closure_Value,
+	locals:   []u32,
+	returned: bool,
+	exits:    ^Closure_States,
+	incoming: ^Closure_State,
+	call:     Closure_Snapshot_Key,
+}
+
+closure_snapshot_expansion_argument :: proc(bc: ^Body_Checker, node: u32) -> bool {
+	return !closure_value_type(bc.program, bc.program.files[bc.file_index].node_types[node]) || closure_save_operand(bc, node)
+}
+
+// An inserted body can return past its iterator to a surrounding expansion.
+closure_expansion_return :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step) {
+	target := bc.closure_run.expansion
+
+	for target != nil && target.depth != step.expansion_depth do target = target.parent
+
+	if target == nil do return
+	if step.kind == .Return_End {
+		if target.exits != nil do closure_history_return(bc, target, step.pending_slot)
+		else do closure_expansion_exit(bc, target, step.pending_slot)
+		closure_stop_replay(bc)
+	} else {
+		target.pending[step.pending_slot] = closure_return_operand(bc, step, target.signature)
+	}
+}
+
+// A branch can roll back any caller binding, including a cell reached through an alias.
+@(private = "file")
+closure_expansion_outputs :: proc(bc: ^Body_Checker, target: ^Closure_Expansion) {
+	p     := bc.program
+	frame := bc.closure_frame
+	limit := target.limit
+	target.locals = closure_call_slice(bc, u32, int(limit - frame.first) + len(frame.cells))
+	if closure_transfer_refused(bc) do return
+	used := 0
+
+	for local in frame.first..<limit {
+		if !closure_value_type(p, closure_local(bc, local).type_id) do continue
+		target.locals[used] = local
+		used += 1
+	}
+
+	for index in 0..<len(frame.cells) {
+		target.locals[used] = closure_cell_base(p) + u32(index)
+		used += 1
+	}
+
+	target.locals  = target.locals[:used]
+	count         := p.types[target.signature].kind_data.procedure_returns.count
+	target.outputs = closure_call_slice(bc, Closure_Value, int(count) + used)
+}
+
+// An exit inside a loop must survive the end of the iteration.
+@(private = "file")
+closure_expansion_exit :: proc(bc: ^Body_Checker, target: ^Closure_Expansion, first_pending := u32(0)) {
+	work := bc.closure_scratch
+	bc.closure_scratch = target.arena
+	defer bc.closure_scratch = work
+	p       := bc.program
+	results := p.types[target.signature].kind_data.procedure_returns
+	values  := target.pending[first_pending:first_pending + results.count]
+	if !target.returned {
+		// A straight-line expansion already wrote the caller's bindings in place.
+		if work == target.arena && bc.closure_branches == target.branches {
+			target.outputs  = values
+			target.returned = true
+			return
+		}
+		closure_expansion_outputs(bc, target)
+		if closure_transfer_refused(bc) do return
+	}
+
+	for &output, index in target.outputs {
+		value: Closure_Value
+		type_id: Type_Id
+		if index < len(values) {
+			value   = values[index]
+			type_id = p.fields[results.first_field + u32(index)].type_id
+		} else {
+			local  := target.locals[index - len(values)]
+			value   = closure_iteration_value(bc, local)
+			type_id = closure_local(bc, local).type_id
+		}
+		if work != target.arena do value.storage = closure_retain_captures(bc, value.storage, replay = true)
+		if target.returned do value = closure_join_values(bc, output, value, type_id)
+		if closure_transfer_refused(bc) do return
+		output = value
+	}
+
+	target.returned = true
+}
+
+closure_bind_expansion :: proc(bc: ^Body_Checker, head: Closure_Deferred_Step, target: ^Closure_Expansion) -> bool {
+	p      := bc.program
+	symbol := p.files[head.file].node_symbols[head.node]
+	if symbol < EXPAND_SYMBOL_BASE || symbol - EXPAND_SYMBOL_BASE >= p.expand_instance_count do return false
+	instance     := &p.expand_instances[symbol - EXPAND_SYMBOL_BASE]
+	saved_file   := bc.file_index
+	bc.file_index = head.file
+	defer bc.file_index = saved_file
+	signature := &p.types[instance.proc_type]
+	inputs    := closure_call_slice(bc, Closure_Value, int(signature.field_count))
+	variadic: Closure_Variadic
+	if closure_transfer_refused(bc) || !closure_bind_arguments(bc, head, head.source, inputs, &variadic) do return false
+
+	for argument in p.expand_args[instance.first_arg:instance.first_arg + instance.arg_count] {
+		if argument.is_var_elem do continue
+		value := inputs[argument.parameter_slot]
+		if p.types[argument.param_type].kind == .Bool {
+			closure_local(bc, argument.local_id).condition = value.condition
+		} else if closure_value_type(p, argument.param_type) {
+			closure_write(bc, argument.local_id, value.holds, nil, value.storage)
+		}
+	}
+
+	for local in instance.first_named_ret..<instance.first_named_ret + instance.named_ret_count {
+		closure_write(bc, local, false)
+	}
+
+	run := bc.closure_run
+	target^ = {parent = run.expansion, depth = head.expansion_depth, signature = instance.proc_type,
+		call = {file = head.file, node = head.node},
+		end = head.expansion_end, arguments = p.expand_args[instance.first_arg:instance.first_arg + instance.arg_count],
+		arena = bc.closure_scratch, branches = bc.closure_branches, limit = head.loop_end_local}
+	target.pending = closure_call_slice(bc, Closure_Value, int(head.pending_slot))
+	return !closure_transfer_refused(bc)
+}
+
+closure_replay_expansion :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, repeating, fallback: bool) {
+	head := steps[0]
+	target: Closure_Expansion
+	if !closure_bind_expansion(bc, head, &target) do return
+	saved_file   := bc.file_index
+	bc.file_index = head.file
+	defer bc.file_index = saved_file
+	run := bc.closure_run
+	run.expansion = &target
+	defer run.expansion = target.parent
+	closure_defer_apply_steps(bc, steps[1:], repeating, fallback)
+	if head.if_exit && !closure_replay_stopped(bc) do closure_expansion_exit(bc, &target)
+	if !target.returned || closure_transfer_refused(bc) do return
+	closure_publish_outputs(bc, head.node, target.outputs, target.locals)
+	if !closure_transfer_refused(bc) do closure_stop_replay(bc, false)
+}

@@ -1,0 +1,146 @@
+#+build linux
+#module wasm_control_depth
+
+#import "base:target"
+#import "formula:backend/wasm"
+#import "formula:checker"
+#import "formula:ir"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+@(test)
+deep_conditional_chains :: proc(test: ^testing.T) {
+	// Both directions exceed the WABT limit of 16,384 nested labels.
+	on_false, repeated_false := strings.repeat("if flag { return 1 } else ", 17000)
+	on_true, repeated_true   := strings.repeat("flag && ", 17000)
+	if !testing.expect(test, repeated_false == .None && repeated_true == .None) do return
+	source, joined := strings.concatenate([]string {
+			`#module program
+choose :: proc "contextless" (flag: bool) -> int { `, on_false, `{ return 2 } }
+all :: proc "contextless" (flag: bool) -> int {
+	if `, on_true, `flag { return 3 }
+	return 4
+}
+@(export)
+run :: proc "contextless" () -> int {
+	return choose(true) * 1000 + choose(false) * 100 + all(true) * 10 + all(false)
+}`,
+		})
+	if !testing.expect(test, joined == .None) do return
+	check_depth(test, source, "run() => i64:1234")
+}
+
+@(test)
+nested_tables :: proc(test: ^testing.T) {
+	start, opened := strings.repeat("switch key { case 0:\n", 75)
+	end, closed   := strings.repeat("case 1..=255: return 7\ncase: return 11\n}\n", 75)
+	if !testing.expect(test, opened == .None && closed == .None) do return
+	source, joined := strings.concatenate([]string {
+			`#module program
+@(force_no_inline)
+choose :: proc "contextless" (key: int) -> int {
+`, start, "return 3\n", end, `}
+@(export)
+run :: proc "contextless" () -> int {
+	return choose(0) * 10000 + choose(1) * 1000 + choose(255) * 100 + choose(256) + choose(4294967296)
+}`,
+		})
+	if !testing.expect(test, joined == .None) do return
+	check_depth(test, source, "run() => i64:37722")
+}
+
+@(test)
+threaded_dispatch :: proc(test: ^testing.T) {
+	// Both case blocks can enter the cycle. Dispatch must handle more than 16,384 reachable blocks.
+	conditions, repeated := strings.repeat("if flag { return 7 } else ", 8400)
+	if !testing.expect(test, repeated == .None) do return
+	source, joined := strings.concatenate([]string {
+			`#module program
+@(force_no_inline)
+choose :: proc "contextless" (key: int, flag: bool) -> int {
+	value := key
+	#threaded switch value {
+	case 0:
+		value += 1
+		continue switch (value)
+	case 1:
+		value += 1
+		continue switch (value)
+	case 2:
+		`, conditions, `{ return value + 9 }
+	case: return 13
+	}
+}
+@(export)
+run :: proc "contextless" () -> int {
+	return choose(0, false) + choose(1, true) + choose(2, false) + choose(3, false)
+}`,
+		})
+	if !testing.expect(test, joined == .None) do return
+	check_depth(test, source, "run() => i64:42")
+}
+
+check_depth :: proc(test: ^testing.T, source, expected: string) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && len(compiler) > 0) do return
+	folder, error := os.make_directory_temp("", "formula_wasm_depth_*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "program.fm")
+	if !testing.expect_value(test, os.write_entire_file(input, ([]u8)(source)), os.Error.None) do return
+	module := path.join(folder, "program.wasm")
+	command := []string {compiler, "--threads", "1", "build", input, "--cache", "never",
+		"--target", "freestanding-wasm64p32", "--collection", "std=library", "-o", module, "--release"}
+	if target.DEBUG do command = command[:len(command) - 1]
+	built, build_error := os.process_run(os.Process_Desc {.command})
+	if !testing.expect_value(test, build_error, os.Error.None) do return
+	if !testing.expectf(test, built.exit_code == 0, "the build: {} {}", built.exit_code, string(built.stderr_bytes)) do return
+	validated, validate_error := os.process_run(os.Process_Desc {command = []string {"wasm-validate", module}})
+	if !testing.expect_value(test, validate_error, os.Error.None) ||
+	!testing.expectf(test, validated.exit_code == 0, "validation: {}", string(validated.stderr_bytes)) do return
+	ran, run_error := os.process_run(os.Process_Desc {command = []string {"wasm-interp", module, "--run-all-exports"}})
+	if !testing.expect_value(test, run_error, os.Error.None) ||
+	!testing.expectf(test, ran.exit_code == 0, "execution: {}", string(ran.stderr_bytes)) do return
+	testing.expect_value(test, strings.trim_space(string(ran.stdout_bytes)), expected)
+}
+
+@(test)
+single_block_loop :: proc(test: ^testing.T) {
+	storage: [16384]u8
+	arena    := memory.arena_make(storage[:])
+	function := ir.ir_function_init(&arena, 0, 0, false)
+	block, created := ir.ir_block_add(&function)
+	if !testing.expect(test, created) do return
+	jump, emitted := ir.ir_value_new(&function, .Jump, .Void, block, &function.block_instructions[block])
+	if !testing.expect(test, emitted) do return
+	function.operand_a[jump] = u32(block)
+	if !testing.expect(test, ir.block_list_push(&arena, &function.block_predecessors[block], block)) do return
+	program := checker.Program {suppress_errors = true}
+	module  := wasm.Wasm_Module {arena = &arena, program = &program}
+	state   := wasm.Wasm_Ir_Ctx {mod = &module, fn = &function, code = wasm.wasm_buf_init(&arena)}
+	wasm.wasm_emit_structured_cfg(&state)
+	if !testing.expect(test, !module.failed && state.code.refused == 0) do return
+	expected := u8.[wasm.WASM_OP_LOOP, wasm.WASM_VAL_VOID, wasm.WASM_OP_BR, 0, wasm.WASM_OP_END]
+	testing.expect(test, memory.bytes_equal(state.code.data[:state.code.len], expected[:]), "Branch to the single loop header")
+}
+
+@(test)
+work_stack_refusal :: proc(test: ^testing.T) {
+	storage: [1]u8
+	arena   := memory.arena_make(storage[:])
+	program := checker.Program {suppress_errors = true}
+	module  := wasm.Wasm_Module {arena = &arena, program = &program}
+	state   := wasm.Wasm_Ir_Ctx {mod = &module}
+	initial: [1]wasm.Wasm_Work
+	work := collections.stack_make(initial, memory.arena_allocator(&arena))
+	testing.expect(test, wasm.wasm_push_work(&state, &work, {.Edge, 1, 2}))
+	testing.expect(test, !wasm.wasm_push_work(&state, &work, {.End, 0, 0}))
+	testing.expect(test, module.failed)
+	testing.expect_value(test, program.error_count, u32(1))
+	testing.expect_value(test, work.count, u32(1))
+	testing.expect_value(test, work.items[0].target, u32(2))
+}

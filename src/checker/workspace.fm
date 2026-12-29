@@ -23,14 +23,17 @@ WS_MAX_BUILTIN_ARGS :: 4
 program_destroy_workspaces :: proc(p: ^Program) {
 	if p == nil do return
 
-	for i := u32(0); i < p.workspace_count; i += 1 {
+	workspace_destroy_from(p, 0)
+}
+
+workspace_destroy_from :: proc(p: ^Program, first: u32) {
+	for i := first; i < p.workspace_count; i += 1 {
 		if p.workspaces[i].sub != nil do program_destroy(p.workspaces[i].sub)
-		p.workspaces[i].sub = nil
 		os.arena_release(p.workspaces[i].arena^)
-		p.workspaces[i].arena = nil
+		p.workspaces[i] = {}
 	}
 
-	p.workspace_count = 0
+	p.workspace_count = first
 }
 
 workspace_mkdir_all :: proc(arena: ^memory.Arena, path: string) {
@@ -473,6 +476,7 @@ program_read_load_file :: proc(allocator: Allocator, p: ^Program, file_index: Fi
 		scratch = memory.growing_arena_make(os.heap_allocator())
 		read_error: os.Error
 		borrowed, resolved_path, read_error = os.read_regular_file(resource, memory.growing_arena_allocator(&scratch))
+		if read_error == .None do observe_host_read(p, resolved_path, .Resource)
 		if read_error == .Out_Of_Memory {
 			storage_error(p, p.place_file, p.place_token, "the compiler cannot read #load into temporary storage", "E5004")
 		}
@@ -480,6 +484,7 @@ program_read_load_file :: proc(allocator: Allocator, p: ^Program, file_index: Fi
 	} else {
 		allocation_failed, read_ok: bool
 		data, read_ok = sys_read_file(p.arena, full, guarded_failure = &allocation_failed)
+		if read_ok do observe_host_read(p, full, .Resource)
 		if allocation_failed do storage_error(p, p.place_file, p.place_token, "the compiler cannot store the #load bytes", "E5004")
 		if !read_ok do return nil, false
 	}
@@ -602,10 +607,13 @@ workspace_reset_sub :: proc(ws: ^Workspace_State, parent: ^Program, resolved_roo
 	sub^  = prog
 	// Input storage can fail before the workspace takes ownership of the child.
 	defer if ws.sub == nil do program_destroy(sub)
-	sub.source_table  = parent.source_table
-	sub.scratch_limit = parent.scratch_limit
-	sub.output_write  = parent.output_write
-	sub.output_data   = parent.output_data
+	sub.source_table      = parent.source_table
+	sub.scratch_limit     = parent.scratch_limit
+	sub.output_write      = parent.output_write
+	sub.output_data       = parent.output_data
+	sub.constraint_output = constraint_output_owner(parent)
+	sub.host_read         = parent.host_read
+	sub.host_read_data    = parent.host_read_data
 
 	for ci in 0..<int(parent.collection_count) {
 		c := parent.collections[ci]
@@ -680,6 +688,8 @@ workspace_symbol_is_user_decl :: proc(sub: ^Program, sid: u32) -> bool {
 	if s.kind != .Const && s.kind != .Global && s.kind != .Proc && s.kind != .Proc_Group && s.kind != .Type do return false
 	if !workspace_module_reported(sub, s.module_index) do return false
 	if len(s.name) == 0 || s.name == "_" do return false
+	// A retry can bind local aggregate storage again. It cannot open another modification wave.
+	if s.kind == .Const && s.const_is_array && s.decl_node == parser.NO_NODE do return false
 	// A literal belongs to its owner. Each retry can create another procedure for the same expression.
 	if s.kind == .Proc && (s.decl_node == parser.NO_NODE || sub.files[s.file_index].ast.nodes[s.decl_node].kind == .Expr_Proc_Lit) do return false
 	return true
@@ -869,8 +879,8 @@ workspace_retry_types :: proc(p: ^Program, end: u32) -> i64 {
 	return checked
 }
 
-// Clear the previous wave together so a forward reference can evaluate its dependency on demand.
-workspace_retry_constants :: proc(sub: ^Program, first_new: u32) -> i64 {
+// A forward reference can evaluate a ready dependency on demand.
+workspace_ready_constants :: proc(sub: ^Program, first_new: u32) -> u32 {
 	first := first_new
 
 	for sid := u32(1); sid < first_new; sid += 1 {
@@ -881,7 +891,13 @@ workspace_retry_constants :: proc(sub: ^Program, first_new: u32) -> i64 {
 		sym.delivery += {.Constant_Ready}
 	}
 
+	return first
+}
+
+workspace_retry_constants :: proc(sub: ^Program, first_new: u32) -> i64 {
+	first   := workspace_ready_constants(sub, first_new)
 	checked := i64(0)
+	aliases := false
 
 	for sid := first; sid < first_new; sid += 1 {
 		if .Constant_Ready not_in sub.symbols[sid].delivery do continue
@@ -889,25 +905,31 @@ workspace_retry_constants :: proc(sub: ^Program, first_new: u32) -> i64 {
 		if .Constant_Waited in sub.symbols[sid].delivery do continue
 		sub.waiting_hit = false
 		errors         := sub.error_count
-		_ = eval_const_symbol(sub, sid)
-		if sub.error_count == errors do check_module_constant_initializer(sub, sid)
+		handled, resolved := resolve_baked_procedure_alias(sub, sid)
+		if !handled {
+			_ = eval_const_symbol(sub, sid)
+			if sub.error_count == errors do check_module_constant_initializer(sub, sid)
+		} else {
+			aliases = aliases || resolved
+		}
 		if sub.table_full do break
 		if sub.error_count > errors do sub.symbols[sid].delivery += { .Failed }
 		if .Constant_Waited not_in sub.symbols[sid].delivery && sub.symbols[sid].const_evaluated do checked += 1
 	}
 
+	if aliases do refresh_constant_aliases(sub, u32(1))
 	return checked
 }
 
-workspace_check_decls_and_bodies :: proc(sub: ^Program, sym_start: u32, recheck_waited: bool) {
+workspace_check_decls_and_bodies :: proc(sub: ^Program, sym_start: u32, recheck_waited: bool) -> bool {
 	// A retry can lift a fresh closure without resolving the name that its owner needs.
 	first := sym_start
 	retry := recheck_waited
 
 	for {
 		sub.workspace_progress = first < sub.symbol_count
-		workspace_check_units(sub, first, retry)
-		if sub.table_full || !sub.waiting_mode || !sub.workspace_progress || !workspace_has_waits(sub) do break
+		if !workspace_check_units(sub, first, retry) do return false
+		if !sub.waiting_mode || !sub.workspace_progress || !workspace_has_waits(sub) do return true
 		first = sub.symbol_count
 		retry = true
 	}
@@ -931,14 +953,19 @@ workspace_check_values :: proc(sub: ^Program, first: u32, retry: bool) -> i64 {
 }
 
 @(private = "file")
-workspace_check_units :: proc(sub: ^Program, sym_start: u32, recheck_waited: bool) {
-	if sub.table_full do return
+workspace_check_units :: proc(sub: ^Program, sym_start: u32, recheck_waited: bool) -> bool {
+	if sub.table_full do return false
 	// An addition can contain only directives. Their symbols appear during expansion.
-	resolve_declarations(sub, sym_start)
-	if sub.table_full do return
-	sub.workspace_checked_units += i64(sub.symbol_count - sym_start)
-	retried := workspace_check_values(sub, sym_start, recheck_waited)
-	if sub.table_full do return
+	retried := i64(0)
+	{
+		wave := declaration_alias_wave_begin(sub)
+		if wave == nil do return false
+		defer declaration_alias_wave_end(sub, wave)
+		if !resolve_declaration_waves(sub, sym_start, wave) || sub.table_full do return false
+		sub.workspace_checked_units += i64(sub.symbol_count - sym_start)
+		retried = workspace_check_values(sub, sym_start, recheck_waited)
+	}
+	if sub.table_full do return false
 	if retried > 0 do sub.workspace_progress = true
 	sub.workspace_checked_units += retried
 	workspace_prepare_bodies(sub, sym_start)
@@ -947,8 +974,10 @@ workspace_check_units :: proc(sub: ^Program, sym_start: u32, recheck_waited: boo
 	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
 		if !workspace_body_candidate(sub, sid, sym_start, recheck_waited) do continue
 		workspace_check_body(sub, sid)
-		if sub.table_full do return
+		if sub.table_full do return false
 	}
+
+	return true
 }
 
 // A replacement and an original body can both depend on an addition from the next round.
@@ -1046,6 +1075,11 @@ workspace_parse_fragment :: proc(ws: ^Workspace_State, source: string, kind: Wor
 		return {}, false
 	}
 	ast, parsed := parser.parse_decls_fragment(source, tokens, allocator)
+	if parsed && !source_places_fit(&ast) {
+		if kind == .Addition do program_error_path(ws.sub, "<code_add>", SOURCE_PLACE_ERROR, "E3224")
+		else do ws.last_refusal = SOURCE_PLACE_ERROR
+		return {}, false
+	}
 	if parsed do return ast, true
 	if parser.storage_error(ast.error_id) do return {}, workspace_storage_failure(ws, "cannot store workspace syntax")
 	if kind == .Addition {
@@ -1114,6 +1148,78 @@ workspace_apply_decl_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_sr
 	return true
 }
 
+@(private = "file")
+workspace_reset_body :: proc(sub: ^Program, id: u32) {
+	symbol := &sub.symbols[id]
+	if int(id) < len(sub.workspace_nesting) && sub.workspace_nesting[id].instance_scope != nil {
+		symbol.kind_data.procedure.nested_scope = sub.workspace_nesting[id].instance_scope
+	}
+	symbol.checked = false
+	symbol.body_check_failed = false
+	symbol.kind_data.procedure.closure_body     = nil
+	symbol.kind_data.procedure.first_local      = 0
+	symbol.kind_data.procedure.local_count      = 0
+	symbol.kind_data.procedure.context_use_file = 0
+	symbol.kind_data.procedure.context_use_tok  = 0
+	symbol.uses_context       = false
+	symbol.has_push_context   = false
+	symbol.calls_indirect_ctx = false
+}
+
+@(private = "file")
+workspace_retire_body_dependencies :: proc(sub: ^Program, id: u32) {
+	retire_local_instances(sub)
+	// Checked callers keep their edges to this symbol. The new body supplies its outgoing edges.
+	count := u32(0)
+
+	for edge in sub.context_calls[:sub.context_call_count] {
+		if edge.caller_sym == id || sub.symbols[edge.caller_sym].removed do continue
+		if int(edge.caller_sym) < len(sub.workspace_nesting) && sub.workspace_nesting[edge.caller_sym].replacing do continue
+		sub.context_calls[count] = edge
+		count += 1
+	}
+
+	sub.context_call_count = count
+}
+
+@(private = "file")
+workspace_replace_instances :: proc(sub: ^Program, id: u32) -> bool {
+	template  := sub.symbols[id]
+	instances := sub.poly_instances[:sub.poly_instance_count]
+
+	// Install all copies before checking any body. A call can reach another existing specialization.
+	for instance in instances {
+		if !instance.is_proc || instance.template_sym != id do continue
+		symbol := &sub.symbols[instance.result_id]
+		if symbol.removed do continue
+		// A failed default can leave a cache entry before the body acquires its bindings.
+		if !workspace_reserve_nesting(sub, instance.result_id) do return false
+		file, node := clone_subtree_for_expand(sub, template.file_index, template.decl_node,
+			template.file_index, sub.files[template.file_index].ast.nodes[template.decl_node].token) or_return
+		sub.files[file].operator_scope = instance.operator_scope
+		retire_lifted_procedures(sub, symbol.file_index, sub.files[symbol.file_index].ast.nodes[symbol.decl_node].c)
+		symbol.file_index = file
+		symbol.decl_node  = node
+		sub.workspace_nesting[instance.result_id].replacing = true
+		workspace_reset_body(sub, instance.result_id)
+	}
+
+	workspace_retire_body_dependencies(sub, id)
+
+	for instance in instances {
+		if !instance.is_proc || instance.template_sym != id || sub.symbols[instance.result_id].removed do continue
+		sub.workspace_nesting[instance.result_id].replacing = false
+		workspace_check_body(sub, instance.result_id)
+		if sub.table_full do return false
+		symbol := &sub.symbols[instance.result_id]
+		if symbol.checked && .Value_Waited not_in symbol.delivery {
+			symbol.kind_data.procedure.nested_scope = template.kind_data.procedure.nested_scope
+		}
+	}
+
+	return true
+}
+
 workspace_apply_body_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_body_src: string) -> bool {
 	if ws == nil || ws.sub == nil do return false
 	if !ws.modify_mode {
@@ -1142,9 +1248,10 @@ workspace_apply_body_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_bo
 		ws.last_refusal = "modification refused: invalid procedure body span"
 		return false
 	}
-	sf         := sub.files[s.file_index]
-	src        := sf.ast.source
-	decl_start := s.span_start
+	sf  := sub.files[s.file_index]
+	src := sf.ast.source
+	// A specialization shares its template's source but has no declaration span on its symbol.
+	decl_start := sf.ast.nodes[s.decl_node].span_start
 	if decl_start >= b_start {
 		dn := sf.ast.nodes[s.decl_node]
 		if int(dn.token) < len(sf.ast.tokens) {
@@ -1187,18 +1294,19 @@ workspace_apply_body_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_bo
 	retire_lifted_procedures(sub, s.file_index, s.decl_node)
 	s.file_index = gen_fi
 	s.decl_node  = new_decl
+	if s.is_polymorphic do s.kind_data.procedure.syntax.template_node_count = 0
 	s.span_start = new_dn.span_start
 	s.span_end   = new_dn.span_end
 	if in_typechecked {
 		// Re-typecheck the replaced body against the procedure's locked signature.
-		s.checked = false
-		s.kind_data.procedure.first_local = 0
-		s.kind_data.procedure.local_count = 0
-		s.uses_context       = false
-		s.has_push_context   = false
-		s.calls_indirect_ctx = false
-		symbols_before      := sub.symbol_count
-		workspace_check_body(sub, sid)
+		symbols_before := sub.symbol_count
+		if s.is_polymorphic {
+			if !workspace_replace_instances(sub, sid) do return workspace_storage_failure(ws, "cannot prepare the replacement procedure instances")
+		} else {
+			workspace_reset_body(sub, sid)
+			workspace_retire_body_dependencies(sub, sid)
+			workspace_check_body(sub, sid)
+		}
 
 		// The ordinary body pass has already finished. It did not see the literals of the replacement.
 		for lifted := symbols_before; lifted < sub.symbol_count && !sub.table_full; lifted += 1 {
@@ -1214,15 +1322,21 @@ workspace_declaration_waiting :: proc(state: Workspace_Delivery) -> bool {
 }
 
 @(private)
-workspace_record_literal :: proc(p: ^Program, symbol, owner: u32) -> bool {
-	if !p.waiting_mode || p.checking_probe || owner == 0 do return true
+workspace_reserve_nesting :: proc(p: ^Program, symbol: u32) -> bool {
 	capacity := len(p.workspace_nesting)
 	if int(symbol) >= capacity && !reserve_entries(p, &p.workspace_nesting, u32(capacity), int(symbol) + 1 - capacity) {
 		entry := &p.symbols[symbol]
 		storage_error(p, entry.file_index, p.files[entry.file_index].ast.nodes[entry.decl_node].token,
-			"the checker cannot store the owner of the procedure literal", "E5004")
+			"the checker cannot store the workspace procedure scope", "E5004")
 		return false
 	}
+	return true
+}
+
+@(private)
+workspace_record_literal :: proc(p: ^Program, symbol, owner: u32) -> bool {
+	if !p.waiting_mode || p.checking_probe || owner == 0 do return true
+	if !workspace_reserve_nesting(p, symbol) do return false
 	p.workspace_nesting[symbol].owner = owner
 	return true
 }
@@ -1323,10 +1437,10 @@ workspace_begin_impl :: proc(ws: ^Workspace_State, parent: ^Program, resolved_ro
 	}
 
 	sub.waiting_mode = true
-	workspace_check_decls_and_bodies(sub, 1, false)
-	if sub.table_full {
-		ws.failed = true
-		return false
+	if !workspace_check_decls_and_bodies(sub, 1, false) {
+		ws.failed      = true
+		ws.phase_state = .Finished
+		return !sub.table_full
 	}
 
 	return workspace_build_wave(ws)
@@ -1359,8 +1473,11 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 				return 0
 			}
 			sub.waiting_mode = true
-			workspace_check_decls_and_bodies(sub, 1, false)
-			if sub.table_full do continue
+			if !workspace_check_decls_and_bodies(sub, 1, false) {
+				ws.failed      = true
+				ws.phase_state = .Finished
+				return 0
+			}
 			if !workspace_build_wave(ws) do return 0
 			continue
 		}
@@ -1379,8 +1496,11 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 
 			// Only a newly closed wave can unblock a waiting #run.
 			if sub.modify_mode && len(ws.wave_syms) > 0 && workspace_has_waits(sub) {
-				workspace_check_decls_and_bodies(sub, sub.symbol_count, true)
-				if sub.table_full do continue
+				if !workspace_check_decls_and_bodies(sub, sub.symbol_count, true) {
+					ws.failed      = true
+					ws.phase_state = .Finished
+					return 0
+				}
 				if !workspace_build_wave(ws) do return 0
 				if len(ws.wave_syms) > 0 do continue
 			}
@@ -1408,15 +1528,22 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 				sym_before := sub.symbol_count
 				sub.workspace_checked_units = 0
 				register_file_decls(sub, 0, gen_fi)
-				workspace_check_decls_and_bodies(sub, sym_before, true)
-				if sub.table_full do continue
+				if !workspace_check_decls_and_bodies(sub, sym_before, true) {
+					ws.failed      = true
+					ws.phase_state = .Finished
+					return 0
+				}
 				if !workspace_build_wave(ws) do return 0
 				continue
 			}
 			// No code added: finalize any remaining waiting declarations as real errors.
 			sub.waiting_mode = false
 			sub.waiting_hit  = false
-			if workspace_has_waits(sub) do workspace_check_decls_and_bodies(sub, sub.symbol_count, true)
+			if workspace_has_waits(sub) && !workspace_check_decls_and_bodies(sub, sub.symbol_count, true) {
+				ws.failed      = true
+				ws.phase_state = .Finished
+				return 0
+			}
 
 			// A later wave can supply an assertion operand or replace a procedure used by a file #run.
 			if sub.table_full do continue
@@ -1519,17 +1646,6 @@ comptime_make_u32_slice :: proc(ev: ^Comptime_Eval, vals: []u32, file_index: Fil
 	return slice
 }
 
-find_note_of_type :: proc(p: ^Program, first_note: u32, note_count: u32, note_tid: Type_Id) -> (comptime_id: u32, found: bool) {
-	if note_tid == TYPE_INVALID do return 0, false
-
-	for i in u32(0)..<note_count {
-		nt := p.comptime_notes[first_note + i]
-		if nt.type_id == note_tid do return nt.comptime_id, true
-	}
-
-	return 0, false
-}
-
 comptime_make_note_result :: proc(ev: ^Comptime_Eval, note_tid: Type_Id, comptime_id: u32, found: bool, file_index: File_Id, tok: u32) -> Comptime_Value {
 	p      := ev.program
 	writer := Workspace_Writer {.ev, file = file_index, token = tok}
@@ -1598,9 +1714,36 @@ workspace_error_place :: proc(ev: ^Comptime_Eval, place: Comptime_Value, file_in
 	return file_index, tok
 }
 
+workspace_write_output :: proc(p: ^Program, file_index: File_Id, tok: u32, name: string, out_buf: []u8, exec_flag: bool) -> bool {
+	if p.output_write != nil {
+		written := p.output_write(p.output_data, name, out_buf, exec_flag)
+		if !written do program_error_named(p, file_index, tok, "`compiler.output_write` cannot write ", name, ": the caller refused the output", "E7039")
+		return written
+	}
+	full_path := name
+	if len(p.output_dir) > 0 {
+		workspace_mkdir_all(p.arena, p.output_dir)
+		full_path = path_join(p.arena, p.output_dir, name)
+	}
+	if slash := path_last_sep(full_path); slash > 0 {
+		workspace_mkdir_all(p.arena, full_path[:slash])
+	}
+	failure := sys_write_file_failure(p.arena, full_path, out_buf, exec_flag)
+	if len(failure) > 0 {
+		reason := strings.builder_make(0, memory.arena_allocator(p.arena))
+		_, _    = strings.builder_write_string(&reason, ": ")
+		_, _    = strings.builder_write_string(&reason, failure)
+		program_error_named(p, file_index, tok, "`compiler.output_write` cannot write ", full_path, strings.to_string(&reason), "E7039")
+	}
+	return len(failure) == 0
+}
+
 // The interpreter has evaluated each argument once. A host operation can observe or change the workspace.
 eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u32, args_in: []Comptime_Value, tok: u32) -> Comptime_Value {
 	p := ev.program
+	if bi == BUILTIN_HOST_WORKSPACE_CREATE || bi == BUILTIN_HOST_OUTPUT_WRITE || bi == BUILTIN_HOST_ERROR {
+		if !constraint_host_allows(ev, 0) do return {}
+	}
 	if p.sealed_inputs && (bi == BUILTIN_HOST_WORKSPACE_CREATE || bi == BUILTIN_HOST_OUTPUT_WRITE) {
 		comptime_fail(ev, file_index, tok, "an attested program cannot use compile-time workspaces or write files", "E7091")
 		return Comptime_Value {}
@@ -1615,7 +1758,7 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 			new_cap := 16 if len(p.workspaces) == 0 else len(p.workspaces) * 2
 			raw, ok := memory.arena_allocate_bytes(p.arena, new_cap * size_of(Workspace_State), align_of(Workspace_State))
 			if !ok {
-				comptime_fail(ev, file_index, tok, "failed to allocate workspace table", "E5004")
+				constraint_storage_failure(ev, file_index, tok, "failed to allocate workspace table")
 				return Comptime_Value {}
 			}
 			next := ([^]Workspace_State)(raw_data(raw))[:new_cap]
@@ -1629,13 +1772,13 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 		// The child and its builders retain this address across workspace table growth.
 		arena, allocated := memory.arena_allocate(p.arena, memory.Arena)
 		if !allocated {
-			comptime_fail(ev, file_index, tok, "failed to allocate the workspace arena descriptor", "E5004")
+			constraint_storage_failure(ev, file_index, tok, "failed to allocate the workspace arena descriptor")
 			return Comptime_Value {}
 		}
 		reserved: bool
 		arena^, reserved = os.arena_reserve(size)
 		if !reserved {
-			comptime_fail(ev, file_index, tok, "failed to reserve the workspace arena", "E7072")
+			constraint_storage_failure(ev, file_index, tok, "failed to reserve the workspace arena", "E7072")
 			return Comptime_Value {}
 		}
 		workspace := Workspace_State {.arena, system = build_target_of(p).system}
@@ -1668,7 +1811,7 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 		}
 		buf, aok := memory.arena_allocate_bytes(p.arena, int(cnt), 16)
 		if !aok {
-			comptime_fail(ev, file_index, tok, "arena exhausted in bytes_new", "E5004")
+			constraint_storage_failure(ev, file_index, tok, "arena exhausted in bytes_new")
 			return Comptime_Value {}
 		}
 		return Comptime_Value {kind = .Bytes, type_id = type_slice(p, TYPE_U8), str_val = transmute(string) buf}
@@ -1700,6 +1843,10 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 			if lok && blen > 0 {
 				ab, aok := memory.arena_allocate_bytes(p.arena, int(blen), 1)
 				if !aok {
+					if constraint_output_owner(p) != nil {
+						constraint_storage_failure(ev, file_index, tok, "the compiler cannot copy the output bytes")
+						return {}
+					}
 					program_error_named(p, file_index, tok, "`compiler.output_write` cannot copy the bytes of ", name, ": the arena of the compiler is exhausted", "E5004")
 					return Comptime_Value {kind = .Int, type_id = TYPE_BOOL, int_val = 0}
 				}
@@ -1712,34 +1859,25 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 				out_buf = ab
 			}
 		}
-		if p.output_write != nil {
-			written := p.output_write(p.output_data, name, out_buf, exec_flag)
-			if !written do program_error_named(p, file_index, tok, "`compiler.output_write` cannot write ", name, ": the caller refused the output", "E7039")
-			return Comptime_Value { kind = .Int, type_id = TYPE_BOOL, int_val = 1 if written else 0 }
+		if owner := constraint_output_owner(p); owner != nil {
+			if !constraint_output_store(owner, name, out_buf, exec_flag) {
+				constraint_storage_failure(ev, file_index, tok, "the compiler cannot store a pending output")
+				return {}
+			}
+			return {kind = .Int, type_id = TYPE_BOOL, int_val = 1}
 		}
-		full_path := name
-		if len(p.output_dir) > 0 {
-			workspace_mkdir_all(p.arena, p.output_dir)
-			full_path = path_join(p.arena, p.output_dir, name)
-		}
-		if slash := path_last_sep(full_path); slash > 0 {
-			workspace_mkdir_all(p.arena, full_path[:slash])
-		}
-		failure := sys_write_file_failure(p.arena, full_path, out_buf, exec_flag)
-		if len(failure) > 0 {
-			reason := strings.builder_make(0, memory.arena_allocator(p.arena))
-			_, _    = strings.builder_write_string(&reason, ": ")
-			_, _    = strings.builder_write_string(&reason, failure)
-			program_error_named(p, file_index, tok, "`compiler.output_write` cannot write ", full_path, strings.to_string(&reason), "E7039")
-		}
-		return Comptime_Value { kind = .Int, type_id = TYPE_BOOL, int_val = 1 if len(failure) == 0 else 0 }
+		written := workspace_write_output(p, file_index, tok, name, out_buf, exec_flag)
+		return { kind = .Int, type_id = TYPE_BOOL, int_val = 1 if written else 0 }
 	}
 
 	// Direct compile-time type & note introspection builtins (take `typeid`, no Workspace).
 	if bi >= BUILTIN_HOST_TYPE_NAME && bi <= BUILTIN_HOST_TYPE_SOURCE_SPAN {
 		tid := Type_Id(args[0].int_val) if args[0].int_val > 0 else TYPE_INVALID
 		if u32(tid) >= p.type_count do tid = TYPE_INVALID
-		if tid != TYPE_INVALID do ensure_type_notes(p, tid, ev)
+		if tid != TYPE_INVALID {
+			ensure_type_layout(p, tid)
+			if bi == BUILTIN_HOST_TYPE_NOTE_COUNT || bi == BUILTIN_HOST_TYPE_HAS_NOTE || bi == BUILTIN_HOST_TYPE_NOTE do ensure_declaration_notes(p, tid)
+		}
 
 		if bi == BUILTIN_HOST_TYPE_NAME {
 			return Comptime_Value {kind = .String, type_id = TYPE_STRING, str_val = program_type_name(p, tid)}
@@ -1769,7 +1907,7 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 		}
 		if bi == BUILTIN_HOST_ENUM_VARIANT_NAME || bi == BUILTIN_HOST_ENUM_VARIANT_VALUE || bi == BUILTIN_HOST_ENUM_VARIANT_NOTE_COUNT || bi == BUILTIN_HOST_ENUM_VARIANT_HAS_NOTE || bi == BUILTIN_HOST_ENUM_VARIANT_NOTE {
 			vidx  := args[1].int_val
-			valid := tid != TYPE_INVALID && p.types[tid].kind == .Enum && vidx >= 0 && u32(vidx) < p.types[tid].field_count
+			valid := tid != TYPE_INVALID && p.types[tid].kind == .Enum && vidx >= 0 && vidx < i64(p.types[tid].field_count)
 			if !valid {
 				if bi == BUILTIN_HOST_ENUM_VARIANT_NAME do return Comptime_Value { kind = .String, type_id = TYPE_STRING, str_val = "" }
 				if bi == BUILTIN_HOST_ENUM_VARIANT_VALUE do return Comptime_Value { kind = .Int, type_id = TYPE_I64, int_val = 0 }
@@ -1778,12 +1916,14 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 				note_tid := Type_Id(args[2].int_val) if args[2].int_val > 0 else TYPE_INVALID
 				return comptime_make_note_result(ev, note_tid, 0, false, file_index, tok)
 			}
-			ev_item := p.enum_values[p.types[tid].first_field + u32(vidx)]
+			index := p.types[tid].first_field + u32(vidx)
+			if bi != BUILTIN_HOST_ENUM_VARIANT_NAME && bi != BUILTIN_HOST_ENUM_VARIANT_VALUE && !ensure_member_notes(p, tid, index) do return {}
+			ev_item := p.enum_values[index]
 			if bi == BUILTIN_HOST_ENUM_VARIANT_NAME do return Comptime_Value { kind = .String, type_id = TYPE_STRING, str_val = ev_item.name }
 			if bi == BUILTIN_HOST_ENUM_VARIANT_VALUE do return Comptime_Value { kind = .Int, type_id = TYPE_I64, int_val = ev_item.value }
-			if bi == BUILTIN_HOST_ENUM_VARIANT_NOTE_COUNT do return Comptime_Value { kind = .Int, type_id = TYPE_INT, int_val = i64(ev_item.note_count) }
+			if bi == BUILTIN_HOST_ENUM_VARIANT_NOTE_COUNT do return Comptime_Value { kind = .Int, type_id = TYPE_INT, int_val = i64(ev_item.notes.note_count) }
 			note_tid   := Type_Id(args[2].int_val) if args[2].int_val > 0 else TYPE_INVALID
-			cid, found := find_note_of_type(p, ev_item.first_note, ev_item.note_count, note_tid)
+			cid, found := find_note_of_type(p, ev_item.notes.first_note, ev_item.notes.note_count, note_tid)
 			if bi == BUILTIN_HOST_ENUM_VARIANT_HAS_NOTE {
 				return Comptime_Value { kind = .Int, type_id = TYPE_BOOL, int_val = 1 if found else 0 }
 			}
@@ -1810,7 +1950,12 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 	if bi == BUILTIN_HOST_FIELDS do return workspace_fields(writer, args[0])
 	if host_builtin_signature(bi)[0] == 'D' do return workspace_declaration_call(writer, bi, args[0], args[1].str_val)
 	handle := args[0].int_val
-	ws     := workspace_get(p, handle)
+	switch bi {
+	case BUILTIN_HOST_WORKSPACE_BEGIN, BUILTIN_HOST_WORKSPACE_CHECK, BUILTIN_HOST_WORKSPACE_COMPILE,
+		BUILTIN_HOST_CODE_ADD, BUILTIN_HOST_MESSAGE_NEXT, BUILTIN_HOST_INPUT_FILE, BUILTIN_HOST_INPUT_FOLDER:
+		if !constraint_host_allows(ev, handle) do return {}
+	}
+	ws := workspace_get(p, handle)
 	if ws == nil {
 		comptime_fail(ev, file_index, tok, "the workspace handle is invalid", "E7072")
 		return {}
@@ -1841,12 +1986,12 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 			if !added^ do code^ = strings.builder_make(0, memory.arena_allocator(p.arena))
 		}
 		if added^ && strings.builder_write_byte(code, '\n') != .None {
-			comptime_fail(ev, file_index, tok, "the compiler cannot store the workspace code separator", "E5004")
+			constraint_storage_failure(ev, file_index, tok, "the compiler cannot store the workspace code separator")
 			return {}
 		}
 		_, write_error := strings.builder_write_string(code, args[1].str_val)
 		if write_error != .None {
-			comptime_fail(ev, file_index, tok, "the compiler cannot store the added workspace code", "E5004")
+			constraint_storage_failure(ev, file_index, tok, "the compiler cannot store the added workspace code")
 			return {}
 		}
 		added^ = true
@@ -1948,6 +2093,10 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 		if int(ws.declared_input_count) >= len(ws.declared_inputs) {
 			new_cap := 32 if len(ws.declared_inputs) == 0 else len(ws.declared_inputs) * 2
 			raw, ok := memory.arena_allocate_bytes(p.arena, new_cap * size_of(Declared_Input), align_of(Declared_Input))
+			if !ok && constraint_output_owner(p) != nil {
+				constraint_storage_failure(ev, file_index, tok, "the compiler cannot store a workspace input")
+				return {}
+			}
 			if !ok do return Comptime_Value { kind = .Int, type_id = TYPE_BOOL, int_val = 0 }
 			next := ([^]Declared_Input)(raw_data(raw))[:new_cap]
 
@@ -1962,6 +2111,10 @@ eval_host_builtin_values :: proc(ev: ^Comptime_Eval, file_index: File_Id, bi: u3
 			if int(ws.sub.declared_input_count) >= len(ws.sub.declared_inputs) {
 				new_cap := 32 if len(ws.sub.declared_inputs) == 0 else len(ws.sub.declared_inputs) * 2
 				raw, ok := memory.arena_allocate_bytes(ws.sub.arena, new_cap * size_of(Declared_Input), align_of(Declared_Input))
+				if !ok && constraint_output_owner(p) != nil {
+					constraint_storage_failure(ev, file_index, tok, "the compiler cannot store a child workspace input")
+					return {}
+				}
 				if ok {
 					next := ([^]Declared_Input)(raw_data(raw))[:new_cap]
 

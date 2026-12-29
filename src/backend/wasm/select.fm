@@ -1,8 +1,7 @@
 #module wasm
 
 // IR-to-WebAssembly instruction selector (`src/md/infrastructure/one_ir.md`, Step 6).
-// Maps every SSA `Ir_Value` to a WebAssembly local, lays out `Slot`s (and 16-byte vectors) in the shadow stack frame,
-// emits bounds checks (`Ir_Op.Bounds` -> `unreachable`), and lowers every `Ir_Op` to valid WebAssembly bytecode.
+// Scalar intervals share typed locals. Slots and vectors live in the shadow stack frame.
 
 #import "std:collections"
 #import "../../checker"
@@ -19,6 +18,9 @@ Wasm_Ir_Ctx :: struct {
 	wasm_param_count: u32,
 	wasm_local_types: []u8,
 	wasm_local_count: u32,
+	name: string,
+	// Mul_High needs seven simultaneous temporaries. The other instructions need fewer.
+	temporaries: [4][7]u32,
 	// For each IR Value_Id `v`: its Wasm local index (`WASM_NO_IDX` if void / unused).
 	val_local: []u32,
 	// For each `Slot` (or vector value) `v`: its offset in the shadow stack frame.
@@ -61,6 +63,11 @@ wasm_stopped :: proc(ctx: ^Wasm_Ir_Ctx) -> bool {
 
 wasm_alloc_local :: proc(ctx: ^Wasm_Ir_Ctx, valtype: u8) -> u32 {
 	if wasm_stopped(ctx) do return 0
+	if ctx.wasm_param_count >= WASM_LOCAL_LIMIT || ctx.wasm_local_count >= WASM_LOCAL_LIMIT - ctx.wasm_param_count {
+		ctx.mod.failed = true
+		checker.codegen_error_message(ctx.mod.program, checker.message_two("the WASM function ", checker.subject_name(ctx.name), " exceeds the limit of ", checker.subject_value(i64(WASM_LOCAL_LIMIT)), " parameters and locals"), "E7007")
+		return 0
+	}
 	if int(ctx.wasm_local_count) >= len(ctx.wasm_local_types) {
 		grown, allocated := wasm_grow_table(ctx.mod, ctx.wasm_local_types, 64, " bytes to the WASM locals")
 		if !allocated do return 0
@@ -384,17 +391,6 @@ wasm_emit_return_inst :: proc(ctx: ^Wasm_Ir_Ctx, term: ir.Value_Id) {
 	wasm_op(&ctx.code, WASM_OP_RETURN)
 }
 
-wasm_emit_block_terminator_single :: proc(ctx: ^Wasm_Ir_Ctx, b: u32) {
-	fn   := ctx.fn
-	list := &fn.block_instructions[b]
-	if list.count == 0 do return
-	term := list.items[list.count - 1]
-	#partial switch fn.ops[term] {
-	case .Return: wasm_emit_return_inst(ctx, term)
-	case .Trap: wasm_op(&ctx.code, WASM_OP_UNREACHABLE)
-	}
-}
-
 // Emits all non-terminator, non-Phi instructions in block `b`.
 wasm_emit_block_instructions :: proc(ctx: ^Wasm_Ir_Ctx, b: u32) {
 	fn   := ctx.fn
@@ -572,55 +568,45 @@ wasm_emit_shift :: proc(ctx: ^Wasm_Ir_Ctx, v: ir.Value_Id) {
 	a      := ir.Value_Id(fn.operand_a[v])
 	b      := ir.Value_Id(fn.operand_b[v])
 
-	// Formula shift semantics: shift >= width yields 0 (or sign-bit fill for signed right shift).
-	if vt == WASM_VAL_I64 {
-		sa := wasm_alloc_local(ctx, WASM_VAL_I64)
-		sb := wasm_alloc_local(ctx, WASM_VAL_I64)
-		wasm_push_as_vt(ctx, a, WASM_VAL_I64, signed)
-		wasm_local_set(&ctx.code, sa)
-		wasm_push_as_vt(ctx, b, WASM_VAL_I64, false)
-		wasm_local_tee(&ctx.code, sb)
+	// Wasm masks the count. Test all its bits before converting it to the operand type.
+	count_type := wasm_ir_valtype(fn.types[ir.ir_operand(fn, b)])
+	wasm_push_val(ctx, b)
+	if count_type == WASM_VAL_I64 {
 		wasm_i64_const(&ctx.code, i64(width))
 		wasm_op(&ctx.code, WASM_OP_I64_GE_U)
-		wasm_if(&ctx.code, WASM_VAL_I64)
-		if op == .Shift_Right && signed {
-			wasm_local_get(&ctx.code, sa)
+	} else {
+		wasm_i32_const(&ctx.code, i32(width))
+		wasm_op(&ctx.code, WASM_OP_I32_GE_U)
+	}
+
+	wide := vt == WASM_VAL_I64
+	wasm_if(&ctx.code, vt)
+	if op == .Shift_Right && signed {
+		wasm_push_as_vt(ctx, a, vt, signed)
+		if wide {
 			wasm_i64_const(&ctx.code, 63)
 			wasm_op(&ctx.code, WASM_OP_I64_SHR_S)
 		} else {
-			wasm_i64_const(&ctx.code, 0)
-		}
-		wasm_else(&ctx.code)
-		wasm_local_get(&ctx.code, sa)
-		wasm_local_get(&ctx.code, sb)
-		if op == .Shift_Left do wasm_op(&ctx.code, WASM_OP_I64_SHL)
-		else do wasm_op(&ctx.code, WASM_OP_I64_SHR_S if signed else WASM_OP_I64_SHR_U)
-		wasm_end(&ctx.code)
-	} else {
-		sa := wasm_alloc_local(ctx, WASM_VAL_I32)
-		sb := wasm_alloc_local(ctx, WASM_VAL_I32)
-		wasm_push_as_vt(ctx, a, WASM_VAL_I32, signed)
-		wasm_local_set(&ctx.code, sa)
-		wasm_push_as_vt(ctx, b, WASM_VAL_I32, false)
-		wasm_local_tee(&ctx.code, sb)
-		wasm_i32_const(&ctx.code, i32(width))
-		wasm_op(&ctx.code, WASM_OP_I32_GE_U)
-		wasm_if(&ctx.code, WASM_VAL_I32)
-		if op == .Shift_Right && signed {
-			wasm_local_get(&ctx.code, sa)
 			wasm_i32_const(&ctx.code, 31)
 			wasm_op(&ctx.code, WASM_OP_I32_SHR_S)
-		} else {
-			wasm_i32_const(&ctx.code, 0)
 		}
-		wasm_else(&ctx.code)
-		wasm_local_get(&ctx.code, sa)
-		wasm_local_get(&ctx.code, sb)
-		if op == .Shift_Left do wasm_op(&ctx.code, WASM_OP_I32_SHL)
-		else do wasm_op(&ctx.code, WASM_OP_I32_SHR_S if signed else WASM_OP_I32_SHR_U)
-		wasm_end(&ctx.code)
-		wasm_emit_normalize_i32(ctx, kind)
+	} else if wide {
+		wasm_i64_const(&ctx.code, 0)
+	} else {
+		wasm_i32_const(&ctx.code, 0)
 	}
+	wasm_else(&ctx.code)
+	wasm_push_as_vt(ctx, a, vt, signed)
+	wasm_push_as_vt(ctx, b, vt, false)
+	if op == .Shift_Left {
+		wasm_op(&ctx.code, WASM_OP_I64_SHL if wide else WASM_OP_I32_SHL)
+	} else if signed {
+		wasm_op(&ctx.code, WASM_OP_I64_SHR_S if wide else WASM_OP_I32_SHR_S)
+	} else {
+		wasm_op(&ctx.code, WASM_OP_I64_SHR_U if wide else WASM_OP_I32_SHR_U)
+	}
+	wasm_end(&ctx.code)
+	if !wide do wasm_emit_normalize_i32(ctx, kind)
 	wasm_store_val(ctx, v)
 }
 
@@ -830,8 +816,8 @@ wasm_emit_float_op :: proc(ctx: ^Wasm_Ir_Ctx, v: ir.Value_Id) {
 		wasm_op(&ctx.code, WASM_OP_F64_SQRT if vt == WASM_VAL_F64 else WASM_OP_F32_SQRT)
 	case .Float_Min, .Float_Max:
 		// Formula IR defines Float_Min/Max as `a < b ? a : b` (returns b on equal or NaN, matching x86 minsd).
-		la := wasm_alloc_local(ctx, vt)
-		lb := wasm_alloc_local(ctx, vt)
+		la := wasm_temporary(ctx, vt, 0)
+		lb := wasm_temporary(ctx, vt, 1)
 		wasm_push_val(ctx, a)
 		wasm_local_tee(&ctx.code, la)
 		wasm_push_val(ctx, b)
@@ -856,7 +842,7 @@ wasm_emit_byte_swap :: proc(ctx: ^Wasm_Ir_Ctx, v: ir.Value_Id) {
 	kind := fn.types[v]
 	a    := ir.Value_Id(fn.operand_a[v])
 	if bits == 16 {
-		tmp := wasm_alloc_local(ctx, WASM_VAL_I32)
+		tmp := wasm_temporary(ctx, WASM_VAL_I32, 0)
 		wasm_push_as_vt(ctx, a, WASM_VAL_I32, false)
 		wasm_local_tee(&ctx.code, tmp)
 		wasm_i32_const(&ctx.code, 8)
@@ -871,7 +857,7 @@ wasm_emit_byte_swap :: proc(ctx: ^Wasm_Ir_Ctx, v: ir.Value_Id) {
 		wasm_op(&ctx.code, WASM_OP_I32_OR)
 		wasm_emit_normalize_i32(ctx, kind)
 	} else if bits == 32 {
-		tmp := wasm_alloc_local(ctx, WASM_VAL_I32)
+		tmp := wasm_temporary(ctx, WASM_VAL_I32, 0)
 		wasm_push_as_vt(ctx, a, WASM_VAL_I32, false)
 		wasm_local_set(&ctx.code, tmp)
 		// (x >> 24) | ((x >> 8) & 0xFF00) | ((x << 8) & 0xFF0000) | (x << 24)
@@ -880,7 +866,7 @@ wasm_emit_byte_swap :: proc(ctx: ^Wasm_Ir_Ctx, v: ir.Value_Id) {
 		wasm_local_get(&ctx.code, tmp); wasm_i32_const(&ctx.code, 8); wasm_op(&ctx.code, WASM_OP_I32_SHL); wasm_i32_const(&ctx.code, 0xFF0000); wasm_op(&ctx.code, WASM_OP_I32_AND); wasm_op(&ctx.code, WASM_OP_I32_OR)
 		wasm_local_get(&ctx.code, tmp); wasm_i32_const(&ctx.code, 24); wasm_op(&ctx.code, WASM_OP_I32_SHL); wasm_op(&ctx.code, WASM_OP_I32_OR)
 	} else {
-		tmp := wasm_alloc_local(ctx, WASM_VAL_I64)
+		tmp := wasm_temporary(ctx, WASM_VAL_I64, 0)
 		wasm_push_as_vt(ctx, a, WASM_VAL_I64, false)
 		wasm_local_set(&ctx.code, tmp)
 
@@ -943,13 +929,13 @@ wasm_emit_bit_count :: proc(ctx: ^Wasm_Ir_Ctx, v: ir.Value_Id) {
 wasm_emit_mul_high :: proc(ctx: ^Wasm_Ir_Ctx, v: ir.Value_Id) {
 	// Unsigned 64x64 -> high 64 bits via four 32-bit partial products.
 	fn  := ctx.fn
-	la  := wasm_alloc_local(ctx, WASM_VAL_I64)
-	lb  := wasm_alloc_local(ctx, WASM_VAL_I64)
-	al  := wasm_alloc_local(ctx, WASM_VAL_I64)
-	ah  := wasm_alloc_local(ctx, WASM_VAL_I64)
-	bl  := wasm_alloc_local(ctx, WASM_VAL_I64)
-	bh  := wasm_alloc_local(ctx, WASM_VAL_I64)
-	mid := wasm_alloc_local(ctx, WASM_VAL_I64)
+	la  := wasm_temporary(ctx, WASM_VAL_I64, 0)
+	lb  := wasm_temporary(ctx, WASM_VAL_I64, 1)
+	al  := wasm_temporary(ctx, WASM_VAL_I64, 2)
+	ah  := wasm_temporary(ctx, WASM_VAL_I64, 3)
+	bl  := wasm_temporary(ctx, WASM_VAL_I64, 4)
+	bh  := wasm_temporary(ctx, WASM_VAL_I64, 5)
+	mid := wasm_temporary(ctx, WASM_VAL_I64, 6)
 	wasm_push_as_vt(ctx, ir.Value_Id(fn.operand_a[v]), WASM_VAL_I64, false); wasm_local_tee(&ctx.code, la)
 	wasm_i64_const(&ctx.code, 0xFFFF_FFFF); wasm_op(&ctx.code, WASM_OP_I64_AND); wasm_local_set(&ctx.code, al)
 	wasm_local_get(&ctx.code, la); wasm_i64_const(&ctx.code, 32); wasm_op(&ctx.code, WASM_OP_I64_SHR_U); wasm_local_set(&ctx.code, ah)
@@ -1185,9 +1171,9 @@ wasm_emit_intrinsic_ir :: proc(ctx: ^Wasm_Ir_Ctx, v: ir.Value_Id) {
 		sz         := fn.constants[v]
 		is64       := sz == 8
 		vt         := WASM_VAL_I64 if is64 else WASM_VAL_I32
-		addr\ _loc := wasm_alloc_local(ctx, WASM_VAL_I32)
-		old\  _loc := wasm_alloc_local(ctx, vt)
-		op\   _loc := wasm_alloc_local(ctx, vt)
+		addr\ _loc := wasm_temporary(ctx, WASM_VAL_I32, 0)
+		old\  _loc := wasm_temporary(ctx, vt, 1)
+		op\   _loc := wasm_temporary(ctx, vt, 2)
 		wasm_push_addr_i32(ctx, ir.Value_Id(fn.extra.items[list + 1]))
 		wasm_local_tee(&ctx.code, addr_loc)
 		switch sz {
@@ -1290,7 +1276,7 @@ wasm_emit_vector_ir :: proc(ctx: ^Wasm_Ir_Ctx, v: ir.Value_Id) {
 		sz      := ir.ir_type_size(kind)
 		if lane_sz == 0 do return
 		lane_vt := wasm_ir_valtype(lane)
-		tmp     := wasm_alloc_local(ctx, lane_vt)
+		tmp     := wasm_temporary(ctx, lane_vt, 0)
 		wasm_push_as_vt(ctx, ir.Value_Id(fn.operand_a[v]), lane_vt, false)
 		wasm_local_set(&ctx.code, tmp)
 
@@ -1316,7 +1302,7 @@ wasm_emit_vector_ir :: proc(ctx: ^Wasm_Ir_Ctx, v: ir.Value_Id) {
 		lane_sz := ir.ir_type_size(lane)
 		if lane_sz == 0 do return
 		count    := u32(16) / lane_sz
-		mask_loc := wasm_alloc_local(ctx, WASM_VAL_I32)
+		mask_loc := wasm_temporary(ctx, WASM_VAL_I32, 0)
 		wasm_i32_const(&ctx.code, 0)
 		wasm_local_set(&ctx.code, mask_loc)
 
@@ -1411,7 +1397,7 @@ wasm_emit_lane_op :: proc(ctx: ^Wasm_Ir_Ctx, vop: ir.Vector_Op, vt: u8) {
 			wasm_i64_const(&ctx.code, 0)
 			wasm_op(&ctx.code, WASM_OP_I64_SUB)
 		case .And_Not:
-			b := wasm_alloc_local(ctx, WASM_VAL_I64)
+			b := wasm_temporary(ctx, WASM_VAL_I64, 0)
 			wasm_local_set(&ctx.code, b)
 			wasm_i64_const(&ctx.code, -1)
 			wasm_op(&ctx.code, WASM_OP_I64_XOR)
@@ -1431,7 +1417,7 @@ wasm_emit_lane_op :: proc(ctx: ^Wasm_Ir_Ctx, vop: ir.Vector_Op, vt: u8) {
 			wasm_i32_const(&ctx.code, 0)
 			wasm_op(&ctx.code, WASM_OP_I32_SUB)
 		case .And_Not:
-			b := wasm_alloc_local(ctx, WASM_VAL_I32)
+			b := wasm_temporary(ctx, WASM_VAL_I32, 0)
 			wasm_local_set(&ctx.code, b)
 			wasm_i32_const(&ctx.code, -1)
 			wasm_op(&ctx.code, WASM_OP_I32_XOR)
@@ -1468,6 +1454,7 @@ wasm_emit_ir_function :: proc(m: ^Wasm_Module, def_idx: u32) -> bool {
 	slot_offset := wasm_allocate_slice(m, u32, int(vc), " bytes to the WASM frame slot offsets") or_return
 
 	ctx := Wasm_Ir_Ctx {
+		.name,
 		mod     = m,
 		program = p,
 		.fn,
@@ -1483,10 +1470,12 @@ wasm_emit_ir_function :: proc(m: ^Wasm_Module, def_idx: u32) -> bool {
 
 	for i in u32(0)..<vc do ctx.val_local[i] = WASM_NO_IDX
 
+	// Keep the type table outside the temporary liveness storage.
+	ctx.wasm_local_types = wasm_allocate_slice(m, u8, min(int(vc) + 2, int(WASM_LOCAL_LIMIT)), " bytes to the WASM locals") or_return
 	ctx.saved_sp_local   = wasm_alloc_local(&ctx, WASM_VAL_I32)
 	ctx.frame_base_local = wasm_alloc_local(&ctx, WASM_VAL_I32)
 
-	// Pass 1: lay out all shadow-stack slots (`Slot` + vector values) and allocate Wasm locals for SSA values.
+	// Parameter copies and vector addresses are live from the prologue.
 	for i in u32(0)..<vc {
 		if wasm_stopped(&ctx) do return false
 		v  := ir.Value_Id(i)
@@ -1508,11 +1497,12 @@ wasm_emit_ir_function :: proc(m: ^Wasm_Module, def_idx: u32) -> bool {
 			ctx.val_local[i]   = wasm_alloc_local(&ctx, WASM_VAL_I32)
 			continue
 		}
-		vt := wasm_ir_valtype(kind)
-		if vt != WASM_VAL_VOID {
-			ctx.val_local[i] = wasm_alloc_local(&ctx, vt)
+		if op == .Parameter {
+			ctx.val_local[i] = wasm_alloc_local(&ctx, wasm_ir_valtype(kind))
 		}
 	}
+
+	if wasm_stopped(&ctx) || !wasm_assign_locals(&ctx) do return false
 
 	aligned_frame, _ := wasm_address_range(m, int(ctx.frame_size), 0, 16, name) or_return
 	if aligned_frame > WASM_STACK_SIZE {

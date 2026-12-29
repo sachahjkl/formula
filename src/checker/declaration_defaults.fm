@@ -1,6 +1,14 @@
 #module checker
 
+#import "std:lang/parser"
 #import "std:memory"
+
+@(private)
+Default_Use :: struct {
+	signature:  Type_Id,
+	field:      u32 = NO_INDEX_U32,
+	call_token: u32,
+}
 
 Default_Specialization :: struct {
 	file:     File_Id,
@@ -10,6 +18,19 @@ Default_Specialization :: struct {
 	values:   []i64,
 	previous: ^Default_Specialization,
 	already_active: bool,
+}
+
+parameter_position_owner :: proc(field: ^Field_Info) -> u32 {
+	return field.metadata.parameter_position_owner if field.metadata != nil else 0
+}
+
+// A run written in the default executes here, in the declaration's lexical scope.
+check_parameter_default_expression :: proc(bc: ^Body_Checker, field: ^Field_Info) -> Type_Id {
+	p     := bc.program
+	saved := p.initializer_position
+	p.initializer_position = initializer_position_scope(p, field.file_index, field.default_node, parameter_position_owner(field))
+	defer p.initializer_position = saved
+	return check_expr(bc, field.default_node, field.type_id)
 }
 
 // Use the original expression for the dependency, even when a concrete expansion owns its value.
@@ -127,11 +148,17 @@ reserve_results :: proc(bc: ^Body_Checker, results: Type_Procedure_Returns) -> (
 bind_results :: proc(bc: ^Body_Checker, results: Type_Procedure_Returns, first: u32) {
 	p     := bc.program
 	local := first
+	bc.closure_return.first_result = first
 
 	for index in results.first_field..<results.first_field + results.count {
 		field := p.fields[index]
 		if len(field.name) == 0 do continue
-		if .Has_Default in field.flags do check_result_default(bc, field)
+		if .Has_Default in field.flags {
+			check_result_default(bc, field)
+			if closure_records_procedure(bc) && closure_value_type(p, field.type_id) {
+				_ = closure_defer_append(bc, {file = bc.file_index, node = field.default_node, source = local, kind = .Initialize_Result}, false)
+			}
+		}
 		body_bind_local(bc, local, field.name, false, false)
 		local += 1
 	}
@@ -153,16 +180,21 @@ check_result_default :: proc(bc: ^Body_Checker, field: Field_Info) {
 	}
 }
 
-check_field_default :: proc(p: ^Program, file: File_Id, node: u32, expected: Type_Id) -> Type_Id {
+check_field_default :: proc(p: ^Program, file: File_Id, node: u32, expected: Type_Id, body: ^Body_Checker) -> Type_Id {
 	if p.parallel_mode {
 		p.parallel_abort = true
 		return TYPE_INVALID
 	}
-	bc: Body_Checker = ---
-	body_checker_init(&bc, p, file, p.files[file].module_index, 0, 0)
+	standalone: Body_Checker = ---
+	checker := body
+	if checker == nil {
+		body_checker_init(&standalone, p, file, p.files[file].module_index, 0, 0)
+		checker = &standalone
+	}
 	before := p.error_count
-	actual := check_expr(&bc, node, expected)
-	if p.error_count != before || p.table_full || (p.waiting_mode && p.waiting_hit) do return TYPE_INVALID
+	actual := check_constant_expression(checker, node, expected)
+	if p.error_count != before || p.table_full || p.parallel_abort || declaration_type_blocked(p) ||
+	(p.waiting_mode && p.waiting_hit) do return TYPE_INVALID
 	if expected == TYPE_INVALID {
 		if actual == TYPE_INVALID || actual == TYPE_VOID || actual == TYPE_NIL || p.types[actual].kind == .Tuple {
 			program_error(p, file, error_place_node(node), "a field default needs a concrete type", "E6192")
@@ -177,12 +209,32 @@ check_field_default :: proc(p: ^Program, file: File_Id, node: u32, expected: Typ
 	return expected
 }
 
-fold_field_default :: proc(p: ^Program, file: File_Id, node: u32, expected: Type_Id) -> u32 {
+fold_field_default :: proc(p: ^Program, file: File_Id, node: u32, expected: Type_Id, body: ^Body_Checker) -> u32 {
+	previous   := p.active_bc
+	p.active_bc = body
+	defer p.active_bc = previous
+	original: File_Id
+	if body != nil {
+		original        = body.file_index
+		body.file_index = file
+	}
+	defer if body != nil do body.file_index = original
+	query       := ordered_operand_request(body, node)
+	ordered_run := query != nil && query.initializer == nil && p.files[file].ast.nodes[node].kind == .Expr_Run
+	if ordered_run && ordered_key_at(body, query, node) {
+		request_ordered_key(body, query, {.node, destination = expected})
+		if !query.completed do return 0
+	}
 	evaluation := Comptime_Eval {program = p, constant_value = true, forbid_globals = true}
 	before     := p.error_count
 	value, ok  := constant_value_fold(&evaluation, file, node, expected)
-	if p.waiting_mode && p.waiting_hit do return 0
+	if declaration_type_blocked(p) || (p.waiting_mode && p.waiting_hit) do return 0
 	if ok do return comptime_commit_value(p, value)
+	if ordered_run && !ordered_operand_pending(query.input) && p.error_count == before &&
+	saved_run_value(body, node) == 0 {
+		request_ordered_key(body, query, {.node, destination = expected})
+		if ordered_operand_pending(query.input) do return 0
+	}
 	if p.error_count == before && !p.parallel_abort && !p.table_full {
 		program_error(p, file, error_place_node(node), "a field default must be a constant", "E6190")
 	}
@@ -208,8 +260,9 @@ field_defaults :: proc(p: ^Program, field: ^Field_Info) -> []Default_Write {
 	if .Placed in field.flags do return nil
 	if .Has_Default not_in field.flags do return aggregate_defaults(p, field.type_id)
 	if field.metadata != nil && field.metadata.default_value != 0 do return field.metadata.default_write[:]
-	// An empty literal inherits the type's writes, while an undefined member suppresses them.
-	if p.files[field.file_index].ast.nodes[field.default_node].kind == .Expr_Compound do return aggregate_defaults(p, field.type_id)
+	// A bare empty literal inherits the field type's writes. Typed literals have a folded value.
+	expression := &p.files[field.file_index].ast.nodes[field.default_node]
+	if expression.kind == .Expr_Compound && expression.a == parser.NO_NODE do return aggregate_defaults(p, field.type_id)
 	return nil
 }
 
@@ -238,7 +291,7 @@ publish_aggregate_default :: proc(p: ^Program, type: Type_Id) -> bool {
 				}
 				value := comptime_commit_value(p, {kind = .Object, type_id = field.type_id, object_id = object})
 				if value == 0 do return false
-				run_value_record(p, 0, field.type_id, value)
+				run_value_record(p, nil, field.type_id, value)
 				field.metadata.default_write[0] = {type_id = field.type_id, .value}
 			}
 			length := len(field_defaults(p, field))

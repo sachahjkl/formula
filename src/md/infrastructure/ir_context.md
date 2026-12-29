@@ -21,6 +21,8 @@ Status: **Implemented on 2026-12-09, for debug and release.**
 4. `Context_Set(slot)`, then a restore entry on the stack of defers, with `old`, at the depth of the block of the push. For `context = value`, the depth is the depth of the enclosing block, so the restore runs at its end ([../features/context.md](../features/context.md), "An assignment to the context").
 5. Each exit emits the defers down to its own depth (the end of the block, `return`, `break`, `continue`, `or_return`, the return of an `#expand`). The defers of the block run first, with the new context; then `Context_Set(old)`; then the defers outside the block, with the old context.
 
+For an assignment, lowering resolves the checked target with `expression_source`. An inserted whole `context` uses the ordinary push path at the assignment's scope depth. The right operand remains in the file of the assignment.
+
 The lowering sets `uses_context`, so the allocator keeps `r15` out of its pool. A `"contextless"` or `"c"` procedure has no context at entry: `old` is then the callee-saved value of its caller, and the restore gives it back, as the convention requires.
 
 ### The slot of the record

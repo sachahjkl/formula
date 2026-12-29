@@ -1,0 +1,506 @@
+#module checker
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+
+// Position zero asks for the effects of a call with no incoming capture.
+// The other positions number the parameters, then the shared cells.
+Closure_Origin :: struct {
+	position: u32,
+	span:     Closure_Span,
+}
+
+Closure_Port :: struct {
+	position:  u32,
+	type_id:   Type_Id,
+	aliases:   ^Closure_Copy,
+	site:      Closure_Cell_Site,
+	multiple:  bool,
+	condition: Completion_Truth,
+}
+
+Closure_Reply :: struct {
+	returned: bool,
+	values:   []Closure_Value,
+}
+
+Closure_Consumer :: struct {
+	caller: ^Closure_Demand,
+	next:   ^Closure_Consumer,
+}
+
+Closure_Demand :: struct {
+	number, symbol: u32,
+	// A recorded exit obligation does not activate the callee.
+	owner, queued, active, resolving: bool,
+	origin:        Closure_Origin,
+	ports:         []Closure_Port,
+	cells:         u32,
+	reply:         Closure_Reply,
+	consumers:     ^Closure_Consumer,
+	sibling, next: ^Closure_Demand,
+}
+
+Closure_Proof :: struct {
+	file:  File_Id,
+	token: u32,
+}
+
+Closure_Control_Call :: struct {
+	callee:   ^Closure_Demand,
+	previous: u32,
+}
+
+Closure_Control_Batch :: struct {
+	caller: ^Closure_Demand,
+	first:  u32,
+}
+
+Closure_Solver :: struct {
+	mode:    Closure_Check,
+	request: Closure_Check_Request,
+	storage, work: memory.Growing_Arena,
+	requests:      collections.Map(u64, ^Closure_Demand),
+	edges:         collections.Map(u64, bool),
+	fresh, resumed: ^Closure_Demand,
+	control:        collections.Stack(^Closure_Demand),
+	batches:        collections.Stack(Closure_Control_Batch),
+	count: u32,
+}
+
+Closure_Run :: struct {
+	solver:         ^Closure_Solver,
+	demand:         ^Closure_Demand,
+	stopped:        bool,
+	control:        collections.Stack(Closure_Control_Call),
+	path, required: u32,
+	history:        ^Closure_History,
+	entered:        []bool,
+	buffers:        ^Closure_History_Buffers,
+	expansion:      ^Closure_Expansion,
+	pending:        []Closure_Value,
+	sites:      []Closure_Proof,
+	read_paths: collections.Map(u64, u32),
+	proofs:     collections.Stack(Closure_Proof),
+	reported:   collections.Map(u64, bool),
+	reply:      Closure_Reply,
+}
+
+closure_body_of :: proc(p: ^Program, symbol: u32, owner := false) -> ^Closure_Body {
+	if symbol == 0 || symbol >= p.symbol_count do return nil
+	declaration := &p.symbols[symbol]
+	if declaration.kind != .Proc || declaration.removed || !declaration.checked ||
+	(declaration.body_check_failed && !owner) || declaration.body_checking do return nil
+	return declaration.kind_data.procedure.closure_body
+}
+
+closure_call_failure :: proc(bc: ^Body_Checker) {
+	storage_error(bc.program, bc.file_index, 0, "the checker cannot store the closure transfers of a call", "E5004")
+}
+
+closure_call_slice :: proc(bc: ^Body_Checker, $Item: typeid, count: int) -> []Item {
+	items, ready := memory.growing_arena_allocate_slice(bc.closure_scratch, Item, count)
+	if !ready do closure_call_failure(bc)
+	return items
+}
+
+@(private = "file")
+closure_schedule :: proc(head: ^^Closure_Demand, demand: ^Closure_Demand) {
+	if demand.queued || demand.resolving do return
+	demand.queued = true
+	demand.next   = head^
+	head^         = demand
+}
+
+@(private = "file")
+closure_equal_ports :: proc(left, right: []Closure_Port) -> bool {
+	if len(left) != len(right) do return false
+
+	for port, index in left {
+		other := &right[index]
+		if port.position != other.position || port.type_id != other.type_id || port.site != other.site || port.multiple != other.multiple ||
+		port.condition != other.condition || !closure_copies_equal(port.aliases, other.aliases) do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+closure_intern :: proc(bc: ^Body_Checker, symbol: u32, ports: []Closure_Port, cells: u32, origin: Closure_Origin,
+	subscribe: bool) -> ^Closure_Demand {
+	if closure_transfer_refused(bc) do return nil
+	run      := bc.closure_run
+	solver   := run.solver
+	key      := u64(symbol) << 32 | u64(origin.position)
+	first, _ := collections.map_get(&solver.requests, key)
+	demand   := first
+
+	for demand != nil {
+		if demand.cells == cells && closure_span_equal(demand.origin.span, origin.span) &&
+		closure_equal_ports(demand.ports, ports) do break
+		demand = demand.sibling
+	}
+
+	fresh := demand == nil
+	if fresh {
+		item, allocated := memory.growing_arena_allocate(&solver.storage, Closure_Demand)
+		if !allocated || solver.count == U32_MAX {
+			closure_call_failure(bc)
+			return nil
+		}
+		saved := bc.closure_scratch
+		bc.closure_scratch = &solver.storage
+		defer bc.closure_scratch = saved
+		item^ = {number = solver.count + 1, .symbol, .origin, .cells, sibling = first}
+		item.origin.span = closure_retain_span(bc, origin.span)
+		item.ports       = closure_call_slice(bc, Closure_Port, len(ports))
+		if closure_transfer_refused(bc) do return nil
+
+		for port, index in ports {
+			item.ports[index]         = port
+			item.ports[index].aliases = closure_retain_captures(bc, port.aliases, replay = true)
+		}
+
+		if closure_transfer_refused(bc) do return nil
+		if collections.map_reserve(&solver.requests, solver.requests.count + 1) != .None {
+			closure_call_failure(bc)
+			return nil
+		}
+		demand = item
+	}
+	if subscribe && !closure_subscribe(bc.program, bc.file_index, solver, run.demand, demand) do return nil
+	if fresh {
+		// The reserved slot cannot grow the table after the edge becomes visible.
+		_ = collections.map_set(&solver.requests, key, demand)
+		solver.count = demand.number
+	}
+	return demand
+}
+
+// A caller subscribes once, even if a loop reaches the same edge many times.
+@(private = "file")
+closure_subscribe :: proc(p: ^Program, file: File_Id, solver: ^Closure_Solver, caller, callee: ^Closure_Demand) -> bool {
+	edge := u64(caller.number) << 32 | u64(callee.number)
+	if collections.map_has(&solver.edges, edge) do return true
+	link, ready := memory.growing_arena_allocate(&solver.storage, Closure_Consumer)
+	if !ready || collections.map_set(&solver.edges, edge, true) != .None {
+		storage_error(p, file, 0, "the checker cannot store the closure transfers of a call", "E5004")
+		return false
+	}
+	link^ = {.caller, next = callee.consumers}
+	callee.consumers = link
+	return true
+}
+
+closure_request :: proc(bc: ^Body_Checker, symbol: u32, ports: []Closure_Port, cells: u32, origin: Closure_Origin) -> ^Closure_Demand {
+	demand := closure_intern(bc, symbol, ports, cells, origin, true)
+	if demand != nil && !demand.active {
+		demand.active = true
+		closure_schedule(&bc.closure_run.solver.fresh, demand)
+	}
+	return demand
+}
+
+// An ordinary call changes no closure binding. Its continuation can be
+// recorded before asking the coordinator to establish that it is reachable.
+closure_record_control :: proc(bc: ^Body_Checker, symbol: u32, ports: []Closure_Port) -> bool {
+	run    := bc.closure_run
+	demand := closure_intern(bc, symbol, ports, 0, {}, false)
+	if demand == nil do return false
+	if demand.reply.returned do return true
+	if demand.active {
+		_ = closure_subscribe(bc.program, bc.file_index, run.solver, run.demand, demand)
+		return false
+	}
+
+	// A repeated demand has the same normal exits. Keep its first occurrence in evaluation order.
+	for index := run.path; index != 0; index = run.control.items[index - 1].previous {
+		if run.control.items[index - 1].callee == demand do return true
+		if len(run.entered) == 0 do break
+	}
+
+	if !collections.stack_push(&run.control, Closure_Control_Call { callee = demand, previous = run.path }) {
+		closure_call_failure(bc)
+		return false
+	}
+	run.path = run.control.count
+	return true
+}
+
+@(private = "file")
+closure_reply_field :: proc(fields, key: ^Closure_Copy) -> ^Closure_Copy {
+	for field := fields; field != nil; field = field.next {
+		if field.header != nil && closure_copy_position_equal(field, key) do return field
+	}
+
+	return nil
+}
+
+@(private = "file")
+closure_reply_subset :: proc(incoming, previous: ^Closure_Copy) -> bool {
+	if incoming == previous do return true
+
+	for item := incoming; item != nil; item = item.next {
+		if item.header == nil {
+			if !closure_copy_present(previous, item) do return false
+		} else {
+			field := closure_reply_field(previous, item)
+			if field == nil || !closure_copy_subset(item.header, field.header) do return false
+		}
+	}
+
+	return true
+}
+
+// Only the delta needs the missing addresses. The previous reply stays immutable.
+@(private = "file")
+closure_reply_missing :: proc(bc: ^Body_Checker, incoming, previous: ^Closure_Copy, index: int) -> ^Closure_Copy {
+	if incoming == previous do return incoming
+	if incoming == nil || previous == nil {
+		p       := bc.program
+		results := p.types[bc.proc_type].kind_data.procedure_returns
+		type_id: Type_Id
+		if index < int(results.count) do type_id = p.fields[results.first_field + u32(index)].type_id
+		else do type_id = bc.closure_frame.cells[index - int(results.count)].type_id
+		if closure_alias_kind(closure_storage_kind(&p.types[type_unwrap_distinct(p, type_id)])) {
+			return closure_copy_add(bc, incoming, NO_INDEX_U32)
+		}
+	}
+	storage := closure_missing_headers(bc, incoming, incoming, previous)
+	return closure_missing_headers(bc, storage, previous, incoming)
+}
+
+// Each field of a completed exit owns a set of addresses. An additional view
+// extends that set without copying the addresses of earlier exits.
+@(private = "file")
+closure_reply_storage :: proc(bc: ^Body_Checker, incoming, previous: ^Closure_Copy) -> ^Closure_Copy {
+	if !closure_has_headers(incoming) do return closure_retain_captures(bc, incoming, replay = true, retained = previous)
+	if closure_reply_subset(incoming, previous) do return previous
+	fields: ^Closure_Copy
+
+	for old := previous; old != nil; old = old.next {
+		field, ready := closure_transfer_allocate(bc, Closure_Copy)
+		if !ready {
+			closure_call_failure(bc)
+			return nil
+		}
+		field^     = old^
+		field.next = fields
+		fields     = field
+	}
+
+	for item := incoming; item != nil; item = item.next {
+		if item.header == nil {
+			if closure_copy_present(fields, item) do continue
+		} else if field := closure_reply_field(fields, item); field != nil {
+			field.header = closure_retain_captures(bc, item.header, replay = true, retained = field.header)
+			if closure_transfer_refused(bc) do return nil
+			continue
+		}
+		field := closure_retain_copy(bc, item, true)
+		if field == nil do return nil
+		field.next = fields
+		fields     = field
+	}
+
+	return fields
+}
+
+@(private)
+closure_publish_reply :: proc(bc: ^Body_Checker) {
+	run    := bc.closure_run
+	demand := run.demand
+	if !run.reply.returned do return
+	changed := !demand.reply.returned
+	if !changed {
+		for &value, index in run.reply.values {
+			previous     := &demand.reply.values[index]
+			value.storage = closure_reply_missing(bc, value.storage, previous.storage, index)
+			if closure_transfer_refused(bc) do return
+			changed |= (value.holds && !previous.holds) || !closure_reply_subset(value.storage, previous.storage)
+		}
+	}
+	if !changed do return
+	saved := bc.closure_scratch
+	bc.closure_scratch = &run.solver.storage
+	defer bc.closure_scratch = saved
+	values := closure_call_slice(bc, Closure_Value, len(run.reply.values))
+	if closure_transfer_refused(bc) do return
+
+	for value, index in run.reply.values {
+		previous: Closure_Value
+		if demand.reply.returned do previous = demand.reply.values[index]
+		values[index] = {holds = value.holds || previous.holds,
+			storage = closure_reply_storage(bc, value.storage, previous.storage)}
+		if closure_transfer_refused(bc) do return
+	}
+
+	demand.reply = {returned = true, .values}
+
+	for link := demand.consumers; link != nil; link = link.next do closure_schedule(&run.solver.resumed, link.caller)
+}
+
+@(private = "file")
+closure_queue_control :: proc(bc: ^Body_Checker) -> bool {
+	run    := bc.closure_run
+	solver := run.solver
+	first  := solver.control.count
+
+	for index := run.required; index != 0; {
+		call := run.control.items[index - 1]
+		if !collections.stack_push(&solver.control, call.callee) {
+			closure_call_failure(bc)
+			return false
+		}
+		index = call.previous
+	}
+
+	if !collections.stack_push(&solver.batches, Closure_Control_Batch { caller = run.demand, .first }) {
+		closure_call_failure(bc)
+		return false
+	}
+	run.demand.resolving = true
+	return true
+}
+
+@(private = "file")
+closure_resolve_control :: proc(p: ^Program, solver: ^Closure_Solver) -> bool {
+	batch := solver.batches.items[solver.batches.count - 1]
+
+	for solver.control.count > batch.first {
+		callee := solver.control.items[solver.control.count - 1]
+		if callee.reply.returned {
+			solver.control.count -= 1
+			continue
+		}
+		target := &p.symbols[callee.symbol]
+		if !callee.active {
+			if !target.checked || target.body_checking || target.body_check_failed {
+				if !closure_resolve_body(p, solver, callee.symbol) do return false
+			}
+			callee.active = true
+			closure_schedule(&solver.fresh, callee)
+			return true
+		}
+		// A cycle can still publish an exit. Only the first blocked call
+		// needs a subscription; the suffix has not been reached.
+		file := p.symbols[batch.caller.symbol].file_index
+		if !closure_subscribe(p, file, solver, batch.caller, callee) do return false
+		break
+	}
+
+	solver.control.count   = batch.first
+	solver.batches.count  -= 1
+	batch.caller.resolving = false
+	closure_schedule(&solver.fresh, batch.caller)
+	return true
+}
+
+@(private = "file")
+closure_owner_proofs :: proc(p: ^Program, symbol: u32, solver: ^Closure_Solver) -> (proofs: []Closure_Proof) {
+	root, allocated := memory.growing_arena_allocate(&solver.storage, Closure_Demand)
+	if !allocated || solver.count == U32_MAX {
+		storage_error(p, p.symbols[symbol].file_index, 0, "the checker cannot store the closure transfers of a call", "E5004")
+		return
+	}
+	solver.count += 1
+	root^         = {.symbol, owner = true, number = solver.count}
+	closure_schedule(&solver.fresh, root)
+	bc: Body_Checker = ---
+
+	// Discover the rest of a chain before propagating its partial answers back to the root.
+	for solver.fresh != nil || solver.resumed != nil || solver.batches.count != 0 {
+		if solver.fresh == nil && solver.resumed == nil {
+			if !closure_resolve_control(p, solver) do return
+			continue
+		}
+		head         := &solver.fresh if solver.fresh != nil else &solver.resumed
+		demand       := head^
+		head^         = demand.next
+		demand.queued = false
+		info         := &p.symbols[demand.symbol]
+		body_checker_init(&bc, p, info.file_index, info.module_index, demand.symbol, info.type_id)
+		run := Closure_Run {.solver, .demand}
+		bc.closure_run     = &run
+		bc.closure_scratch = &solver.work
+		defer memory.growing_arena_clear(&solver.work)
+		allocator := memory.growing_arena_allocator(&solver.work)
+		push_context (temp_allocator = allocator) {
+			closure_evaluate_demand(&bc)
+		}
+		if pending := solver.request.pending; pending != 0 {
+			if !closure_resolve_body(p, solver, pending) do return
+			closure_schedule(&solver.fresh, demand)
+			continue
+		}
+		if run.required != 0 {
+			if p.table_full || p.static_storage_refusal != "" do return
+			if !closure_queue_control(&bc) do return
+			continue
+		}
+		if closure_transfer_refused(&bc) do return
+		if demand.owner {
+			// A partial answer can disappear when a suspended callee publishes a write.
+			bc.closure_scratch = &solver.storage
+			proofs = closure_call_slice(&bc, Closure_Proof, int(run.proofs.count))
+			if closure_transfer_refused(&bc) do return
+
+			for &proof, index in proofs do proof = run.proofs.items[index]
+		}
+	}
+
+	return proofs
+}
+
+Closure_Check :: enum u8 { Program, Probe, Run }
+
+Closure_Check_Request :: struct {
+	pending: u32,
+	failed:  bool,
+}
+
+closure_check_required :: proc(p: ^Program, symbol: u32, mode := Closure_Check.Run) -> bool {
+	body := closure_body_of(p, symbol, owner = mode == .Program)
+	return body != nil && body.captures
+}
+
+// A pending body can resume or close a cycle. A failed body already has a diagnostic.
+check_closure_calls :: proc(p: ^Program, first: u32 = 1, limit: u32 = NO_INDEX_U32, mode := Closure_Check.Program) -> Closure_Check_Request {
+	if p.parallel_mode || p.table_full do return { failed = true }
+	solver := Closure_Solver {storage = memory.growing_arena_make(os.page_allocator()), work = memory.growing_arena_make(os.page_allocator())}
+	defer memory.growing_arena_destroy(&solver.work)
+	defer memory.growing_arena_destroy(&solver.storage)
+	solver.mode = mode
+	solver.requests.allocator = memory.growing_arena_allocator(&solver.storage)
+	solver.edges.allocator    = solver.requests.allocator
+	solver.control.allocator  = os.page_allocator()
+	solver.batches.allocator  = solver.control.allocator
+	defer collections.stack_release(&solver.control)
+	defer collections.stack_release(&solver.batches)
+
+	for symbol in first..<min(p.symbol_count, limit) {
+		if !closure_check_required(p, symbol, mode) do continue
+		before := p.diagnostic_count
+		errors := p.error_count
+		proofs := closure_owner_proofs(p, symbol, &solver)
+		if solver.request.pending != 0 || solver.request.failed do return solver.request
+		if p.table_full || p.static_storage_refusal != "" do return { failed = true }
+
+		for proof in proofs {
+			program_error(p, proof.file, proof.token, "cannot return closure that captures local variables", "E5051")
+		}
+
+		if len(proofs) != 0 {
+			// The ordinary body pass publishes these marks only for a successful check.
+			p.symbols[symbol].marks &= ~(SYMBOL_MARK_UNREAD_VARIABLE | SYMBOL_MARK_DEAD_WRITE)
+		}
+		if mode == .Run && p.error_count != errors && comptime_can_publish(p) {
+			// A suspended caller can restore its diagnostic checkpoint after this refusal.
+			if !retain_check_errors(p, before) do return { failed = true }
+			p.symbols[symbol].body_check_failed = true
+		}
+	}
+
+	return {}
+}

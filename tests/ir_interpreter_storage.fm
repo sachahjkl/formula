@@ -1,0 +1,423 @@
+#module ir_interpreter_storage
+
+#import "formula:checker"
+#import "formula:ir"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+// On Windows a short buffer can grow up to the reservation during the test.
+limit_storage :: proc(arena: ^memory.Arena, remaining: int) {
+	limit         := arena.used + remaining
+	arena.buffer   = arena.buffer[:limit]
+	arena.reserved = limit
+}
+
+@(test)
+run_addresses :: proc(test: ^testing.T) {
+	storage: [2048]u64
+	data: [513]u64
+	program: checker.Program
+	interpreter := ir.Interpreter {program = &program, data_base = 1 << 32}
+	interpreter.active.data = memory.arena_make(memory.slice_to_bytes(data[:]))
+	_, tracked := ir.interpret_allocate(&interpreter, 7, 64, true)
+	testing.expect(test, !tracked && interpreter.active.data.used == 0, "A rejected allocation must leave room for a retry")
+	interpreter.arena = memory.arena_make(memory.slice_to_bytes(storage[:]))
+
+	// Deliberately displace the host window without changing the address of the interpreted data.
+	for start in 0..<2 {
+		interpreter.active.data = memory.arena_make(memory.slice_to_bytes(data[start:]))
+		interpreter.active.data_allocation_count = 0
+		first, allocated := ir.interpret_allocate(&interpreter, 7, 64, true)
+		second, aligned  := ir.interpret_allocate(&interpreter, 43, 256, true)
+		if !testing.expect(test, allocated && aligned) do return
+		testing.expect_value(test, first, interpreter.data_base)
+		testing.expect_value(test, second, interpreter.data_base + 256)
+		testing.expect_value(test, interpreter.active.data.used, 256 + 43 + 1)
+	}
+}
+
+@(test)
+interpreter_storage :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	program.target_os = "Linux"
+	source :: `#module example
+answer :: proc() -> int { return 42 }
+value: int = 42
+`
+	files := checker.Source_Override.[{path = "example/main.fm", .source}]
+	table := checker.Source_Table {files = files[:]}
+	if !testing.expect(test, checker.source_table_bind(&program, &table) && checker.load_program(&program, "example") && checker.check_program(&program), checker.program_error_text(&program, false)) do return
+	view   := checker.semantic_view(&program, 0)
+	symbol := checker.semantic_module_symbol(view, "answer")
+	value  := checker.semantic_module_symbol(view, "value")
+	if !testing.expect(test, symbol != 0 && value != 0) do return
+	global := &program.symbols[value]
+	node   := ir.interpret_initial_value(&program, global)
+	check_run_reservation(test, &program, symbol, global.file_index, node, global.type_id)
+	temporary: [32768]u64 = ---
+	expression         := memory.arena_make(memory.slice_to_bytes(temporary[:]))
+	storage: [32768]u64 = ---
+	buffer        := memory.slice_to_bytes(storage[:])
+	interpreter   := ir.Interpreter {program = &program, arena = memory.arena_make(buffer), active = {.expression}}
+	first, status := ir.interpret_procedure(&interpreter, symbol, 0, 0)
+	if !testing.expect(test, status == .Done && first != nil) do return
+	required := interpreter.arena.used
+	// Refuse the header, the copy, the last frame table or the index.
+	tables := required - int(interpreter.procedure_count) * size_of(^ir.Interpret_Function)
+
+	for capacity in [0, size_of(ir.Interpret_Function), tables - 1, required - 1] {
+		program.error_count      = 0
+		program.diagnostic_count = 0
+		evaluation := checker.Comptime_Eval {program = &program, run_placed = true}
+		// The bytes beyond the temporary limit still contain the previous trial.
+		interpreter = {program = &program, arena = memory.arena_make(buffer), active = {.expression}}
+		interpreter.arena.buffer      = buffer[:capacity]
+		interpreter.active.evaluation = &evaluation
+		missing, refusal := ir.interpret_procedure(&interpreter, symbol, 0, 0)
+		testing.expect(test, missing == nil && refusal == .Failed, "A storage refusal has a diagnostic")
+		testing.expect(test, interpreter.procedure_count <= symbol || interpreter.procedures[symbol] == nil, "Leave the procedure uncached")
+		check_diagnostic(test, &program, &evaluation)
+		testing.expect_value(test, interpreter.arena.used, 0)
+		testing.expect_value(test, interpreter.active.expression.used, 0)
+		interpreter.arena.buffer = buffer[:required]
+		interpreter.active       = {.expression}
+		complete, retried       := ir.interpret_procedure(&interpreter, symbol, 0, 0)
+		testing.expect(test, retried == .Done && complete != nil, "Retry with the same procedure table")
+	}
+
+	interpreter = {program = &program, arena = memory.arena_make(buffer[:required]), active = {.expression}}
+	program.checking_probe = true
+	trial, probed         := ir.interpret_procedure(&interpreter, symbol, 0, 0)
+	program.checking_probe = false
+	if !testing.expect(test, probed == .Done && trial != nil) do return
+	testing.expect_value(test, interpreter.arena.used, 0)
+	testing.expect(test, interpreter.active.expression.used > 0 && trial.function.arena == &interpreter.active.expression)
+	interpreter.active = {.expression}
+	_, after := ir.interpret_procedure(&interpreter, symbol, 0, 0)
+	testing.expect(test, after == .Done, "A probe must leave the entire cache budget available")
+
+	for capacity in [0, size_of(ir.Interpret_Function)] {
+		program.error_count      = 0
+		program.diagnostic_count = 0
+		evaluation        := checker.Comptime_Eval {program = &program, run_placed = true}
+		interpreter.active = {evaluation = &evaluation, expression = memory.arena_make(buffer[:capacity])}
+		missing, refusal  := ir.interpret_expression(&interpreter, global.file_index, node, global.type_id, {}, global.kind_data.global.position_owner)
+		testing.expect(test, missing == nil && refusal == .Failed, "Report the expression storage refusal")
+		check_diagnostic(test, &program, &evaluation)
+	}
+
+	check_frame_size(test, &program)
+}
+
+@(test)
+probe_addresses :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	program.target_os = "Linux"
+	source :: `#module example
+sum :: proc(left, right: string) -> int { return int(left[0]) + int(right[0]) }
+answer :: proc() -> int { return sum("first", "second") }
+value: int = 42
+`
+	files := checker.Source_Override.[{path = "example/main.fm", .source}]
+	table := checker.Source_Table {files = files[:]}
+	if !testing.expect(test, checker.source_table_bind(&program, &table) && checker.load_program(&program, "example") && checker.check_program(&program), checker.program_error_text(&program, false)) do return
+	view   := checker.semantic_view(&program, 0)
+	symbol := checker.semantic_module_symbol(view, "answer")
+	global := &program.symbols[checker.semantic_module_symbol(view, "value")]
+	node   := ir.interpret_initial_value(&program, global)
+	program.scratch_limit = 4 << 20
+	interpreter := ir.interpreter_of(&program)
+	if !testing.expect(test, interpreter != nil) do return
+	// Both procedures must survive register and stack allocation in the same probe.
+	program.checking_probe = true
+	probe         := checker.Comptime_Eval {program = &program, run_placed = true}
+	trial, probed := ir.interpret_run(&probe, global.file_index, node, symbol, nil, global.type_id)
+	program.checking_probe = false
+	testing.expect(test, probed == .Done && trial.int_val == 217 && interpreter.procedure_count == 0)
+	parent := checker.Comptime_Eval {program = &program, run_placed = true}
+	answer, outcome := ir.interpret_run(&parent, global.file_index, node, symbol, nil, global.type_id)
+	if !testing.expect(test, outcome == .Done && answer.int_val == 217) do return
+	procedure     := interpreter.procedures[symbol]
+	function      := &procedure.function
+	first, second := function.value_count, function.value_count
+
+	for index in u32(0)..<function.value_count {
+		if function.ops[index] != .Rodata_Address do continue
+		if first == function.value_count do first = index
+		else do second = index
+	}
+
+	if !testing.expect(test, second < function.value_count) do return
+	// Refuse the second address after the probe has overwritten the first.
+	original  := procedure.statics[first]
+	allowance := int(procedure.statics[second] - original)
+	interpreter.active.evaluation = &parent
+	defer interpreter.active.evaluation = nil
+	saved := interpreter.active.data
+	limit_storage(&interpreter.active.data, allowance + 4)
+	program.checking_probe  = true
+	program.suppress_errors = true
+	child      := checker.Comptime_Eval {program = &program, run_placed = true}
+	_, failure := ir.interpret_run(&child, global.file_index, node, symbol, nil, global.type_id)
+	program.checking_probe  = false
+	program.suppress_errors = false
+	interpreter.active.data = saved
+	testing.expect(test, failure == .Failed && child.error_reported && !parent.had_error)
+	program.error_count      = 0
+	program.diagnostic_count = 0
+	if !testing.expect(test, ir.interpret_enter(interpreter, procedure, nil, 0, ir.NO_VALUE, 0, 0, symbol)) do return
+	testing.expect_value(test, procedure.statics[first], original)
+	result, finished := ir.interpret_loop(interpreter)
+	testing.expect(test, finished && result == 217, checker.program_error_text(&program, false))
+}
+
+check_run_reservation :: proc(test: ^testing.T, program: ^checker.Program, symbol: u32, file: checker.File_Id, node: u32, type: checker.Type_Id) {
+	program.scratch_limit = 1
+	evaluation := checker.Comptime_Eval {.program, run_placed = true, run_file = file}
+	blocked    := true
+	program.run_projection_yield = &blocked
+	_, pending := ir.interpret_run(&evaluation, file, node, symbol, nil, type)
+	program.run_projection_yield = nil
+	testing.expect(test, pending == .Blocked && program.error_count == 0 && program.run_interpreter == nil)
+	_, initial := ir.interpret_run(&evaluation, file, node, symbol, nil, type)
+	testing.expect(test, initial == .Failed && program.run_interpreter == nil)
+	check_diagnostic(test, program, &evaluation)
+	program.error_count      = 0
+	program.diagnostic_count = 0
+	program.scratch_limit    = 4 << 20
+	interpreter := ir.interpreter_of(program)
+	if !testing.expect(test, interpreter != nil) do return
+	parent := checker.Comptime_Eval {.program}
+	interpreter.active.evaluation = &parent
+	defer interpreter.active.evaluation = nil
+	walk  := checker.Constant_Walk {priority_live = true}
+	frame := checker.Constant_Evaluation {walk = &walk}
+	program.constant_evaluation = &frame
+	defer program.constant_evaluation = nil
+	saved := interpreter.arena
+	limit_storage(&interpreter.arena, 0)
+	evaluation        = {.program, run_placed = true, run_file = file}
+	_, status        := ir.interpret_run(&evaluation, file, node, symbol, nil, type)
+	interpreter.arena = saved
+	testing.expect(test, status == .Failed && interpreter.active.evaluation == &parent && !parent.had_error && !interpreter.active.failed)
+	check_diagnostic(test, program, &evaluation)
+	program.error_count      = 0
+	program.diagnostic_count = 0
+	evaluation     = {.program, run_placed = true, run_file = file}
+	result, retry := ir.interpret_run(&evaluation, file, node, symbol, nil, type)
+	testing.expect(test, retry == .Done && result.int_val == 42 && program.error_count == 0)
+	// Each expression starts with an empty table whose stamp is zero.
+	interpreter.next_run = max(u32) - 1
+
+	for _ in 0..<3 {
+		evaluation = {.program, run_placed = true, run_file = file}
+		constant, evaluated := ir.interpret_run(&evaluation, file, node, 0, nil, type)
+		if !testing.expect(test, evaluated == .Done) do return
+		testing.expect_value(test, constant.int_val, 42)
+	}
+}
+
+check_frame_size :: proc(test: ^testing.T, program: ^checker.Program) {
+	storage: [1024]u64 = ---
+
+	for trial in 0..<4 {
+		program.error_count      = 0
+		program.diagnostic_count = 0
+		evaluation  := checker.Comptime_Eval {.program, run_placed = true}
+		interpreter := ir.Interpreter {.program, active = {evaluation = &evaluation}}
+		arena       := memory.arena_make(memory.slice_to_bytes(storage[:]))
+		function    := ir.ir_function_init(&arena, 0, checker.TYPE_INVALID, false)
+		first, created := ir.ir_value_new(&function, .Slot, .Integer_64, ir.NO_BLOCK)
+		if !testing.expect(test, created) do return
+		function.operand_a[first] = 0xffff_fff0 if trial < 2 else 0xffff_fff1
+		if trial == 3 {
+			_, added := ir.ir_value_new(&function, .Parameter, .Vector_128, ir.NO_BLOCK)
+			if !testing.expect(test, added) do return
+		} else {
+			second, added := ir.ir_value_new(&function, .Slot, .Integer_64, ir.NO_BLOCK)
+			if !testing.expect(test, added) do return
+			function.operand_a[second] = 15 if trial == 0 else 16
+			function.operand_b[second] = 16 if trial == 2 else 1
+		}
+		procedure := ir.Interpret_Function {.function}
+		_ = ir.interpret_prepare(&interpreter, &procedure, &arena)
+		if trial == 0 {
+			testing.expect_value(test, program.error_count, 0)
+			testing.expect_value(test, procedure.frame_size, u32(0xffff_ffff))
+		} else {
+			check_diagnostic(test, program, &evaluation)
+			testing.expect_value(test, procedure.frame_size, u32(0))
+		}
+	}
+}
+
+check_diagnostic :: proc(test: ^testing.T, program: ^checker.Program, evaluation: ^checker.Comptime_Eval) {
+	testing.expect(test, evaluation.error_reported && evaluation.had_error && program.error_count == 1, "Report E7057 once")
+	if testing.expect_value(test, program.diagnostic_count, u32(1)) do testing.expect_value(test, program.diagnostics[0].rule_id, "E7057")
+	testing.expect_value(test, program.codegen_mode, checker.Codegen_Mode.None)
+}
+
+// Leave space for the outer header but refuse its first IR column.
+limit_after_run :: proc(ev: ^checker.Comptime_Eval, file: checker.File_Id, node, callee: u32, arguments: []checker.Comptime_Value, result_type: checker.Type_Id) -> (checker.Comptime_Value, checker.Run_On_Ir_Outcome) {
+	value, outcome := ir.interpret_run(ev, file, node, callee, arguments, result_type)
+	if outcome == .Done {
+		arena := &ir.interpreter_of(ev.program).arena
+		limit_storage(arena, size_of(ir.Interpret_Function))
+	}
+	return value, outcome
+}
+
+refuse_modify :: proc(program: ^checker.Program, file: checker.File_Id, block, first, count, parameters: u32, values: []checker.Comptime_Value, caller: checker.File_Id, token: u32) -> (bool, string, bool) {
+	interpreter := ir.interpreter_of(program)
+	saved       := interpreter.active.expression
+	defer interpreter.active.expression = saved
+	if program.constraint_host != nil do limit_storage(&interpreter.active.expression, 0)
+	return ir.interpret_run_modify(program, file, block, first, count, parameters, values, caller, token)
+}
+
+refuse_value :: proc(ev: ^checker.Comptime_Eval, file: checker.File_Id, node, callee: u32, arguments: []checker.Comptime_Value, result_type: checker.Type_Id) -> (checker.Comptime_Value, checker.Run_On_Ir_Outcome) {
+	if ev.program.constraint_host == nil do return ir.interpret_run(ev, file, node, callee, arguments, result_type)
+	saved := ev.program.comptime_value_count
+	defer ev.program.comptime_value_count = saved
+	ev.program.comptime_value_count = u32(checker.COMPTIME_VALUE_LIMIT)
+	return ir.interpret_run(ev, file, node, callee, arguments, result_type)
+}
+
+refuse_object :: proc(ev: ^checker.Comptime_Eval, file: checker.File_Id, node, callee: u32, arguments: []checker.Comptime_Value, result_type: checker.Type_Id) -> (checker.Comptime_Value, checker.Run_On_Ir_Outcome) {
+	return limit_snapshot(ev, file, node, callee, arguments, result_type, 0)
+}
+
+refuse_snapshot :: proc(ev: ^checker.Comptime_Eval, file: checker.File_Id, node, callee: u32, arguments: []checker.Comptime_Value, result_type: checker.Type_Id) -> (checker.Comptime_Value, checker.Run_On_Ir_Outcome) {
+	// The scalar snapshot fits. Its retained root does not.
+	return limit_snapshot(ev, file, node, callee, arguments, result_type, 2 * size_of(int) - 1)
+}
+
+limit_snapshot :: proc(ev: ^checker.Comptime_Eval, file: checker.File_Id, node, callee: u32, arguments: []checker.Comptime_Value, result_type: checker.Type_Id, remaining: int) -> (checker.Comptime_Value, checker.Run_On_Ir_Outcome) {
+	arena := ev.program.arena
+	saved := arena^
+	defer {
+		arena.buffer   = saved.buffer
+		arena.reserved = saved.reserved
+	}
+	if ev.program.constraint_host != nil do limit_storage(arena, remaining)
+	return ir.interpret_run(ev, file, node, callee, arguments, result_type)
+}
+
+@(test)
+constraint_reservation :: proc(test: ^testing.T) {
+	for nested in [false, true] {
+		check_constraint_reservation(test, "E7057", ir.interpret_run, nested)
+		check_constraint_reservation(test, "E5004", refuse_object, nested)
+		check_constraint_reservation(test, "E5004", refuse_snapshot, nested)
+		check_constraint_reservation(test, "E8002", refuse_value, nested)
+	}
+}
+
+check_constraint_reservation :: proc(test: ^testing.T, code: string, run: checker.Run_On_Ir, nested: bool) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	program.thread_count = 1
+	program.target_os    = "Linux"
+	prefix :: `#module example
+#no_reset count := 0
+change :: proc() -> int { count += 1; return count }
+PREVIOUS :: #run change()
+first :: proc(value: $T) -> int #modify { _ = #run change(); return true } { return 1 }
+second :: proc(value: $T) -> int { return 2 }
+choose :: proc { first, second }
+`
+	direct :: prefix + `example :: proc() -> int { return choose(42) }
+`
+	outer :: prefix + `wrapper :: proc(value: $T) -> int #modify { return choose(42) == 1 } { return 3 }
+group :: proc { wrapper, second }
+example :: proc() -> int { return group(42) }
+`
+	source := outer if nested else direct
+	files  := checker.Source_Override.[{path = "example.fm", .source}]
+	table  := checker.Source_Table {files = files[:]}
+	if !testing.expect(test, checker.source_table_bind(&program, &table) && checker.load_program(&program, "example.fm")) do return
+	previous     := checker.run_modify_on_ir
+	previous_run := checker.run_on_ir
+	checker.run_modify_on_ir = refuse_modify if code == "E7057" else ir.interpret_run_modify
+	checker.run_on_ir        = run
+	defer checker.run_on_ir = previous_run
+	defer checker.run_modify_on_ir = previous
+	checked := checker.check_program(&program)
+	testing.expect(test, !checked && program.table_full, "Storage refusal must stop overload selection")
+	if testing.expect_value(test, program.diagnostic_count, u32(1)) {
+		diagnostic := program.diagnostics[0]
+		testing.expect_value(test, diagnostic.rule_id, code)
+		testing.expect_value(test, int(diagnostic.line), 10 if nested else 8)
+		testing.expect(test, diagnostic.source == source)
+	}
+	if root := program.retained_globals; testing.expect(test, root != nil && root.next == nil) {
+		value := program.comptime_values[root.value]
+		testing.expect(test, program.constant_objects[value.object_id].bytes[0] == 1)
+		testing.expect(test, program.symbols[root.symbol].kind_data.global.retained_value == root.value)
+	}
+	testing.expect(test, program.codegen_mode == .None)
+}
+
+@(test)
+nested_cache :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(256 << 20)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	program.scratch_limit = 4 << 20
+	source :: `#module example
+inner :: proc() -> int { return 41 }
+outer :: proc() -> int { return (#run inner()) + 1 }
+`
+	files := checker.Source_Override.[{path = "example.fm", .source}]
+	table := checker.Source_Table {files = files[:]}
+	if !testing.expect(test, checker.source_table_bind(&program, &table) && checker.load_program(&program, "example.fm") && checker.prepare_analysis(&program)) do return
+	checker.register_declarations(&program)
+	checker.prepare_declarations(&program)
+	checker.resolve_declarations(&program, 1)
+	inner       := checker.lookup_module_symbol(&program, 0, "inner")
+	outer       := checker.lookup_module_symbol(&program, 0, "outer")
+	interpreter := ir.interpreter_of(&program)
+	if !testing.expect(test, inner != 0 && outer != 0 && interpreter != nil && program.error_count == 0) do return
+	node        := program.symbols[outer].decl_node
+	file        := program.symbols[outer].file_index
+	reservation := interpreter.arena
+	previous    := checker.run_on_ir
+	checker.run_on_ir = limit_after_run
+	defer checker.run_on_ir = previous
+	evaluation := checker.Comptime_Eval {program = &program, run_placed = true, run_file = file}
+	_, status  := ir.interpret_run(&evaluation, file, node, outer, nil, checker.TYPE_INT)
+	limit      := len(interpreter.arena.buffer)
+	interpreter.arena.buffer   = reservation.buffer
+	interpreter.arena.reserved = reservation.reserved
+	if !testing.expect(test, status == .Failed && limit < len(reservation.buffer), checker.program_error_text(&program, false)) do return
+	check_diagnostic(test, &program, &evaluation)
+	testing.expect_value(test, interpreter.arena.used, limit - size_of(ir.Interpret_Function))
+	if !testing.expect(test, interpreter.procedure_count > max(inner, outer) && interpreter.procedures[outer] == nil) do return
+	published := interpreter.procedures[inner]
+	if !testing.expect(test, published != nil) do return
+	program.error_count      = 0
+	program.diagnostic_count = 0
+	evaluation     = {program = &program, run_placed = true, run_file = file}
+	result, retry := ir.interpret_run(&evaluation, file, node, outer, nil, checker.TYPE_INT)
+	testing.expect(test, retry == .Done && result.int_val == 42 && interpreter.procedures[inner] == published)
+	result, retry = ir.interpret_run(&evaluation, file, node, inner, nil, checker.TYPE_INT)
+	testing.expect(test, retry == .Done && result.int_val == 41 && program.error_count == 0)
+}

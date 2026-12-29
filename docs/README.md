@@ -223,6 +223,9 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 `formula check` reports suggestions without editing files.
 For tools, `formula --format json check src` includes `rule_id`, byte `offset`, `place.length` and, for fixes, `help[].replace`.
 
+The A0002 note identifies an assignment that replaces the warned value, including a secure erase.
+A0002 can omit the replacement note when a deferred statement can write to the same local.
+
 Preview selected fixes with `formula migrate --rule A1004 --rule A1005 src`.
 Use `--rule simplify` for all built-in simplifications, regardless of severity.
 Use `--enabled` instead for fixes enabled by EditorConfig, including silent fixes.
@@ -353,12 +356,23 @@ A multiple assignment evaluates the right-hand values once, from left to right. 
 #### Set initial values and check results
 
 Formula evaluates explicit arguments in written order, then omitted defaults in parameter order.
+This order also applies to independent constant arguments that a call or a type inquiry needs for specialization.
+Parameter names select slots. A type inquiry leaves ordinary arguments unevaluated.
+Group members can declare the same named arguments in different orders.
+At the same priority, candidates must agree on the next required run and its destination.
+If two candidates with satisfied constraints require different destinations for one argument, the call is ambiguous before any pending run executes.
+If a constraint can still exclude a candidate, the compiler first evaluates earlier common keys in written order.
 A default runs at the call site. Names in the default refer to the scope of its signature.
 For an indirect call, the callback signature supplies the defaults. Two callbacks for the same procedure can use different defaults.
 
 A field initializer supplies the value when a literal omits that field.
+Names in a field initializer refer to the scope of the structure declaration.
+A local structure can use an enclosing constant, including a constant parameter. It cannot read a runtime variable.
 A named result starts at its declared initial value. A partial return sets the first results in order.
-A bare return keeps the current results. A deferred statement can still change them before the caller receives them.
+In `(first, second: int = 44)`, the initializer applies to both names.
+A bare return saves the current results before deferred statements run.
+If a later return operand stops the return, a closure from an earlier operand does not escape.
+If one branch of a deferred statement has a type error, the compiler still checks the other branches for escaping captures (E5051).
 
 ```formula
 #module result_defaults
@@ -419,6 +433,8 @@ For a set of flags, declare an enum of bit positions and use `bit_set[Enum]`.
 To choose storage explicitly, use `bit_set[Enum; u32]`. Use an integer type with enough bits for every position in the set's domain.
 A range in a bit set literal uses constant bounds. Only included members must lie in the set's domain.
 An empty or reversed range contributes no members, even at the limits of `int`.
+Use two sets of the same type for set operations and comparisons. To add member `1` to `s`, write `s + {1}`.
+In a comparison with a set, `nil` denotes the empty set on either side.
 When you convert a `bit_set` to a number, its mask is unsigned. A `bit_field` uses the sign of its storage type.
 Each member of a `bit_field` uses its own declared type.
 
@@ -428,6 +444,12 @@ Use `#align(N)` to increase the alignment. Choose a positive power of two that f
 The size of a type includes its final padding and any union tag. It cannot exceed 4,294,967,295 bytes.
 A value cannot contain itself. Use a pointer for recursive links, as in `Node :: struct { next: ^Node }`.
 An enum member can use the size of its backing type. The index range of the enum requires all its members.
+Module constants and the next implicit member use the declared number.
+A stored value uses the width and sign of the backing type.
+For example, in `Tag :: enum u8 { Low = 256, Next }`, the declared numbers are `256` and `257`.
+The stored values are `0` and `1`. A `bit_set[Tag]` uses the declared positions and rejects this range.
+`enum_valid(value)` compares the stored value with each member, including both words of a 128-bit enum.
+It evaluates the argument once. At run time, an argument of any other type gives `false`.
 
 Type constructors can nest to 256 levels. An alias keeps the nesting depth of the type it names.
 A procedure type adds one level around its parameters and results. A named record starts a separate type.
@@ -436,8 +458,12 @@ A procedure type adds one level around its parameters and results. A named recor
 
 An integer literal can have up to 128 bits of magnitude.
 Two untyped integer constants use signed 128-bit arithmetic.
+An integer destination checks their result. For example, `value: u128 = 1 % (-1)` stores zero.
 An implicit conversion checks the full value before it narrows or rounds.
 For example, the largest `u128` exceeds the finite range of `f32`.
+To convert a 128-bit integer to `f64`, Formula converts each word of its magnitude to `f64`.
+It multiplies the high word by 2^64, adds the low word and restores the sign.
+An `f32` destination rounds that result to `f32`.
 A floating-point variable or parameter gives `1 / 2` a floating-point context.
 An explicit conversion first evaluates its operand. Thus `f32(1 / 2)` converts the integer zero.
 For a fraction, write `f32(1.0 / 2)`.
@@ -445,6 +471,9 @@ For a fraction, write `f32(1.0 / 2)`.
 At file scope and in a procedure, a later operand can supply the type of an untyped number.
 If `scale` has type `f32`, `product := 2.0 * scale` gives `product` type `f32`.
 The same rule applies to `min`, `max`, `clamp` and conditional expressions.
+For `min`, `max`, `clamp` and `abs`, an implicit destination checks every argument, including a value the call discards.
+For example, `x: u8 = min(256, 1)` fails. The explicit conversion `u8(min(256, 1))` gives `1`.
+Without a concrete type, `min`, `max` and `clamp` compare signed 128-bit words. `abs` uses the mathematical sign.
 For `#if`, only the selected branch supplies the type.
 
 Use a type such as `u16be` or `i32be` to store the most significant byte first.
@@ -476,11 +505,18 @@ main :: proc() {
 Unary `~` complements every bit. For a mask of a specific width, give the operand that type.
 Binary `~` computes exclusive OR. Use `^T` for a pointer to `T`.
 
+Use `<<` to shift left and `>>` to shift right. The count keeps its full width.
+Two untyped constants can use any nonnegative count up to 128 bits.
+If the left operand has a type, an untyped count must fit in `uint`.
+If the count reaches or exceeds the width of the left operand, the result is zero.
+For a signed right shift, the result repeats the sign bit instead.
+
 #### Rotate an integer
 
 Use `<<<` to rotate left and `>>>` to rotate right. Both have the precedence of shifts.
 Bits that leave one end enter the other end, including the sign bit.
 The count wraps at the width of the left operand. A full turn preserves every bit.
+If the left operand is untyped and has no integer context, the rotation uses the width of `int`.
 Use an unsigned count or a nonnegative untyped integer constant.
 
 ```formula
@@ -511,7 +547,17 @@ Use an explicit element type for an empty array. In `[u8(1), 2]`, both elements 
 In `int.[1, 3 = 7, 9]`, indices one and two hold zero.
 A computed array takes its length from a fixed array or a constant range. The body can use runtime data.
 In a constant array, a `#run` in the element expression executes once for each element that reaches it.
+If the element type is a union, a typed numeric conversion keeps its target type when it selects a variant.
+For example, `Value.[for i in 0..<2 yield i8(i)]` uses the `i8` variant if `Value` contains it.
+This also applies to a named constant and to the value from a conditional arm.
+An operand of `size_of`, `align_of` or a fixed-length `len` can refer to the iteration bindings.
+These queries do not evaluate the operand value.
+An ordinary procedure call reached while computing an element needs `#run`. If it has no `#run`, the compiler reports the call before evaluating later operand values.
+A `#run` needed to determine a type or select a compile-time branch can still execute before the element value.
 For an empty array, the compiler still checks the expression. A named constant keeps its own value across all elements.
+The compiler checks both arms of a ternary even when no element takes one of them.
+A pending call can supply an inactive assignment if one possible result is assignable to its destination.
+An operator, projection or type query needs one concrete result type. These checks do not run the pending predicate or modifier.
 
 ```formula
 #module motion
@@ -561,7 +607,17 @@ You can then use `if disabled`.
 The compiler checks both operands of `&&` and `||`. In `true || missing`, it still reports an undeclared name.
 If the left operand decides the result, evaluation skips the right operand.
 In `#assert(true || (#run tick()))`, this skips `tick` during compilation.
+If a nested `#if` in the skipped operand needs a new `#run` to choose a branch, the compiler checks the condition's type.
+It leaves both branches unchecked. If it can choose without running code, it checks the selected branch.
 In `assert(true || (#run tick()))`, the explicit `#run` runs during compilation, before the runtime assertion.
+
+When a comparison needs the right operand's type, the compiler first resolves the required `#if` conditions and specialization keys.
+A direct type assignment in `#modify` can supply the result type before the modifier runs.
+The same applies when both arms of `if #run` make the same direct type assignments.
+The compiler then evaluates the left operand before the right operand's modifier and value.
+If the right operand reveals an incompatible width after the left calculation, give the calculation an explicit type (E4066).
+An inapplicable overload does not change this order.
+In primitive floating-point arithmetic, an overload with an incompatible result does not remove the destination's numeric context.
 
 ```formula
 #module ranges
@@ -591,6 +647,9 @@ A parameter default can also use `or_return`. If a call omits that argument, the
 Supplying the argument skips the default.
 
 A switch on an enum checks all cases unless you specify `#partial` or provide a default.
+In `switch item in value`, `value` must be a union or a pointer to a union, including a `distinct` type.
+For a single variant, `item` is a copy of that variant. Use `switch &item in value` to modify it.
+For a record, use `switch value` and match its fields in each case.
 Use `fallthrough` to continue into the following case.
 Use `#reverse for` for a reverse traversal. Use `for &item in values` to write the original elements.
 `for &values` binds `it` by reference. In `for (&values)`, the loop receives a pointer and copies each element.
@@ -629,6 +688,17 @@ Here the iterator skips each 5 and keeps the original indices 1, 3 and 5.
 The assertion rejects references and reverse iteration. To support them, handle the `POINTER` and `REVERSE` bits of `For_Flags`.
 Use the loop post statement for updates that must run after `continue`.
 
+The initializer, bounds, iterable and condition run before the loop becomes a jump target.
+In these expressions, `break` and `continue` can only reach enclosing active targets.
+If labels share a name, a named jump uses the nearest active label.
+A `continue` in the post goes to the next condition.
+
+In the caller's loop body, `return` and `or_return` leave the caller and use its results.
+In the iterator itself, a `return` ends the expansion.
+At `#insert`, the nearest loop in the iterator handles `break` and `continue` for the caller's loop.
+The caller can also name an enclosing loop. Labels inside the iterator stay private.
+Each exit runs the deferred actions of the scopes it leaves.
+
 ### Polymorphism
 
 ```formula
@@ -657,7 +727,21 @@ main :: proc() {
 The implicit view requires a writable fixed array with the same element type. It does not extend the lifetime of the array.
 The same priority applies to `#expand` members and to variadic arguments passed as a slice.
 
-The compiler generates one instance per distinct set of type arguments. `where` restricts the allowed types. `$T/interface S` requires a struct with every field of `S`, directly or through `using`.
+For a procedure group, the compiler first looks for an exact concrete match, then an assignable concrete match.
+If two concrete members tie at the best priority, the call is ambiguous.
+Next, the compiler takes the first polymorphic member whose constraints and final signature match the call.
+Members that borrow an array as a slice come last. For a procedure value, concrete signatures also take priority.
+Only the selected member can change a retained global or write a file during selection.
+An explicit `false` in a constraint lets the compiler try the next member. An error during evaluation stops selection.
+A constraint can read an existing workspace. It can change only a workspace that it created.
+If a constraint requires a new `#run`, `compiles` and `is_constant` return `false` without executing it.
+
+The compiler generates one instance per distinct set of type arguments. `where` restricts the allowed specializations.
+Use it only on a polymorphic procedure or a struct or union with parameters. Procedure types cannot carry a `where` clause.
+If a procedure returns a procedure type, a trailing `where` constrains the enclosing procedure.
+Write `where` once. Separate conditions with commas, as in `where value > 0, value < 3`. All conditions must hold.
+If a type inquiry accepts a `where` clause at a direct call, evaluating the same call with the same specialization reuses that decision.
+`$T/interface S` requires a struct with every field of `S`, directly or through `using`.
 
 #### Infer an instance, keep its owner or check its fields
 
@@ -708,6 +792,7 @@ For example, `using #as point: Position(int)` also lets `^Position` receive the 
 A value conversion copies the field. A pointer conversion keeps its address, including a nonzero offset.
 A null pointer stays null. Two matching paths make the conversion ambiguous.
 `type_info(T).fields[i].is_as` reports the marker.
+`type_info(T).fields[i].is_placed` reports a `#place` view. The view keeps its position in the field list.
 
 #### Fix some arguments of a record
 
@@ -747,6 +832,8 @@ A `#modify` block or predicate can return a boolean or a boolean with a reason.
 A file import qualifies types in declarations and typed literals, even when a record or value has the same name.
 Without that import, a record type or instance can qualify a nested type.
 `size_of`, `align_of` and `offset_of` also accept values, such as a local record's field.
+In a specialized record, `size_of`, `align_of` and `typeid_of` use the type bound to a type parameter.
+For a value of type `typeid`, these queries use the value's static type.
 A member procedure takes its receiver explicitly. In a field type, `#this` denotes the enclosing instance.
 Use `#poke_name Entity sum` to make `Entity.sum` available in the requesting module.
 The original declaration keeps its access rules.
@@ -784,9 +871,15 @@ main :: proc() {
 The compiler binds type arguments before checking dependent constants. In `value_of(0x80 <<< 1, u8)`, the second argument sets the rotation width to eight bits.
 
 - `#bake_arguments` binds declared arguments such as `a`. A later call supplies the remaining arguments.
+  An explicit `#run` can supply all or part of a baked argument. A type query evaluates the required key, including any nested runs it reads.
+  A procedure group keeps the effects of these runs only when it accepts the candidate.
+  Fixed constants determine the types of dependent arguments. When the specialization is complete, `#modify` runs before `where` checks the resulting bindings.
+  If `#modify` changes the key, check dependent arguments against the resulting parameter types.
+  A baked procedure uses the operators injected from the bake site. If a parameter omits its type, the compiler infers it from its default.
 - `#bake_constants` binds inferred names such as `T` in `x: $T`. In `$T: typeid`, `T` is a declared argument.
 - `$value` requires a constant. `$$value` specializes a constant and keeps a dynamic argument in the runtime signature.
 - `is_constant(expr)` checks without executing the expression. Unlike `compiles`, it reports errors in the expression.
+  A new `#run` gives false, even when its operand is a literal.
 
 A lambda infers its parameter types from a call or an expected procedure type.
 For `callback: proc(T) -> T, source: $T`, the source supplies `T` in a direct call or a procedure group.
@@ -794,9 +887,13 @@ In `callback: proc(value: $T) -> T, source: T`, pass a typed callback. The sourc
 An expression supplies its result. A block can return multiple values.
 For recursion, use `#this`. Without an expected signature, establish the result type before the recursive call.
 Use an explicit closure to capture a runtime local.
+A local constant can hold a `proc []` closure. If the closure captures a runtime local, declare a variable with `:=`.
 
 If `#modify` widens the type of `..$T` or `..T`, the call converts each separate argument to the final element type.
 A spread or named slice must already have the final element type.
+If a positional tuple supplies several parameters, all of its results must fit before the variadic parameter.
+To pass a slice result to a variadic parameter, bind the result to a local first. Then pass it with `..` or by name.
+Use `..` only on a positional argument for a typed variadic parameter. A named argument for that parameter takes the slice without `..`.
 
 #### Declare a free operator
 
@@ -828,6 +925,13 @@ A `#as` conversion cannot introduce an operator.
 
 `#symmetric` permits either order. The compiler prefers an exact match, even in reverse order.
 For equal matches, it prefers the written order. Each operand runs once, from left to right.
+The compiler can first need a specialization argument, a `#modify` result or a `#if` condition to select the operator.
+If the compiler knows the `#if` condition, only the selected arm supplies a type for operator selection.
+For example, if the right operand determines the type of a rotation on the left, the compiler resolves that type before evaluating the rotation.
+If `#run` already evaluated the operand, the compiler must prove that the operator's type preserves the calculation.
+If it cannot prove this, give the calculation an explicit type. For example, use `#run(f32(1) / 2)` to keep the fraction.
+To call a free operator in a module or local constant initializer, enclose the complete operation in `#run(...)`.
+A `#run` on an operand does not permit the surrounding operator call.
 Use `operator -(a, b)` for a binary call. Use `-a` or `operator -(a,)` for unary minus.
 A typed integer needs a conversion to a floating-point parameter. The integer literal `2` can take that parameter type.
 
@@ -988,11 +1092,17 @@ Blocks and statements can nest up to 256 levels (E3311). Each declaration `#if`,
 Ordinary `else if` clauses in a statement share one level.
 
 `compiles(expr)` checks an expression without running it. It checks all required operands and omitted arguments.
-It can use a procedure signature without checking its body. It can also use a typed constant alias declared later.
+It can use the signature alone for a type query, a procedure value or a call to a named concrete procedure.
+A direct call to a procedure literal created inside the probe checks its body, just as a call that creates a specialization does.
+If that body returns a closure that captures its locals, the probe returns `false` (E5051).
+The probe can also use a typed constant alias declared later.
 For example, `compiles(TABLE[0])` can check the element type of a computed array without evaluating its elements.
 
 A probe can reuse the result of a completed `#run`. If it needs a new `#run`, it returns `false`.
 This includes choosing a `#if` branch, determining an array type or supplying a value to a generic record.
+
+An explicit operand of `compiles`, `is_constant` or `typeid_of` can use a pattern binding without evaluating its value.
+A check that the compiler discards while resolving an operand does not use the caller's pattern bindings or pending writes.
 
 For a circular constant dependency, the compiler reports `E7016` once per declaration in the cycle.
 A reader outside the cycle gets no cycle error.
@@ -1027,10 +1137,13 @@ main :: proc() {
 }
 ```
 
-`#procedure_of_call` selects the concrete procedure without executing the call or its arguments.
+`#procedure_of_call` selects the concrete procedure without executing the call or its runtime arguments.
+Both `#procedure_of_call` and `typeid_of` evaluate a required `#run` value argument in the parameter's type.
 It can select a procedure with no result, such as a setter.
 Pass only the remaining runtime arguments to that procedure. An expansion has no procedure address.
 `#procedure` gives the name of the current procedure.
+If a module parameter default reads a specialized procedure name, only the module parameters bound so far can contribute to that name.
+The compiler keeps this string after it binds the remaining parameters. The linker uses the complete module arguments to distinguish the instances.
 
 In an expansion, a parameter with the default `#caller_code` receives the original call as `Code`.
 `len(call.arguments)` counts supplied arguments. A constant index selects an expression in source order.
@@ -1068,8 +1181,32 @@ main :: proc() {
 
 A standalone `#run` block executes during checking, even inside a procedure that the program never calls.
 The block can use constants and its own locals. It cannot read a runtime local from the enclosing procedure.
+
+An ordinary `if` inside a `#run` executes only the selected branch. The compiler checks both branches before execution.
+Checking either branch can require a nested `#run` or a procedure specialization. To exclude a branch from checking, use `#if`.
+If a type inquiry needs the run and its condition is known, an ordinary reference in the inactive branch does not evaluate a deferred local constant.
+If checking that branch requires the constant's value, for example as an array length, the compiler still evaluates it.
+
+Separate `#run` expressions in primitive arithmetic have no guaranteed relative order across checking and constant folding.
+If their effects must occur in sequence, put the calls in successive statements of one `#run` block.
+
+Inside `#modify`, `#run` sees the incoming specialization arguments. Ordinary expressions see assignments made earlier in the block.
+Rechecking a call with the same specialization does not repeat its `#modify` effects. Different calls and specializations have their own effects.
+For a `$$` parameter, only a constant argument supplies a name in `#modify`.
+If the block assigns a previously unbound result type, `#run` cannot read that result type.
 The result of `#run` follows the assignment rules of its destination. For a typed integer, use an explicit conversion to obtain a float.
+A parameter can supply the type for `#run(.Member)` or `#run(.{...})` after overload selection or type inference.
+A shorthand literal at the end of a value block or in a conditional arm can take that type too.
+For example, a group that selects a concrete `u8` parameter evaluates `#run(1 >>> 1)` as `128`.
 A fixed array length can depend on `#run`, as in `len([N]u8 {})`. When the compiler first needs `N`, it obtains the value and keeps any changes to `#no_reset` globals.
+
+A type inquiry can read a local procedure's signature from a value block. It does not evaluate parameter defaults or the body.
+A required input can call a procedure literal directly or use a local alias to reach it.
+A call that computes a required input, such as a specialization key, can evaluate an omitted default.
+If a required run has a constant conditional expression, the inquiry reads the condition before the selected operand's value.
+It can check the inactive operand's type without evaluating its deferred local constants.
+An ordinary concrete procedure outside the inquiry evaluates `#run` in its parameter defaults even when it has no callers.
+
 `#compile_time` distinguishes compile-time execution. `#filepath` gives the directory of `#file` after path remapping.
 
 Each `#run` initializes an ordinary global or `@(static)` local on the first read, write or address operation.
@@ -1081,6 +1218,7 @@ The array must outlive the call. A slice into a local array cannot escape the ca
 
 An `any` stores an address in `data` and a type identifier in `id`.
 For `ANSWER: any: i32(42)`, `ANSWER.id` is `typeid_of(i32)`. A copy keeps the same address.
+When converting a procedure value to `any`, the compiler uses the identifier that `typeid_of` returns for that value.
 A typed null pointer keeps its pointer type. A bare `nil` gives an empty `any`.
 
 At program startup, ordinary globals start at zero. Imported modules initialize before their importers.
@@ -1094,8 +1232,15 @@ A nested static initializes before the static that contains it. A read before in
 Its initializer can use constants, globals, other static locals, and variables declared inside the initializer.
 The initializer cannot use the enclosing procedure's parameters or automatic variables. A jump cannot leave the initializer.
 
-Prefix a mutable module variable with `#no_reset` to retain its last successful compile-time value at startup.
-Later evaluations see the retained value, including explicit zeros. A failed evaluation publishes no change.
+Prefix a mutable module variable with `#no_reset` to use its final published compile-time value at startup.
+Each `#run` is an independent evaluation. The first use of an allocation reads its latest published value.
+Pointers and slices into the same allocation share one private copy, including after a suspension.
+A publication does not refresh an allocation already in use. A later first use of another allocation can see a newer publication.
+A nested `#run` cannot see the parent's unpublished writes.
+
+A successful evaluation publishes the bytes it explicitly wrote. Other bytes keep their latest published values.
+A write counts even if it stores the same value or precedes a nested `#run`. A read does not count as a write.
+A failed evaluation publishes no writes of its own. A refused compile-time decision publishes nothing from that decision.
 
 ### Typed compile-time notes (`@(...)`)
 
@@ -1167,6 +1312,9 @@ See the [wire round trip and property test](../tests/everyday_composition.fm) an
 
 `#expand` inserts the body at each call site. Local names stay separate: `caller.value` reads 23 from `main`, while `local_scope.value` reads 19 from `add_bias`. Pass `#scope_caller` to access a caller’s bindings.
 
+An expansion evaluates explicit runtime arguments in the order written, including named arguments.
+Then it evaluates omitted runtime defaults in parameter order, before it runs the body.
+`Code` and `Scope` arguments bind at compile time.
 Each expansion has its own omitted defaults. A `#run` in one of these defaults runs once for that expansion.
 An explicit argument skips the default. Neither `type_of` nor `compiles` starts the run.
 In a default, `or_return` propagates failure to the calling procedure. Inside the expanded body, it ends the expanded call.
@@ -1237,6 +1385,8 @@ Both `string(value)` and `cast(string) value` apply this rule, including with di
 
 An executable conversion reads the length when it runs. A constant declaration computes the length once.
 A `cstring` of a constant `#load` suffix borrows the file's terminator. An earlier subrange uses an independent terminated copy.
+For a `cstring` literal `c`, converting `string(c)` back to `cstring` keeps its address, even when its first byte is zero.
+`cstring(string(nil))` is nil. The literal `cstring("")` points to a zero byte.
 
 Build programs emit executables and relocatable objects directly with `elf.write`, `elf.write_dynamic`, `elf.write_object`, `pe.write`, `pe.write_windows`, and `pe.write_object` (Windows COFF `.obj`).
 

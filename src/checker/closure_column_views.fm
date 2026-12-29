@@ -1,0 +1,170 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+
+closure_select_column_descriptor :: proc(bc: ^Body_Checker, slice: ^Type_Info, stored: ^Closure_Copy, place: Closure_Span) -> ^Closure_Copy {
+	if place.repeat == nil do return closure_copy_fields(bc, nil, stored, place.first, slice.size, 0)
+	word := slice_word_size(bc.program, slice)
+	result: ^Closure_Copy
+
+	for number in u32(0)..=slice.field_count {
+		offset    := number * word
+		selected  := closure_compose_spans(bc, place, closure_point(offset))
+		addresses := closure_header_views(bc, stored, selected)
+		if addresses != nil do result = closure_add_span(bc, result, { header = addresses }, closure_point(offset), false)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return result
+}
+
+closure_read_column_descriptor :: proc(bc: ^Body_Checker, slice: ^Type_Info, places: ^Closure_Copy, suffix: Closure_Span) -> ^Closure_Copy {
+	result: ^Closure_Copy
+
+	for place := places; place != nil; place = place.next {
+		part: ^Closure_Copy
+		if closure_valid_local(bc, place.local) {
+			stored, _ := collections.map_get(&bc.closure_storage, place.local)
+			selected  := closure_compose_spans(bc, closure_alias_span(place), suffix)
+			part       = closure_select_column_descriptor(bc, slice, stored, selected)
+		}
+		result = part if place == places else closure_join_storage(bc, result, part)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return result
+}
+
+closure_column_view :: proc(bc: ^Body_Checker, array: ^Type_Info, places: ^Closure_Copy, node: u32) -> ^Closure_Copy {
+	p      := bc.program
+	word   := slice_word_size(p, array)
+	length := array.array_length
+	bounds := Closure_View {.length, extent = length, exact_length = true, column = true}
+	fields: ^Closure_Copy
+
+	for number in u32(0)..<array.field_count {
+		column := &p.fields[array.first_field + number]
+		if !closure_value_type(p, column.type_id) do continue
+		stride := p.types[column.type_id].size
+		starts := closure_copy_place(bc, {local = NO_INDEX_U32, pointers = places, place = closure_point(column.offset)})
+		addresses: ^Closure_Copy
+		if node != parser.NO_NODE {
+			addresses = closure_narrow_views(bc, starts, &bounds, node, stride)
+		} else {
+			for start := starts; start != nil; start = start.next {
+				copy     := start^
+				copy.view = bounds
+				addresses = closure_copy_insert(bc, addresses, copy)
+				if closure_transfer_refused(bc) do return nil
+			}
+		}
+		if addresses != nil do fields = closure_add_span(bc, fields, { header = addresses }, closure_point(number * word), false)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	lengths := closure_copy_insert(bc, nil, {local = NO_INDEX_U32, view = {.length, bounded = true, exact_length = true}})
+	if node != parser.NO_NODE do lengths = closure_narrow_views(bc, lengths, nil, node, 0)
+	if closure_transfer_refused(bc) do return nil
+	return closure_add_span(bc, fields, { header = lengths }, closure_point(array.field_count * word), false) if lengths != nil else fields
+}
+
+closure_narrow_column_view :: proc(bc: ^Body_Checker, slice: ^Type_Info, descriptor: ^Closure_Copy, node: u32) -> ^Closure_Copy {
+	p      := bc.program
+	word   := slice_word_size(p, slice)
+	record := &p.types[type_unwrap_distinct(p, slice.element_type)]
+	length_offset := slice.field_count * word
+	lengths       := closure_header_views(bc, descriptor, closure_point(length_offset))
+	variants      := closure_narrow_views(bc, lengths, nil, node, 0)
+	fields: ^Closure_Copy
+	if variants != nil do fields = closure_add_span(bc, fields, { header = variants }, closure_point(length_offset), false)
+
+	for number in u32(0)..<slice.field_count {
+		field := &p.fields[record.first_field + number]
+		if !closure_value_type(p, field.type_id) do continue
+		stride    := p.types[field.type_id].size
+		place     := closure_point(number * word)
+		addresses := closure_header_views(bc, descriptor, place)
+		views     := closure_column_bounds(bc, addresses, lengths, stride)
+		views      = closure_narrow_views(bc, views, nil, node, stride)
+		if views != nil do fields = closure_add_span(bc, fields, { header = views }, place, false)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return fields
+}
+
+closure_column_lengths :: proc(bc: ^Body_Checker, slice: ^Type_Info, descriptor: ^Closure_Copy) -> ^Closure_Copy {
+	return closure_header_views(bc, descriptor, closure_point(slice.field_count * slice_word_size(bc.program, slice)))
+}
+
+closure_column_places :: proc(bc: ^Body_Checker, row: Closure_Column_Row, number: u32, suffix: Closure_Span) -> ^Closure_Copy {
+	p         := bc.program
+	slice     := &p.types[row.array_type]
+	word      := slice_word_size(p, slice)
+	record    := &p.types[type_unwrap_distinct(p, slice.element_type)]
+	stride    := p.types[p.fields[record.first_field + number].type_id].size
+	addresses := closure_header_views(bc, row.descriptor, closure_point(number * word))
+	lengths   := closure_column_lengths(bc, slice, row.descriptor)
+	views     := closure_column_bounds(bc, addresses, lengths, stride)
+	return closure_view_places(bc, views, suffix, stride, u64(row.first), u64(row.count))
+}
+
+// A replacement pointer has no view of its own. Use the descriptor length
+// and clip it to the known backing cell before computing byte offsets.
+@(private = "file")
+closure_column_bounds :: proc(bc: ^Body_Checker, addresses, lengths: ^Closure_Copy, stride: u32) -> ^Closure_Copy {
+	if stride == 0 do return nil
+	p       := bc.program
+	maximum := u32(U32_MAX) if lengths == nil else u32(0)
+
+	for length := lengths; length != nil; length = length.next {
+		maximum = max(maximum, length.view.length if length.view.bounded else U32_MAX)
+	}
+
+	views: ^Closure_Copy
+
+	for address := addresses; address != nil; address = address.next {
+		view := address^
+		if closure_valid_local(bc, view.local) && !view.view.column {
+			size     := p.types[closure_local(bc, view.local).type_id].size
+			capacity := (size - min(size, view.offset)) / stride
+			length   := min(maximum, capacity)
+			view.view = {.length, extent = length, exact_length = lengths != nil && lengths.next == nil &&
+				lengths.view.exact_length && length == maximum, column = true}
+		}
+		views = closure_copy_insert(bc, views, view)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return views
+}
+
+// A projected pointer can index beyond the view length. Retain the possible
+// starts, including the end of an empty view, and let pointer indexing check the cell.
+closure_column_pointer :: proc(bc: ^Body_Checker, addresses: ^Closure_Copy, stride: u32) -> ^Closure_Copy {
+	marked := false
+
+	for address := addresses; address != nil; address = address.next {
+		marked |= address.view.column
+	}
+
+	if !marked do return addresses
+	result: ^Closure_Copy
+
+	for address := addresses; address != nil; address = address.next {
+		copy := address^
+		if copy.view.column {
+			if closure_valid_local(bc, copy.local) && copy.view.start_range != 0 && stride != 0 {
+				count    := u32(min(u64(copy.view.start_range) + 1, u64(U32_MAX)))
+				span     := closure_repeat_span(bc, closure_point(0), 0, stride, count)
+				copy.span = closure_compose_spans(bc, closure_alias_span(address), span)
+			}
+			copy.view = {}
+		}
+		result = closure_copy_insert(bc, result, copy)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return result
+}

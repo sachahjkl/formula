@@ -3,12 +3,16 @@
 #import "std:collections"
 #import "std:lang/parser"
 #import "std:memory"
+#import "std:os"
 
 Closure_Branches :: struct {
-	parent: ^Closure_Branches,
-	start:  u32,
-	arm:    u32,
-	token:  u32,
+	parent:     ^Closure_Branches,
+	start:      u32,
+	arm:        u32,
+	token:      u32,
+	quiet_case: u32,
+	quiet_exit: bool,
+	switch_expression: bool,
 }
 
 Closure_Change :: struct {
@@ -21,45 +25,154 @@ Closure_Change :: struct {
 }
 
 closure_begin_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, token: u32) {
-	branches^ = {parent = bc.closure_branches, start = bc.closure_journal.count, .token}
+	branches^ = {parent = bc.closure_branches, start = bc.closure_journal.count, .token, quiet_case = parser.NO_NODE}
 	bc.closure_branches = branches
 }
 
-closure_write :: proc(bc: ^Body_Checker, local: u32, holds: bool, sources: ^Closure_Copy = nil, storage: ^Closure_Copy = nil) {
+// A probe copies the checker, but its assignments must not alter the caller's bindings.
+check_expr_with_borrowed_captures :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id,
+	template_declaration, defer_inference: bool, operand_hint: Operand_Hint) -> Type_Id {
+	p     := bc.program
+	token := p.files[bc.file_index].ast.nodes[node].token
+	saved_storage   := bc.closure_storage
+	saved_values    := bc.closure_values
+	saved_snapshots := bc.closure_snapshots
+	saved_targets   := bc.closure_targets
+	storage         := collections.Map(u32, ^Closure_Copy) {allocator = memory.arena_allocator(p.arena)}
+
+	for entry in saved_storage.entries {
+		if entry.state == .Occupied && collections.map_set(&storage, entry.key, entry.value) != .None {
+			collections.map_destroy(&storage)
+			storage_error(p, bc.file_index, token, "the arena of the checker is exhausted", "E5004")
+			return TYPE_INVALID
+		}
+	}
+
+	saved_owner     := bc.closure_owner
+	saved_branches  := bc.closure_branches
+	saved_journal   := bc.closure_journal
+	saved_loop      := bc.closure_loop
+	saved_iteration := bc.closure_iteration
+	saved_capture   := bc.saw_capture
+	buffer: [8]Closure_Change = ---
+	bc.closure_owner     = bc
+	bc.closure_loop      = nil
+	bc.closure_iteration = nil
+	bc.closure_journal   = walk_stack_make(buffer)
+	bc.closure_storage   = storage
+	bc.closure_values    = {allocator = saved_values.allocator}
+	bc.closure_snapshots = {allocator = saved_snapshots.allocator}
+	bc.closure_targets   = {allocator = saved_targets.allocator}
+	bc.closure_branches  = nil
+	branches: Closure_Branches = ---
+	closure_begin_branches(bc, &branches, token)
+	result := check_expr_body(bc, node, expected, template_declaration, defer_inference, operand_hint)
+	closure_merge_branches(bc, &branches, 0)
+	collections.stack_release(&bc.closure_journal)
+	collections.map_destroy(&bc.closure_storage)
+	collections.map_destroy(&bc.closure_values)
+	collections.map_destroy(&bc.closure_snapshots)
+	collections.map_destroy(&bc.closure_targets)
+	bc.closure_owner     = saved_owner
+	bc.closure_branches  = saved_branches
+	bc.closure_journal   = saved_journal
+	bc.closure_loop      = saved_loop
+	bc.closure_iteration = saved_iteration
+	bc.closure_storage   = saved_storage
+	bc.closure_values    = saved_values
+	bc.closure_snapshots = saved_snapshots
+	bc.closure_targets   = saved_targets
+	bc.saw_capture       = saved_capture
+	return result
+}
+
+closure_finish_optional_arm :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, operand := parser.NO_NODE) {
+	bc.closure_branches = branches.parent
+	if bc.closure_journal.count == branches.start do return
+	exits := u32(0)
+	if operand != parser.NO_NODE && !bc.unevaluated_operand && !closure_transfer_refused(bc) && !bc.hit_polymorphic_call {
+		// Arm zero skips the operand and preserves the incoming bindings.
+		exits = 1 + u32(stmt_can_fallthrough(bc.program, bc.file_index, operand))
+	}
+	closure_merge_branches(bc, branches, exits)
+}
+
+closure_write :: proc(bc: ^Body_Checker, local: u32, holds: bool, sources: ^Closure_Copy = nil, storage: ^Closure_Copy = nil,
+	place: Closure_Span = {}, size := u32(1)) {
 	depth := u8(0)
 	if frame := bc.closure_loop; frame != nil && local < frame.local_limit {
-		p := bc.program
-		if p.types[type_unwrap_distinct(p, p.locals[local].type_id)].kind == .Closure {
+		p    := bc.program
+		kind := p.types[type_unwrap_distinct(p, closure_local_info(bc, local).type_id)].kind
+		if kind == .Closure || closure_aggregate_kind(kind) || kind == .Any {
 			// Saturation can only weaken the proof of a definite write.
 			depth = u8(min(frame.depth, 255))
 		}
 	}
-	closure_set(bc, local, holds, depth, sources, storage)
+	kind   := bc.program.types[type_unwrap_distinct(bc.program, closure_local_info(bc, local).type_id)].kind
+	fields := storage
+	if kind == .Union && holds && !closure_has_captures(fields) {
+		// A callable header identifies the target but carries no capture marker.
+		// Keep both at offset zero unless the payload already locates its captures.
+		fields = closure_copy_add(bc, fields, 0)
+	}
+	closure_set(bc, local, holds, depth, sources, fields, place, size)
 }
 
-closure_set :: proc(bc: ^Body_Checker, local: u32, holds: bool, depth: u8, sources, storage: ^Closure_Copy) {
-	p        := bc.program
-	previous := p.locals[local].holds_local_closure
-	previous_depth   := p.locals[local].closure_write_depth
-	previous_sources := closure_replace_sources(bc, local, sources)
-	previous_storage := closure_storage_replace(bc, local, storage)
-	if previous == holds && previous_depth == depth && previous_sources == sources && previous_storage == storage do return
-	if holds do bc.saw_capture = true
+closure_set :: proc(bc: ^Body_Checker, local: u32, holds: bool, depth: u8, sources, storage: ^Closure_Copy,
+	place: Closure_Span = {}, size := u32(1)) {
+	if closure_transfer_refused(bc) do return
+	p    := bc.program
+	info := closure_local(bc, local, place, size)
+	previous_storage, stored := collections.map_get(&bc.closure_storage, local)
+	previous_sources: ^Closure_Copy
+	frame       := bc.closure_loop
+	source_slot := false
+	if frame != nil {
+		state, found := collections.map_get(&frame.locals, local)
+		previous_sources, source_slot = state.sources, found
+	}
+	if info.holds_local_closure == holds && info.closure_write_depth == depth &&
+	previous_sources == sources && previous_storage == storage do return
+
+	// Reserve before changing either binding or registering its rollback.
+	if (!stored && storage != nil && collections.map_reserve(&bc.closure_storage, bc.closure_storage.count + 1) != .None) ||
+	(frame != nil && !source_slot && sources != nil && collections.map_reserve(&frame.locals, frame.locals.count + 1) != .None) {
+		storage_error(p, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
+		return
+	}
 	if branches := bc.closure_branches; branches != nil {
-		journal := &bc.closure_journal
-		if !collections.stack_push(journal, Closure_Change { .local, arm = branches.arm, .previous, .previous_depth, .previous_sources, .previous_storage }) {
+		change := Closure_Change {.local, arm = branches.arm, previous = info.holds_local_closure,
+			previous_depth = info.closure_write_depth, .previous_sources, .previous_storage}
+		if !collections.stack_push(&bc.closure_journal, change) {
 			storage_error(p, bc.file_index, branches.token, "the arena of the checker is exhausted", "E5004")
 			return
 		}
 	}
-	p.locals[local].holds_local_closure = holds
-	p.locals[local].closure_write_depth = depth
+	if frame != nil && local < frame.local_limit && previous_storage != storage {
+		if recording := bc.closure_defer_recording; recording != nil && recording.owner == bc && recording.iterations {
+			layout := &p.types[type_unwrap_distinct(p, info.type_id)]
+			if layout.kind == .Pointer do layout = &p.types[type_unwrap_distinct(p, layout.element_type)]
+			recording.ordered_replay |= layout.kind == .Slice || closure_has_headers(previous_storage) || closure_has_headers(storage)
+		}
+	}
+	_ = closure_replace_sources(bc, local, sources)
+	_ = closure_storage_replace(bc, local, storage)
+	info.holds_local_closure = holds
+	info.closure_write_depth = depth
+	if holds || (closure_aggregate_kind(p.types[type_unwrap_distinct(p, info.type_id)].kind) && closure_has_captures(storage)) do bc.saw_capture = true
 }
 
 // Keep the rollback in the journal: the next condition reads the restored bindings.
 closure_next_arm :: proc(bc: ^Body_Checker, start: u32) {
-	bc.closure_branches.arm += 1
-	journal := &bc.closure_journal
+	closure_restore_arm(bc, start, true)
+}
+
+closure_restore_arm :: proc(bc: ^Body_Checker, start: u32, advance: bool) {
+	branches := bc.closure_branches
+	journal  := &bc.closure_journal
+	// A rollback writes only slots kept by the original changes.
+	if !closure_reserve_bindings(bc, 0, 0, journal.count - start, branches.token) do return
+	if advance do branches.arm += 1
 
 	for index := journal.count; index > start; {
 		index  -= 1
@@ -68,53 +181,50 @@ closure_next_arm :: proc(bc: ^Body_Checker, start: u32) {
 	}
 }
 
-// Replace each arm number with the count of paths that already reached the join at that point.
-// Check fallthrough only when some provenance changed.
-closure_count_exits :: proc(bc: ^Body_Checker, start, node: u32) -> u32 {
-	p       := bc.program
-	f       := p.files[bc.file_index]
+Closure_If_Arm :: struct {
+	body: u32,
+	taken, checked, exits: bool,
+}
+
+closure_if_transfers :: proc(path: Normal_Completion) -> bool {
+	return path.outgoing_break || path.outgoing_continue || path.outgoing_fallthrough
+}
+
+// Each journal segment starts with a condition and ends with its body or rollback.
+// Count only the reachable bodies that reach the join.
+closure_count_if_exits :: proc(bc: ^Body_Checker, start: u32, arms: []Closure_If_Arm, implicit_else: bool) -> u32 {
 	journal := &bc.closure_journal
-	clause  := node
-	arm     := u32(0)
 	exits   := u32(0)
 	index   := start
-	// A break inside a nested switch does not leave the loop.
-	stop_at_jump := bc.closure_loop != nil && bc.closure_loop.depth == bc.loop_depth
 
-	for clause != parser.NO_NODE && (clause == node || f.ast.nodes[clause].kind == .If_Clause) {
-		for index < journal.count && journal.items[index].arm == arm {
+	for arm, number in arms {
+		for index < journal.count && journal.items[index].arm == u32(number) {
 			journal.items[index].arm = exits
 			index += 1
 		}
 
-		current := &f.ast.nodes[clause]
-		if stmt_can_fallthrough(p, bc.file_index, current.b, stop_at_jump) do exits += 1
-		clause = current.c if clause == node else current.next
-		arm   += 1
+		if !arm.taken do continue
+		normal := arm.exits if arm.checked else stmt_can_fallthrough(bc.program, bc.file_index, arm.body)
+		exits  += u32(normal)
 	}
 
-	// The remaining changes belong to the final else or its implicit empty arm.
+	// Any final rollback leads to the implicit empty arm.
 	for index < journal.count {
 		journal.items[index].arm = exits
 		index += 1
 	}
 
-	if stmt_can_fallthrough(p, bc.file_index, clause, stop_at_jump) do exits += 1
-	return exits
+	return exits + u32(implicit_else)
 }
 
-closure_join_if :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, node: u32) {
+closure_join_if :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, arms: []Closure_If_Arm, implicit_else: bool) {
 	bc.closure_branches = branches.parent
 	if bc.closure_journal.count == branches.start do return
 	exits := u32(0)
-	if !bc.program.parallel_abort && !bc.hit_polymorphic_call do exits = closure_count_exits(bc, branches.start, node)
+	if !closure_transfer_refused(bc) && !bc.hit_polymorphic_call {
+		exits = closure_count_if_exits(bc, branches.start, arms, implicit_else)
+	}
 	closure_merge_branches(bc, branches, exits)
-}
-
-closure_value_reaches_join :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
-	expression := &p.files[file].ast.nodes[node]
-	if expression.kind == .Expr_Block do return stmt_can_fallthrough(p, file, expression.a)
-	return true
 }
 
 closure_join_ternary :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, node: u32, needs_choice: bool) -> (value: i64, known: bool) {
@@ -123,15 +233,15 @@ closure_join_ternary :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, nod
 	changed := journal.count != branches.start
 	if !changed && !needs_choice do return 0, false
 	p := bc.program
-	if p.parallel_abort || bc.hit_polymorphic_call {
+	if closure_transfer_refused(bc) || bc.hit_polymorphic_call {
 		closure_merge_branches(bc, branches, 0)
 		return 0, false
 	}
 	expression  := &p.files[bc.file_index].ast.nodes[node]
 	value, known = eval_const_int(p, bc.file_index, expression.a)
 	if changed {
-		first\  _reaches := (!known || value != 0) && closure_value_reaches_join(p, bc.file_index, expression.b)
-		second\ _reaches := (!known || value == 0) && closure_value_reaches_join(p, bc.file_index, expression.c)
+		first\  _reaches := (!known || value != 0) && stmt_can_fallthrough(p, bc.file_index, expression.b)
+		second\ _reaches := (!known || value == 0) && stmt_can_fallthrough(p, bc.file_index, expression.c)
 		if !first_reaches {
 			for index in branches.start..<journal.count {
 				journal.items[index].arm = 0
@@ -142,142 +252,576 @@ closure_join_ternary :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, nod
 	return value, known
 }
 
-// A fallthrough can enter the next case either from this case or by a direct match.
-// Merge these paths before checking that case, without counting an exit yet.
-closure_case_end :: proc(bc: ^Body_Checker, start: ^u32, arm: u32, expression: bool) {
+@(private = "file")
+closure_switch_check_quiet_cases :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, stop: u32) {
+	p     := bc.program
+	nodes := p.files[bc.file_index].ast.nodes
+
+	for item := branches.quiet_case; item != stop && item != parser.NO_NODE && !branches.quiet_exit; item = nodes[item].next {
+		branches.quiet_exit = semantic_completion(p, bc.file_index, nodes[item].b, sequence = !branches.switch_expression).normal
+	}
+
+	branches.quiet_case = parser.NO_NODE
+}
+
+closure_case_end :: proc(bc: ^Body_Checker, start, case_node: u32, expression, tests_write: bool, deferred: ^Closure_Deferred_Case) {
 	p        := bc.program
-	f        := p.files[bc.file_index]
 	branches := bc.closure_branches
-	if p.parallel_abort || bc.hit_polymorphic_call do return
-	reaches := true
-	if expression {
-		if arm != parser.NO_NODE {
-			kind   := f.ast.nodes[arm].kind
-			reaches = kind != .Stmt_Return && kind != .Stmt_Continue && kind != .Stmt_Continue_Switch &&
-			!switch_expr_is_diverging_expr(p, bc.file_index, arm) && closure_value_reaches_join(p, bc.file_index, arm)
-		}
-	} else {
-		for current := arm; current != parser.NO_NODE; current = f.ast.nodes[current].next {
-			if f.ast.nodes[current].kind == .Stmt_Fallthrough {
-				if bc.closure_journal.count == start^ do return
-
-				for index in start^..<bc.closure_journal.count do bc.closure_journal.items[index].arm = 1
-
-				paths := Closure_Branches {start = start^, token = branches.token}
-				closure_merge_branches(bc, &paths, 2)
-				return
-			}
-			if !stmt_can_fallthrough(p, bc.file_index, current) {
-				reaches = false
-				break
-			}
-		}
+	if closure_transfer_refused(bc) || bc.hit_polymorphic_call do return
+	branches.switch_expression = expression
+	arm     := p.files[bc.file_index].ast.nodes[case_node].b
+	cleanup := !expression && closure_defer_pending(bc, bc.scope_depth)
+	if deferred == nil && !bc.closure_dead && !tests_write && !cleanup && bc.closure_journal.count == start {
+		// All quiet cases contribute the same bindings. Delay the proof until a join needs them.
+		if !branches.quiet_exit && branches.quiet_case == parser.NO_NODE do branches.quiet_case = case_node
+		return
 	}
-	if reaches {
-		closure_next_arm(bc, start^)
-	} else {
-		// A return cannot supply bindings to a later case or to the join.
-		for bc.closure_journal.count > start^ {
-			bc.closure_journal.count -= 1
-			change := bc.closure_journal.items[bc.closure_journal.count]
-			p.locals[change.local].holds_local_closure = change.previous
-			p.locals[change.local].closure_write_depth = change.previous_depth
-			_ = closure_replace_sources(bc, change.local, change.previous_sources)
-			_ = closure_storage_replace(bc, change.local, change.previous_storage)
-		}
+	closure_switch_check_quiet_cases(bc, branches, case_node)
+	normal := !bc.closure_dead && semantic_completion(p, bc.file_index, arm, sequence = !expression).normal
+	if deferred != nil do deferred.normal = normal
+	if normal {
+		if cleanup do closure_defer_apply(bc, bc.scope_depth)
+		closure_next_arm(bc, start)
+	} else if bc.closure_journal.count != start {
+		closure_merge_branches(bc, &Closure_Branches {.start, token = branches.token}, 0)
 	}
-	start^ = bc.closure_journal.count
 }
 
 // A source names a binding at loop entry. Lists are immutable so a later
 // assignment cannot change a saved copy or a simultaneous right-hand side.
-Closure_Copy :: struct {
-	local: u32,
-	next:  ^Closure_Copy,
+Closure_View :: struct {
+	length, extent, start_range: u32,
+	uncertain, exact_length:     bool,
+	bounded: bool, // An unknown origin can still have a maximum length.
+	column:  bool, // This header describes a column before its pointer is read.
 }
 
-closure_copy_add :: proc(bc: ^Body_Checker, list: ^Closure_Copy, local: u32) -> ^Closure_Copy {
+Closure_Copy :: struct {
+	entry:       u32, // Only an environment address names a callable.
+	local:       u32,
+	offset:      u32,
+	destination: u32,
+	view:        Closure_View,
+	next:        ^Closure_Copy,
+	span:        Closure_Span, // Repeats stored positions, alias offsets, or dependency destinations.
+	projection:  ^Closure_Source_Projection,
+	header:      ^Closure_Copy, // Only aggregate positions carry a list of backing places.
+}
+
+closure_copy_add :: proc(bc: ^Body_Checker, list: ^Closure_Copy, local: u32, offset := u32(0), destination := u32(0)) -> ^Closure_Copy {
+	return closure_copy_insert(bc, list, {.local, .offset, .destination})
+}
+
+closure_copy_position_equal :: proc(left, right: ^Closure_Copy) -> bool {
+	return left.entry == right.entry && left.local == right.local && left.offset == right.offset && left.destination == right.destination &&
+	left.view == right.view && closure_span_equal(left.span, right.span) &&
+	closure_source_projection_equal(left.projection, right.projection)
+}
+
+closure_copy_equal :: proc(left, right: ^Closure_Copy) -> bool {
+	return closure_copy_position_equal(left, right) && closure_copies_equal(left.header, right.header)
+}
+
+// An aggregate header contains backing places. Those places never contain headers.
+closure_copies_equal :: proc(left, right: ^Closure_Copy) -> bool {
+	if left == right do return true
+	if left == nil || right == nil do return false
+	return closure_copy_subset(left, right) && closure_copy_subset(right, left)
+}
+
+closure_copy_present :: proc(list, field: ^Closure_Copy) -> bool {
 	for item := list; item != nil; item = item.next {
-		if item.local == local do return list
+		if closure_copy_equal(item, field) do return true
 	}
 
-	item, allocated := memory.arena_allocate(bc.program.arena, Closure_Copy)
+	return false
+}
+
+closure_copy_subset :: proc(current, old: ^Closure_Copy) -> bool {
+	if current == old do return true
+
+	for item := current; item != nil; item = item.next {
+		if !closure_copy_present(old, item) do return false
+	}
+
+	return true
+}
+
+closure_copy_insert :: proc(bc: ^Body_Checker, list: ^Closure_Copy, copy: Closure_Copy) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	if closure_copy_present(list, &copy) do return list
+
+	item, allocated := closure_transfer_allocate(bc, Closure_Copy)
 	if !allocated {
 		storage_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
-		return list
+		return nil
 	}
-	item^ = {.local, next = list}
+	item^     = copy
+	item.next = list
 	return item
 }
 
 closure_copy_union :: proc(bc: ^Body_Checker, left, right: ^Closure_Copy) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
 	if left == nil || left == right do return right
 	result := left
 
 	for item := right; item != nil; item = item.next {
-		result = closure_copy_add(bc, result, item.local)
+		result = closure_copy_insert(bc, result, item^)
+		if closure_transfer_refused(bc) do return nil
 	}
 
 	return result
 }
 
-// Records snapshot captured fields. Pointers keep the local IDs and read
-// their current values. Both sets are immutable across copies and rollbacks.
-closure_storage_replace :: proc(bc: ^Body_Checker, local: u32, storage: ^Closure_Copy) -> ^Closure_Copy {
-	if storage == nil && bc.closure_storage.count == 0 do return nil
-	previous, _ := collections.map_get(&bc.closure_storage, local)
-	if previous == storage do return previous
-	if collections.map_set(&bc.closure_storage, local, storage) != .None {
-		storage_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
-	}
-	return previous
+Closure_Value :: struct {
+	condition:    Completion_Truth,
+	holds:        bool,
+	pending_read: u32,
+	sources:      ^Closure_Copy,
+	storage:      ^Closure_Copy,
 }
 
-closure_storage_read :: proc(bc: ^Body_Checker, node: u32) -> ^Closure_Copy {
+closure_has_value :: proc(value: Closure_Value) -> bool {
+	return value.holds || value.pending_read != 0 || value.sources != nil || value.storage != nil
+}
+
+closure_saved_value :: proc(bc: ^Body_Checker, node: u32) -> (Closure_Value, bool) {
+	return collections.map_get(&bc.closure_values, (u64(bc.file_index) << 32) | u64(node))
+}
+
+closure_save_value :: proc(bc: ^Body_Checker, node: u32, value: Closure_Value, keep_empty := false) {
+	stored := value
+	if stored.pending_read != 0 {
+		closure_finish_reads(bc, node, stored.pending_read)
+		stored.pending_read = 0
+	}
+	key := (u64(bc.file_index) << 32) | u64(node)
+	if !keep_empty && !closure_has_value(stored) {
+		if bc.closure_values.count != 0 do _ = collections.map_remove(&bc.closure_values, key)
+		return
+	}
+	if collections.map_set(&bc.closure_values, key, stored) != .None {
+		storage_error(bc.program, bc.file_index, error_place_node(node), "the arena of the checker is exhausted", "E5004")
+	}
+}
+
+closure_aggregate_kind :: proc(kind: Type_Kind) -> bool {
+	return kind == .Struct || kind == .Union || kind == .Array
+}
+
+closure_alias_kind :: proc(kind: Type_Kind) -> bool {
+	return kind == .Pointer || kind == .Slice
+}
+
+closure_storage_kind :: proc(layout: ^Type_Info) -> Type_Kind {
+	return .Struct if layout.kind == .Slice && layout.is_soa else layout.kind
+}
+
+closure_callable_kind :: proc(kind: Type_Kind) -> bool {
+	return kind == .Closure || kind == .Proc
+}
+
+closure_value_type :: proc(p: ^Program, type_id: Type_Id) -> bool {
+	layout := &p.types[type_unwrap_distinct(p, type_id)]
+	if layout.kind == .Slice do return closure_element_type(p, layout.element_type)
+	return closure_callable_kind(layout.kind) || closure_aggregate_kind(layout.kind) || layout.kind == .Pointer || layout.kind == .Any
+}
+
+// Removing the trailing status preserves every preceding result index.
+closure_read_value :: proc(bc: ^Body_Checker, node: u32, result_index := u32(0)) -> Closure_Value {
+	if node == parser.NO_NODE do return {}
 	p := bc.program
 	f := p.files[bc.file_index]
-	if node == parser.NO_NODE do return nil
-	expression := f.ast.nodes[node]
-	type_id    := type_unwrap_distinct(p, f.node_types[node])
-	layout     := &p.types[type_id]
-	if layout.kind != .Struct && layout.kind != .Pointer do return nil
-	if expression.kind == .Expr_Ident && f.node_symbols[node] >= LOCAL_SYMBOL_BASE {
-		storage, _ := collections.map_get(&bc.closure_storage, f.node_symbols[node] - LOCAL_SYMBOL_BASE)
-		return storage
+	if f.ast.nodes[node].kind == .Expr_Insert {
+		generated, expression, inserted := inserted_expression(p, bc.file_index, node)
+		if !inserted do return {}
+		// The fragment owns the result snapshots. Its bindings still refer to the caller's frame.
+		saved_file   := bc.file_index
+		bc.file_index = generated
+		defer bc.file_index = saved_file
+		return closure_read_value(bc, expression, result_index)
+	}
+	info := &p.types[f.node_types[node]]
+	if info.kind == .Tuple {
+		if result_index >= info.field_count || !closure_value_type(p, p.fields[info.first_field + result_index].type_id) do return {}
+		if result_index == 0 {
+			if value, saved := closure_saved_value(bc, node); saved do return value
+			if (f.ast.nodes[node].flags & parser.NODE_FLAG_OK_ASSERT) != 0 && is_ok_assert_expr(f, node) {
+				payload := p.fields[info.first_field].type_id
+				layout  := &p.types[type_unwrap_distinct(p, payload)]
+				if closure_aggregate_kind(closure_storage_kind(layout)) {
+					return {
+						storage = closure_read_selection(bc, node, layout.size, false),
+						sources = closure_read_selection(bc, node, layout.size, true) if bc.closure_loop != nil else nil,
+					}
+				}
+				return {holds = expr_holds_local_closure(bc, node, payload)}
+			}
+		}
+		value, _ := closure_snapshot(bc, node, result_index + 1)
+		return value
+	}
+	if !closure_value_type(p, f.node_types[node]) do return {}
+	return {
+		holds   = expr_holds_local_closure(bc, node),
+		sources = closure_sources(bc, node),
+		storage = closure_storage_read(bc, node),
+	}
+}
+
+closure_assignment_value :: proc(bc: ^Body_Checker, source: u32, target: Type_Id) -> Closure_Value {
+	if !closure_value_type(bc.program, target) do return {}
+	f := bc.program.files[bc.file_index]
+	if f.ast.nodes[source].next != parser.NO_NODE do closure_defer_snapshot(bc, source)
+	return closure_convert_result(bc, closure_read_value(bc, source), target, f.node_types[source])
+}
+
+closure_convert_result :: proc(bc: ^Body_Checker, value: Closure_Value, target, source: Type_Id) -> Closure_Value {
+	if !closure_has_value(value) do return value
+	p := bc.program
+	offset, projected := as_field_offset(p, target, source)
+	layout := &p.types[type_unwrap_distinct(p, target)]
+	if !projected {
+		if layout.kind != .Array || type_unwrap_distinct(p, target) == type_unwrap_distinct(p, source) do return value
+		element, count := scalar_fill_shape(p, type_unwrap_distinct(p, target), source)
+		if element == TYPE_INVALID do return {}
+		leaf := closure_convert_result(bc, value, element, source)
+		return closure_repeat_value(bc, {}, leaf, element, 0, u32(count))
 	}
 	if layout.kind == .Pointer {
-		if expression.kind != .Expr_Unary || f.ast.tokens[expression.token].kind != .Ampersand do return nil
+		pointers: ^Closure_Copy
+
+		for item := value.storage; item != nil; item = item.next {
+			start      := item.offset + offset if item.local != NO_INDEX_U32 else item.offset
+			copy       := item^
+			copy.offset = start
+			if item.span.repeat != nil do copy.span = closure_compose_spans(bc, item.span, closure_point(offset))
+			pointers = closure_copy_insert(bc, pointers, copy)
+		}
+
+		return {storage = pointers}
+	}
+	return closure_project_value(bc, value, target, offset)
+}
+
+closure_project_value :: proc(bc: ^Body_Checker, value: Closure_Value, target: Type_Id, offset: u32) -> Closure_Value {
+	p      := bc.program
+	layout := &p.types[type_unwrap_distinct(p, target)]
+	kind   := closure_storage_kind(layout)
+	if closure_alias_kind(kind) do return { storage = closure_header_views(bc, value.storage, closure_point(offset)) }
+	if closure_aggregate_kind(kind) {
+		return {
+			storage = closure_copy_fields(bc, nil, value.storage, offset, layout.size, 0),
+			sources = closure_copy_sources(bc, nil, value.sources, offset, layout.size, 0),
+		}
+	}
+	return {
+		holds   = closure_field_captures(value.storage, offset),
+		storage = closure_callable_field(bc, value.storage, offset, layout.kind),
+		sources = closure_copy_sources(bc, nil, value.sources, offset, 1, 0),
+	}
+}
+
+// Keep the converted value at each destination. A keyed entry can replace
+// part of an earlier range even if it has no captures of its own.
+closure_repeat_value :: proc(bc: ^Body_Checker, incoming, value: Closure_Value,
+	element: Type_Id, start, count: u32, overwrite := false) -> Closure_Value {
+	result := incoming
+	layout := &bc.program.types[type_unwrap_distinct(bc.program, element)]
+	if count == 0 || layout.size == 0 do return result
+	if overwrite {
+		result.storage = closure_erase_span(bc, result.storage, start, layout.size * count, false)
+		result.sources = closure_erase_span(bc, result.sources, start, layout.size * count, true)
+	}
+	kind := closure_storage_kind(layout)
+	if closure_alias_kind(kind) {
+		if value.storage == nil do return result
+		place         := closure_repeat_span(bc, closure_point(0), start, layout.size, count)
+		result.storage = closure_store_header(bc, result.storage, value.storage, place, layout.element_type)
+		return result
+	}
+	stored := value.storage if closure_aggregate_kind(kind) || closure_callable_kind(kind) else nil
+	if value.holds do stored = closure_copy_add(bc, stored, 0)
+	if stored != nil || value.sources != nil {
+		place         := closure_repeat_span(bc, closure_point(0), start, layout.size, count)
+		result.storage = closure_place_copies(bc, result.storage, stored, place, layout.size, false)
+		result.sources = closure_place_copies(bc, result.sources, value.sources, place, layout.size, true)
+	}
+	return result
+}
+
+// Each pass crosses at least one stored span. Never walk the array dimension.
+closure_header_covered :: proc(fields: ^Closure_Copy, position: Closure_Span) -> bool {
+	cursor := position.first
+
+	for cursor < position.end {
+		end := cursor
+
+		for item := fields; item != nil; item = item.next {
+			if item.header == nil do continue
+			span := closure_span(item, false)
+			if !closure_span_intersects(span, cursor, 1) do continue
+			if span.repeat == nil do end = max(end, span.end)
+			else if position.repeat == nil do return true
+			else if span.origin == position.origin && span.repeat.stride == position.repeat.stride &&
+			closure_span_equal(span.repeat.pattern, position.repeat.pattern) do end = max(end, span.end)
+		}
+
+		if end == cursor do return false
+		cursor = closure_span_next(position, end)
+	}
+
+	return true
+}
+
+// A path with no known header at this position can still supply an external view.
+closure_missing_headers :: proc(bc: ^Body_Checker, incoming, fields, other: ^Closure_Copy) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	result  := incoming
+	missing := Closure_Copy {local = NO_INDEX_U32}
+
+	for item := fields; item != nil; item = item.next {
+		if item.header == nil do continue
+		position := closure_span(item, false)
+		if closure_header_covered(other, position) || closure_copy_present(item.header, &missing) do continue
+		unknown := closure_copy_insert(bc, nil, missing)
+		result   = closure_add_span(bc, result, {header = unknown}, position, false)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return result
+}
+
+closure_join_storage :: proc(bc: ^Body_Checker, first, second: ^Closure_Copy) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	if first == second do return first
+	storage := closure_copy_union(bc, first, second)
+	storage  = closure_missing_headers(bc, storage, first, second)
+	return closure_missing_headers(bc, storage, second, first)
+}
+
+closure_join_values :: proc(bc: ^Body_Checker, first, second: Closure_Value, result_type: Type_Id) -> Closure_Value {
+	storage := closure_join_storage(bc, first.storage, second.storage)
+	if storage != nil && (first.storage == nil || second.storage == nil) &&
+	closure_alias_kind(closure_storage_kind(&bc.program.types[type_unwrap_distinct(bc.program, result_type)])) {
+		storage = closure_copy_add(bc, storage, NO_INDEX_U32)
+	}
+	return {
+		holds        = first.holds || second.holds,
+		pending_read = closure_join_reads(bc, first.pending_read, second.pending_read),
+		sources      = closure_copy_union(bc, first.sources, second.sources),
+		.storage,
+	}
+}
+
+// Records snapshot captured fields. Aliases keep local IDs and field offsets, and read
+// their current values. Both sets are immutable across copies and rollbacks.
+closure_storage_replace :: proc(bc: ^Body_Checker, local: u32, storage: ^Closure_Copy) -> ^Closure_Copy {
+	if slot := collections.get_ptr(&bc.closure_storage, local); slot != nil {
+		previous := slot^
+		slot^     = storage
+		return previous
+	}
+	if storage != nil && collections.map_set(&bc.closure_storage, local, storage) != .None {
+		storage_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
+	}
+	return nil
+}
+
+// Both maps keep their slots when a binding is rolled back.
+closure_reserve_bindings :: proc(bc: ^Body_Checker, storage_slots, source_slots: int, changes, token: u32) -> bool {
+	if closure_transfer_refused(bc) do return false
+	if (storage_slots != 0 && collections.map_reserve(&bc.closure_storage, bc.closure_storage.count + storage_slots) != .None) ||
+	(source_slots != 0 && collections.map_reserve(&bc.closure_loop.locals, bc.closure_loop.locals.count + source_slots) != .None) {
+		storage_error(bc.program, bc.file_index, token, "the arena of the checker is exhausted", "E5004")
+		return false
+	}
+	if bc.closure_branches != nil && !checker_stack_reserve(&bc.closure_journal, changes) {
+		storage_error(bc.program, bc.file_index, token, "the arena of the checker is exhausted", "E5004")
+		return false
+	}
+	return true
+}
+
+closure_storage_read :: proc(bc: ^Body_Checker, root: u32, selection: Closure_Span = {}, size := u32(1)) -> ^Closure_Copy {
+	p := bc.program
+	f := p.files[bc.file_index]
+	if root == parser.NO_NODE do return nil
+	type_id  := type_unwrap_distinct(p, f.node_types[root])
+	layout   := &p.types[type_id]
+	callable := bc.closure_run != nil && closure_callable_kind(layout.kind)
+	if !closure_aggregate_kind(layout.kind) && !closure_alias_kind(layout.kind) && !callable do return nil
+	node, saved, found := closure_projection(bc, root)
+	if found do return saved.storage
+	expression := f.ast.nodes[node]
+	if expression.kind == .Expr_Ident && f.node_symbols[node] >= LOCAL_SYMBOL_BASE {
+		local := f.node_symbols[node] - LOCAL_SYMBOL_BASE
+		info  := closure_local(bc, local, selection, size)
+		if info == nil do return nil
+		if .Capture_Reference in info.flags do return closure_reference_value(bc, local, 0, f.node_types[root]).storage
+		storage, _ := collections.map_get(&bc.closure_storage, local)
+		return storage
+	}
+	if callable do return closure_callable_storage(bc, node)
+	if layout.kind == .Slice do return closure_view_storage(bc, node)
+	if layout.kind == .Pointer {
+		if expression.kind != .Expr_Unary || f.ast.tokens[expression.token].kind != .Ampersand do return closure_view_storage(bc, node)
 		target := expression.a
-		if target == parser.NO_NODE || f.ast.nodes[target].kind != .Expr_Ident || f.node_symbols[target] < LOCAL_SYMBOL_BASE do return nil
-		if p.types[type_unwrap_distinct(p, f.node_types[target])].kind != .Closure do return nil
-		return closure_copy_add(bc, nil, f.node_symbols[target] - LOCAL_SYMBOL_BASE)
+		if target == parser.NO_NODE do return nil
+		if !closure_value_type(p, f.node_types[target]) do return nil
+		place := closure_write_target(bc, target)
+		return closure_copy_place(bc, place)
 	}
 	return closure_record_read(bc, node)
 }
 
-// The same field declaration can occur at several offsets within one local.
-closure_field_location :: proc(bc: ^Body_Checker, node: u32) -> (local, offset: u32, found: bool) {
-	p       := bc.program
-	f       := p.files[bc.file_index]
-	current := node
-
-	for current != parser.NO_NODE && f.ast.nodes[current].kind == .Expr_Selector {
-		field := f.node_symbols[current]
-		base  := f.ast.nodes[current].a
-		if base == parser.NO_NODE || field >= p.field_count do return 0, 0, false
-		layout := &p.types[type_unwrap_distinct(p, f.node_types[base])]
-		if layout.kind != .Struct || field < layout.first_field || field >= layout.first_field + layout.field_count do return 0, 0, false
-		if len(field_derefs(&p.fields[field])) != 0 do return 0, 0, false
-		offset += p.fields[field].offset
-		current = base
+closure_read_selection :: proc(bc: ^Body_Checker, node, size: u32, dependencies: bool, incoming: ^Closure_Copy = nil, destination := u32(0)) -> ^Closure_Copy {
+	row: Closure_Column_Row
+	base, place, places := closure_selection(bc, node, &row)
+	stored: ^Closure_Copy
+	if base.node != parser.NO_NODE {
+		selection := place if row.array_type == TYPE_INVALID else Closure_Span {}
+		stored     = closure_base_storage(bc, base, selection, size, dependencies)
 	}
-
-	if current == parser.NO_NODE || f.ast.nodes[current].kind != .Expr_Ident || f.node_symbols[current] < LOCAL_SYMBOL_BASE do return 0, 0, false
-	local = f.node_symbols[current] - LOCAL_SYMBOL_BASE
-	return local, offset, local < p.local_count
+	if row.array_type != TYPE_INVALID {
+		return closure_gather_columns(bc, row, place, stored, places, destination, dependencies, incoming)
+	}
+	if base.node != parser.NO_NODE {
+		return closure_select_copies(bc, incoming, stored, place, size, destination, dependencies)
+	}
+	return closure_read_places(bc, places, place, size, destination, dependencies, incoming)
 }
 
-closure_record_read :: proc(bc: ^Body_Checker, root: u32) -> ^Closure_Copy {
+closure_gather_columns :: proc(bc: ^Body_Checker, row: Closure_Column_Row, place: Closure_Span,
+	stored, places: ^Closure_Copy, destination: u32, dependencies: bool, incoming: ^Closure_Copy = nil) -> ^Closure_Copy {
+	if stored == nil && places == nil && row.descriptor == nil do return incoming
+	p      := bc.program
+	array  := &p.types[row.array_type]
+	record := &p.types[type_unwrap_distinct(p, array.element_type)]
+	fields := incoming
+
+	for index in u32(0)..<record.field_count {
+		field := &p.fields[record.first_field + index]
+		width := p.types[field.type_id].size
+		if width == 0 do continue
+		if array.kind == .Slice {
+			column_places := closure_column_places(bc, row, index, closure_point(0))
+			fields         = closure_read_places(bc, column_places, closure_point(0), width, destination + field.offset, dependencies, fields)
+			if closure_transfer_refused(bc) do return nil
+			continue
+		}
+		column   := &p.fields[array.first_field + index]
+		selected := closure_compose_spans(bc, place, closure_column_span(bc, row, column, closure_point(0)))
+		if places == nil {
+			fields = closure_select_copies(bc, fields, stored, selected, width, destination + field.offset, dependencies)
+		} else {
+			fields = closure_read_places(bc, places, selected, width, destination + field.offset, dependencies, fields)
+		}
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return fields
+}
+
+closure_read_places :: proc(bc: ^Body_Checker, places: ^Closure_Copy, place: Closure_Span, size, destination: u32,
+	dependencies: bool, incoming: ^Closure_Copy = nil) -> ^Closure_Copy {
+	if size == 0 do return incoming
+	if closure_transfer_refused(bc) do return nil
+	fields := incoming
+
+	for target := places; target != nil; target = target.next {
+		selected := closure_compose_spans(bc, closure_alias_span(target), place)
+		if closure_transfer_refused(bc) do return nil
+		info := closure_local(bc, target.local, selected, size)
+		if info == nil do continue
+		stored: ^Closure_Copy
+		if dependencies do stored = closure_local_sources(bc, target.local)
+		else {
+			stored, _ = collections.map_get(&bc.closure_storage, target.local)
+			if info.holds_local_closure do stored = closure_copy_add(bc, stored, 0)
+		}
+		if closure_transfer_refused(bc) do return nil
+		fields = closure_select_copies(bc, fields, stored, selected, size, destination, dependencies)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return fields
+}
+
+closure_indirect_storage :: proc(bc: ^Body_Checker, node: u32) -> ^Closure_Copy {
+	if value, saved := closure_snapshot(bc, node); saved do return value.storage
+	return closure_storage_read(bc, node)
+}
+
+closure_copy_fields :: proc(bc: ^Body_Checker, incoming, stored: ^Closure_Copy, start, size, destination: u32) -> ^Closure_Copy {
+	return closure_clip_copies(bc, incoming, stored, start, size, destination, false)
+}
+
+// Stop at the first possible nested aggregate. A slice can refer back to its own record.
+closure_header_type :: proc(p: ^Program, element: Type_Id) -> bool {
+	layout := &p.types[type_unwrap_distinct(p, element)]
+	if layout.kind == .Slice do return closure_value_type(p, element)
+	if layout.kind != .Struct do return closure_element_type(p, element)
+
+	for index in layout.first_field..<layout.first_field + layout.field_count {
+		field := p.fields[index].type_id
+		if closure_value_type(p, field) do return true
+	}
+
+	return false
+}
+
+closure_store_header :: proc(bc: ^Body_Checker, fields, views: ^Closure_Copy, place: Closure_Span, element: Type_Id) -> ^Closure_Copy {
+	if views == nil || !closure_header_type(bc.program, element) do return fields
+	return closure_add_span(bc, fields, {header = views}, place, false)
+}
+
+closure_header_views :: proc(bc: ^Body_Checker, fields: ^Closure_Copy, place: Closure_Span) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	selected := fields
+	if place.repeat != nil do selected = closure_select_copies(bc, nil, fields, place, 1, 0, false)
+	views: ^Closure_Copy
+
+	for item := selected; item != nil; item = item.next {
+		if item.header == nil do continue
+		if place.repeat == nil && !closure_span_intersects(closure_span(item, false), place.first, 1) do continue
+		views = closure_copy_union(bc, views, item.header)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	if views != nil && place.repeat != nil && !closure_header_covered(fields, place) {
+		views = closure_copy_add(bc, views, NO_INDEX_U32)
+	}
+	return views
+}
+
+closure_has_captures :: proc(fields: ^Closure_Copy) -> bool {
+	for item := fields; item != nil; item = item.next {
+		if item.header == nil do return true
+	}
+
+	return false
+}
+
+closure_has_headers :: proc(fields: ^Closure_Copy) -> bool {
+	for item := fields; item != nil; item = item.next {
+		if item.header != nil do return true
+	}
+
+	return false
+}
+
+closure_field_captures :: proc(fields: ^Closure_Copy, offset: u32, size := u32(1)) -> bool {
+	for item := fields; item != nil; item = item.next {
+		if item.header != nil do continue
+		if closure_span_intersects(closure_span(item, false), offset, size) do return true
+	}
+
+	return false
+}
+
+closure_record_read :: proc(bc: ^Body_Checker, root: u32, dependencies := false) -> ^Closure_Copy {
 	p := bc.program
 	f := p.files[bc.file_index]
 	Record :: struct {
@@ -293,40 +837,105 @@ closure_record_read :: proc(bc: ^Body_Checker, root: u32) -> ^Closure_Copy {
 	for pending.count != 0 {
 		pending.count -= 1
 		record        := pending.items[pending.count]
-		node := closure_projection(p, bc.file_index, record.node)
+		node, saved, found := closure_projection(bc, record.node)
 		if node == parser.NO_NODE do continue
 		type_id := type_unwrap_distinct(p, f.node_types[node])
 		layout  := &p.types[type_id]
-		if layout.kind != .Struct do continue
-		if f.ast.nodes[node].kind != .Expr_Compound {
-			local, start := closure_field_location(bc, node) or_continue
-			stored, _    := collections.map_get(&bc.closure_storage, local)
-
-			for item := stored; item != nil; item = item.next {
-				if item.local >= start && item.local - start < layout.size {
-					fields = closure_copy_add(bc, fields, record.offset + (item.local - start))
-				}
-			}
-
+		if !closure_aggregate_kind(closure_storage_kind(layout)) do continue
+		if found {
+			fields = closure_project_record(bc, fields, saved.storage, saved.sources, 0, layout.size, record.offset, dependencies)
 			continue
 		}
-		position := layout.first_field
+		expression := f.ast.nodes[node]
+		if layout.kind == .Slice {
+			if !dependencies {
+				view  := closure_view_storage(bc, node)
+				fields = closure_copy_fields(bc, fields, view, 0, layout.size, record.offset)
+			}
+			continue
+		}
+		if expression.kind != .Expr_Compound {
+			if expression.kind == .Expr_Deref || expression.kind == .Expr_Selector || expression.kind == .Expr_Index ||
+			expression.kind == .Expr_Type_Assert || expression.kind == .Expr_Maybe_Unwrap {
+				fields = closure_read_selection(bc, node, layout.size, dependencies, fields, record.offset)
+			} else if expression.kind == .Expr_Ident && f.node_symbols[node] >= LOCAL_SYMBOL_BASE {
+				local := f.node_symbols[node] - LOCAL_SYMBOL_BASE
+				stored: ^Closure_Copy
+				sources: ^Closure_Copy
+				if .Capture_Reference in closure_local(bc, local).flags {
+					value := closure_reference_value(bc, local, 0, type_id)
+					stored, sources = value.storage, value.sources
+				} else {
+					stored, _ = collections.map_get(&bc.closure_storage, local)
+					if dependencies do sources = closure_local_sources(bc, local)
+				}
+				fields = closure_project_record(bc, fields, stored, sources, 0, layout.size, record.offset, dependencies)
+			} else if layout.kind == .Array && expression.b != parser.NO_NODE &&
+			(expression.kind == .Expr_Cast || expression.kind == .Expr_Transmute ||
+				(expression.kind == .Expr_Call && node_sym_is_type(f.node_symbols[node]))) {
+				operand := f.node_types[expression.b]
+				if type_unwrap_distinct(p, operand) == type_id ||
+				(expression.kind == .Expr_Transmute && closure_aggregate_kind(p.types[type_unwrap_distinct(p, operand)].kind)) {
+					walk_push(&pending, Record {node = expression.b, offset = record.offset})
+				} else {
+					value := closure_read_value(bc, expression.b)
+					if expression.kind != .Expr_Transmute {
+						value = closure_convert_result(bc, value, f.node_types[node], operand)
+					} else if value.holds {
+						value.storage = closure_copy_add(bc, value.storage, 0)
+					}
+					fields = closure_project_record(bc, fields, value.storage, value.sources, 0, layout.size, record.offset, dependencies)
+				}
+			} else if layout.kind == .Union && expression.b != parser.NO_NODE &&
+			(expression.kind == .Expr_Cast || (expression.kind == .Expr_Call && node_sym_is_type(f.node_symbols[node]))) {
+				operand := f.node_types[expression.b]
+				if closure_aggregate_kind(p.types[type_unwrap_distinct(p, operand)].kind) {
+					walk_push(&pending, Record {node = expression.b, offset = record.offset})
+				} else if dependencies {
+					fields = closure_copy_sources(bc, fields, closure_sources(bc, expression.b), 0, p.types[operand].size, record.offset)
+				} else if expr_holds_local_closure(bc, expression.b) {
+					fields = closure_copy_add(bc, fields, record.offset)
+				}
+			}
+			continue
+		}
+		if layout.kind != .Struct && layout.kind != .Union do continue
+		position := u32(0)
 
 		for entry := f.ast.nodes[node].b; entry != parser.NO_NODE; entry = f.ast.nodes[entry].next {
 			item     := f.ast.nodes[entry]
 			value    := item.a if item.kind == .Field_Init else entry
-			field    := position
+			field    := layout.first_field + position
 			position += 1
 			if value == parser.NO_NODE do continue
-			kind := p.types[type_unwrap_distinct(p, f.node_types[value])].kind
-			if kind != .Closure && kind != .Struct do continue
-			if item.kind == .Field_Init {
-				field = lookup_struct_field(p, type_id, node_tok_text(p, bc.file_index, item.token)) or_continue
+			value_type := f.node_types[value]
+			kind       := closure_storage_kind(&p.types[type_unwrap_distinct(p, value_type)])
+			if !closure_value_type(p, value_type) do continue
+			offset := record.offset
+			if layout.kind == .Struct {
+				if item.kind == .Field_Init {
+					field = lookup_struct_field(p, type_id, node_tok_text(p, bc.file_index, item.token)) or_continue
+				}
+				if field >= layout.first_field + layout.field_count do continue
+				offset += p.fields[field].offset
+				target := p.fields[field].type_id
+				if target != value_type && closure_value_type(p, target) {
+					converted := closure_convert_result(bc, closure_read_value(bc, value), target, value_type)
+					placed    := closure_repeat_value(bc, {}, converted, target, 0, 1)
+					fields     = closure_project_record(bc, fields, placed.storage, placed.sources, 0, p.types[target].size, offset, dependencies)
+					continue
+				}
 			}
-			if field >= layout.first_field + layout.field_count do continue
-			offset := record.offset + p.fields[field].offset
-			if kind == .Struct {
+			if closure_aggregate_kind(kind) {
 				walk_push(&pending, Record {node = value, .offset})
+			} else if closure_alias_kind(kind) && !dependencies {
+				element := p.types[type_unwrap_distinct(p, value_type)].element_type
+				fields   = closure_store_header(bc, fields, closure_storage_read(bc, value), closure_point(offset), element)
+			} else if dependencies {
+				fields = closure_copy_sources(bc, fields, closure_sources(bc, value), 0, p.types[value_type].size, offset)
+			} else if closure_callable_kind(kind) {
+				fields = closure_copy_fields(bc, fields, closure_storage_read(bc, value), 0, 1, offset)
+				if expr_holds_local_closure(bc, value) do fields = closure_copy_add(bc, fields, offset)
 			} else if expr_holds_local_closure(bc, value) {
 				fields = closure_copy_add(bc, fields, offset)
 			}
@@ -336,110 +945,334 @@ closure_record_read :: proc(bc: ^Body_Checker, root: u32) -> ^Closure_Copy {
 	return fields
 }
 
-closure_storage_write :: proc(bc: ^Body_Checker, target, value: u32) {
-	p      := bc.program
-	f      := p.files[bc.file_index]
-	layout := &p.types[type_unwrap_distinct(p, f.node_types[target])]
-	if layout.kind != .Closure && layout.kind != .Struct do return
+Closure_Target :: struct {
+	local:    u32, // Zero can name the first result or capture.
+	place:    Closure_Span,
+	pointers: ^Closure_Copy,
+	type_id:  Type_Id,
+	row:      Closure_Column_Row,
+	whole:    bool,
+}
+
+closure_has_target :: proc(target: Closure_Target) -> bool {
+	return target.local != NO_INDEX_U32 || target.pointers != nil || target.row.descriptor != nil
+}
+
+// Keep the resolved aliases when a later expression changes their binding.
+closure_write_target :: proc(bc: ^Body_Checker, target: u32) -> Closure_Target {
+	p       := bc.program
+	f       := p.files[bc.file_index]
+	type_id := type_unwrap_distinct(p, f.node_types[target])
 	expression := f.ast.nodes[target]
-	if expression.kind == .Expr_Deref && layout.kind == .Closure {
-		targets := closure_storage_read(bc, expression.a)
-		holds   := expr_holds_local_closure(bc, value)
-		sources := closure_sources(bc, value)
-
-		for item := targets; item != nil; item = item.next {
-			if item.local >= p.local_count do continue
-			if targets.next == nil || holds do closure_write(bc, item.local, holds, sources)
+	if expression.kind == .Expr_Ident || expression.kind == .Expr_Insert || expression.kind == .Expr_Selector || expression.kind == .Expr_Index ||
+	expression.kind == .Expr_Deref || expression.kind == .Expr_Type_Assert || expression.kind == .Expr_Maybe_Unwrap {
+		if !closure_value_type(p, type_id) do return { local = NO_INDEX_U32 }
+		row: Closure_Column_Row
+		base, place, pointers := closure_selection(bc, target, &row)
+		if base.node == parser.NO_NODE {
+			return {local = NO_INDEX_U32, .place, .type_id, .pointers, .row}
 		}
-	} else if expression.kind == .Expr_Selector && expression.a != parser.NO_NODE {
-		local, start, found := closure_field_location(bc, target)
-		if !found do return
-		stored, _ := collections.map_get(&bc.closure_storage, local)
-		fields: ^Closure_Copy
-		if layout.kind == .Closure {
-			if expr_holds_local_closure(bc, value) do fields = closure_copy_add(bc, fields, start)
-		} else {
-			incoming := closure_storage_read(bc, value)
+		source := p.files[base.file]
+		if source.ast.nodes[base.node].kind == .Expr_Ident && source.node_symbols[base.node] >= LOCAL_SYMBOL_BASE {
+			local := source.node_symbols[base.node] - LOCAL_SYMBOL_BASE
+			info  := closure_local_info(bc, local)
+			if info == nil do return { local = NO_INDEX_U32 }
+			if .Capture_Reference in info.flags {
+				_ = closure_local(bc, local)
+				places, _ := collections.map_get(&bc.closure_storage, local)
+				return {local = NO_INDEX_U32, .place, .type_id, pointers = places, .row}
+			}
+			return {.local, .place, .type_id, .row, whole = base.whole}
+		}
+	}
+	return {local = NO_INDEX_U32}
+}
 
-			for item := incoming; item != nil; item = item.next {
-				fields = closure_copy_add(bc, fields, start + item.local)
+closure_write_field :: proc(bc: ^Body_Checker, local: u32, place: Closure_Span, type_id: Type_Id, value: Closure_Value, definite: bool) {
+	layout    := &bc.program.types[type_id]
+	stored, _ := collections.map_get(&bc.closure_storage, local)
+	fields: ^Closure_Copy
+	kind := closure_storage_kind(layout)
+	if closure_aggregate_kind(kind) || closure_callable_kind(kind) {
+		fields = closure_place_copies(bc, nil, value.storage, place, layout.size, false)
+		if !definite {
+			// Compare only the replaced subobject. Its neighbors keep their original headers.
+			fields = closure_missing_headers(bc, fields, fields, stored)
+			if closure_has_headers(stored) {
+				old     := closure_select_copies(bc, nil, stored, place, layout.size, 0, false)
+				missing := closure_missing_headers(bc, nil, old, value.storage)
+				fields   = closure_place_copies(bc, fields, missing, place, layout.size, false)
 			}
 		}
-
-		for item := stored; item != nil; item = item.next {
-			if item.local < start || item.local - start >= layout.size do fields = closure_copy_add(bc, fields, item.local)
+	} else if closure_alias_kind(kind) {
+		fields = closure_store_header(bc, nil, value.storage, place, layout.element_type)
+		if !definite && (fields != nil || closure_has_headers(stored)) && (fields == nil || !closure_header_covered(stored, place)) {
+			unknown := closure_copy_add(bc, nil, NO_INDEX_U32)
+			fields   = closure_add_span(bc, fields, {header = unknown}, place, false)
 		}
+	}
+	if value.holds {
+		fields = closure_add_span(bc, fields, {}, place, false)
+	}
+	if definite do stored = closure_erase_span(bc, stored, place.first, layout.size, false)
+	fields = closure_copy_union(bc, fields, stored)
+	sources: ^Closure_Copy
+	if bc.closure_loop != nil {
+		sources = closure_place_copies(bc, nil, value.sources, place, layout.size, true)
+		old    := closure_local_sources(bc, local)
+		if definite do old = closure_erase_span(bc, old, place.first, layout.size, true)
+		sources = closure_copy_union(bc, sources, old)
+	}
+	kind := bc.program.types[type_unwrap_distinct(bc.program, closure_local_info(bc, local).type_id)].kind
+	closure_write(bc, local, kind == .Union && closure_has_captures(fields), sources, fields, place, layout.size)
+}
 
-		closure_write(bc, local, false, nil, fields)
+Closure_Write :: struct {
+	place: u32,
+	value: Closure_Value,
+}
+
+closure_write_value :: proc(bc: ^Body_Checker, target: Closure_Target, value: Closure_Value) {
+	if target.row.array_type == TYPE_INVALID {
+		closure_write_contiguous(bc, target, value)
+		return
+	}
+	p      := bc.program
+	array  := &p.types[target.row.array_type]
+	record := &p.types[type_unwrap_distinct(p, array.element_type)]
+
+	for index in u32(0)..<record.field_count {
+		field := &p.fields[record.first_field + index]
+		if p.types[field.type_id].size == 0 || !closure_value_type(p, field.type_id) do continue
+		part    := target
+		part.row = {}
+		if array.kind == .Slice {
+			part.place    = closure_point(0)
+			part.pointers = closure_column_places(bc, target.row, index, part.place)
+		} else {
+			column    := &p.fields[array.first_field + index]
+			part.place = closure_compose_spans(bc, target.place, closure_column_span(bc, target.row, column, closure_point(0)))
+		}
+		part.type_id = type_unwrap_distinct(p, field.type_id)
+		closure_write_contiguous(bc, part, closure_project_value(bc, value, field.type_id, field.offset))
+		if closure_transfer_refused(bc) do return
+	}
+}
+
+@(private = "file")
+closure_write_contiguous :: proc(bc: ^Body_Checker, target: Closure_Target, value: Closure_Value) {
+	if target.local != NO_INDEX_U32 {
+		if target.whole do closure_write(bc, target.local, value.holds, value.sources, value.storage)
+		else do closure_write_field(bc, target.local, target.place, target.type_id, value, target.place.repeat == nil)
+		return
+	}
+	p        := bc.program
+	pointers := closure_copy_place(bc, target)
+
+	for item := pointers; item != nil; item = item.next {
+		info := closure_local_info(bc, item.local)
+		if info == nil do continue
+		place    := closure_alias_span(item)
+		definite := pointers.next == nil && place.repeat == nil && !closure_multiple_cell(bc, item.local)
+		if type_unwrap_distinct(p, info.type_id) == target.type_id && place.first == 0 && place.repeat == nil {
+			if definite do closure_write(bc, item.local, value.holds, value.sources, value.storage)
+			else {
+				stored, _ := collections.map_get(&bc.closure_storage, item.local)
+				local     := closure_local(bc, item.local)
+				previous  := Closure_Value {holds = local.holds_local_closure, storage = stored}
+				if bc.closure_loop != nil do previous.sources = closure_local_sources(bc, item.local)
+				joined := closure_join_values(bc, previous, value, target.type_id)
+				closure_set(bc, item.local, joined.holds, local.closure_write_depth, joined.sources, joined.storage)
+			}
+		} else {
+			closure_write_field(bc, item.local, place, target.type_id, value, definite)
+		}
 	}
 }
 
 closure_sources :: proc(bc: ^Body_Checker, node: u32) -> ^Closure_Copy {
 	frame := bc.closure_loop
 	if frame == nil || node == parser.NO_NODE do return nil
-	p := bc.program
-	f := p.files[bc.file_index]
-	if p.types[type_unwrap_distinct(p, f.node_types[node])].kind != .Closure do return nil
-	source := closure_projection(p, bc.file_index, node)
-	if source == parser.NO_NODE || f.ast.nodes[source].kind != .Expr_Ident || f.node_symbols[source] < LOCAL_SYMBOL_BASE do return nil
-	return closure_local_sources(bc, f.node_symbols[source] - LOCAL_SYMBOL_BASE)
+	p    := bc.program
+	f    := p.files[bc.file_index]
+	kind := closure_storage_kind(&p.types[type_unwrap_distinct(p, f.node_types[node])])
+	if closure_aggregate_kind(kind) do return closure_record_read(bc, node, dependencies = true)
+	if kind != .Closure && kind != .Any do return nil
+	source, saved, found := closure_projection(bc, node)
+	if source == parser.NO_NODE do return nil
+	if found {
+		if saved.sources != nil || !saved.holds do return saved.sources
+		return closure_copy_add(bc, nil, CLOSURE_GENERATED)
+	}
+	expression := f.ast.nodes[source]
+	sources: ^Closure_Copy
+	if expression.kind == .Expr_Ident && f.node_symbols[source] >= LOCAL_SYMBOL_BASE {
+		local := f.node_symbols[source] - LOCAL_SYMBOL_BASE
+		if .Capture_Reference in closure_local(bc, local).flags do sources = closure_reference_value(bc, local, 0, f.node_types[source]).sources
+		else do sources = closure_local_sources(bc, local)
+	} else if expression.kind == .Expr_Selector || expression.kind == .Expr_Index || expression.kind == .Expr_Deref {
+		sources = closure_read_selection(bc, source, 1, true)
+	}
+	if sources == nil && expr_holds_local_closure(bc, source) do sources = closure_copy_add(bc, nil, CLOSURE_GENERATED)
+	return sources
 }
 
 closure_local_sources :: proc(bc: ^Body_Checker, local: u32) -> ^Closure_Copy {
-	p     := bc.program
 	frame := bc.closure_loop
-	if local >= p.local_count || p.types[type_unwrap_distinct(p, p.locals[local].type_id)].kind != .Closure do return nil
+	if frame == nil || !closure_valid_local(bc, local) do return nil
 	state, _ := collections.map_get(&frame.locals, local)
-	if local < frame.local_limit && u32(p.locals[local].closure_write_depth) < frame.depth {
-		return closure_copy_add(bc, state.sources, local)
+	return closure_bound_sources(bc, frame, local, closure_local(bc, local).closure_write_depth, state.sources)
+}
+
+check_named_return_captures :: proc(bc: ^Body_Checker, results: Type_Procedure_Returns, count, token, node: u32,
+	omitted_from := parser.NO_NODE, record_only := false) {
+	p      := bc.program
+	record := closure_records_procedure(bc)
+	check  := !record && !closure_waits_for_call(bc) && !record_only && omitted_from == parser.NO_NODE && (bc.saw_capture || bc.closure_loop != nil)
+	if bc.closure_dead || bc.unevaluated_operand || (!check && !record) do return
+	sources: ^Closure_Copy
+	first := u32(0) if omitted_from == parser.NO_NODE else omitted_from
+	// reserve_results assigns one slot to each name, including a repeated name.
+	next_result := bc.closure_return.first_result
+
+	for index in 0..<count {
+		field  := &p.fields[results.first_field + index]
+		name   := field.name
+		result := next_result
+		if name != "" do next_result += 1
+		if index < first do continue
+		if name == "" || name == "_" || (omitted_from != parser.NO_NODE && .Has_Default not_in field.flags) {
+			if record do closure_record_return(bc, .Return_Value, node, token, index, NO_INDEX_U32)
+			continue
+		}
+		closure_record_return(bc, .Return_Local, result, token, index)
+		if !check do continue
+		local     := closure_local(bc, result)
+		stored, _ := collections.map_get(&bc.closure_storage, result)
+		if closure_value_escapes(p, local.type_id, { holds = local.holds_local_closure, storage = stored }) {
+			program_error(p, bc.file_index, token, "cannot return closure that captures local variables", "E5051")
+			return
+		}
+		if bc.closure_loop != nil do sources = closure_copy_union(bc, sources, closure_local_sources(bc, result))
 	}
-	return state.sources
+
+	if sources != nil do closure_save_exit(bc, { file = bc.file_index, .token, .sources })
+}
+
+closure_value_escapes :: proc(p: ^Program, type_id: Type_Id, value: Closure_Value) -> bool {
+	return value.holds || (closure_aggregate_kind(p.types[type_unwrap_distinct(p, type_id)].kind) && closure_has_captures(value.storage))
+}
+
+check_return_value_captures :: proc(bc: ^Body_Checker, node, token: u32, result_index := u32(0), return_token := parser.NO_NODE) {
+	if bc.closure_dead || bc.unevaluated_operand do return
+	p      := bc.program
+	actual := p.files[bc.file_index].node_types[node]
+	if return_token != parser.NO_NODE {
+		if closure_records_procedure(bc) {
+			closure_record_return_values(bc, node, return_token, result_index, actual, token)
+			return
+		}
+		closure_record_return(bc, .Return_Value, node, token, result_index)
+	}
+	if closure_waits_for_call(bc) do return
+	info  := &p.types[actual]
+	count := info.field_count if info.kind == .Tuple else u32(1)
+	sources: ^Closure_Copy
+	results := p.types[bc.proc_type].kind_data.procedure_returns
+
+	for index in 0..<count {
+		value   := closure_read_value(bc, node, index)
+		type_id := p.fields[info.first_field + index].type_id if info.kind == .Tuple else actual
+		if result_index + index < results.count {
+			target := p.fields[results.first_field + result_index + index].type_id
+			if p.types[type_unwrap_distinct(p, target)].kind == .Array {
+				value   = closure_convert_result(bc, value, target, type_id)
+				type_id = target
+			}
+		}
+		if closure_value_escapes(p, type_id, value) {
+			program_error(p, bc.file_index, token, "cannot return closure that captures local variables", "E5051")
+			return
+		}
+		sources = closure_copy_union(bc, sources, value.sources)
+	}
+
+	if sources != nil do closure_save_exit(bc, { file = bc.file_index, .token, .sources })
 }
 
 closure_replace_sources :: proc(bc: ^Body_Checker, local: u32, sources: ^Closure_Copy) -> ^Closure_Copy {
 	frame := bc.closure_loop
-	if frame == nil || (frame.locals.count == 0 && sources == nil) do return nil
-	state, _ := collections.map_get(&frame.locals, local)
-	previous := state.sources
-	if previous != sources {
-		state.sources = sources
-		closure_loop_save(bc, frame, local, state)
+	if frame == nil do return nil
+	if slot := collections.get_ptr(&frame.locals, local); slot != nil {
+		previous    := slot.sources
+		slot.sources = sources
+		return previous
 	}
-	return previous
+	if sources != nil do closure_loop_save(bc, frame, local, { .sources })
+	return nil
 }
 
 Closure_Loop :: struct {
+	checker:      ^Body_Checker,
 	parent:       ^Closure_Loop,
+	file:         File_Id,
 	node:         u32,
 	depth:        u32,
 	scope_count:  u32,
+	defer_before: ^Closure_Defer,
 	local_limit:  u32,
-	has_continue: bool,
-	has_break:    bool,
-	locals:       collections.Map(u32, Closure_Loop_Local),
-	exits:        collections.Stack(Closure_Loop_Exit),
+	fixed\ _count: bool,
+	full\  _count: bool,
+	has_continue:  bool,
+	has_break:     bool,
+	locals:        collections.Map(u32, Closure_Loop_Local),
+	exits:         collections.Stack(Closure_Loop_Exit),
+	array_loop:    ^Closure_Array_Loop,
+	array_prefix:  []^Closure_Copy,
+	array_exact:   bool,
 }
 
 Closure_Loop_Exit :: struct {
 	target_depth:  u32, // Zero denotes a return from the procedure.
+	switch_target: ^Closure_Switch,
+	next_case:     bool,
+	storage:       ^Closure_Copy,
+	write_depth:   u8,
 	local:         u32,
 	is_continue:   bool,
 	holds:         bool,
-	token:         u32,
-	sources:       ^Closure_Copy,
+	file:    File_Id,
+	token:   u32,
+	sources: ^Closure_Copy,
 	outer_sources: ^Closure_Copy,
 }
 
 Closure_Loop_Local :: struct {
-	last_only: bool,
-	sources:   ^Closure_Copy,
-	continue_sources: ^Closure_Copy,
-	break\  _sources: ^Closure_Copy,
+	last_fields:   ^Closure_Copy,
+	fixed_exit:    bool,
+	final_holds:   bool,
+	final_storage: ^Closure_Copy,
+	sources:       ^Closure_Copy,
+	continue\  _sources: ^Closure_Copy,
+	break\     _sources: ^Closure_Copy,
+	outer_break_sources: ^Closure_Copy,
 	on_break:         bool,
 	on_continue:      bool,
+	continue_reached: bool,
+	continue_depth:   u8,
+	continue_missing: bool,
+	break\  _storage: ^Closure_Copy,
+	continue_storage: ^Closure_Copy,
+	break_reached:    bool,
+	break_depth:      u8,
+	break_missing:    bool,
 }
 
 closure_loop_save :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, local: u32, state: Closure_Loop_Local) {
+	if slot := collections.get_ptr(&frame.locals, local); slot != nil {
+		slot^ = state
+		return
+	}
 	if collections.map_set(&frame.locals, local, state) != .None {
 		p := bc.program
 		storage_error(p, bc.file_index, p.files[bc.file_index].ast.nodes[frame.node].token, "the arena of the checker is exhausted", "E5004")
@@ -448,27 +1281,42 @@ closure_loop_save :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, local: u32, s
 
 // A labelled jump crosses each enclosing loop before reaching its target.
 closure_save_exit :: proc(bc: ^Body_Checker, site: Closure_Loop_Exit) {
-	if !site.holds && site.sources == nil do return
+	if closure_transfer_refused(bc) do return
 	frame := bc.closure_loop
+	if frame.checker != bc do return
+	if bc.closure_iteration != nil && site.target_depth == 0 && site.switch_target == nil {
+		closure_iteration_save_return(bc, site)
+		return
+	}
 	if site.target_depth == frame.depth {
 		state, _ := collections.map_get(&frame.locals, site.local)
 		if site.is_continue {
-			state.on_continue      = state.on_continue || site.holds
-			state.continue_sources = closure_copy_union(bc, state.continue_sources, site.sources)
+			state.continue_depth    = min(state.continue_depth, site.write_depth) if state.continue_reached else site.write_depth
+			state.continue_reached  = true
+			state.continue_missing |= site.storage == nil
+			state.on_continue       = state.on_continue || site.holds
+			state.continue_sources  = closure_copy_union(bc, state.continue_sources, site.sources)
+			state.continue_storage  = closure_copy_union(bc, state.continue_storage, site.storage)
 		} else {
-			state.on_break      = state.on_break || site.holds
-			state.break_sources = closure_copy_union(bc, state.break_sources, site.sources)
+			state.break_depth    = min(state.break_depth, site.write_depth) if state.break_reached else site.write_depth
+			state.break_reached  = true
+			state.break_missing |= site.storage == nil
+			state.on_break      |= site.holds
+			state.break_sources  = closure_copy_union(bc, state.break_sources, site.sources)
+			state.break_storage  = closure_copy_union(bc, state.break_storage, site.storage)
 		}
+		if closure_transfer_refused(bc) do return
 		closure_loop_save(bc, frame, site.local, state)
 	} else if !collections.stack_push(&frame.exits, site) {
-		storage_error(bc.program, bc.file_index, site.token, "the arena of the checker is exhausted", "E5004")
+		storage_error(bc.program, site.file, site.token, "the arena of the checker is exhausted", "E5004")
 	}
 }
 
 // The journal has restored the inner loop's entry bindings. Follow one
 // generation per iteration, then express the result in the parent frame.
-closure_outer_sources :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, sources: ^Closure_Copy, limit: u64) -> ^Closure_Copy {
-	if sources == nil do return nil
+closure_outer_sources :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, sources: ^Closure_Copy, limit: u64, exact := false) -> ^Closure_Copy {
+	if sources == nil || closure_transfer_refused(bc) do return nil
+	if frame.array_loop != nil do return closure_array_outer_sources(bc, frame, sources, limit, exact)
 	seen := sources
 	stop: ^Closure_Copy
 
@@ -476,8 +1324,10 @@ closure_outer_sources :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, sources: 
 		start := seen
 
 		for item := start; item != stop; item = item.next {
+			if item.local == CLOSURE_GENERATED do continue
 			state, _ := collections.map_get(&frame.locals, item.local)
-			seen      = closure_copy_union(bc, seen, state.sources)
+			seen      = closure_replace_dependency(bc, seen, state.sources, item)
+			if closure_transfer_refused(bc) do return nil
 		}
 
 		stop = start
@@ -486,118 +1336,328 @@ closure_outer_sources :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, sources: 
 	result: ^Closure_Copy
 
 	for item := seen; item != nil; item = item.next {
-		result = closure_copy_union(bc, result, closure_local_sources(bc, item.local))
+		if item.local == CLOSURE_GENERATED {
+			result = closure_copy_insert(bc, result, item^)
+		} else {
+			result = closure_replace_dependency(bc, result, closure_local_sources(bc, item.local), item)
+		}
+		if closure_transfer_refused(bc) do return nil
 	}
 
 	return result
 }
 
-closure_carried :: proc(p: ^Program, frame: ^Closure_Loop, sources: ^Closure_Copy) -> bool {
-	for source := sources; source != nil; source = source.next {
-		origin, _ := collections.map_get(&frame.locals, source.local)
-		if !origin.last_only && p.locals[source.local].holds_local_closure do return true
-	}
-
-	return false
-}
-
 // Save the jump before the enclosing branch restores its incoming bindings.
 closure_jump :: proc(bc: ^Body_Checker, node: u32) {
+	if bc.closure_loop == nil && bc.closure_switch == nil do return
+	jump := bc.program.files[bc.file_index].ast.nodes[node]
+	closure_jump_bindings(bc, jump.kind == .Stmt_Continue, jump.a, jump.token, terminal = true)
+}
+
+closure_jump_bindings :: proc(bc: ^Body_Checker, is_continue: bool, label_token, token: u32, terminal := false) {
 	frame := bc.closure_loop
-	if frame == nil do return
-	p    := bc.program
-	f    := p.files[bc.file_index]
-	jump := f.ast.nodes[node]
-	if jump.a != 0 {
-		label  := node_tok_text(p, bc.file_index, jump.a - 1)
-		target := parser.NO_NODE
-
-		for index := bc.labels.count; index > 0; index -= 1 {
-			item := bc.labels.items[index - 1]
-			if item.name == label {
-				target = item.node
-				break
+	if bc.closure_dead || bc.unevaluated_operand do return
+	p := bc.program
+	if label_token != 0 {
+		label  := node_tok_text(p, bc.file_index, label_token - 1)
+		target := active_jump_label(bc, label)
+		if target == nil do return
+		if target.kind == .Switch {
+			if !is_continue {
+				for switch_target := bc.closure_switch; switch_target != nil; switch_target = switch_target.parent {
+					if switch_target.file == target.file && switch_target.node == target.node {
+						closure_switch_jump(bc, switch_target, false, token)
+						break
+					}
+				}
 			}
+			return
 		}
+		if target.kind != .Loop do return
 
-		for frame != nil && frame.node != target do frame = frame.parent
-
-		if frame == nil do return
-	} else if jump.kind == .Stmt_Break && frame.depth != bc.loop_depth {
-		// An unlabelled break inside a switch leaves the switch.
+		for frame != nil && (frame.file != target.file || frame.node != target.node) do frame = frame.parent
+	} else if !is_continue && bc.closure_switch != nil && bc.closure_switch.depth == bc.closure_depth_base + bc.loop_depth {
+		closure_switch_jump(bc, bc.closure_switch, false, token)
 		return
 	}
-	if jump.kind == .Stmt_Continue do frame.has_continue = true
+	// A probe can borrow a loop but cannot add a jump to its caller.
+	if frame == nil || frame.checker != bc do return
+	cleanup: Closure_Branches = ---
+	pending := closure_defer_pending(bc, 0, frame.defer_before)
+	restore := !terminal && pending
+	if restore do closure_begin_branches(bc, &cleanup, token)
+	defer if restore do closure_defer_restore_jump(bc, &cleanup)
+	if pending do closure_defer_apply(bc, 0, frame.defer_before)
+	if recording := bc.closure_defer_recording; recording != nil && recording.owner == bc && recording.iterations {
+		_ = closure_defer_append(bc, {file = bc.file_index, node = frame.node, kind = .Jump, source = frame.depth, if_exit = is_continue}, false)
+	}
+	if is_continue do frame.has_continue = true
 	else do frame.has_break = true
-	if !bc.saw_capture && frame.locals.count == 0 && bc.closure_loop.locals.count == 0 do return
 	bindings := body_bindings(bc)
 
 	for index in 0..<frame.scope_count {
+		if bindings[index].is_scope_param do continue
 		local := bindings[index].local_id
-		if local >= p.local_count do continue
-		state, _ := collections.map_get(&bc.closure_loop.locals, local)
-		sources  := state.sources
-		if frame != bc.closure_loop do sources = closure_local_sources(bc, local)
-		closure_save_exit(bc, {target_depth = frame.depth, .local, is_continue = jump.kind == .Stmt_Continue,
-				holds = p.locals[local].holds_local_closure, token = jump.token, .sources})
+		if !closure_valid_local(bc, local) || !closure_value_type(p, closure_local(bc, local).type_id) do continue
+		sources    := closure_local_sources(bc, local)
+		storage, _ := collections.map_get(&bc.closure_storage, local)
+		closure_save_exit(bc, {target_depth = frame.depth, file = bc.file_index, .local, .is_continue,
+				write_depth = closure_local(bc, local).closure_write_depth, holds = closure_local(bc, local).holds_local_closure, .token, .sources, .storage})
 	}
 }
 
-// Each edge crosses one iteration boundary. Visit a binding once, at the
-// earliest iteration where it can hold a capture. A cycle cannot extend the walk.
-closure_propagate_copies :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, limit: u64, token: u32) {
+closure_merge_loop_jump :: proc(bc: ^Body_Checker, local: u32, outgoing: Closure_Value) {
+	info       := closure_local(bc, local)
+	storage, _ := collections.map_get(&bc.closure_storage, local)
+	incoming   := Closure_Value {holds = info.holds_local_closure, .storage}
+	incoming.sources = closure_local_sources(bc, local)
+	joined := closure_join_values(bc, incoming, outgoing, info.type_id)
+	closure_write(bc, local, joined.holds, joined.sources, joined.storage)
+}
+
+Closure_Switch :: struct {
+	parent:       ^Closure_Switch,
+	checker:      ^Body_Checker,
+	file:         File_Id,
+	node:         u32,
+	depth:        u32,
+	scope_count:  u32,
+	defer_before: ^Closure_Defer,
+	selection:    ^Closure_Deferred_Switch,
+	replaying:    bool,
+	scratch:      ^memory.Growing_Arena,
+	locals_ready: bool,
+	locals:       collections.Stack(u32),
+	next:         Closure_Switch_Entry,
+	exit:         Closure_Switch_Entry,
+}
+
+Closure_Switch_Entry :: struct {
+	reached: bool,
+	empty:   bool,
+	values:  collections.Map(u32, Closure_Switch_Value),
+}
+
+Closure_Switch_Value :: struct {
+	holds:   bool,
+	depth:   u8,
+	sources: ^Closure_Copy,
+	storage: ^Closure_Copy,
+	missing_storage: bool,
+}
+
+closure_switch_begin :: proc(bc: ^Body_Checker, target: ^Closure_Switch, node: u32) {
+	target^ = {parent = bc.closure_switch, checker = bc, file = bc.file_index, .node,
+		depth = bc.closure_depth_base + bc.loop_depth, scope_count = bc.scope_count, defer_before = bc.closure_defer}
+	bc.closure_switch = target
+}
+
+closure_switch_end :: proc(bc: ^Body_Checker, target: ^Closure_Switch) {
+	bc.closure_switch = target.parent
+	// A recorded selection owns the arena slice until the last replay.
+	if target.selection == nil do collections.stack_release(&target.locals)
+	collections.map_destroy(&target.next.values)
+	collections.map_destroy(&target.exit.values)
+}
+
+closure_switch_jump :: proc(bc: ^Body_Checker, target: ^Closure_Switch, next_case: bool, token: u32) {
+	if target == nil || target.checker != bc || bc.closure_dead || bc.unevaluated_operand || closure_transfer_refused(bc) do return
+	cleanup: Closure_Branches = ---
+	restore := closure_defer_pending(bc, 0, target.defer_before)
+	if restore {
+		closure_begin_branches(bc, &cleanup, token)
+		// The rollback protects the checker. It does not make the cleanup optional.
+		recording := bc.closure_defer_recording
+		required  := recording != nil && recording.owner == bc && recording.required == cleanup.parent
+		if required do recording.required = &cleanup
+		defer if required do recording.required = cleanup.parent
+		closure_defer_apply(bc, 0, target.defer_before)
+	}
+	defer if restore do closure_defer_restore_jump(bc, &cleanup)
+	if closure_transfer_refused(bc) do return
 	p         := bc.program
-	allocator := memory.arena_allocator(p.arena)
-	destinations := collections.Map(u32, ^Closure_Copy) {.allocator}
-	defer collections.map_destroy(&destinations)
-	pending := collections.Stack(u32) {.allocator}
-	defer collections.stack_release(&pending)
+	selection := target.selection
+	if recording := bc.closure_defer_recording; selection != nil && recording != nil && recording.owner == bc {
+		_ = closure_defer_append(bc, {file = bc.file_index, node = target.node, kind = .Switch_Jump,
+				.selection, source = token, if_exit = next_case}, false)
+	}
+	// A later replay can introduce a capture even on an initially quiet edge.
+	if selection == nil && !bc.saw_capture && bc.closure_storage.count == 0 && bc.closure_loop == nil {
+		site := Closure_Loop_Exit {target_depth = target.depth, switch_target = target, .next_case, file = bc.file_index, .token, local = NO_INDEX_U32}
+		closure_route_switch_edge(bc, (&site)[:1])
+		return
+	}
+	if !target.locals_ready {
+		target.locals.allocator = memory.arena_allocator(p.arena)
 
-	for entry in frame.locals.entries {
-		if entry.state != .Occupied || entry.key >= frame.local_limit do continue
-
-		for source := entry.value.sources; source != nil; source = source.next {
-			head, found     := collections.map_get(&destinations, source.local)
-			link, allocated := memory.arena_allocate(p.arena, Closure_Copy)
-			if !allocated {
-				storage_error(p, bc.file_index, token, "the arena of the checker is exhausted", "E5004")
-				return
-			}
-			link^ = {local = entry.key, next = head}
-			if collections.map_set(&destinations, source.local, link) != .None ||
-			(!found && p.locals[source.local].holds_local_closure && !collections.stack_push(&pending, source.local)) {
+		// Case locals cannot be read at either destination.
+		for binding in body_bindings(bc)[:target.scope_count] {
+			if binding.is_scope_param do continue
+			if !closure_value_type(p, closure_local(bc, binding.local_id).type_id) do continue
+			if !collections.stack_push(&target.locals, binding.local_id) {
+				target.locals.count = 0
 				storage_error(p, bc.file_index, token, "the arena of the checker is exhausted", "E5004")
 				return
 			}
 		}
+
+		target.locals_ready = true
+		if selection != nil do selection.locals = target.locals.items[:target.locals.count]
+	}
+	closure_switch_capture_edge(bc, target, target.locals.items[:target.locals.count], next_case, token)
+}
+
+closure_switch_capture_edge :: proc(bc: ^Body_Checker, target: ^Closure_Switch, locals: []u32, next_case: bool, token: u32) {
+	p    := bc.program
+	site := Closure_Loop_Exit {target_depth = target.depth, switch_target = target, .next_case, file = bc.file_index, .token, local = NO_INDEX_U32}
+	// A switch with no visible capture bindings still has this edge.
+	if len(locals) == 0 {
+		closure_route_switch_edge(bc, (&site)[:1])
+		return
+	}
+	buffer: [8]Closure_Loop_Exit = ---
+	sites := walk_stack_make(buffer)
+	defer collections.stack_release(&sites)
+	if !checker_stack_reserve(&sites, u32(len(locals))) {
+		storage_error(p, bc.file_index, token, "the checker cannot store the bindings of a switch edge", "E5004")
+		return
 	}
 
-	start := u32(0)
+	for local in locals {
+		info       := closure_local(bc, local)
+		storage, _ := collections.map_get(&bc.closure_storage, local)
+		site.local  = local
+		site.holds  = info.holds_local_closure
+		site.write_depth = info.closure_write_depth
+		site.storage     = storage
+		site.sources     = closure_local_sources(bc, local)
+		if closure_transfer_refused(bc) do return
+		_ = collections.stack_push(&sites, site)
+	}
 
-	for iteration := u64(1); start < pending.count && iteration < limit; iteration += 1 {
-		end := pending.count
+	closure_route_switch_edge(bc, sites.items[:sites.count])
+}
 
-		for index in start..<end {
-			head, _ := collections.map_get(&destinations, pending.items[index])
-
-			for link := head; link != nil; link = link.next {
-				if p.locals[link.local].holds_local_closure do continue
-				closure_write(bc, link.local, true)
-				if iteration + 1 == limit {
-					state, _       := collections.map_get(&frame.locals, link.local)
-					state.last_only = true
-					closure_loop_save(bc, frame, link.local, state)
-					continue
-				}
-				if !collections.stack_push(&pending, link.local) {
-					storage_error(p, bc.file_index, token, "the arena of the checker is exhausted", "E5004")
-					return
-				}
-			}
+@(private = "file")
+closure_route_switch_edge :: proc(bc: ^Body_Checker, sites: []Closure_Loop_Exit) {
+	if closure_transfer_refused(bc) do return
+	first := sites[0]
+	p     := bc.program
+	if frame := bc.closure_loop; !first.switch_target.replaying && frame != nil && frame.depth > first.target_depth {
+		if frame.checker != bc do return
+		if !checker_stack_reserve(&frame.exits, u32(len(sites))) {
+			storage_error(p, first.file, first.token, "the arena of the checker is exhausted", "E5004")
+			return
 		}
 
-		start = end
+		for site in sites do _ = collections.stack_push(&frame.exits, site)
+
+		return
 	}
+	target := first.switch_target
+	entry  := &target.next if first.next_case else &target.exit
+	// A labelled break can outlive the generation of a nested loop.
+	retain := target.replaying && target.scratch != bc.closure_scratch
+	saved  := bc.closure_scratch
+	if retain do bc.closure_scratch = target.scratch
+	defer bc.closure_scratch = saved
+	if first.local == NO_INDEX_U32 {
+		entry.empty   = true
+		entry.reached = true
+		return
+	}
+	buffer: [8]Switch_Write = ---
+	writes := walk_stack_make(buffer)
+	defer collections.stack_release(&writes)
+	if !checker_stack_reserve(&writes, u32(len(sites))) {
+		storage_error(p, first.file, first.token, "the checker cannot store the bindings of a switch edge", "E5004")
+		return
+	}
+	slots := 0
+
+	for site in sites {
+		incoming := site
+		if retain {
+			incoming.storage = closure_retain_captures(bc, site.storage, replay = true)
+			incoming.sources = closure_retain_captures(bc, site.sources, replay = true)
+			if closure_transfer_refused(bc) do return
+		}
+		value, found := collections.map_get(&entry.values, site.local)
+		value.holds  |= site.holds
+		value.depth   = min(value.depth, site.write_depth) if found else site.write_depth
+		value.sources = closure_copy_union(bc, value.sources, incoming.sources)
+		value.storage = closure_join_storage(bc, value.storage, incoming.storage) if found else incoming.storage
+		value.missing_storage |= site.storage == nil
+		if closure_transfer_refused(bc) do return
+		if !found do slots += 1
+		_ = collections.stack_push(&writes, Switch_Write {local = site.local, .value})
+	}
+
+	entry.values.allocator = os.page_allocator() if target.replaying else memory.arena_allocator(p.arena)
+	if slots != 0 && collections.map_reserve(&entry.values, entry.values.count + slots) != .None {
+		storage_error(p, first.file, first.token, "the arena of the checker is exhausted", "E5004")
+		return
+	}
+
+	for write in writes.items[:writes.count] {
+		if slot := collections.get_ptr(&entry.values, write.local); slot != nil do slot^ = write.value
+		else do _ = collections.map_set(&entry.values, write.local, write.value)
+	}
+
+	entry.reached = true
+}
+
+@(private = "file")
+closure_switch_merge_entry :: proc(bc: ^Body_Checker, entry: ^Closure_Switch_Entry, direct: bool) {
+	if !entry.reached || entry.values.count == 0 || closure_transfer_refused(bc) do return
+	p := bc.program
+	buffer: [8]Switch_Write = ---
+	writes := walk_stack_make(buffer)
+	defer collections.stack_release(&writes)
+	storage_slots, source_slots := 0, 0
+
+	for item in entry.values.entries {
+		if item.state != .Occupied do continue
+		state := item.value
+		local := item.key
+		existing_storage, stored := collections.map_get(&bc.closure_storage, local)
+		if direct {
+			info         := closure_local(bc, local)
+			state.holds  |= info.holds_local_closure
+			state.depth   = min(state.depth, info.closure_write_depth)
+			state.storage = closure_join_storage(bc, state.storage, existing_storage)
+			state.missing_storage |= existing_storage == nil
+			state.sources = closure_copy_union(bc, state.sources, closure_local_sources(bc, local))
+		}
+		if entry.empty {
+			state.depth   = 0
+			state.storage = closure_missing_headers(bc, state.storage, state.storage, nil)
+		}
+		if (entry.empty || state.missing_storage) && state.storage != nil &&
+		closure_alias_kind(closure_storage_kind(&p.types[type_unwrap_distinct(p, closure_local(bc, local).type_id)])) {
+			state.storage = closure_copy_add(bc, state.storage, NO_INDEX_U32)
+		}
+		if closure_transfer_refused(bc) do return
+		if !stored && state.storage != nil do storage_slots += 1
+		if state.sources != nil && bc.closure_loop != nil && !collections.map_has(&bc.closure_loop.locals, local) do source_slots += 1
+		if !collections.stack_push(&writes, Switch_Write { .local, value = state }) {
+			storage_error(p, bc.file_index, 0, "the checker cannot store the bindings of a switch edge", "E5004")
+			return
+		}
+	}
+
+	token := bc.closure_branches.token if bc.closure_branches != nil else 0
+	if !closure_reserve_bindings(bc, storage_slots, source_slots, writes.count, token) do return
+	switch_publish_writes(bc, writes.items[:writes.count])
+}
+
+closure_switch_case_entry :: proc(bc: ^Body_Checker, target: ^Closure_Switch, direct: bool) {
+	if !target.next.reached do return
+	closure_switch_merge_entry(bc, &target.next, direct)
+	if closure_transfer_refused(bc) do return
+	collections.map_clear(&target.next.values)
+	target.next.reached = false
+	target.next.empty   = false
 }
 
 Closure_Loop_Part :: enum u8 {
@@ -607,72 +1667,229 @@ Closure_Loop_Part :: enum u8 {
 	Range_Body,
 }
 
+// A single guarded copy cannot change the range index or its own source.
+// Either visited endpoint proves the copy without interpreting iterations.
+closure_range_endpoint_copy :: proc(bc: ^Body_Checker, loop_node, statement: u32, bounds: Loop_Range_Bounds) {
+	p := bc.program
+	f := p.files[bc.file_index]
+	if statement == parser.NO_NODE do return
+	guard := f.ast.nodes[statement]
+	if guard.kind == .Stmt_Block && guard.a != parser.NO_NODE do guard = f.ast.nodes[guard.a]
+	if guard.kind != .Stmt_If || guard.next != parser.NO_NODE || guard.c != parser.NO_NODE || guard.d != parser.NO_NODE do return
+	condition := f.ast.nodes[guard.a]
+	if condition.kind != .Expr_Binary || f.ast.tokens[condition.token].kind != .Equal_Equal || f.node_symbols[guard.a] != 0 do return
+	index := f.node_symbols[loop_node]
+	if index < LOCAL_SYMBOL_BASE || .Stable_Range_Index not_in closure_local(bc, index - LOCAL_SYMBOL_BASE).flags do return
+	left\  _index := f.ast.nodes[condition.a].kind == .Expr_Ident && f.node_symbols[condition.a] == index
+	right\ _index := f.ast.nodes[condition.b].kind == .Expr_Ident && f.node_symbols[condition.b] == index
+	if left_index == right_index do return
+	compared     := condition.b if left_index else condition.a
+	value, known := eval_const_int(p, bc.file_index, compared)
+	if !known || (u64(value) != bounds.first_index && u64(value) != bounds.final_index) do return
+	if guard.b == parser.NO_NODE do return
+	write := f.ast.nodes[guard.b]
+	if write.kind == .Stmt_Block && write.a != parser.NO_NODE do write = f.ast.nodes[write.a]
+	if write.kind != .Stmt_Assign || write.next != parser.NO_NODE || f.ast.tokens[write.token].kind != .Assign do return
+	if write.a == parser.NO_NODE || write.b == parser.NO_NODE do return
+	left  := f.ast.nodes[write.a]
+	right := f.ast.nodes[write.b]
+	if left.kind != .Expr_Ident || right.kind != .Expr_Ident || left.next != parser.NO_NODE || right.next != parser.NO_NODE do return
+	destination := closure_write_target(bc, write.a)
+	source      := f.node_symbols[write.b]
+	if destination.local == NO_INDEX_U32 || source < LOCAL_SYMBOL_BASE || source == f.node_symbols[write.a] do return
+	if closure_local(bc, destination.local).is_ref || closure_local(bc, source - LOCAL_SYMBOL_BASE).is_ref do return
+	closure_write_value(bc, destination, closure_read_value(bc, write.b))
+}
+
 // A skipped body preserves its input. The first iteration also skips the post statement.
 check_loop_part :: proc(bc: ^Body_Checker, node, statement: u32, part: Closure_Loop_Part, iteration_limit := ~u64(0)) {
 	p    := bc.program
 	loop := &p.files[bc.file_index].ast.nodes[node]
+	activate_jump_label(bc, node)
+	bounds: Loop_Range_Bounds
+	test := Normal_Completion {normal = true}
+	if part == .Range_Body {
+		bounds = loop_checked_range(p, bc.file_index, node)
+	} else if part == .Condition_Body && !bc.hit_polymorphic_call && !closure_transfer_refused(bc) {
+		test = checked_loop_condition(p, bc.file_index, loop.b)
+	}
+	condition := test.truth
+	if bc.flow.on {
+		entry := condition
+		if part == .Required do entry = .True
+		if bounds.known do entry = .True if bounds.enters else .False
+		if bc.closure_dead || iteration_limit == 0 do entry = .False
+		bc.flow.reachable &= test.normal
+		flow_loop_body(bc, entry, condition == .True)
+	}
+	saved_dead    := bc.closure_dead
+	saved_capture := bc.saw_capture
+	defer if closure_transfer_refused(bc) do bc.saw_capture = saved_capture
+	bc.closure_dead |= iteration_limit == 0 || (bounds.known && !bounds.enters) || condition == .False
+	defer bc.closure_dead = saved_dead
+	collection_bounds := Closure_Iteration_Bounds {maximum = iteration_limit}
+	if part == .Optional && !bc.closure_dead && !bc.unevaluated_operand {
+		collection_bounds = closure_iteration_inputs(bc, node, iteration_limit)
+		if closure_transfer_refused(bc) do return
+		// Record a nested body even if a later replay is the first to enter it.
+		parent := bc.closure_defer_recording
+		bc.closure_dead |= collection_bounds.maximum == 0 && (parent == nil || (parent.procedure && parent.outer_loop == nil))
+	}
+	if part == .Required && !bc.closure_dead && !bc.unevaluated_operand {
+		closure_prepare_column_loop(bc, node, record = true)
+		if closure_transfer_refused(bc) do return
+	}
+
 	branches: Closure_Branches = ---
 	closure_begin_branches(bc, &branches, loop.token)
-	frame := Closure_Loop {parent = bc.closure_loop, .node, depth = bc.loop_depth, scope_count = bc.scope_count,
+	frame := Closure_Loop {checker = bc, parent = bc.closure_loop, file = bc.file_index, .node, depth = bc.closure_depth_base + bc.loop_depth, scope_count = bc.scope_count, defer_before = bc.closure_defer,
 		local_limit = p.local_count, locals = {allocator = memory.arena_allocator(p.arena)}, exits = {allocator = memory.arena_allocator(p.arena)}}
 	bc.closure_loop = &frame
-	check_stmt(bc, statement)
-
-	// A continue reaches the post statement with the bindings at the jump.
-	for entry in frame.locals.entries {
-		if entry.state != .Occupied do continue
-		state := entry.value
-		if !state.on_continue && state.continue_sources == nil do continue
-		closure_write(bc, entry.key, state.on_continue || p.locals[entry.key].holds_local_closure, closure_copy_union(bc, state.sources, state.continue_sources))
+	defer if closure_transfer_refused(bc) && bc.closure_loop == &frame {
+		bc.closure_loop     = frame.parent
+		bc.closure_branches = branches.parent
+		closure_merge_branches(bc, &branches, 0, &frame)
 	}
-
-	post_start := bc.closure_journal.count
-	if part == .Condition_Body && loop.c != parser.NO_NODE && !p.parallel_abort && !bc.hit_polymorphic_call {
-		bc.flow.skip_writes += 1
-		check_stmt(bc, loop.c)
-		bc.flow.skip_writes -= 1
+	if closure_transfer_refused(bc) do return
+	saved_recording := bc.closure_defer_recording
+	recording       := Closure_Defer_Recording {owner = bc, iterations = true, steps = {allocator = context.temp_allocator}}
+	if saved_recording == nil && !bc.closure_dead && !bc.unevaluated_operand {
+		bc.closure_defer_recording = &recording
 	}
-	bc.closure_loop     = frame.parent
-	bc.closure_branches = branches.parent
-	if bc.closure_journal.count == branches.start && frame.locals.count == 0 && frame.exits.count == 0 do return
-	if p.parallel_abort || bc.hit_polymorphic_call {
+	defer {
+		bc.closure_defer_recording = saved_recording
+		collections.stack_release(&recording.steps)
+	}
+	active := bc.closure_defer_recording
+	marker := u32(0)
+	previous_loop: ^Closure_Loop
+	previous_required: ^Closure_Branches
+	if active != nil && active.owner == bc && active.iterations && !bc.closure_dead && !bc.unevaluated_operand {
+		previous_loop = active.outer_loop
+		if active.procedure && previous_loop == nil do active.ordered_replay = false
+		previous_required = closure_defer_require(bc, &branches)
+		active.outer_loop = &frame
+		marker = closure_defer_append(bc, {file = bc.file_index, .node, kind = .Iteration}, false)
+	}
+	defer if marker != 0 {
+		active.outer_loop = previous_loop
+		active.required   = previous_required
+	}
+	if !bc.closure_dead && !bc.unevaluated_operand && (part == .Required || part == .Optional) {
+		frame.local_limit = p.files[bc.file_index].node_symbols[node] - LOCAL_SYMBOL_BASE
+		closure_defer_loop_elements(bc, node, iteration_limit)
+		closure_bind_loop_elements(bc, node, iteration_limit)
+		if closure_transfer_refused(bc) do return
+	}
+	check_closure_defer_scope(bc, statement)
+	if closure_transfer_refused(bc) || bc.hit_polymorphic_call {
+		bc.closure_loop     = frame.parent
+		bc.closure_branches = branches.parent
 		closure_merge_branches(bc, &branches, 0, &frame)
 		return
 	}
 
-	// Only inspect bounds when a closure binding changed.
-	skip, enter := true, true
+	// A continue reaches the post statement with the bindings at the jump.
+	body_continues := frame.has_continue
+	has_post       := part == .Condition_Body && loop.c != parser.NO_NODE
+	// A statement list checks completion. An unbraced body has no list of its own.
+	check_body_completion := flow_tracks_path(bc) && p.files[bc.file_index].ast.nodes[statement].kind != .Stmt_Block
+	check_normal := body_continues || has_post || check_body_completion
+	normal       := check_normal && !bc.closure_dead && stmt_can_fallthrough(p, bc.file_index, statement)
+	if check_body_completion do bc.flow.reachable &= normal
+	if body_continues {
+		if !normal do closure_merge_branches(bc, &branches, 0)
+
+		for entry in frame.locals.entries {
+			if entry.state != .Occupied || !entry.value.continue_reached do continue
+			state   := entry.value
+			storage := state.continue_storage
+			kind    := p.types[type_unwrap_distinct(p, closure_local(bc, entry.key).type_id)].kind
+			if closure_alias_kind(kind) && state.continue_missing && storage != nil do storage = closure_copy_add(bc, storage, NO_INDEX_U32)
+			if normal {
+				closure_merge_loop_jump(bc, entry.key, {holds = state.on_continue, sources = state.continue_sources, .storage})
+			} else {
+				closure_set(bc, entry.key, state.on_continue, state.continue_depth, state.continue_sources, storage)
+			}
+			if closure_transfer_refused(bc) do return
+		}
+	}
+
+	post_start := bc.closure_journal.count
+	post_step  := active.steps.count - marker + 1 if marker != 0 else u32(0)
+	if has_post && !closure_transfer_refused(bc) && !bc.hit_polymorphic_call {
+		if bc.flow.on do flow_loop_post(bc)
+		body_dead       := bc.closure_dead
+		bc.closure_dead |= !body_continues && !normal
+		bc.flow.skip_writes += 1
+		check_closure_defer_scope(bc, loop.c)
+		bc.flow.skip_writes -= 1
+		finish_loop_operand(bc, loop.c)
+		bc.closure_dead = body_dead
+	}
+	bc.closure_loop     = frame.parent
+	bc.closure_branches = branches.parent
+	ordered_elements   := marker != 0 && part == .Required && loop.kind != .Stmt_For_Zip && (loop.flags & parser.NODE_FLAG_PARALLEL) == 0 &&
+	.Stable_Range_Index in closure_local(bc, frame.local_limit + 1).flags
+	if ordered_elements do active.ordered_replay = true
+	if (marker == 0 || (active == &recording && !recording.ordered_replay)) &&
+	bc.closure_journal.count == branches.start && frame.locals.count == 0 && frame.exits.count == 0 do return
+	if closure_transfer_refused(bc) || bc.hit_polymorphic_call {
+		closure_merge_branches(bc, &branches, 0, &frame)
+		return
+	}
+
+	skip, enter := true, iteration_limit != 0
 	limit       := iteration_limit
+	frame.fixed_count = iteration_limit != ~u64(0)
 	switch part {
 	case .Required:
 		skip = false
 	case .Condition_Body:
-		if loop.b == parser.NO_NODE {
-			skip = false
-		} else if value, known := eval_const_int(p, bc.file_index, loop.b); known {
-			enter = value != 0
-			skip  = !enter
-		}
+		enter = condition != .False
+		skip  = condition != .True
 	case .Range_Body:
-		first, first_known := eval_const_int(p, bc.file_index, loop.a)
-		last, last_known   := eval_const_int(p, bc.file_index, loop.b)
-		if first_known && last_known {
-			signed := type_is_signed(p, p.files[bc.file_index].node_types[node])
-			enter   = first < last if signed else u64(first) < u64(last)
-			if first == last do enter = (loop.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
-			if enter {
-				limit = u64(last) - u64(first)
-				if limit != ~u64(0) && (loop.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 do limit += 1
-			}
-			skip = !enter
+		if bounds.known {
+			enter = bounds.enters
+			skip  = !enter
+			limit = bounds.count
+			frame.fixed_count = true
+			frame.full_count  = bounds.full_count
 		}
 	case .Optional:
+	}
+	if !check_normal && !bc.closure_dead do normal = stmt_can_fallthrough(p, bc.file_index, statement)
+	enter &= !saved_dead
+	if marker != 0 {
+		head         := &active.steps.items[marker - 1]
+		head.span     = active.steps.count - marker + 1
+		head.optional = active.root != nil && branches.parent != previous_required
+		// A later replay can see different slice lengths.
+		head.iteration = {depth = frame.depth, local_limit = frame.local_limit, post = post_step,
+			.limit, .skip, .enter, fixed = frame.fixed_count, full = frame.full_count,
+			.normal, .ordered_elements, range_loop = bounds.known, first_index = bounds.first_index,
+			condition_loop = part == .Condition_Body && condition == .Unknown}
 	}
 	if !enter {
 		closure_merge_branches(bc, &branches, 0, &frame)
 		return
 	}
-	reaches_post := frame.has_continue || stmt_can_fallthrough(p, bc.file_index, statement, true)
+	if marker != 0 && previous_loop == nil && active.ordered_replay {
+		closure_merge_branches(bc, &branches, 0, &frame)
+		bc.closure_defer_recording = nil
+		if !closure_transfer_refused(bc) do closure_replay_iteration(bc, active.steps.items[marker - 1:active.steps.count])
+		return
+	}
+	if part == .Optional {
+		limit = collection_bounds.maximum
+		frame.fixed_count = collection_bounds.minimum == limit
+		skip = !frame.fixed_count
+		if limit == 0 {
+			closure_merge_branches(bc, &branches, 0, &frame)
+			return
+		}
+	}
+	reaches_post := body_continues || normal
 	if !reaches_post && bc.closure_journal.count > post_start {
 		post := Closure_Branches {start = post_start, token = loop.token}
 		bc.closure_loop = &frame
@@ -683,41 +1900,91 @@ check_loop_part :: proc(bc: ^Body_Checker, node, statement: u32, part: Closure_L
 	if skip {
 		for index in branches.start..<bc.closure_journal.count do bc.closure_journal.items[index].arm = 1
 	}
-	closure_merge_branches(bc, &branches, 1 + u32(skip), &frame, limit if reaches_post else u64(1))
-	if limit > 1 && reaches_post {
+	// With no normal exit, the journal can end in a dead arm. Restore the
+	// entry bindings before translating any break source into the parent.
+	break_only := !skip && !reaches_post && frame.has_break
+	body_exits := u32(reaches_post || (skip && frame.has_break))
+	closure_merge_branches(bc, &branches, body_exits + u32(skip), &frame, limit if reaches_post else u64(1))
+	if marker != 0 && frame.array_exact && frame.parent == nil && !active.ordered_replay && bounds.known && normal {
+		active.steps.items[marker - 1].iteration.graph = frame.array_loop
+	}
+	if closure_transfer_refused(bc) do return
+	if limit > 1 && reaches_post && frame.array_loop == nil {
 		if frame.locals.count != 0 do closure_propagate_copies(bc, &frame, limit, loop.token)
+
+		if closure_transfer_refused(bc) do return
 
 		// A break cannot feed another break on a later iteration.
 		for &entry in frame.locals.entries {
-			if entry.state == .Occupied && closure_carried(p, &frame, entry.value.break_sources) {
-				entry.value.on_break = true
-			}
+			if entry.state != .Occupied do continue
+			state := &entry.value
+			value := closure_carry_value(bc, &frame, entry.key, state.break_sources, {holds = state.on_break, storage = state.break_storage})
+			if closure_transfer_refused(bc) do return
+			state.on_break      = value.holds
+			state.break_storage = value.storage
 		}
 	}
 
 	for site in frame.exits.items[:frame.exits.count] {
-		carried := limit > 1 && reaches_post && closure_carried(p, &frame, site.sources)
-		if site.target_depth == 0 && carried {
-			program_error(p, bc.file_index, site.token, "cannot return closure that captures local variables", "E5051")
+		local := site.local if site.target_depth != 0 || site.switch_target != nil else NO_INDEX_U32
+		value := Closure_Value {holds = site.holds, storage = site.storage}
+		if limit > 1 && reaches_post && frame.array_loop == nil do value = closure_carry_value(bc, &frame, local, site.sources, value)
+		if closure_transfer_refused(bc) do return
+		if site.switch_target != nil {
+			outer        := site
+			outer.holds   = value.holds
+			outer.storage = value.storage
+			outer.sources = site.outer_sources
+			outer.write_depth = u8(min(u32(site.write_depth), frame.parent.depth)) if frame.parent != nil else 0
+			closure_route_switch_edge(bc, (&outer)[:1])
+		} else if site.target_depth == 0 && value.holds {
+			program_error(p, site.file, site.token, "cannot return closure that captures local variables", "E5051")
 		} else if frame.parent != nil {
 			outer        := site
-			outer.holds   = site.holds || carried
+			outer.holds   = value.holds
+			outer.storage = value.storage
 			outer.sources = site.outer_sources
+			outer.write_depth = u8(min(u32(site.write_depth), frame.parent.depth))
 			closure_save_exit(bc, outer)
 		}
+		if closure_transfer_refused(bc) do return
 	}
 
 	for entry in frame.locals.entries {
-		if entry.state == .Occupied && entry.value.on_break do closure_write(bc, entry.key, true)
+		if entry.state != .Occupied || !entry.value.break_reached do continue
+		if break_only {
+			state   := entry.value
+			storage := state.break_storage
+			if state.break_missing && storage != nil && closure_alias_kind(closure_storage_kind(&p.types[type_unwrap_distinct(p, closure_local(bc, entry.key).type_id)])) {
+				storage = closure_copy_add(bc, storage, NO_INDEX_U32)
+			}
+			depth := u8(min(u32(state.break_depth), frame.parent.depth)) if frame.parent != nil else 0
+			closure_set(bc, entry.key, state.on_break, depth, state.outer_break_sources, storage)
+		} else if entry.value.break_storage != nil || entry.value.on_break || entry.value.outer_break_sources != nil {
+			closure_merge_loop_jump(bc, entry.key,
+				{holds = entry.value.on_break, storage = entry.value.break_storage, sources = entry.value.outer_break_sources})
+		}
+		if closure_transfer_refused(bc) do return
+	}
+
+	closure_apply_fixed_exits(bc, &frame)
+	if part == .Range_Body && !skip && reaches_post && !frame.has_continue && !frame.has_break && bc.saw_capture {
+		closure_range_endpoint_copy(bc, node, statement, bounds)
 	}
 }
 
-closure_join_switch :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, exhaustive: bool) {
+closure_join_switch :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, exhaustive: bool, target: ^Closure_Switch = nil) {
 	bc.closure_branches = branches.parent
-	if branches.start == bc.closure_journal.count do return
-	exits := branches.arm + u32(!exhaustive)
-	if bc.program.parallel_abort || bc.hit_polymorphic_call do exits = 0
-	closure_merge_branches(bc, branches, exits)
+	changed     := branches.start != bc.closure_journal.count
+	saved_exits := target != nil && (target.next.values.count != 0 || target.exit.values.count != 0)
+	if !changed && !saved_exits do return
+	failed := closure_transfer_refused(bc) || bc.hit_polymorphic_call
+	if exhaustive && !failed do closure_switch_check_quiet_cases(bc, branches, parser.NO_NODE)
+	exits := branches.arm + u32(!exhaustive || branches.quiet_exit)
+	if changed do closure_merge_branches(bc, branches, 0 if failed else exits)
+	if target == nil || closure_transfer_refused(bc) || bc.hit_polymorphic_call do return
+	closure_switch_merge_entry(bc, &target.next, direct = exits != 0)
+	closure_switch_merge_entry(bc, &target.exit, direct = exits != 0 || target.next.reached)
 }
 
 Closure_Join :: struct {
@@ -729,45 +1996,31 @@ Closure_Join :: struct {
 	depth: u8,
 }
 
-// For a fixed number of iterations only the last write escapes. Follow
-// definite single-source writes first. Bound the walk by the number of
-// bindings; a cycle or a choice falls back to the reachable sources.
-closure_exit_sources :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, joined: ^collections.Map(u32, Closure_Join), local: u32, limit: u64, fixed: bool) -> ^Closure_Copy {
-	state, _ := collections.map_get(&frame.locals, local)
-	sources  := closure_copy_union(bc, state.sources, state.break_sources)
-	step     := u64(1)
-	if fixed && !frame.has_break && !frame.has_continue {
-		for step < limit && step <= u64(joined.count) && sources != nil && sources.next == nil {
-			write, found := collections.map_get(joined, sources.local)
-			if !found || u32(write.depth) < frame.depth do break
-			previous, _ := collections.map_get(&frame.locals, sources.local)
-			sources      = previous.sources
-			step        += 1
-		}
-	}
-	return closure_outer_sources(bc, frame, sources, limit - step + 1)
-}
-
 closure_merge_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, exits: u32, closing_loop: ^Closure_Loop = nil, limit := u64(1)) {
 	journal := &bc.closure_journal
 	p       := bc.program
-	joined  := collections.Map(u32, Closure_Join) {allocator = memory.arena_allocator(p.arena)}
+	joined  := collections.Map(u32, Closure_Join) {allocator = os.page_allocator()}
 	defer collections.map_destroy(&joined)
-	failed := false
+	defer if closing_loop != nil && closure_transfer_refused(bc) {
+		closing_loop.array_loop   = nil
+		closing_loop.array_prefix = nil
+		closing_loop.array_exact  = false
+	}
 
 	// Each bit covers the interval up to the next change of that local. It contributes
 	// only if a falling-through arm ended in that interval.
 	for journal.count > branches.start {
 		journal.count -= 1
 		change        := journal.items[journal.count]
-		holds         := p.locals[change.local].holds_local_closure
-		depth         := p.locals[change.local].closure_write_depth
-		p.locals[change.local].holds_local_closure = change.previous
-		p.locals[change.local].closure_write_depth = change.previous_depth
+		info  := closure_local(bc, change.local)
+		holds := info.holds_local_closure
+		depth := info.closure_write_depth
+		info.holds_local_closure = change.previous
+		info.closure_write_depth = change.previous_depth
 		storage := closure_storage_replace(bc, change.local, change.previous_storage)
 		sources: ^Closure_Copy
 		if closing_loop == nil do sources = closure_replace_sources(bc, change.local, change.previous_sources)
-		if exits == 0 || failed do continue
+		if exits == 0 || closure_transfer_refused(bc) do continue
 		join, found := collections.map_get(&joined, change.local)
 		if !found {
 			join.next_exit = exits
@@ -775,53 +2028,121 @@ closure_merge_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, e
 		}
 		// Only a write common to all reaching arms replaces the previous iteration's value.
 		if change.arm < join.next_exit {
-			join.depth   = min(join.depth, depth)
+			join.depth = min(join.depth, depth)
+			if closing_loop == nil && bc.closure_loop != nil {
+				sources = closure_bound_sources(bc, bc.closure_loop, change.local, depth, sources)
+				if closure_transfer_refused(bc) do continue
+			}
 			join.sources = closure_copy_union(bc, join.sources, sources)
-			join.storage = closure_copy_union(bc, join.storage, storage)
+			if join.next_exit == exits do join.storage = storage
+			else do join.storage = closure_join_storage(bc, join.storage, storage)
+			if closure_transfer_refused(bc) do continue
 			if storage == nil do join.missing_storage = true
 		}
 		join.holds     = join.holds || (holds && change.arm < join.next_exit)
 		join.next_exit = change.arm
 		if collections.map_set(&joined, change.local, join) != .None {
 			storage_error(p, bc.file_index, branches.token, "the arena of the checker is exhausted", "E5004")
-			failed = true
 		}
 	}
 
-	if failed || exits == 0 do return
+	if closure_transfer_refused(bc) do return
 
 	// Resolve every source before any destination changes the enclosing loop.
-	if closing_loop != nil && bc.closure_loop != nil {
-		for &entry in joined.entries {
-			if entry.state != .Occupied || entry.key >= closing_loop.local_limit do continue
-			entry.value.sources = closure_exit_sources(bc, closing_loop, &joined, entry.key, limit, exits == 1 && limit != ~u64(0))
+	if closing_loop != nil {
+		closure_array_loop_prepare(bc, closing_loop, &joined, exits, limit)
+		if closure_transfer_refused(bc) do return
+		fixed := closing_loop.array_loop == nil && exits == 1 && limit > 1 && closing_loop.fixed_count && !closing_loop.has_break &&
+		!closure_loop_has_variable_fields(bc, closing_loop, &joined)
+		if fixed {
+			closure_resolve_fixed_exits(bc, closing_loop, &joined, limit)
+			if closure_transfer_refused(bc) do return
+		} else if bc.closure_loop != nil {
+			for &entry in joined.entries {
+				if entry.state != .Occupied || entry.key >= closing_loop.local_limit do continue
+				state, _ := collections.map_get(&closing_loop.locals, entry.key)
+				sources  := state.sources
+				if graph := closing_loop.array_loop; graph != nil {
+					slot, changed := collections.map_get(&graph.slots, entry.key)
+					if changed do sources = graph.bindings.items[slot].sources
+				}
+				sources = closure_copy_union(bc, sources, state.break_sources)
+				if closure_transfer_refused(bc) do return
+				entry.value.sources = closure_outer_sources(bc, closing_loop, sources, limit, exact = closing_loop.array_exact)
+				if closure_transfer_refused(bc) do return
+			}
 		}
+		if bc.closure_loop != nil {
+			for &site in closing_loop.exits.items[:closing_loop.exits.count] {
+				site.outer_sources = closure_outer_sources(bc, closing_loop, site.sources, limit)
+				if closure_transfer_refused(bc) do return
+			}
 
-		for &site in closing_loop.exits.items[:closing_loop.exits.count] {
-			site.outer_sources = closure_outer_sources(bc, closing_loop, site.sources, limit)
+			for &entry in closing_loop.locals.entries {
+				if entry.state != .Occupied || !entry.value.break_reached do continue
+				entry.value.outer_break_sources = closure_outer_sources(bc, closing_loop, entry.value.break_sources, limit)
+				if closure_transfer_refused(bc) do return
+			}
+		}
+		if closing_loop.array_loop != nil && limit > 1 {
+			// Captures from a prior iteration can reach an exit before the normal join.
+			// Evaluate those exits while the outer bindings still hold their entry state.
+			for &entry in closing_loop.locals.entries {
+				if entry.state != .Occupied || !entry.value.break_reached do continue
+				state := &entry.value
+				value := closure_carry_value(bc, closing_loop, entry.key, state.break_sources, {holds = state.on_break, storage = state.break_storage})
+				if closure_transfer_refused(bc) do return
+				state.on_break, state.break_storage = value.holds, value.storage
+			}
+
+			for &site in closing_loop.exits.items[:closing_loop.exits.count] {
+				local := site.local if site.target_depth != 0 || site.switch_target != nil else NO_INDEX_U32
+				value := closure_carry_value(bc, closing_loop, local, site.sources, {holds = site.holds, storage = site.storage})
+				if closure_transfer_refused(bc) do return
+				site.holds, site.storage = value.holds, value.storage
+			}
 		}
 	}
 
-	for entry in joined.entries {
+	if exits == 0 do return
+
+	storage_slots, source_slots := 0, 0
+
+	for &entry in joined.entries {
 		if entry.state != .Occupied do continue
-		join     := entry.value
-		incoming := p.locals[entry.key].holds_local_closure
-		if join.next_exit != 0 do join.depth = min(join.depth, p.locals[entry.key].closure_write_depth)
+		join     := &entry.value
+		info     := closure_local(bc, entry.key)
+		incoming := info.holds_local_closure
+		if join.next_exit != 0 do join.depth = min(join.depth, info.closure_write_depth)
 		if bc.closure_loop == nil do join.depth = 0
 		else do join.depth = u8(min(u32(join.depth), bc.closure_loop.depth))
 		if join.next_exit != 0 && bc.closure_loop != nil {
-			state, _    := collections.map_get(&bc.closure_loop.locals, entry.key)
-			join.sources = closure_copy_union(bc, join.sources, state.sources)
+			join.sources = closure_copy_union(bc, join.sources, closure_local_sources(bc, entry.key))
+			if closure_transfer_refused(bc) do return
 		}
 		if join.next_exit != 0 {
 			storage, _  := collections.map_get(&bc.closure_storage, entry.key)
-			join.storage = closure_copy_union(bc, join.storage, storage)
+			join.storage = closure_join_storage(bc, join.storage, storage)
+			if closure_transfer_refused(bc) do return
 			if storage == nil do join.missing_storage = true
 		}
-		// An unknown pointer on one path prevents a definite overwrite on the others.
-		if join.missing_storage && join.storage != nil && p.types[type_unwrap_distinct(p, p.locals[entry.key].type_id)].kind == .Pointer {
-			join.storage = closure_copy_add(bc, join.storage, parser.NO_NODE)
+		// An unknown alias on one path prevents a definite overwrite on the others.
+		if join.missing_storage && join.storage != nil && closure_alias_kind(closure_storage_kind(&p.types[type_unwrap_distinct(p, info.type_id)])) {
+			join.storage = closure_copy_add(bc, join.storage, NO_INDEX_U32)
 		}
-		closure_set(bc, entry.key, join.holds || (join.next_exit != 0 && incoming), join.depth, join.sources, join.storage)
+		if closure_transfer_refused(bc) do return
+		join.holds |= join.next_exit != 0 && incoming
+		if join.storage != nil && !collections.map_has(&bc.closure_storage, entry.key) do storage_slots += 1
+		if join.sources != nil && bc.closure_loop != nil &&
+		!collections.map_has(&bc.closure_loop.locals, entry.key) do source_slots += 1
+	}
+
+	// Reserve every writable slot before publishing the join.
+	if !closure_reserve_bindings(bc, storage_slots, source_slots, u32(joined.count), branches.token) do return
+
+	for entry in joined.entries {
+		if entry.state != .Occupied do continue
+		join := entry.value
+		closure_set(bc, entry.key, join.holds, join.depth, join.sources, join.storage)
 	}
 }

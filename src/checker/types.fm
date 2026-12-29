@@ -4,6 +4,8 @@
 // `using` field paths, `Scope` safety checks, and assignability.
 
 #import "base:intrinsics"
+#import "std:collections"
+#import "std:io"
 #import "std:memory"
 #import "std:slice"
 #import "std:strings"
@@ -39,6 +41,12 @@ type_is_pointer_like :: proc(p: ^Program, tid: Type_Id) -> bool {
 	cur := type_unwrap_distinct(p, tid)
 	k   := p.types[cur].kind
 	return k == .Pointer || k == .Rawptr || k == .Proc || k == .Nil
+}
+
+// The temporary procedure keeps both words even when the default variable type is int.
+run_execution_type :: proc(p: ^Program, checked: Type_Id) -> Type_Id {
+	if checked == TYPE_UNTYPED_INT do return TYPE_I128
+	return type_default_concrete(p, checked)
 }
 
 type_default_concrete :: proc(p: ^Program, tid: Type_Id) -> Type_Id {
@@ -96,6 +104,7 @@ TYPE_HASH_TYPED_SLICE :: u64(16)
 TYPE_HASH_AOSOA_ARRAY :: u64(17)
 TYPE_HASH_CANON_CLOSURE :: u64(18)
 TYPE_HASH_COLUMN :: u64(19)
+TYPE_HASH_CLOSURE_SIGNATURE :: u64(20)
 
 hash_mix_u64 :: proc(seed: u64, value: u64) -> u64 {
 	h := seed ~ (value + HASH_GOLDEN_RATIO_64 + (seed << 6) + (seed >> 2))
@@ -976,7 +985,7 @@ bit_set_enum_range :: proc(p: ^Program, type: Type_Id) -> (low: i64, count: u32)
 
 	for member in p.enum_values[info.first_field:info.first_field + info.field_count] {
 		value := Constant_Int {value = member.value, high = member.value_hi, wide = info.size == 16, ok = true, type_id = type}
-		if !type_dimension_fits_int(p, value) do return 0, 0
+		if !constant_fits_int(p, value) do return 0, 0
 		low  = min(low, value.value)
 		high = max(high, value.value)
 	}
@@ -1377,6 +1386,7 @@ type_atomic :: proc(p: ^Program, elem: Type_Id) -> Type_Id {
 	return tid
 }
 Struct_Field_Buffer :: struct {
+	body:         ^Body_Checker,
 	inline_files: [STRUCT_FIELDS_INLINE_CAP]File_Id,
 	inline_nodes: [STRUCT_FIELDS_INLINE_CAP]u32,
 	inline_types: [STRUCT_FIELDS_INLINE_CAP]Type_Id,
@@ -1431,6 +1441,14 @@ collect_struct_fields :: proc(
 	field_list: u32,
 	buf: ^Struct_Field_Buffer,
 ) {
+	// Inserted fields have their own syntax but share the record's lexical scope.
+	body := buf.body
+	previous: File_Id
+	if body != nil {
+		previous        = body.file_index
+		body.file_index = fi
+	}
+	defer if body != nil do body.file_index = previous
 	f   := p.files[fi]
 	cur := field_list
 
@@ -1454,10 +1472,7 @@ collect_struct_fields :: proc(
 				return
 			}
 			gen_fi, gok := make_generated_file(p, f.module_index, orig_file, ast, fi, fn.token, code_off)
-			if !gok {
-				storage_error(p, fi, fn.token, "file table exhausted during #insert", "E3206")
-				return
-			}
+			if !gok do return
 			p.insert_depth += 1
 			collect_struct_fields(p, gen_fi, ast.nodes[ast.root].a, buf)
 			p.insert_depth -= 1
@@ -1469,7 +1484,7 @@ collect_struct_fields :: proc(
 		if fn.b != parser.NO_NODE {
 			// Only an omitted type permits inference from the default.
 			if fn.a != parser.NO_NODE && ft == TYPE_INVALID do return
-			ft = check_field_default(p, fi, fn.b, ft)
+			ft = check_field_default(p, fi, fn.b, ft, buf.body)
 			if ft == TYPE_INVALID do return
 		}
 		if p.in_pointer_type_depth == 0 do ensure_type_layout(p, ft)
@@ -1523,7 +1538,7 @@ type_contains_scope :: proc(p: ^Program, tid: Type_Id) -> bool #no_bounds_check 
 proc_variadic_index :: proc(p: ^Program, proc_type: Type_Id) -> (vidx: u32, found: bool) #no_bounds_check {
 	if !type_id_valid(p, proc_type) do return NO_INDEX_U32, false
 	pt := &p.types[proc_type]
-	if pt.kind != .Proc do return NO_INDEX_U32, false
+	if pt.kind != .Proc && pt.kind != .Closure do return NO_INDEX_U32, false
 	first := pt.first_field
 	end   := first + pt.field_count
 
@@ -1604,14 +1619,18 @@ try_resolve_enum_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Ty
 	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Ident || n.kind == .Type_Named {
-		name := node_tok_text(p, file_index, n.token)
-		bound, is_bound := lookup_poly_binding(p, name)
-		if is_bound {
+		name      := node_tok_text(p, file_index, n.token)
+		body      := local_scope_body(p, file_index)
+		reference := local_reference(p, body, name)
+		if reference.kind != .None {
+			if !local_reference_names_type(p, reference) do return TYPE_INVALID
+			bound := p.poly_bindings[reference.index].type_id
 			ensure_type_layout(p, bound)
 			if p.types[bound].kind == .Enum {
-				if len(p.syntax_uses) != 0 do _, _ = lookup_poly_binding(p, name, file_index, node)
+				record_poly_reference(p, file_index, node, &p.poly_bindings[reference.index])
 				return bound
 			}
+			return TYPE_INVALID
 		}
 		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
 		if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
@@ -1644,8 +1663,13 @@ try_resolve_slice_key_type :: proc(p: ^Program, file_index: File_Id, node: u32) 
 	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Ident || n.kind == .Type_Named {
-		name := node_tok_text(p, file_index, n.token)
-		if bound, is_bound := lookup_poly_binding(p, name, file_index, node); is_bound {
+		name      := node_tok_text(p, file_index, n.token)
+		body      := local_scope_body(p, file_index)
+		reference := local_reference(p, body, name)
+		if reference.kind != .None {
+			if !local_reference_names_type(p, reference) do return TYPE_INVALID, false
+			bound := p.poly_bindings[reference.index].type_id
+			record_poly_reference(p, file_index, node, &p.poly_bindings[reference.index])
 			ensure_type_layout(p, bound)
 			return bound, true
 		}
@@ -1691,11 +1715,12 @@ resolve_anon_struct :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type
 	if !valid do return TYPE_INVALID
 	sbuf: Struct_Field_Buffer
 	struct_field_buffer_init(&sbuf)
-	outer := p.current_record
+	sbuf.body = local_scope_body(p, file_index)
+	outer    := p.current_record
 	p.current_record = TYPE_INVALID
 	defer p.current_record = outer
 	collect_struct_fields(p, file_index, n.a, &sbuf)
-	if p.table_full || p.parallel_abort || (p.waiting_mode && p.waiting_hit) do return TYPE_INVALID
+	if p.table_full || p.parallel_abort || declaration_type_blocked(p) || (p.waiting_mode && p.waiting_hit) do return TYPE_INVALID
 	temp_files := sbuf.files
 	temp_nodes := sbuf.nodes
 	temp_types := sbuf.types
@@ -1771,6 +1796,7 @@ resolve_anon_struct :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type
 	p.types[tid] = record
 	if record.layout_done && !publish_aggregate_default(p, tid) do return TYPE_INVALID
 	type_intern_insert(p, h, tid)
+	if record.layout_done && p.active_bc != nil && fields_have_notes(p, &record) do ensure_type_notes(p, tid, p.active_bc)
 	return tid
 }
 
@@ -1855,62 +1881,125 @@ lookup_bit_field_member :: proc(p: ^Program, tid: Type_Id, name: string) -> (fie
 	return 0, false
 }
 
+// Match check_ident_reference without binding a runtime access or rewriting a type qualifier.
+@(private)
+query_using_field :: proc(bc: ^Body_Checker, file: File_Id, node: u32, name: string, reference: Local_Reference, qualifier := false) -> (Type_Id, bool) {
+	if reference.kind == .Variable || bc == nil || bc.file_index != file || bc.using_count == 0 do return TYPE_INVALID, false
+	p := bc.program
+	_, _, type, found := body_using_field(bc, name, type_only = true)
+	if p.table_full || p.parallel_abort do return TYPE_INVALID, true
+	if found do syntax_record_use(p, file, node, SYNTAX_AMBIGUOUS_NODE, qualifier)
+	return type, found
+}
+
+@(private)
+read_local_query_type :: proc(p: ^Program, bc: ^Body_Checker, file: File_Id, node: u32, reference: Local_Reference, qualifier := false) -> Type_Id {
+	type := local_reference_type(p, bc, reference)
+	if reference.kind == .Poly {
+		record_poly_reference(p, file, node, &p.poly_bindings[reference.index], qualifier)
+		if local_reference_names_type(p, reference) do return require_complete_record(p, file, p.files[file].ast.nodes[node].token, type)
+	} else {
+		name: string
+		if reference.kind == .Variable {
+			binding := &body_bindings(bc)[reference.index]
+			if binding.is_scope_param do return TYPE_INVALID
+			body_binding_use(bc, u32(reference.index))
+			if type == TYPE_INVALID do request_ordered_local_type(bc, binding.local_id)
+			name = binding.name
+		} else if reference.constant != nil {
+			name = reference.constant.name
+		} else if reference.kind == .Stored_Constant {
+			name = p.local_consts[reference.index].name
+		}
+		syntax_record_local_binding(p, file, node, name, qualifier)
+		if type == TYPE_INVALID && bc != nil do body_read_failed_binding(bc)
+	}
+	return type_default_concrete(p, type)
+}
+
 // Resolves the target type of a layout query,
 // supporting both type expressions and value expressions such as `Locale{}.language`, `ctx^`,
 // and `handshake.configuration.server_private_key`.
 resolve_sizeof_target_type :: proc(p: ^Program, file_index: File_Id, node: u32, bc: ^Body_Checker, layout_only := false) -> Type_Id {
 	if node == parser.NO_NODE do return TYPE_INVALID
+	if layout_only do return resolve_layout_operand(p, file_index, node, bc, layout_only)
+	f       := p.files[file_index]
+	operand := f.ast.nodes[node]
+	if p.signature_parameters != nil && operand.kind == .Expr_Selector && operand.a != parser.NO_NODE &&
+	operand.flags & (parser.NODE_FLAG_LOCAL_SCOPE | parser.NODE_FLAG_OPERATOR) == 0 {
+		base := f.ast.nodes[operand.a]
+		if base.kind == .Expr_Ident && base.b == 0 {
+			if type, bound := signature_qualifier_type(p, file_index, node_tok_text(p, file_index, base.token)); bound {
+				return resolve_layout_member(p, file_index, node, type, node_tok_text(p, file_index, operand.token), true)
+			}
+		}
+	}
+	syntax := node
+
+	// A qualified type can have selector nodes above its type prefix.
+	for f.ast.nodes[syntax].kind == .Expr_Selector && f.ast.nodes[syntax].a != parser.NO_NODE {
+		syntax = f.ast.nodes[syntax].a
+	}
+
+	kind := f.ast.nodes[syntax].kind
+	if kind >= .Type_Named && kind <= .Type_Of do return resolve_layout_operand(p, file_index, node, bc, layout_only)
+	return typeid_operand_type(p, file_index, node, bc)
+}
+
+// A layout query can read a signature parameter or a record argument without evaluating its qualifier.
+@(private = "file")
+resolve_layout_qualifier :: proc(p: ^Program, file: File_Id, node: u32, bc: ^Body_Checker, base_token: u32, layout_only: bool) -> (Type_Id, bool) {
+	selection    := p.files[file].ast.nodes[node]
+	base\  _name := node_tok_text(p, file, base_token)
+	field\ _name := node_tok_text(p, file, selection.token)
+	base_type, parameter := signature_qualifier_type(p, file, base_name)
+	if parameter do return resolve_layout_member(p, file, node, base_type, field_name, diagnose = !layout_only), true
+
+	reference := local_reference(p, bc, base_name)
+	if reference.kind == .Variable && body_bindings(bc)[reference.index].is_scope_param do return TYPE_INVALID, false
+	if reference.kind == .None {
+		if _, imported := lookup_import(p, file, base_name, mark_used = false); imported do return TYPE_INVALID, false
+	}
+	if type, found := query_using_field(bc, file, node, base_name, reference, qualifier = true); found {
+		return resolve_layout_member(p, file, node, type, field_name, diagnose = !layout_only), true
+	}
+	if reference.kind != .None {
+		base_type = read_local_query_type(p, bc, file, node, reference, qualifier = true)
+		return resolve_layout_member(p, file, node, base_type, field_name, diagnose = !layout_only), true
+	}
+	source := p.files[file]
+	symbol := lookup_module_symbol_in_file(p, source.module_index, file, base_name)
+	if symbol == 0 do return TYPE_INVALID, p.parallel_abort
+	switch p.symbols[symbol].kind {
+	case .Const: base_type = p.symbols[evaluated_constant_target(p, symbol)].type_id
+	case .Global: base_type = resolve_type_query_declaration(p, symbol)
+	case: return TYPE_INVALID, p.parallel_abort
+	}
+	return resolve_layout_member(p, file, node, base_type, field_name, diagnose = !layout_only), true
+}
+
+@(private = "file")
+resolve_layout_operand :: proc(p: ^Program, file_index: File_Id, node: u32, bc: ^Body_Checker, layout_only: bool) -> Type_Id {
+	if node == parser.NO_NODE do return TYPE_INVALID
 	f := p.files[file_index]
 	n := f.ast.nodes[node]
+	if (n.kind == .Expr_Ident && n.b == 0) || (n.kind == .Type_Named && n.a == 0 && n.b == parser.NO_NODE) {
+		name      := node_tok_text(p, file_index, n.token)
+		reference := local_reference(p, bc, name)
+		if type, found := query_using_field(bc, file_index, node, name, reference); found do return type
+		if reference.kind != .None do return read_local_query_type(p, bc, file_index, node, reference)
+	}
 	if n.kind == .Type_Named && n.b == parser.NO_NODE {
 		if n.a == 0 {
 			vname := node_tok_text(p, file_index, n.token)
-			if bc != nil {
-				lid, is_loc := body_lookup_local(bc, vname)
-				if is_loc do return p.locals[lid].type_id
-				lci, is_lc := body_lookup_local_const(bc, vname)
-				if is_lc && bc.local_consts[lci].type_id != TYPE_INVALID {
-					return type_default_concrete(p, bc.local_consts[lci].type_id)
-				}
-			}
-			gsym := lookup_module_symbol_in_file(p, f.module_index, file_index, vname)
+			gsym  := lookup_module_symbol_in_file(p, f.module_index, file_index, vname)
 			if gsym != 0 && (p.symbols[gsym].kind == .Global || p.symbols[gsym].kind == .Const) {
 				if p.symbols[gsym].kind == .Const do gsym = evaluated_constant_target(p, gsym)
 				if p.symbols[gsym].type_id != TYPE_INVALID do return type_default_concrete(p, p.symbols[gsym].type_id)
 				if p.error_count != 0 do return TYPE_INVALID
 			}
-		} else {
-			base\  _name := node_tok_text(p, file_index, n.a - 1)
-			field\ _name := node_tok_text(p, file_index, n.token)
-			base_tid     := TYPE_INVALID
-			if bc != nil {
-				lid, is_loc := body_lookup_local(bc, base_name)
-				if is_loc do base_tid = p.locals[lid].type_id
-			}
-			if base_tid == TYPE_INVALID {
-				if _, imported := lookup_import(p, file_index, base_name, mark_used = false); imported {
-					return resolve_type_node(p, file_index, node)
-				}
-				gsym := lookup_module_symbol_in_file(p, f.module_index, file_index, base_name)
-				if gsym != 0 && (p.symbols[gsym].kind == .Global || p.symbols[gsym].kind == .Const) {
-					if p.symbols[gsym].kind == .Const do gsym = evaluated_constant_target(p, gsym)
-					base_tid = p.symbols[gsym].type_id
-				}
-			}
-			if base_tid != TYPE_INVALID {
-				ensure_type_layout(p, base_tid)
-				if p.types[base_tid].kind == .Pointer && !p.types[base_tid].is_multi {
-					base_tid = p.types[base_tid].element_type
-					ensure_type_layout(p, base_tid)
-				}
-				st := type_unwrap_distinct(p, base_tid)
-				ensure_type_layout(p, st)
-				if p.types[st].kind == .Struct {
-					ft, _, found := lookup_struct_field_deep_any(p, st, field_name)
-					if found do return ft
-				}
-			}
-			if p.parallel_abort do return TYPE_INVALID
+		} else if type, bound := resolve_layout_qualifier(p, file_index, node, bc, n.a - 1, layout_only); bound {
+			return type
 		}
 		return resolve_type_node(p, file_index, node)
 	}
@@ -1919,15 +2008,7 @@ resolve_sizeof_target_type :: proc(p: ^Program, file_index: File_Id, node: u32, 
 	}
 	if n.kind == .Expr_Ident {
 		vname := node_tok_text(p, file_index, n.token)
-		if bc != nil {
-			lid, is_loc := body_lookup_local(bc, vname)
-			if is_loc do return p.locals[lid].type_id
-			lci, is_lc := body_lookup_local_const(bc, vname)
-			if is_lc && bc.local_consts[lci].type_id != TYPE_INVALID {
-				return type_default_concrete(p, bc.local_consts[lci].type_id)
-			}
-		}
-		gsym := lookup_module_symbol_in_file(p, f.module_index, file_index, vname)
+		gsym  := lookup_module_symbol_in_file(p, f.module_index, file_index, vname)
 		if gsym != 0 && (p.symbols[gsym].kind == .Global || p.symbols[gsym].kind == .Const) {
 			if p.symbols[gsym].kind == .Const do gsym = evaluated_constant_target(p, gsym)
 			if p.symbols[gsym].type_id != TYPE_INVALID do return type_default_concrete(p, p.symbols[gsym].type_id)
@@ -1944,9 +2025,7 @@ resolve_sizeof_target_type :: proc(p: ^Program, file_index: File_Id, node: u32, 
 		member    := node_tok_text(p, file_index, n.token)
 		if base_node.kind == .Expr_Ident {
 			base_name := node_tok_text(p, file_index, base_node.token)
-			is_loc    := false
-			if bc != nil do _, is_loc = body_lookup_local(bc, base_name)
-			if !is_loc {
+			if local_reference(p, bc, base_name).kind == .None {
 				tmod, is_imp := lookup_import(p, file_index, base_name)
 				if is_imp {
 					sym := lookup_module_symbol(p, tmod, member)
@@ -1965,34 +2044,12 @@ resolve_sizeof_target_type :: proc(p: ^Program, file_index: File_Id, node: u32, 
 		if base_node.kind == .Expr_Call && p.has_generic_records && call_names_parametric_type(p, file_index, f.module_index, n.a) {
 			base_tid = resolve_type_node(p, file_index, n.a)
 		} else {
-			base_tid = resolve_sizeof_target_type(p, file_index, n.a, bc, layout_only)
+			base_tid = resolve_layout_operand(p, file_index, n.a, bc, layout_only)
 		}
-		if base_tid != TYPE_INVALID {
-			if p.has_generic_records {
-				if argument, found := record_member(p, base_tid, member); found do return argument.type_id
-			}
-			ensure_type_layout(p, base_tid)
-			if p.types[base_tid].kind == .Pointer && !p.types[base_tid].is_multi {
-				base_tid = p.types[base_tid].element_type
-				ensure_type_layout(p, base_tid)
-			}
-			st := type_unwrap_distinct(p, base_tid)
-			ensure_type_layout(p, st)
-			if p.types[st].kind == .Struct {
-				ft, _, found := lookup_struct_field_deep_any(p, st, member)
-				if found do return ft
-			}
-			if p.parallel_abort do return TYPE_INVALID
-			if p.record_scope_count != 0 || p.namespace_extensions != nil {
-				if symbol := record_namespace_member(p, file_index, base_tid, member, n.token); symbol != 0 && p.symbols[symbol].kind == .Type {
-					return resolve_type_reference(p, file_index, node, symbol)
-				}
-			}
-		}
-		return TYPE_INVALID
+		return resolve_layout_member(p, file_index, node, base_tid, member, diagnose = !layout_only)
 	}
 	if n.kind == .Expr_Deref {
-		base_tid := resolve_sizeof_target_type(p, file_index, n.a, bc, layout_only)
+		base_tid := resolve_layout_operand(p, file_index, n.a, bc, layout_only)
 		if base_tid != TYPE_INVALID {
 			ut := type_unwrap_distinct(p, base_tid)
 			ensure_type_layout(p, ut)
@@ -2003,7 +2060,7 @@ resolve_sizeof_target_type :: proc(p: ^Program, file_index: File_Id, node: u32, 
 	if n.kind == .Expr_Index {
 		errors   := p.error_count
 		cycles   := p.cycle_count
-		base_tid := resolve_sizeof_target_type(p, file_index, n.a, bc, layout_only)
+		base_tid := resolve_layout_operand(p, file_index, n.a, bc, layout_only)
 		if base_tid != TYPE_INVALID {
 			ut := type_unwrap_distinct(p, base_tid)
 			ensure_type_layout(p, ut)
@@ -2020,15 +2077,39 @@ resolve_sizeof_target_type :: proc(p: ^Program, file_index: File_Id, node: u32, 
 		return TYPE_INVALID
 	}
 	// A fixed length can need a call's result type without needing the call's value.
-	if layout_only {
-		if typeid_operand_names_type(p, file_index, node, bc) do return resolve_type_node(p, file_index, node)
-		return infer_layout_expression(p, file_index, node, bc)
+	if typeid_operand_names_type(p, file_index, node, bc) do return resolve_type_node(p, file_index, node)
+	return infer_layout_expression(p, file_index, node, bc)
+}
+
+@(private = "file")
+resolve_layout_member :: proc(p: ^Program, file: File_Id, node: u32, base: Type_Id, name: string, diagnose: bool) -> Type_Id {
+	if base == TYPE_INVALID do return TYPE_INVALID
+	record := base
+	if p.types[record].kind == .Pointer && !p.types[record].is_multi do record = p.types[record].element_type
+	record = type_unwrap_distinct(p, record)
+	if p.has_generic_records {
+		// A direct parameter has no field offset and is available before the record layout.
+		if argument, found := record_argument(p, record, name); found do return type_default_concrete(p, argument.type_id)
 	}
-	if bc != nil {
-		et := check_expr(bc, node, TYPE_INVALID)
-		if et != TYPE_INVALID do return type_default_concrete(p, et)
+	token := p.files[file].ast.nodes[node].token
+	if p.record_scope_count != 0 || p.namespace_extensions != nil {
+		errors := p.error_count
+		symbol := record_namespace_member(p, file, record, name, token)
+		if p.error_count != errors do return TYPE_INVALID
+		if symbol != 0 && p.symbols[symbol].kind == .Type do return resolve_type_reference(p, file, node, symbol)
 	}
-	return resolve_type_node(p, file_index, node)
+	if !require_type_layout(p, record) do return TYPE_INVALID
+	if p.types[record].kind == .Struct {
+		if type, _, found := lookup_struct_field_deep_any(p, record, name); found do return type
+		if p.has_generic_records {
+			if argument, found := record_member(p, record, name); found do return type_default_concrete(p, argument.type_id)
+		}
+	}
+	if diagnose && !p.parallel_abort && !p.table_full {
+		program_error_lacks(p, file, token, record, "field", name, "E4094")
+		suggest_field(p, record, name, file)
+	}
+	return TYPE_INVALID
 }
 
 enum_member_by_name :: proc(p: ^Program, enum_type: Type_Id, name: string) -> ^Enum_Value {
@@ -2050,18 +2131,33 @@ lookup_enum_member :: proc(p: ^Program, enum_type: Type_Id, name: string, exact:
 
 resolve_typeid_operand :: proc(p: ^Program, file_index: File_Id, node: u32, bc: ^Body_Checker) -> Type_Id {
 	if node == parser.NO_NODE do return TYPE_INVALID
-	f   := p.files[file_index]
-	n   := f.ast.nodes[node]
-	tid := TYPE_INVALID
-	if (n.kind >= .Type_Named && n.kind <= .Type_Of) || typeid_operand_names_type(p, file_index, node, bc) {
-		tid = resolve_type_node(p, file_index, node)
-	} else {
-		tid = resolve_type_of_value(p, file_index, node, bc)
-	}
+	tid := typeid_operand_type(p, file_index, node, bc)
 	if tid == TYPE_INVALID do return TYPE_INVALID
 	ensure_type_layout(p, tid)
 	tid = canonical_proc_type(p, tid)
-	f.node_types[node] = tid
+	p.files[file_index].node_types[node] = tid
+	return tid
+}
+
+@(private = "file")
+typeid_operand_type :: proc(p: ^Program, file_index: File_Id, node: u32, bc: ^Body_Checker) -> Type_Id {
+	f := p.files[file_index]
+	n := f.ast.nodes[node]
+	if (n.kind == .Expr_Ident && n.b == 0) || (n.kind == .Type_Named && n.a == 0 && !record_application(n)) {
+		name      := node_tok_text(p, file_index, n.token)
+		reference := local_reference(p, bc, name)
+		if type, found := query_using_field(bc, file_index, node, name, reference); found do return type
+		if reference.kind != .None do return read_local_query_type(p, bc, file_index, node, reference)
+	}
+	// A value field can hide a promoted record parameter. Resolve the selector before consuming its type.
+	if (n.kind >= .Type_Named && n.kind <= .Type_Of) || (n.kind != .Expr_Selector && typeid_operand_names_type(p, file_index, node, bc)) {
+		return resolve_type_node(p, file_index, node)
+	}
+	tid := check_type_query_value(p, file_index, node, bc)
+	// A cloned record parameter can bind as a lexical type declaration.
+	if (n.kind == .Expr_Ident || n.kind == .Expr_Selector) && tid == TYPE_TYPEID && node_sym_is_type(f.node_symbols[node]) {
+		return node_sym_type_id(f.node_symbols[node])
+	}
 	return tid
 }
 
@@ -2087,16 +2183,15 @@ typeid_operand_names_type :: proc(p: ^Program, file_index: File_Id, node: u32, b
 	name_node := f.ast.nodes[n.a] if n.kind == .Expr_Call else n
 	if name_node.kind == .Expr_Ident {
 		name := node_tok_text(p, file_index, name_node.token)
-		if bc != nil && bc.file_index == file_index {
-			if _, found := body_lookup_local_binding(bc, name); found do return false
-			if _, found := body_lookup_local_const(bc, name); found do return false
+		body := bc if bc != nil && bc.file_index == file_index else nil
+		if n.kind == .Expr_Call && name == "type_of" && unbound_call_name(p, file_index, body, name_node.token, name) do return true
+		reference := local_reference(p, body, name)
+		if reference.kind != .None {
+			if !local_reference_names_type(p, reference) do return false
+			return n.kind != .Expr_Call || partial_record(p, p.poly_bindings[reference.index].type_id) != nil
 		}
-		if n.kind == .Expr_Call {
-			return name == "type_of" || call_names_parametric_type(p, file_index, f.module_index, node)
-		}
+		if n.kind == .Expr_Call do return call_names_parametric_type(p, file_index, f.module_index, node)
 		if name_node.b != 0 do return false
-		if _, bound := lookup_poly_binding(p, name); bound do return true
-		if _, _, bound := lookup_poly_val_binding(p, name); bound do return false
 		if primitive_type_lookup(name) != TYPE_INVALID do return true
 		symbol := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
 		if symbol != 0 do return p.symbols[symbol].kind == .Type
@@ -2109,9 +2204,7 @@ typeid_operand_names_type :: proc(p: ^Program, file_index: File_Id, node: u32, b
 	base := f.ast.nodes[name_node.a]
 	if base.kind != .Expr_Ident do return false
 	alias := node_tok_text(p, file_index, base.token)
-	if bc != nil && bc.file_index == file_index {
-		if _, found := body_lookup_local_binding(bc, alias); found do return false
-	}
+	if local_reference(p, bc if bc != nil && bc.file_index == file_index else nil, alias).kind != .None do return false
 	target := lookup_import(p, file_index, alias) or_return
 	member := node_tok_text(p, file_index, name_node.token)
 	if n.kind == .Expr_Call && p.modules[target].is_intrinsics {
@@ -2121,20 +2214,55 @@ typeid_operand_names_type :: proc(p: ^Program, file_index: File_Id, node: u32, b
 	return symbol != 0 && p.symbols[symbol].kind == .Type && (n.kind != .Expr_Call || p.symbols[symbol].is_polymorphic)
 }
 
+// The enclosing expression can infer a result from a signature alone, but a query checks the entire operand.
+@(private = "file")
+check_type_query_value :: proc(p: ^Program, file_index: File_Id, node: u32, bc: ^Body_Checker) -> Type_Id {
+	errors := p.error_count
+	tid: Type_Id
+	if bc != nil && bc.file_index == file_index {
+		failures  := bc.reported_dependency_failures
+		inference := bc.infer_call_result
+		bc.infer_call_result = false
+		tid = resolve_type_of_value(p, file_index, node, bc)
+		bc.infer_call_result = inference
+		if bc.reported_dependency_failures != failures do return TYPE_INVALID
+	} else {
+		tid = resolve_type_of_value(p, file_index, node, bc)
+	}
+	return tid if p.error_count == errors else TYPE_INVALID
+}
+
 resolve_type_of_value :: proc(p: ^Program, file_index: File_Id, node: u32, bc: ^Body_Checker) -> Type_Id {
 	if node == parser.NO_NODE do return TYPE_INVALID
 	if bc == nil || bc.file_index != file_index {
 		return check_module_operand(p, file_index, node, unevaluated = true)
 	}
-	previous := bc.unevaluated_operand
+	previous         := bc.unevaluated_operand
+	previous_inquiry := bc.type_inquiry
+	value_read       := begin_ordered_value_read(bc)
+	bc.type_inquiry   = true
+	query := bc.ordered_operand_type
+	reads := bc.frame_input.reads
+	bc.frame_input.reads   = {}
 	bc.unevaluated_operand = true
-	defer bc.unevaluated_operand = previous
-	return type_default_concrete(p, check_expr(bc, node, TYPE_INVALID))
+	if initializer_operator_query(bc) != nil do bc.ordered_operand_type = nil
+	first_symbol := p.symbol_count
+	defer {
+		retire_inquiry_procedures(p, first_symbol)
+		bc.frame_input.reads    = reads
+		bc.unevaluated_operand  = previous
+		bc.type_inquiry         = previous_inquiry
+		bc.ordered_operand_type = query
+	}
+	result := type_default_concrete(p, check_expr(bc, node, TYPE_INVALID, settle_integer_width = true))
+	if result != TYPE_INVALID do discard_ordered_value_read(value_read)
+	return result
 }
 
 // Keep the module-scope checker off the recursive expression stack.
 @(private)
-check_module_operand :: proc(p: ^Program, file_index: File_Id, node: u32, unevaluated: bool, expected := TYPE_INVALID, constant_initializer := false, length_operand := false) -> Type_Id {
+check_module_operand :: proc(p: ^Program, file_index: File_Id, node: u32, unevaluated: bool, expected := TYPE_INVALID, constant_initializer := false,
+	length_operand := false, skipped_choice: ^Skipped_Choice = nil) -> Type_Id {
 	if p.parallel_mode {
 		p.parallel_abort = true
 		return TYPE_INVALID
@@ -2146,7 +2274,9 @@ check_module_operand :: proc(p: ^Program, file_index: File_Id, node: u32, uneval
 	p.active_bc       = &bc
 	defer p.active_bc = previous
 	result: Type_Id
-	if unevaluated {
+	if skipped_choice != nil {
+		result = check_skipped_constant_operand(&bc, node, expected, skipped_choice)
+	} else if unevaluated {
 		result = resolve_type_of_value(p, file_index, node, &bc)
 	} else if constant_initializer {
 		if p.checking_probe do bc.constant_check = .Probe_Type
@@ -2179,26 +2309,44 @@ type_name_unknown :: proc(p: ^Program, file_index: File_Id, token: u32, module_i
 	suggest_file_name(p, module_index, file_index, name)
 }
 
+// Type syntax and expression syntax share the same two operations and argument rules.
 @(private)
-resolve_procedure_parameter_type :: proc(p: ^Program, file: File_Id, token, arguments: u32, diagnose := true) -> Type_Id {
-	source := p.files[file]
-	index  := source.ast.nodes[arguments].next if arguments != parser.NO_NODE else parser.NO_NODE
-	if index == parser.NO_NODE {
-		if diagnose do program_error(p, file, token, "type_proc_parameter_type takes a procedure type and a constant index", "E6011")
-		return TYPE_INVALID
+resolve_intrinsic_type :: proc(p: ^Program, file: File_Id, node, operation: u32) -> Type_Id {
+	call := &p.files[file].ast.nodes[node]
+	if operation == BUILTIN_TYPE_PROC_PARAM_TYPE {
+		return resolve_procedure_parameter_type(p, file, call.token, call.b)
 	}
+	type := resolve_type_node(p, file, call.b)
+	if type == TYPE_INVALID do return TYPE_INVALID
+	result := eval_type_elem_type(p, type)
+	if result == TYPE_INVALID {
+		program_error(p, file, call.token, "type_elem_type requires a pointer, slice, array, or #simd type", "E6018")
+	}
+	return result
+}
+
+@(private)
+resolve_procedure_parameter_type :: proc(p: ^Program, file: File_Id, token, arguments: u32) -> Type_Id {
+	source    := p.files[file]
+	index     := source.ast.nodes[arguments].next
 	cycles    := p.cycle_count
+	errors    := p.error_count
 	procedure := resolve_type_node(p, file, arguments)
 	if type_dimension_unavailable(p, cycles) do return TYPE_INVALID
-	position := eval_const_typed(p, file, index)
-	if type_dimension_unavailable(p, cycles) do return TYPE_INVALID
-	if !position.ok {
-		if diagnose do program_error(p, file, source.ast.nodes[index].token, "type_proc_parameter_type requires a constant integer index", "E6012")
+
+	// An invalid procedure type does not prevent an independent index diagnostic.
+	index_errors := p.error_count
+	position     := eval_const_typed(p, file, index)
+	if type_dimension_unavailable(p, cycles) || p.error_count != index_errors do return TYPE_INVALID
+	if !position.ok || !type_is_integer(p, position.type_id) {
+		program_error(p, file, source.ast.nodes[index].token, "type_proc_parameter_type requires a constant integer index", "E6012")
 		return TYPE_INVALID
 	}
-	result := eval_type_proc_parameter_type(p, procedure, position.value) if type_dimension_fits_int(p, position) else TYPE_INVALID
-	if type_dimension_unavailable(p, cycles) do return TYPE_INVALID
-	if diagnose && result == TYPE_INVALID {
+	if procedure == TYPE_INVALID || p.error_count != errors do return TYPE_INVALID
+
+	result := eval_type_proc_parameter_type(p, procedure, position.value) if constant_fits_int(p, position) else TYPE_INVALID
+	if type_dimension_unavailable(p, cycles) || p.error_count != errors do return TYPE_INVALID
+	if result == TYPE_INVALID {
 		program_error(p, file, token, "type_proc_parameter_type requires a procedure type and valid parameter index", "E6013")
 	}
 	return result
@@ -2222,13 +2370,11 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 	}
 	if n.kind == .Type_Named {
 		name := node_tok_text(p, file_index, n.token)
-		if n.a == 0 && !record_application(n^) {
-			bound, is_bound := lookup_poly_binding(p, name, file_index, node)
-			if is_bound do return require_complete_record(p, file_index, n.token, bound)
-		}
-		if n.a == 0 && record_application(n^) {
-			if bound, found := lookup_poly_binding(p, name, file_index, node); found {
-				if fixed := partial_record(p, bound); fixed != nil do return resolve_poly_struct_call(p, fixed.poly_origin_sym, n.b, file_index, n.token, fixed)
+		if n.a == 0 {
+			body      := local_scope_body(p, file_index)
+			reference := local_reference(p, body, name)
+			if reference.kind != .None {
+				return resolve_local_type_reference(p, body, file_index, node, n.b, name, reference, record_application(n^))
 			}
 		}
 		sym        := u32(0)
@@ -2253,7 +2399,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 					program_error_named_two(p, file_index, n.token, "the structure ", mod_alias, " has no type ", name, "", "E6264")
 					return TYPE_INVALID
 				}
-				if record_application(n^) && p.symbols[sym].is_polymorphic do return apply_generic_record(p, sym, n.b, file_index, n.token)
+				if record_application(n^) && p.symbols[sym].is_polymorphic do return apply_generic_record(p, sym, file_index, node)
 				if record_application(n^) || p.symbols[sym].is_polymorphic {
 					program_error_named(p, file_index, n.token, "invalid type arguments for ", name, "", "E6265")
 					return TYPE_INVALID
@@ -2267,21 +2413,10 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 				return TYPE_INVALID
 			}
 			if p.modules[target_mod].is_intrinsics {
-				if name == "type_proc_parameter_type" {
-					return resolve_procedure_parameter_type(p, file_index, n.token, n.b)
-				}
-				if name == "type_elem_type" {
-					if n.b == parser.NO_NODE {
-						program_error(p, file_index, n.token, "type_elem_type takes one type", "E6014")
-						return TYPE_INVALID
-					}
-					et  := resolve_type_node(p, file_index, n.b)
-					res := eval_type_elem_type(p, et)
-					if res == TYPE_INVALID {
-						program_error(p, file_index, n.token, "type_elem_type requires a pointer, slice, array, or #simd type", "E6018")
-						return TYPE_INVALID
-					}
-					return res
+				operation := intrinsic_lookup(name)
+				if operation == BUILTIN_TYPE_PROC_PARAM_TYPE || operation == BUILTIN_TYPE_ELEM_TYPE {
+					if !check_builtin_arguments(p, file_index, node, operation) do return TYPE_INVALID
+					return resolve_intrinsic_type(p, file_index, node, operation)
 				}
 			}
 			declaration := namespace_declaration(p, file_index, target_mod, 0, name)
@@ -2321,7 +2456,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 				return TYPE_INVALID
 			}
 			syntax_record_use(p, file_index, node, sym)
-			return apply_generic_record(p, sym, n.b, file_index, n.token)
+			return apply_generic_record(p, sym, file_index, node)
 		}
 		if p.symbols[sym].is_polymorphic {
 			if implicit, inferred := implicit_record(f, n.token); inferred && implicit.template == sym {
@@ -2331,9 +2466,10 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 		return resolve_type_reference(p, file_index, node, sym)
 	}
 	if n.kind == .Expr_Ident {
-		name := node_tok_text(p, file_index, n.token)
-		bound, is_bound := lookup_poly_binding(p, name, file_index, node)
-		if is_bound do return require_complete_record(p, file_index, n.token, bound)
+		name      := node_tok_text(p, file_index, n.token)
+		body      := local_scope_body(p, file_index)
+		reference := local_reference(p, body, name)
+		if reference.kind != .None do return resolve_local_type_reference(p, body, file_index, node, parser.NO_NODE, name, reference, false)
 		prim := primitive_type_lookup(name)
 		if prim != TYPE_INVALID do return prim
 		sym := lexical_symbol(p, file_index, n.token, name)
@@ -2373,14 +2509,19 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 	}
 	if n.kind == .Expr_Call {
 		// Parameterized type in expression position: `Pair(int, f64)` or `mod.Pair(int, f64)`.
+		if !check_arguments_without_spread(p, file_index, n.b) do return TYPE_INVALID
 		callee := f.ast.nodes[n.a]
 		sym    := u32(0)
 		if callee.kind == .Expr_Ident {
-			cname := node_tok_text(p, file_index, callee.token)
-			if bound, found := lookup_poly_binding(p, cname); found {
-				if fixed := partial_record(p, bound); fixed != nil do return resolve_poly_struct_call(p, fixed.poly_origin_sym, n.b, file_index, n.token, fixed)
+			cname     := node_tok_text(p, file_index, callee.token)
+			body      := local_scope_body(p, file_index)
+			reference := local_reference(p, body, cname)
+			if reference.kind != .None {
+				return resolve_local_type_reference(p, body, file_index, n.a, n.b, cname, reference, true)
 			}
-			if cname == "type_of" && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE {
+			if cname == "type_of" && unbound_call_name(p, file_index, body, callee.token, cname) {
+				if !check_builtin_arguments(p, file_index, node, BUILTIN_TYPE_OF) do return TYPE_INVALID
+				f.node_symbols[n.a] = BUILTIN_SYMBOL_BASE + BUILTIN_TYPE_OF
 				return resolve_type_of_value(p, file_index, n.b, p.active_bc)
 			}
 			if cname == "Atomic" && n.b != parser.NO_NODE {
@@ -2399,22 +2540,10 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 			target_mod, imp_ok := lookup_import(p, file_index, mod_alias)
 			if imp_ok {
 				if p.modules[target_mod].is_intrinsics {
-					iname := node_tok_text(p, file_index, callee.token)
-					if iname == "type_proc_parameter_type" {
-						return resolve_procedure_parameter_type(p, file_index, n.token, n.b)
-					}
-					if iname == "type_elem_type" {
-						if n.b == parser.NO_NODE {
-							program_error(p, file_index, n.token, "type_elem_type takes one type", "E6014")
-							return TYPE_INVALID
-						}
-						et  := resolve_type_node(p, file_index, n.b)
-						res := eval_type_elem_type(p, et)
-						if res == TYPE_INVALID {
-							program_error(p, file_index, n.token, "type_elem_type requires a pointer, slice, array, or #simd type", "E6018")
-							return TYPE_INVALID
-						}
-						return res
+					operation := intrinsic_lookup(node_tok_text(p, file_index, callee.token))
+					if operation == BUILTIN_TYPE_PROC_PARAM_TYPE || operation == BUILTIN_TYPE_ELEM_TYPE {
+						if !check_builtin_arguments(p, file_index, node, operation) do return TYPE_INVALID
+						return resolve_intrinsic_type(p, file_index, node, operation)
 					}
 				}
 				sym = lookup_module_symbol(p, target_mod, node_tok_text(p, file_index, callee.token))
@@ -2426,7 +2555,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 			return TYPE_INVALID
 		}
 		syntax_record_use(p, file_index, n.a, sym)
-		return apply_generic_record(p, sym, n.b, file_index, n.token)
+		return apply_generic_record(p, sym, file_index, node)
 	}
 	if n.kind == .Type_Rel_Pointer || n.kind == .Type_Rel_Slice {
 		base_t := resolve_element_type(p, file_index, n.a)
@@ -2509,6 +2638,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 		// `[Enum][]T` remains an enumerated fixed array of `[]T` slices.
 		if (n.flags & (parser.NODE_FLAG_INFERRED_ARRAY | parser.NODE_FLAG_SOA)) == 0 && n.b != parser.NO_NODE && f.ast.nodes[n.b].kind == .Type_Slice && (f.ast.nodes[n.b].flags & (parser.NODE_FLAG_SOA | parser.NODE_FLAG_VARIADIC)) == 0 {
 			key_tid, is_key_type := try_resolve_slice_key_type(p, file_index, n.a)
+			if is_key_type && key_tid == TYPE_INVALID do return TYPE_INVALID
 			if is_key_type && p.types[key_tid].kind != .Enum {
 				if !type_is_valid_slice_key(p, key_tid) {
 					program_error(p, file_index, n.token, "typed slice key must be a distinct integer type", "E6020")
@@ -2544,8 +2674,14 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 		}
 		errors_before := p.error_count
 		cycles_before := p.cycle_count
-		length        := eval_const_typed(p, file_index, n.a)
-		if type_dimension_unavailable(p, cycles_before) do return TYPE_INVALID
+		body         := p.active_bc
+		dependencies := body.reported_dependency_failures if body != nil else 0
+		ready        := prepare_constant_projection_operand(p, file_index, n.a)
+		length       := eval_const_typed(p, file_index, n.a) if ready else Constant_Int {}
+		if !length.ok && body != nil && body.type_inquiry {
+			if query := ordered_operand_request(body); query != nil && ordered_operand_pending(query.input) do return TYPE_INVALID
+		}
+		if type_dimension_unavailable(p, cycles_before) || (body != nil && body.reported_dependency_failures != dependencies) do return TYPE_INVALID
 		len_val, len_ok := length.value, length.ok
 		high     := constant_wide_high(p, length)
 		negative := (high >> 63 != 0) != constant_integer_extended(p, length, high)
@@ -2600,7 +2736,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 			count  := eval_const_typed(p, file_index, n.a)
 			if type_dimension_unavailable(p, cycles) do return TYPE_INVALID
 			lanes = count.value
-			if !type_dimension_fits_int(p, count) || lanes <= 0 || (lanes & (lanes - 1)) != 0 || lanes > 64 {
+			if !constant_fits_int(p, count) || lanes <= 0 || (lanes & (lanes - 1)) != 0 || lanes > 64 {
 				program_error(p, file_index, n.token, "#simd lane count must be a power of two (2, 4, 8, 16, 32, or 64)", "E6027")
 				return TYPE_INVALID
 			}
@@ -2626,7 +2762,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 				program_error(p, file_index, n.token, "bit_set range bounds must be constant integers", "E6029")
 				return TYPE_INVALID
 			}
-			if !type_dimension_fits_int(p, low) || !type_dimension_fits_int(p, high) {
+			if !constant_fits_int(p, low) || !constant_fits_int(p, high) {
 				program_error(p, file_index, n.token, "bit_set range bounds must fit in int", "E6029")
 				return TYPE_INVALID
 			}
@@ -2687,6 +2823,29 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 	return TYPE_INVALID
 }
 
+@(private = "file")
+resolve_local_type_reference :: proc(p: ^Program, body: ^Body_Checker, file: File_Id, node, arguments: u32, name: string,
+	reference: Local_Reference, application: bool) -> Type_Id {
+	token := p.files[file].ast.nodes[node].token
+	if !local_reference_names_type(p, reference) {
+		if local_reference_type(p, body, reference) != TYPE_INVALID {
+			program_error_named(p, file, token, "", name, " is not a type", "E6009")
+		} else if body != nil {
+			body_read_failed_binding(body)
+		}
+		return TYPE_INVALID
+	}
+	binding := &p.poly_bindings[reference.index]
+	record_poly_reference(p, file, node, binding)
+	if binding.type_id == TYPE_INVALID do return TYPE_INVALID
+	if !application do return require_complete_record(p, file, token, binding.type_id)
+	if fixed := partial_record(p, binding.type_id); fixed != nil {
+		return resolve_poly_struct_call(p, fixed.poly_origin_sym, arguments, file, node, fixed)
+	}
+	program_error(p, file, token, "type is not polymorphic", "E6016")
+	return TYPE_INVALID
+}
+
 // A type ID can represent several declarations. Keep the symbol chosen for this name.
 record_type_reference :: proc(p: ^Program, file_index: File_Id, node, symbol: u32) {
 	if len(p.syntax_uses) == 0 || symbol == 0 || p.symbols[symbol].is_polymorphic do return
@@ -2721,7 +2880,7 @@ resolve_type_symbol :: proc(p: ^Program, sym_id: u32) -> Type_Id {
 		return TYPE_INVALID
 	}
 	if sym.type_id != TYPE_INVALID || sym.checked do return sym.type_id
-	if p.poly_binding_count > 0 || p.local_const_count > 0 {
+	if p.poly_binding_count > 0 || p.local_const_count > 0 || p.inherited_constants != nil {
 		return resolve_type_symbol_isolated(p, sym_id)
 	}
 	if sym.const_busy {
@@ -2780,8 +2939,8 @@ resolve_proc_signature :: proc(p: ^Program, file_index: File_Id, params_list: u3
 	return resolve_proc_signature_masked(p, file_index, params_list, returns_list, nil, calling_convention, abi_id, false)
 }
 
-resolve_proc_signature_abi :: proc(p: ^Program, file_index: File_Id, params_list: u32, returns_list: u32, calling_convention: Calling_Convention, abi_id: Abi_Id, canonical: bool = false, is_pure: bool = false) -> Type_Id {
-	return resolve_proc_signature_masked(p, file_index, params_list, returns_list, nil, calling_convention, abi_id, canonical, is_pure)
+resolve_proc_signature_abi :: proc(p: ^Program, file_index: File_Id, params_list: u32, returns_list: u32, calling_convention: Calling_Convention, abi_id: Abi_Id, canonical: bool = false, is_pure: bool = false, parameter_owner: u32 = 0) -> Type_Id {
+	return resolve_proc_signature_masked(p, file_index, params_list, returns_list, nil, calling_convention, abi_id, canonical, is_pure, parameter_owner = parameter_owner)
 }
 
 procedure_signature_set_declaration :: proc(p: ^Program, type_id: Type_Id, symbol: u32) {
@@ -2790,116 +2949,172 @@ procedure_signature_set_declaration :: proc(p: ^Program, type_id: Type_Id, symbo
 	returns.metadata = (returns.metadata & PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS) | symbol
 }
 
-proc_type_has_param_notes :: proc(p: ^Program, tid: Type_Id) -> bool {
-	if !type_id_valid(p, tid) do return false
-	pt := p.types[tid]
-	if pt.kind != .Proc do return false
+// A literal gets its symbol after its signature resolves. Closure signatures share the parameter metadata.
+literal_parameter_position_owner :: proc(p: ^Program, type_id: Type_Id, symbol: u32) -> bool {
+	signature := &p.types[type_id]
 
-	for k in u32(0)..<pt.field_count {
-		fld := p.fields[pt.first_field + k]
-		if fld.metadata != nil && fld.metadata.note_list != parser.NO_NODE do return true
+	for &field in p.fields[signature.first_field:signature.first_field + signature.field_count] {
+		if .Has_Default not_in field.flags || .Caller_Location in field.flags || .Scope_Caller in field.flags || .Variadic in field.flags do continue
+		if field.metadata == nil {
+			field.metadata = field_metadata(p, field.file_index, field.name_token, parser.NO_NODE, parameter_position_owner = symbol)
+			if field.metadata == nil do return false
+		} else {
+			field.metadata.parameter_position_owner = symbol
+		}
+	}
+
+	return true
+}
+
+@(private)
+fields_have_notes :: proc(p: ^Program, info: ^Type_Info) -> bool {
+	for k in u32(0)..<info.field_count {
+		fld := p.fields[info.first_field + k]
+		if fld.metadata != nil && fld.metadata.notes.note_list != parser.NO_NODE do return true
+	}
+
+	if info.kind == .Proc || info.kind == .Closure {
+		results := info.kind_data.procedure_returns
+
+		for field in p.fields[results.first_field:results.first_field + results.count] {
+			if field.metadata != nil && field.metadata.notes.note_list != parser.NO_NODE do return true
+		}
 	}
 
 	return false
 }
 
-canonical_proc_type :: proc(p: ^Program, tid: Type_Id) -> Type_Id {
+canonical_proc_type :: proc(p: ^Program, tid: Type_Id, create := true) -> Type_Id {
 	if !type_id_valid(p, tid) do return tid
-	pt := &p.types[tid]
-	if pt.kind != .Proc || pt.is_canonical_proc || proc_type_has_param_notes(p, tid) do return tid
-	return intern_canonical_proc(p, pt)
+	signature := &p.types[tid]
+	if signature.kind != .Proc && signature.kind != .Closure do return tid
+	if signature.is_canonical_proc || fields_have_notes(p, signature) do return tid
+	return intern_callable_shape(p, tid, signature.kind, create)
 }
 
+// A thunk can change the representation without changing the user parameters.
 @(private = "file")
-intern_canonical_proc :: proc(p: ^Program, pt: ^Type_Info) -> Type_Id {
-	pt_contextless := pt.calling_convention == .Contextless
-	h_acc := hash_mix_u64(TYPE_HASH_CANON_PROC, u64(pt.abi_id) | (u64(1) << CANON_PROC_CVARARG_SHIFT if pt.is_c_vararg else u64(0)) | (u64(1) << CANON_PROC_NORETURN_SHIFT if pt.is_noreturn else u64(0)) | (u64(1) << CANON_PROC_PURE_SHIFT if pt.is_pure else u64(0)) | (u64(1) << CANON_PROC_CONTEXTLESS_SHIFT if pt_contextless else u64(0)))
-	h_acc  = hash_mix_u64(h_acc, u64(pt.field_count) | (u64(pt.kind_data.procedure_returns.count) << 32))
+same_callable_shape :: proc(p: ^Program, left, right: ^Type_Info) -> bool {
+	if !proc_abi_assignable(left, right) || left.is_c_vararg != right.is_c_vararg ||
+	left.is_noreturn != right.is_noreturn || left.is_pure != right.is_pure do return false
+	left\  _results := left.kind_data.procedure_returns
+	right\ _results := right.kind_data.procedure_returns
+	if left.field_count != right.field_count || left_results.count != right_results.count do return false
 
-	for k in u32(0)..<pt.field_count {
-		pf    := &p.fields[pt.first_field + k]
-		flags := (u64(1) if .Variadic in pf.flags else u64(0)) | (u64(2) if .C_Vararg in pf.flags else u64(0)) | (u64(4) if .Any_Integer in pf.flags else u64(0))
-		h_acc  = hash_mix_u64(h_acc, u64(pf.type_id) | (flags << 32))
+	for index in u32(0)..<left.field_count {
+		first  := &p.fields[left.first_field + index]
+		second := &p.fields[right.first_field + index]
+		if first.type_id != second.type_id || (first.flags & PROCEDURE_TYPE_FIELD_FLAGS) != (second.flags & PROCEDURE_TYPE_FIELD_FLAGS) do return false
 	}
 
-	for k in u32(0)..<pt.kind_data.procedure_returns.count {
-		h_acc = hash_mix_u64(h_acc, u64(p.fields[pt.kind_data.procedure_returns.first_field + k].type_id))
+	for index in u32(0)..<left_results.count {
+		if p.fields[left_results.first_field + index].type_id != p.fields[right_results.first_field + index].type_id do return false
 	}
 
-	h    := hash_finalize_u32(h_acc)
+	return true
+}
+
+// Exact comparison for a procedure argument or expected procedure type. Names and defaults do not participate.
+same_callable_type :: proc(p: ^Program, left_id, right_id: Type_Id) -> bool {
+	if left_id == right_id do return true
+	if !type_id_valid(p, left_id) || !type_id_valid(p, right_id) do return false
+	left  := &p.types[left_id]
+	right := &p.types[right_id]
+	if left.kind != right.kind do return false
+	if left.kind != .Proc && left.kind != .Closure do return false
+	if fields_have_notes(p, left) || fields_have_notes(p, right) do return false
+	return same_callable_shape(p, left, right)
+}
+
+// Only the signature contributes to the new type. Usage marks and layout checks belong to the old type.
+@(private = "file")
+callable_type :: proc(p: ^Program, source: ^Type_Info, kind: Type_Kind, entry: Type_Id, first: u32,
+	results: Type_Procedure_Returns, canonical: bool) -> Type_Info {
+	pointer_size := u32(program_pointer_size(p))
+	return {
+		.kind,
+		calling_convention = source.calling_convention,
+		abi_id      = source.abi_id,
+		is_c_vararg = source.is_c_vararg,
+		is_noreturn = source.is_noreturn,
+		is_pure     = source.is_pure,
+		is_canonical_proc = canonical,
+		size         = 16 if kind == .Closure else pointer_size,
+		align        = 8 if kind == .Closure else pointer_size,
+		element_type = entry,
+		first_field  = first,
+		field_count  = source.field_count,
+		kind_data    = {procedure_returns = results},
+		layout_done  = true,
+	}
+}
+
+// A closure and its hidden entry must be ready before any worker finds the closure.
+intern_callable_shape :: proc(p: ^Program, signature: Type_Id, kind: Type_Kind, create := true) -> Type_Id {
+	if !type_id_valid(p, signature) do return TYPE_INVALID
+	source  := &p.types[signature]
+	results := source.kind_data.procedure_returns
+	closure := kind == .Closure
+	domain  := TYPE_HASH_CANON_CLOSURE if closure else TYPE_HASH_CANON_PROC
+	flags   := u64(source.abi_id)
+	if source.is_c_vararg do flags |= u64(1) << CANON_PROC_CVARARG_SHIFT
+	if source.is_noreturn do flags |= u64(1) << CANON_PROC_NORETURN_SHIFT
+	if source.is_pure do flags |= u64(1) << CANON_PROC_PURE_SHIFT
+	if source.calling_convention == .Contextless do flags |= u64(1) << CANON_PROC_CONTEXTLESS_SHIFT
+	hash := hash_mix_u64(domain, flags)
+	hash  = hash_mix_u64(hash, u64(source.field_count) | (u64(results.count) << 32))
+
+	for field in p.fields[source.first_field:source.first_field + source.field_count] {
+		attributes := u64(0)
+		if .Variadic in field.flags do attributes |= 1
+		if .C_Vararg in field.flags do attributes |= 2
+		if .Any_Integer in field.flags do attributes |= 4
+		hash = hash_mix_u64(hash, u64(field.type_id) | (attributes << 32))
+	}
+
+	for field in p.fields[results.first_field:results.first_field + results.count] {
+		hash = hash_mix_u64(hash, u64(field.type_id))
+	}
+
+	key  := hash_finalize_u32(hash)
 	step := 0
 
 	for {
-		cand := type_intern_next(p.type_intern_table, h, &step)
-		if cand == TYPE_INVALID do break
-		et := &p.types[cand]
-		if et.kind == .Proc && et.is_canonical_proc && et.abi_id == pt.abi_id && (et.calling_convention == .Contextless) == pt_contextless && et.is_c_vararg == pt.is_c_vararg && et.is_noreturn == pt.is_noreturn && et.is_pure == pt.is_pure && et.field_count == pt.field_count && et.kind_data.procedure_returns.count == pt.kind_data.procedure_returns.count {
-			same := true
-
-			for k in u32(0)..<pt.field_count {
-				pf := &p.fields[pt.first_field + k]
-				ef := &p.fields[et.first_field + k]
-				if ef.type_id != pf.type_id || (ef.flags & PROCEDURE_TYPE_FIELD_FLAGS) != (pf.flags & PROCEDURE_TYPE_FIELD_FLAGS) {
-					same = false
-					break
-				}
-			}
-
-			if same {
-				for k in u32(0)..<pt.kind_data.procedure_returns.count {
-					if p.fields[et.kind_data.procedure_returns.first_field + k].type_id != p.fields[pt.kind_data.procedure_returns.first_field + k].type_id {
-						same = false
-						break
-					}
-				}
-
-				if same do return cand
-			}
-		}
+		candidate := type_intern_next(p.type_intern_table, key, &step)
+		if candidate == TYPE_INVALID do break
+		info := &p.types[candidate]
+		if info.kind == kind && info.is_canonical_proc && same_callable_shape(p, info, source) do return candidate
 	}
 
+	if !create do return TYPE_INVALID
 	if p.parallel_mode {
 		p.parallel_abort = true
 		return TYPE_INVALID
 	}
-	ret_count := pt.kind_data.procedure_returns.count
-	id, first_param, ok := type_intern_add(p, p, int(pt.field_count) + int(ret_count))
+	field_count     := int(source.field_count) + int(results.count)
+	entry_fields    := field_count + 1 if closure else 0
+	base, start, ok := type_intern_add(p, p, field_count + entry_fields, 2 if closure else 1)
 	if !ok do return TYPE_INVALID
+	id    := Type_Id(u32(base) + 1) if closure else base
+	entry := base if closure else TYPE_INVALID
+	first := start + u32(entry_fields)
 
-	for k in u32(0)..<pt.field_count {
-		pf := &p.fields[pt.first_field + k]
-		p.fields[first_param + k] = Field_Info {
-			type_id = pf.type_id,
-			flags   = pf.flags & PROCEDURE_TYPE_FIELD_FLAGS,
-		}
+	for index in u32(0)..<source.field_count {
+		field := &p.fields[source.first_field + index]
+		p.fields[first + index] = Field_Info {type_id = field.type_id, flags = field.flags & PROCEDURE_TYPE_FIELD_FLAGS}
 	}
 
-	first_ret := first_param + pt.field_count
+	first_result := first + source.field_count
 
-	for k in u32(0)..<ret_count {
-		rf := &p.fields[pt.kind_data.procedure_returns.first_field + k]
-		p.fields[first_ret + k] = Field_Info {
-			type_id = rf.type_id,
-		}
+	for index in u32(0)..<results.count {
+		p.fields[first_result + index] = Field_Info {type_id = p.fields[results.first_field + index].type_id}
 	}
 
-	ptr_size := u32(program_pointer_size(p))
-	p.types[id] = Type_Info {
-		kind = .Proc,
-		calling_convention = pt.calling_convention,
-		abi_id      = pt.abi_id,
-		is_c_vararg = pt.is_c_vararg,
-		is_noreturn = pt.is_noreturn,
-		is_pure     = pt.is_pure,
-		is_canonical_proc = true,
-		size        = ptr_size,
-		align       = ptr_size,
-		first_field = first_param,
-		field_count = pt.field_count,
-		kind_data   = {procedure_returns = {first_field = first_ret, count = pt.kind_data.procedure_returns.count, type_id = pt.kind_data.procedure_returns.type_id}},
-		layout_done = true,
-	}
-	type_intern_insert(p, h, id)
+	results.first_field = first_result
+	results.metadata    = 0
+	p.types[id]         = callable_type(p, source, kind, entry, first, results, true)
+	if closure do write_closure_fn_proc(p, p.types[id], entry, start)
+	type_intern_insert(p, key, id)
 	return id
 }
 
@@ -3205,7 +3420,7 @@ signature_fields_grow :: proc(p: ^Program, file_index: File_Id, list: u32, curre
 	return grown
 }
 
-resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_list: u32, returns_list: u32, comptime_mask: []bool, calling_convention: Calling_Convention = .Formula, abi_id_in: Abi_Id = ABI_UNSPECIFIED, canonical: bool = false, is_pure: bool = false, specialization: ^Specialization = nil, declaring_scope: ^^Nested_Scope = nil) -> Type_Id {
+resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_list: u32, returns_list: u32, comptime_mask: []bool, calling_convention: Calling_Convention = .Formula, abi_id_in: Abi_Id = ABI_UNSPECIFIED, canonical: bool = false, is_pure: bool = false, specialization: ^Specialization = nil, declaring_scope: ^^Nested_Scope = nil, closure_environment := false, parameter_owner: u32 = 0) -> Type_Id {
 	abi_id := abi_id_in
 	if abi_id == ABI_UNSPECIFIED {
 		abi_id = abi_id_for_convention(p, calling_convention)
@@ -3222,6 +3437,7 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 	defer p.signature_parameters = outer_signature
 	has_c_vararg      := false
 	has_call_metadata := false
+	has_notes         := false
 	param_count       := u32(0)
 	raw_idx := u32(0)
 	cur     := params_list
@@ -3246,6 +3462,7 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 			parameter^      = Signature_Field {node = cur}
 			parameter.named = fn.token != 0 && (fn.flags & parser.NODE_FLAG_NAMED_RETURN != 0 || fn.a == parser.NO_NODE || fn.token != f.ast.nodes[fn.a].token)
 			if parameter.named || fn.b != parser.NO_NODE do has_call_metadata = true
+			if parser.attribute_notes(f.ast.nodes, fn.attribute_metadata) != parser.NO_NODE do has_notes = true
 			is_cvar := (fn.flags & parser.NODE_FLAG_C_VARARG) != 0 || (fn.a != parser.NO_NODE && (f.ast.nodes[fn.a].flags & parser.NODE_FLAG_C_VARARG) != 0)
 			if is_cvar {
 				if fn.next != parser.NO_NODE {
@@ -3310,6 +3527,7 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 			if ret_count == u32(len(results)) do break
 		}
 		if fn.b != parser.NO_NODE do has_call_metadata = true
+		if parser.attribute_notes(f.ast.nodes, fn.attribute_metadata) != parser.NO_NODE do has_notes = true
 		result_type := infer_default_param_type(p, file_index, fn.b) if fn.a == parser.NO_NODE && fn.b != parser.NO_NODE else resolve_type_node(p, file_index, fn.a)
 		if declaration_type_blocked(p) do return TYPE_INVALID
 		results[ret_count] = Signature_Field {node = cur, type_id = result_type}
@@ -3323,11 +3541,14 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 	}
 
 	if p.waiting_mode && p.waiting_hit do return TYPE_INVALID
-	// Intern explicit procedure types without letting one signature supply another signature's names or defaults.
-	// Only the forms without call metadata can also serve as canonical types.
-	is_canonical   := canonical && !has_call_metadata
+	check_abi := abi_signature_needs_check(p, abi_id, calling_convention)
+	pending := check_abi && (abi_signature_layout_borrowed(p) ||
+		abi_signature_fields_pending(p, parameters[:param_count]) || abi_signature_fields_pending(p, results[:ret_count]))
+	// A pending check still owns its source fields. A closure will intern its public type after checking with its environment.
+	intern         := canonical && !has_notes && !pending && !(check_abi && closure_environment)
+	is_canonical   := intern && !has_call_metadata
 	signature_hash := u32(0)
-	if canonical {
+	if intern {
 		is_contextless := calling_convention == .Contextless
 		h_acc := hash_mix_u64(TYPE_HASH_CANON_PROC, u64(abi_id) | (u64(1) << CANON_PROC_CVARARG_SHIFT if has_c_vararg else u64(0)) | (u64(1) << CANON_PROC_NORETURN_SHIFT if is_noreturn else u64(0)) | (u64(1) << CANON_PROC_PURE_SHIFT if is_pure else u64(0)) | (u64(1) << CANON_PROC_CONTEXTLESS_SHIFT if is_contextless else u64(0)))
 		h_acc  = hash_mix_u64(h_acc, u64(param_count) | (u64(ret_count) << 32))
@@ -3400,7 +3621,7 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 	id: Type_Id
 	first_param: u32
 	ok: bool
-	if canonical {
+	if intern {
 		id, first_param, ok = type_intern_add(p, p, field_count, type_count)
 	} else {
 		id, first_param, ok = type_fields_add(p, field_count, type_count)
@@ -3408,7 +3629,7 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 	if !ok do return TYPE_INVALID
 	has_default_expressions := false
 	scope_captured := false
-	default_scope: ^Nested_Scope
+	declaration_scope: ^Nested_Scope
 
 	for i in 0..<param_count {
 		parameter := parameters[i]
@@ -3430,20 +3651,14 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 			p.has_proc_default_params = true
 			has_default_expressions   = has_default_expressions || (!is_cloc && !parameter.variadic)
 		}
-		if scoped_default && !scope_captured {
-			// A scheduled check can run after the enclosing body or instance has left its scope.
-			if declaring_scope != nil {
-				default_scope = declaring_scope^
-			} else {
-				body := p.active_bc
-				if body != nil && body.file_index != file_index do body = nil
-				default_scope = capture_nested_scope(p, body, file_index)
-				if p.table_full do return TYPE_INVALID
-			}
-			scope_captured = true
-		}
 		notes := parser.attribute_notes(f.ast.nodes, fn.attribute_metadata)
 		if notes != parser.NO_NODE do p.has_decl_notes = true
+		scoped := scoped_default || notes != parser.NO_NODE
+		if scoped && !scope_captured {
+			declaration_scope = signature_declaration_scope(p, file_index, declaring_scope)
+			if p.table_full do return TYPE_INVALID
+			scope_captured = true
+		}
 		flags: Field_Flags
 		if fn.b != parser.NO_NODE do flags += { .Has_Default }
 		if is_cloc do flags += { .Caller_Location }
@@ -3453,6 +3668,10 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 		if parameter.c_vararg do flags += { .C_Vararg }
 		if parameter.any_int do flags += { .Any_Integer }
 		if parameter.no_alias do flags += { .No_Alias }
+		position_owner := u32(0)
+		if scoped_default {
+			position_owner = parameter_owner if parameter_owner != 0 else source_place_owner(p, file_index, fn.b)
+		}
 		p.fields[first_param + i] = Field_Info {
 			name         = pname,
 			type_id      = parameter.type_id,
@@ -3460,26 +3679,26 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 			.flags,
 			name_token = fn.token,
 			.file_index,
-			metadata = field_metadata(p, file_index, fn.token, notes, default_scope = default_scope if scoped_default else nil),
+			metadata = field_metadata(p, file_index, fn.token, notes, declaration_scope = declaration_scope if scoped else nil,
+				parameter_position_owner = position_owner),
 		}
 	}
 
 	first_ret := first_param + param_count
 
 	for i in 0..<ret_count {
-		fn := f.ast.nodes[results[i].node]
+		fn := &f.ast.nodes[results[i].node]
 		program_set_place(p, file_index, fn.token)
-		rname := ""
-		if (fn.flags & parser.NODE_FLAG_NAMED_RETURN) != 0 {
-			rname = node_tok_text(p, file_index, fn.token)
+		notes := parser.attribute_notes(f.ast.nodes, fn.attribute_metadata)
+		if notes != parser.NO_NODE {
+			p.has_decl_notes = true
+			if !scope_captured {
+				declaration_scope = signature_declaration_scope(p, file_index, declaring_scope)
+				if p.table_full do return TYPE_INVALID
+				scope_captured = true
+			}
 		}
-		p.fields[first_ret + i] = Field_Info {
-			name         = rname,
-			type_id      = results[i].type_id,
-			default_node = fn.b,
-			.file_index,
-		}
-		if fn.b != parser.NO_NODE do p.fields[first_ret + i].flags += { .Has_Default }
+		p.fields[first_ret + i] = signature_result_field(p, file_index, fn, results[i].type_id, notes, declaration_scope if notes != parser.NO_NODE else nil)
 	}
 
 	ret_type := TYPE_VOID
@@ -3508,10 +3727,38 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 				metadata = PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS if has_default_expressions else 0 } },
 		layout_done = true,
 	}
-	if canonical {
+	if check_abi && !abi_signature_check_or_defer(p, id, closure_environment) {
+		p.types[id].kind = .Invalid
+		return TYPE_INVALID
+	}
+	if p.checking_probe do p.types[id].note_check = .Provisional
+	if intern {
 		type_intern_insert(p, signature_hash, id)
 	}
 	return id
+}
+
+@(private)
+signature_result_field :: proc(p: ^Program, file_index: File_Id, node: ^parser.Ast_Node, type_id: Type_Id, notes: u32 = parser.NO_NODE, declaration_scope: ^Nested_Scope = nil) -> Field_Info {
+	result := Field_Info {
+		.type_id,
+		default_node = node.b,
+		name_token   = node.token,
+		.file_index,
+		metadata = field_metadata(p, file_index, node.token, notes, declaration_scope = declaration_scope),
+	}
+	if (node.flags & parser.NODE_FLAG_NAMED_RETURN) != 0 do result.name = node_tok_text(p, file_index, node.token)
+	if node.b != parser.NO_NODE do result.flags += { .Has_Default }
+	return result
+}
+
+// A scheduled check can run after the enclosing body or instance has left its scope.
+@(private = "file")
+signature_declaration_scope :: proc(p: ^Program, file: File_Id, declaring_scope: ^^Nested_Scope) -> ^Nested_Scope {
+	if declaring_scope != nil do return declaring_scope^
+	body := p.active_bc
+	if body != nil && body.file_index != file do body = nil
+	return capture_nested_scope(p, body, file)
 }
 
 @(private)
@@ -3527,13 +3774,16 @@ complete_enum :: proc(p: ^Program, tid: Type_Id, fi: File_Id, decl: u32, backing
 	}
 
 	first_val := p.enum_value_count
-	if !reserve_entries(p, &p.enum_values, first_val, int(member_count)) {
+	reuse     := local_member_range(&p.types[tid], member_count)
+	if reuse {
+		first_val = p.types[tid].first_field
+	} else if !reserve_entries(p, &p.enum_values, first_val, int(member_count)) {
 		storage_error(p, fi, n.token, "the compiler cannot store the enum members", "E6042")
 		return false
 	}
 	previous := p.types[tid]
 	cycles   := p.cycle_count
-	p.enum_value_count       += member_count
+	if !reuse do p.enum_value_count += member_count
 	p.types[tid].element_type = backing
 	p.types[tid].is_signed    = p.types[backing].is_signed
 	p.types[tid].size         = p.types[backing].size
@@ -3567,7 +3817,7 @@ complete_enum :: proc(p: ^Program, tid: Type_Id, fi: File_Id, decl: u32, backing
 			if type_dimension_unavailable(p, cycles) {
 				p.types[tid] = previous
 				// A completed dependency can own a later range.
-				if p.enum_value_count == first_val + member_count do p.enum_value_count = first_val
+				if !reuse && p.enum_value_count == first_val + member_count do p.enum_value_count = first_val
 				return false
 			}
 			if !whole.ok {
@@ -3586,10 +3836,9 @@ complete_enum :: proc(p: ^Program, tid: Type_Id, fi: File_Id, decl: u32, backing
 		eid := first_val + count
 		p.enum_values[eid] = Enum_Value {
 			.name,
-			value     = val,
-			value_hi  = val_hi,
-			note_file = fi,
-			note_list = parser.attribute_notes(f.ast.nodes, mn.attribute_metadata),
+			value    = val,
+			value_hi = val_hi,
+			notes    = {note_file = fi, note_list = parser.attribute_notes(f.ast.nodes, mn.attribute_metadata)},
 		}
 		nlo     := u64(val) + 1
 		next_val = i64(nlo)
@@ -3677,7 +3926,7 @@ layout_bit_field :: proc(p: ^Program, existing: Type_Id, file_index: File_Id, no
 		if type_dimension_unavailable(p, cycles) do return TYPE_INVALID
 		width     := dimension.value
 		type_bits := 64 if fu.size == 0 else fu.size * 8
-		if !type_dimension_fits_int(p, dimension) || width < 1 || u64(width) > u64(type_bits) {
+		if !constant_fits_int(p, dimension) || width < 1 || u64(width) > u64(type_bits) {
 			program_error(p, file_index, fn.token, "bit_field member width out of range for its type", "E6040")
 			width = 1
 		}
@@ -3708,8 +3957,15 @@ layout_bit_field :: proc(p: ^Program, existing: Type_Id, file_index: File_Id, no
 
 	program_set_place(p, file_index, n.token)
 	anonymous := existing == TYPE_INVALID
-	added, first_field, ok := type_fields_add(p, count, 1 if anonymous else 0)
-	if !ok do return TYPE_INVALID
+	added: Type_Id
+	first_field: u32
+	if !anonymous && local_member_range(&p.types[existing], u32(count)) {
+		first_field = p.types[existing].first_field
+	} else {
+		ok: bool
+		added, first_field, ok = type_fields_add(p, count, 1 if anonymous else 0)
+		if !ok do return TYPE_INVALID
+	}
 	tid := existing
 	if anonymous {
 		tid = added
@@ -3731,6 +3987,7 @@ layout_bit_field :: proc(p: ^Program, existing: Type_Id, file_index: File_Id, no
 	p.types[tid].first_field = first_field
 	p.types[tid].field_count = u32(count)
 	p.types[tid].layout_done = true
+	if anonymous && p.active_bc != nil && fields_have_notes(p, &p.types[tid]) do ensure_type_notes(p, tid, p.active_bc)
 	return tid
 }
 
@@ -3747,8 +4004,19 @@ checker_any_concrete_type :: proc(p: ^Program, src: Type_Id) -> Type_Id {
 }
 
 checker_record_any_coercion :: proc(bc: ^Body_Checker, node: u32, dst_type: Type_Id, src_type: Type_Id) #no_bounds_check {
-	if #likely(dst_type != TYPE_ANY) do return
+	if dst_type != TYPE_ANY {
+		if dst_type < TYPE_FIRST_USER do return
+		element, _ := scalar_fill_shape(bc.program, dst_type, src_type)
+		if element != TYPE_ANY do return
+	}
 	checker_record_any_coercion_slow(bc, node, src_type)
+}
+
+// A projected field has storage, but no expression of its own. Only its concrete type needs a descriptor.
+record_result_conversion :: proc(bc: ^Body_Checker, tuple_node: u32, target, source: Type_Id) {
+	if target == source || target == TYPE_INVALID || source == TYPE_INVALID do return
+	checker_record_any_coercion(bc, parser.NO_NODE, target, source)
+	maybe_register_closure_coercion(bc.program, target, source, bc.file_index, tuple_node, bc.module_index)
 }
 
 // Keep earlier annotations when a generated node extends the file's range.
@@ -3772,7 +4040,7 @@ ensure_any_temp_slot :: proc(p: ^Program, file: ^Source_File, node: u32) -> bool
 
 // A worker cannot use the file's slots to detect a repeated conversion before publication.
 @(private = "file")
-worker_any_conversion :: proc(p: ^Program, file: File_Id, node: u32, concrete: Type_Id) -> ^Pending_Any_Coercion {
+worker_any_conversion :: proc(p: ^Program, file: File_Id, node: u32, identity: Type_Id) -> ^Pending_Any_Coercion {
 	edits := p.pass4_ast_edits
 	if edits == nil || file != edits.file || node < edits.first || node >= edits.end || edits.expansion != nil || p.arena == nil {
 		p.parallel_abort = true
@@ -3787,8 +4055,8 @@ worker_any_conversion :: proc(p: ^Program, file: File_Id, node: u32, concrete: T
 		edits.any_records = records
 	}
 	record := &edits.any_records[node - edits.first]
-	if record.concrete_type != TYPE_INVALID {
-		if record.concrete_type != concrete do p.parallel_abort = true
+	if record.identity != TYPE_INVALID {
+		if record.identity != identity do p.parallel_abort = true
 		return nil
 	}
 	return record
@@ -3801,6 +4069,8 @@ checker_record_any_coercion_slow :: proc(bc: ^Body_Checker, node: u32, src_type:
 	if p.parallel_abort || p.table_full do return
 	concrete := checker_any_concrete_type(p, src_type)
 	if concrete == TYPE_INVALID || concrete == TYPE_NIL || p.types[concrete].kind == .Any do return
+	identity := canonical_proc_type(p, concrete)
+	if identity == TYPE_INVALID do return
 	needs_slot := node != parser.NO_NODE
 	pending: ^Pending_Any_Coercion
 	if p.parallel_mode {
@@ -3808,7 +4078,7 @@ checker_record_any_coercion_slow :: proc(bc: ^Body_Checker, node: u32, src_type:
 			p.parallel_abort = true
 			return
 		}
-		pending = worker_any_conversion(p, bc.file_index, node, concrete)
+		pending = worker_any_conversion(p, bc.file_index, node, identity)
 		if pending == nil do return
 	} else if needs_slot {
 		file := p.files[bc.file_index]
@@ -3830,13 +4100,17 @@ checker_record_any_coercion_slow :: proc(bc: ^Body_Checker, node: u32, src_type:
 				local = temporary + 1
 			}
 		}
+		if local == ANY_TEMP_DIRECT_LVALUE {
+			closure_expose_scalar(bc, node)
+			flow_expose_place(bc, node)
+		}
 		if pending != nil {
-			pending^ = Pending_Any_Coercion {concrete_type = concrete, temporary = local}
+			pending^ = Pending_Any_Coercion {.identity, temporary = local}
 			return
 		}
 		file.any_temp_locals[node] = local
 	}
-	p.types[concrete].used_in_any = true
+	p.types[identity].used_in_any = true
 }
 
 // Only a known destination supplies a zero. Overload selection still sees an untyped nil.
@@ -3846,6 +4120,25 @@ nil_initializer_type :: proc(p: ^Program, expected: Type_Id) -> Type_Id {
 	if info.kind == .Void || info.kind == .Tuple || info.kind == .Code || info.kind == .Scope do return TYPE_NIL
 	if info.kind == .Union && info.is_no_nil do return TYPE_NIL
 	return expected
+}
+
+// A scalar supplies every leaf. The checker and the lowering must select the same conversion at that leaf.
+scalar_fill_shape :: proc(p: ^Program, target, source: Type_Id) -> (Type_Id, u64) #no_bounds_check {
+	info := &p.types[target]
+	if info.kind != .Array && info.kind != .Simd do return TYPE_INVALID, 0
+	kind := p.types[source].kind
+	if kind == .Array || kind == .Simd || kind == .Struct || kind == .Slice || kind == .Tuple || kind == .Invalid || kind == .Void do return TYPE_INVALID, 0
+	count   := u64(1)
+	element := target
+
+	for info.kind == .Array || info.kind == .Simd {
+		if info.is_soa do return TYPE_INVALID, 0
+		count  *= u64(info.array_length)
+		element = info.element_type
+		info    = &p.types[element]
+	}
+
+	return element, count
 }
 
 types_assignable :: proc(p: ^Program, dst: Type_Id, src: Type_Id) -> bool #no_bounds_check {
@@ -3862,8 +4155,9 @@ types_assignable :: proc(p: ^Program, dst: Type_Id, src: Type_Id) -> bool #no_bo
 		if du.kind == .Union do return !du.is_no_nil
 		return du.kind == .Pointer || du.kind == .Rel_Pointer || du.kind == .Rawptr || du.kind == .Slice || du.kind == .Rel_Slice || du.kind == .Proc || du.kind == .Closure || du.kind == .Cstring
 	}
-	if (dt.kind == .Array || dt.kind == .Simd) && st.kind != .Array && st.kind != .Simd && st.kind != .Struct && st.kind != .Slice && types_assignable(p, dt.element_type, src) {
-		return true
+	if dt.kind == .Array || dt.kind == .Simd {
+		element, _ := scalar_fill_shape(p, dst, src)
+		if element != TYPE_INVALID do return types_assignable(p, element, src)
 	}
 	if st.kind == .Untyped_Int {
 		du := &p.types[type_unwrap_distinct(p, dst)]
@@ -3930,7 +4224,8 @@ types_assignable :: proc(p: ^Program, dst: Type_Id, src: Type_Id) -> bool #no_bo
 		if dt.element_type == st.element_type do return true
 	}
 	if (dt.kind == .Proc && st.kind == .Proc) || (dt.kind == .Closure && (st.kind == .Closure || st.kind == .Proc)) {
-		return proc_abi_assignable(dt, st) && proc_shape_assignable(p, dt, st)
+		if dt.kind == .Closure && st.kind == .Proc && st.is_c_vararg do return false
+		return proc_abi_assignable(dt, st) && proc_shape_assignable(p, dst, src)
 	}
 	if dt.kind == .Tuple && st.kind == .Tuple {
 		if dt.field_count != st.field_count do return false
@@ -3950,67 +4245,174 @@ proc_abi_assignable :: proc(destination: ^Type_Info, source: ^Type_Info) -> bool
 	(destination.calling_convention == .Contextless) == (source.calling_convention == .Contextless)
 }
 
-proc_shape_assignable :: proc(p: ^Program, destination, source: ^Type_Info) -> bool #no_bounds_check {
-	if destination.is_c_vararg != source.is_c_vararg || destination.is_noreturn != source.is_noreturn do return false
-	if destination.is_pure && !source.is_pure do return false
-	if destination.field_count != source.field_count || destination.kind_data.procedure_returns.count != source.kind_data.procedure_returns.count do return false
-
-	for index in 0..<destination.field_count {
-		left  := p.fields[destination.first_field + index].type_id
-		right := p.fields[source.first_field + index].type_id
-		if left != right && (!types_assignable(p, left, right) || !types_assignable(p, right, left)) do return false
-	}
-
-	for index in 0..<destination.kind_data.procedure_returns.count {
-		left  := p.fields[destination.kind_data.procedure_returns.first_field + index].type_id
-		right := p.fields[source.kind_data.procedure_returns.first_field + index].type_id
-		if left != right && (!types_assignable(p, left, right) || !types_assignable(p, right, left)) do return false
-	}
-
-	return true
+proc_shape_assignable :: proc(p: ^Program, destination, source: Type_Id) -> bool {
+	if destination == source do return true
+	fault := proc_signature_conversion_fault(p, destination, source, .Assignment_Shape)
+	if fault == .Storage do storage_error(p, p.place_file, p.place_token, "the checker cannot store the pending procedure signature pairs", "E5004")
+	return fault == .None
 }
 
-// An outer conversion forwards callback values unchanged. It cannot adapt their ABIs.
-proc_nested_abis_match :: proc(p: ^Program, destination_first, source_first, count, depth: u32) -> bool #no_bounds_check {
-	for index in 0..<count {
-		destination := type_unwrap_distinct(p, p.fields[destination_first + index].type_id)
-		source      := type_unwrap_distinct(p, p.fields[source_first + index].type_id)
-		if destination == source do continue
-		target := &p.types[destination]
-		value  := &p.types[source]
-		if (target.kind != .Proc && target.kind != .Closure) || (value.kind != .Proc && value.kind != .Closure) do continue
-		if depth >= TYPE_NEST_LIMIT || !proc_abi_assignable(target, value) || !proc_signature_abis_match(p, target, value, depth + 1) do return false
+Callable_Conversion_Mode :: enum u8 { Implicit, Explicit, Transmute }
+Callable_Conversion_Fault :: enum u8 { None, Convention, Promise, Shape, Storage }
+
+@(private = "file")
+Callable_Signature_Check :: enum u8 { Implicit_Contracts, Explicit_Contracts, Closure_Conversion, Assignment_Shape }
+
+@(private = "file")
+Callable_Signature_Frame :: struct {
+	destination, source: Type_Id,
+	next_field: u32,
+}
+
+@(private = "file")
+callable_pair_key :: proc(destination, source: Type_Id) -> u64 {
+	return (u64(destination) << 32) | u64(source)
+}
+
+// An outer conversion forwards callback values unchanged. Check the types in the direction they flow.
+@(private = "file")
+proc_signature_conversion_fault :: proc(p: ^Program, destination, source: Type_Id, check: Callable_Signature_Check) -> Callable_Conversion_Fault #no_bounds_check {
+	invariant     := check == .Assignment_Shape
+	check_shape   := invariant || check == .Closure_Conversion
+	check_promise := check == .Explicit_Contracts || check == .Closure_Conversion
+	frames: [8]Callable_Signature_Frame = ---
+	pending := walk_stack_make(frames)
+	defer collections.stack_release(&pending)
+
+	first_pairs: [8]u64 = ---
+	pair_count         := 0
+	root_pair := callable_pair_key(destination, source)
+	overflow  := collections.map_make(u64, bool, 0, pending.allocator)
+	defer collections.map_destroy(&overflow)
+
+	pending.items[0] = {.destination, .source}
+	pending.count    = 1
+	fault := Callable_Conversion_Fault.None
+
+	for pending.count != 0 {
+		frame  := &pending.items[pending.count - 1]
+		target := &p.types[frame.destination]
+		value  := &p.types[frame.source]
+		target\ _results := target.kind_data.procedure_returns
+		value\  _results := value.kind_data.procedure_returns
+		if frame.next_field == 0 {
+			if check_promise && target.is_noreturn && !value.is_noreturn do return .Promise
+			if invariant && target.is_noreturn != value.is_noreturn do return .Shape
+			if check_shape && (target.is_c_vararg != value.is_c_vararg || (target.is_pure && !value.is_pure) ||
+				target.field_count != value.field_count || target_results.count != value_results.count) {
+				if invariant do return .Shape
+				fault = .Shape
+			}
+		}
+
+		parameters := min(target.field_count, value.field_count)
+		index      := frame.next_field
+		if index == parameters + min(target_results.count, value_results.count) {
+			pending.count -= 1
+			continue
+		}
+		frame.next_field += 1
+		destination_field, source_field: Type_Id
+		if index < parameters {
+			destination_field = p.fields[target.first_field + index].type_id
+			source_field      = p.fields[value.first_field + index].type_id
+			// Assignment checks both directions and starts with its declared destination.
+			if !invariant do destination_field, source_field = source_field, destination_field
+		} else {
+			destination_field = p.fields[target_results.first_field + index - parameters].type_id
+			source_field      = p.fields[value_results.first_field + index - parameters].type_id
+		}
+		if destination_field == source_field do continue
+
+		wrapped := p.types[destination_field].kind == .Distinct || p.types[source_field].kind == .Distinct
+		child_destination := type_unwrap_distinct(p, destination_field)
+		child_source      := type_unwrap_distinct(p, source_field)
+		child_target      := &p.types[child_destination]
+		child_value       := &p.types[child_source]
+		if (child_target.kind != .Proc && child_target.kind != .Closure) || (child_value.kind != .Proc && child_value.kind != .Closure) {
+			if check_shape && (!types_assignable(p, destination_field, source_field) || !types_assignable(p, source_field, destination_field)) {
+				if invariant do return .Shape
+				fault = .Shape
+			}
+			continue
+		}
+		// Different field wrappers can name the same pair. Check them before looking up the pair.
+		if check_shape && wrapped {
+			if invariant do return .Shape
+			fault = .Shape
+		}
+		if child_destination == child_source do continue
+
+		key := callable_pair_key(child_destination, child_source)
+		if slice.contains(first_pairs[:pair_count], key) do continue
+		if pair_count < len(first_pairs) {
+			first_pairs[pair_count] = key
+			pair_count += 1
+		} else {
+			if collections.map_has(&overflow, key) do continue
+			if collections.map_set(&overflow, key, true) != .None do return .Storage
+		}
+		if !proc_abi_assignable(child_target, child_value) do return .Convention
+		if (check != .Implicit_Contracts && child_target.kind != child_value.kind) ||
+		(check_shape && child_target.is_pure != child_value.is_pure) {
+			if invariant do return .Shape
+			fault = .Shape
+		}
+		// The root can adapt its own calling convention, but a callback still uses its declared ABI.
+		if key == root_pair do continue
+		if !collections.stack_push(&pending, Callable_Signature_Frame { destination = child_destination, source = child_source }) do return .Storage
 	}
 
-	return true
+	return fault
 }
 
-proc_signature_abis_match :: proc(p: ^Program, target, value: ^Type_Info, depth: u32 = 0) -> bool #no_bounds_check {
-	target\ _results := target.kind_data.procedure_returns
-	value\  _results := value.kind_data.procedure_returns
-	return proc_nested_abis_match(p, target.first_field, value.first_field, min(target.field_count, value.field_count), depth) &&
-	proc_nested_abis_match(p, target_results.first_field, value_results.first_field, min(target_results.count, value_results.count), depth)
-}
-
-check_callable_context_conversion :: proc(p: ^Program, file: File_Id, node, operand: u32, destination, source: Type_Id, allow_adapter: bool = true, explicit: bool = false) -> (allowed, adapt: bool) #no_bounds_check {
+check_callable_conversion :: proc(p: ^Program, file: File_Id, node, operand: u32, destination, source: Type_Id, mode: Callable_Conversion_Mode) -> (allowed, adapt: bool) #no_bounds_check {
 	if destination == source do return true, false
-	target := &p.types[type_unwrap_distinct(p, destination)]
+	target_type := type_unwrap_distinct(p, destination)
+	target      := &p.types[target_type]
 	if target.kind != .Proc && target.kind != .Closure do return true, false
-	value := &p.types[type_unwrap_distinct(p, source)]
+	value_type := type_unwrap_distinct(p, source)
+	if target_type == value_type do return true, false
+	value := &p.types[value_type]
 	if value.kind != .Proc && value.kind != .Closure do return true, false
+	to_closure       := target.kind == .Closure && value.kind == .Proc
 	target\ _context := abi_has_context(p, target.abi_id)
 	value\  _context := abi_has_context(p, value.abi_id)
-	if proc_signature_abis_match(p, target, value) {
-		// Implicit assignment already diagnoses the loss of the source's context.
-		if target_context == value_context || (!explicit && !target_context) do return true, false
-		if allow_adapter && target_context && target.kind == .Closure && target.calling_convention == .Formula && !target.is_c_vararg &&
-		value.kind == .Proc && value.calling_convention == .Contextless && expr_const_proc_symbol(p, file, operand) != 0 &&
-		proc_shape_assignable(p, target, value) {
-			return true, true
-		}
+	// A closure conversion must copy the closure or build a thunk that forwards its fields.
+	check_shape := mode == .Explicit && target.kind == .Closure
+	check       := Callable_Signature_Check.Implicit_Contracts
+	if mode != .Implicit do check = .Explicit_Contracts
+	if check_shape do check = .Closure_Conversion
+	fault := proc_signature_conversion_fault(p, target_type, value_type, check)
+	if fault == .Storage {
+		storage_error(p, file, error_place_node(node), "the checker cannot store the pending procedure signature pairs", "E5004")
+		return false, false
 	}
-	program_error(p, file, error_place_node(node), "the procedure conversion can lose effect checks; keep its calling convention or write an adapter", "E5419")
-	return false, false
+	// Implicit assignment already diagnoses the loss of the source's context.
+	same_context    := target_context == value_context || (mode == .Implicit && !target_context)
+	context_adapter := false
+	if fault != .Convention && !same_context && mode != .Transmute && to_closure && target_context && target.calling_convention == .Formula &&
+	!target.is_c_vararg && value.calling_convention == .Contextless && expr_const_proc_symbol(p, file, operand) != 0 {
+		context_adapter = fault != .Shape if mode == .Explicit else
+		p.types[destination].kind == .Closure && p.types[source].kind == .Proc && proc_shape_assignable(p, target_type, value_type)
+	}
+	if fault == .Convention || (!same_context && !context_adapter) {
+		program_error(p, file, error_place_node(node), "the procedure conversion can lose effect checks; keep its calling convention or write an adapter", "E5419")
+		return false, false
+	}
+	if mode == .Explicit && target.kind == .Proc && value.kind == .Closure {
+		report_conversion_shape(p, file, node, source, destination)
+		return false, false
+	}
+	if fault == .Promise {
+		program_error(p, file, error_place_node(node), "the procedure conversion adds a non-returning promise to a callable type that can return", "E5114")
+		return false, false
+	}
+	if fault == .Shape || (check_shape && ((to_closure && value.is_c_vararg) || (!to_closure && !proc_abi_assignable(target, value)))) {
+		report_conversion_shape(p, file, node, source, destination)
+		return false, false
+	}
+	return true, context_adapter || (mode == .Explicit && to_closure)
 }
 
 // Builds the underlying `.Proc` type `(env: rawptr, params...) -> results` for a closure.
@@ -4063,114 +4465,40 @@ write_closure_fn_proc :: proc(p: ^Program, pt: Type_Info, id: Type_Id, first_par
 	}
 }
 
-// Interns a canonical `.Closure` type `proc[..](params...) -> results` from a `.Proc` signature.
-type_closure_from_proc :: proc(p: ^Program, proc_tid: Type_Id) -> Type_Id {
-	if !type_id_valid(p, proc_tid) do return TYPE_INVALID
-	pt := p.types[proc_tid]
-	if pt.kind == .Closure do return proc_tid
-	if pt.kind != .Proc do return TYPE_INVALID
-	cvararg_bit := u64(0)
-	if pt.is_c_vararg do cvararg_bit = u64(1) << CANON_PROC_CVARARG_SHIFT
-	noreturn_bit := u64(0)
-	if pt.is_noreturn do noreturn_bit = u64(1) << CANON_PROC_NORETURN_SHIFT
-	pure_bit := u64(0)
-	if pt.is_pure do pure_bit = u64(1) << CANON_PROC_PURE_SHIFT
-	pt_contextless  := pt.calling_convention == .Contextless
-	contextless_bit := u64(1) << CANON_PROC_CONTEXTLESS_SHIFT if pt_contextless else u64(0)
-	h_acc := hash_mix_u64(TYPE_HASH_CANON_CLOSURE, u64(pt.abi_id) | cvararg_bit | noreturn_bit | pure_bit | contextless_bit)
-	h_acc  = hash_mix_u64(h_acc, u64(pt.field_count) | (u64(pt.kind_data.procedure_returns.count) << 32))
+// The user signature owns argument names and default expressions. The entry owns the hidden environment.
+type_closure_signature :: proc(p: ^Program, canonical, signature: Type_Id, environment_fields := u32(0)) -> Type_Id {
+	if canonical == TYPE_INVALID do return TYPE_INVALID
+	shape  := &p.types[canonical]
+	source := &p.types[signature]
+	first  := source.first_field + environment_fields
 
-	for k in u32(0)..<pt.field_count {
-		pf    := &p.fields[pt.first_field + k]
-		flags := u64(0)
-		if .Variadic in pf.flags do flags |= 1
-		if .C_Vararg in pf.flags do flags |= 2
-		if .Any_Integer in pf.flags do flags |= 4
-		h_acc = hash_mix_u64(h_acc, u64(pf.type_id) | (flags << 32))
-	}
+	for field in p.fields[first:first + shape.field_count] {
+		if field.name == "" && .Has_Default not_in field.flags do continue
+		// Reuse a declaration's field range. Another declaration can name the same parameters differently.
+		key  := hash_finalize_u32(hash_mix_u64(TYPE_HASH_CLOSURE_SIGNATURE, u64(canonical) << 32 | u64(first)))
+		step := 0
 
-	for k in u32(0)..<pt.kind_data.procedure_returns.count {
-		h_acc = hash_mix_u64(h_acc, u64(p.fields[pt.kind_data.procedure_returns.first_field + k].type_id))
-	}
-
-	h    := hash_finalize_u32(h_acc)
-	step := 0
-
-	for {
-		cand := type_intern_next(p.type_intern_table, h, &step)
-		if cand == TYPE_INVALID do break
-		et := &p.types[cand]
-		if et.kind == .Closure && et.abi_id == pt.abi_id && (et.calling_convention == .Contextless) == pt_contextless && et.is_c_vararg == pt.is_c_vararg && et.is_noreturn == pt.is_noreturn && et.is_pure == pt.is_pure && et.field_count == pt.field_count && et.kind_data.procedure_returns.count == pt.kind_data.procedure_returns.count {
-			same := true
-
-			for k in u32(0)..<pt.field_count {
-				pf := &p.fields[pt.first_field + k]
-				ef := &p.fields[et.first_field + k]
-				if ef.type_id != pf.type_id || (ef.flags & PROCEDURE_TYPE_FIELD_FLAGS) != (pf.flags & PROCEDURE_TYPE_FIELD_FLAGS) {
-					same = false
-					break
-				}
-			}
-
-			if same {
-				for k in u32(0)..<pt.kind_data.procedure_returns.count {
-					if p.fields[et.kind_data.procedure_returns.first_field + k].type_id != p.fields[pt.kind_data.procedure_returns.first_field + k].type_id {
-						same = false
-						break
-					}
-				}
-
-				if same do return cand
-			}
+		for {
+			candidate := type_intern_next(p.type_intern_table, key, &step)
+			if candidate == TYPE_INVALID do break
+			view := &p.types[candidate]
+			if view.kind == .Closure && view.element_type == shape.element_type && view.first_field == first do return candidate
 		}
-	}
 
-	if p.parallel_mode {
-		p.parallel_abort = true
-		return TYPE_INVALID
-	}
-	field_count := int(pt.field_count) + int(pt.kind_data.procedure_returns.count)
-	fn_proc_tid, fn_first, ok := type_intern_add(p, p, 2 * field_count + 1, 2)
-	if !ok do return TYPE_INVALID
-	write_closure_fn_proc(p, pt, fn_proc_tid, fn_first)
-	id := Type_Id(u32(fn_proc_tid) + 1)
-	first_param := fn_first + u32(field_count) + 1
-
-	for k in u32(0)..<pt.field_count {
-		pf := &p.fields[pt.first_field + k]
-		p.fields[first_param + k] = Field_Info {
-			type_id = pf.type_id,
-			flags   = pf.flags & PROCEDURE_TYPE_FIELD_FLAGS,
+		if p.parallel_mode {
+			p.parallel_abort = true
+			return TYPE_INVALID
 		}
+		id, _, ok := type_intern_add(p, p)
+		if !ok do return TYPE_INVALID
+		results         := shape.kind_data.procedure_returns
+		results.metadata = source.kind_data.procedure_returns.metadata & PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS
+		p.types[id]      = callable_type(p, shape, .Closure, shape.element_type, first, results, false)
+		type_intern_insert(p, key, id)
+		return id
 	}
 
-	first_ret := first_param + pt.field_count
-
-	for k in u32(0)..<pt.kind_data.procedure_returns.count {
-		rf := &p.fields[pt.kind_data.procedure_returns.first_field + k]
-		p.fields[first_ret + k] = Field_Info {
-			type_id = rf.type_id,
-		}
-	}
-
-	p.types[id] = Type_Info {
-		kind = .Closure,
-		calling_convention = pt.calling_convention,
-		abi_id      = pt.abi_id,
-		is_c_vararg = pt.is_c_vararg,
-		is_noreturn = pt.is_noreturn,
-		is_pure     = pt.is_pure,
-		is_canonical_proc = true,
-		size         = 16,
-		align        = 8,
-		element_type = fn_proc_tid,
-		first_field  = first_param,
-		field_count  = pt.field_count,
-		kind_data    = {procedure_returns = {first_field = first_ret, count = pt.kind_data.procedure_returns.count, type_id = pt.kind_data.procedure_returns.type_id}},
-		layout_done  = true,
-	}
-	type_intern_insert(p, h, id)
-	return id
+	return canonical
 }
 
 // Returns the concrete `.Proc` symbol ID if `node` is a static plain procedure value, else 0.
@@ -4193,13 +4521,14 @@ expr_const_proc_symbol :: proc(p: ^Program, file_index: File_Id, node: u32) -> u
 	return effect_reference_symbol(p, f.node_symbols[node])
 }
 
-// Read-only lookup for an existing static (`target_sym != 0`) or dynamic (`target_sym == 0`) closure thunk.
-find_closure_thunk :: proc(p: ^Program, closure_tid: Type_Id, target_sym: u32) -> u32 {
-	ct := type_unwrap_distinct(p, closure_tid)
+// A static call uses the declaration's signature. A dynamic call uses the operand's signature.
+find_closure_thunk :: proc(p: ^Program, closure_tid, source_tid: Type_Id, target_sym: u32) -> u32 {
+	entry     := p.types[type_unwrap_distinct(p, closure_tid)].element_type
+	plain_tid := p.symbols[target_sym].type_id if target_sym != 0 else type_unwrap_distinct(p, source_tid)
 
 	for i in u32(0)..<p.closure_count {
 		ci := &p.closures[i]
-		if ci.is_thunk && ci.closure_type == ct && ci.thunk_target_sym == target_sym {
+		if ci.is_thunk && p.types[ci.closure_type].element_type == entry && ci.thunk_target_sym == target_sym && ci.plain_proc_type == plain_tid {
 			return ci.proc_sym
 		}
 	}
@@ -4207,40 +4536,20 @@ find_closure_thunk :: proc(p: ^Program, closure_tid: Type_Id, target_sym: u32) -
 	return 0
 }
 
-// True when the closure type `closure_tid` is the closure of the procedure type `proc_tid` (`type_closure_from_proc`):
-// the same convention, flags, parameters and results. It interns no type, as a new type would move the `typeid` of each
-// later type.
-closure_type_has_signature :: proc(p: ^Program, closure_tid: Type_Id, proc_tid: Type_Id) -> bool {
-	if !type_id_valid(p, proc_tid) do return false
-	ct := p.types[closure_tid]
-	pt := p.types[proc_tid]
-	if pt.kind != .Proc || ct.abi_id != pt.abi_id || (ct.calling_convention == .Contextless) != (pt.calling_convention == .Contextless) || ct.is_c_vararg != pt.is_c_vararg || ct.is_noreturn != pt.is_noreturn || ct.is_pure != pt.is_pure do return false
-	if ct.field_count != pt.field_count || ct.kind_data.procedure_returns.count != pt.kind_data.procedure_returns.count do return false
-
-	for index in u32(0)..<pt.field_count {
-		a := p.fields[ct.first_field + index]
-		b := p.fields[pt.first_field + index]
-		if a.type_id != b.type_id || (a.flags & PROCEDURE_TYPE_FIELD_FLAGS) != (b.flags & PROCEDURE_TYPE_FIELD_FLAGS) do return false
-	}
-
-	for index in u32(0)..<pt.kind_data.procedure_returns.count {
-		if p.fields[ct.kind_data.procedure_returns.first_field + index].type_id != p.fields[pt.kind_data.procedure_returns.first_field + index].type_id do return false
-	}
-
-	return true
-}
-
 // Synthesizes (or returns cached) static/dynamic thunk converting a plain `proc` into a `proc[..]` closure.
-ensure_closure_thunk :: proc(p: ^Program, closure_tid: Type_Id, target_sym: u32, module_index: Module_Id) -> u32 {
-	comptime_id := type_unwrap_distinct(p, closure_tid)
-	if !type_id_valid(p, comptime_id) || p.types[comptime_id].kind != .Closure do return 0
-	cached := find_closure_thunk(p, comptime_id, target_sym)
+ensure_closure_thunk :: proc(p: ^Program, closure_tid, source_tid: Type_Id, target_sym: u32, module_index: Module_Id,
+	file: File_Id = NO_FILE, operand: u32 = parser.NO_NODE) -> u32 {
+	closure := type_unwrap_distinct(p, closure_tid)
+	if !type_id_valid(p, closure) || p.types[closure].kind != .Closure do return 0
+	plain_tid := p.symbols[target_sym].type_id if target_sym != 0 else type_unwrap_distinct(p, source_tid)
+	if !type_id_valid(p, plain_tid) || p.types[plain_tid].kind != .Proc do return 0
+	cached := find_closure_thunk(p, closure, plain_tid, target_sym)
 	if cached != 0 do return cached
 	if p.parallel_mode {
 		p.parallel_abort = true
 		return 0
 	}
-	ct := p.types[comptime_id]
+	ct := p.types[closure]
 	fn_proc_tid := ct.element_type
 	if !type_id_valid(p, fn_proc_tid) do return 0
 	fpt := p.types[fn_proc_tid]
@@ -4255,59 +4564,40 @@ ensure_closure_thunk :: proc(p: ^Program, closure_tid: Type_Id, target_sym: u32,
 		storage_error(p, p.place_file, p.place_token, "the compiler cannot store the closure", "E4072")
 		return 0
 	}
-	if !module_reserve_sym_hash(p, module_index, int(p.modules[module_index].symbol_count) + 1) {
-		module_symbol_error(p)
-		return 0
-	}
-
-	plain_tid := Type_Id(TYPE_INVALID)
-	if target_sym != 0 {
-		plain_tid = p.symbols[target_sym].type_id
-	} else {
-		// Create a matching plain `.Proc` type for the dynamic indirect call inside the thunk.
-		plain_tid = intern_canonical_proc(p, &ct)
-		if plain_tid == TYPE_INVALID do return 0
-	}
-
-	// `<scope>.<target>$closure`, with the closure type when it is not the one of the target's own signature, and
-	// `closure$<type>` for any procedure value: one thunk for each target and closure type, so no count. The thunk is
-	// in the module of its first use, so its name holds the scope of its target, its module or its file, which the
-	// outputs write (src/md/infrastructure/compiler_architecture.md, "Determinism", rule 8).
 	tb := strings.builder_make(0, memory.arena_allocator(p.arena))
-	if target_sym != 0 {
-		target := &p.symbols[target_sym]
-		append_declaration_scope(p, &tb, target.module_index, target.file_index, target.is_private_file)
-		_    = strings.builder_write_byte(&tb, '.')
-		_, _ = strings.builder_write_string(&tb, p.symbols[target_sym].name)
-		_, _ = strings.builder_write_string(&tb, "$closure")
-		if !closure_type_has_signature(p, comptime_id, p.symbols[target_sym].type_id) {
-			_ = strings.builder_write_byte(&tb, '$')
-			append_type_mangle(p, &tb, comptime_id)
+	if write_closure_thunk_name(p, &tb, closure, plain_tid, target_sym, module_index, file, operand) != .None {
+		fault_file, token := file, p.place_token
+		if file == NO_FILE {
+			fault_file = p.place_file
+		} else if operand != parser.NO_NODE {
+			token = p.files[file].ast.nodes[operand].token
 		}
-	} else {
-		_, _ = strings.builder_write_string(&tb, "closure$")
-		append_type_mangle(p, &tb, comptime_id)
+		storage_error(p, fault_file, token, "the checker cannot store the closure thunk name", "E5004")
+		return 0
 	}
 	tname := strings.to_string(&tb)
 
 	first_loc, locals_ok := local_add(p, fpt.field_count)
 	if !locals_ok do return 0
 
-	tsid := module_add_symbol(p, module_index, Symbol_Info {
-			kind       = .Proc,
-			name       = tname,
-			file_index = File_Id(0),
-			decl_node  = parser.NO_NODE,
-			type_id    = fn_proc_tid,
-			calling_convention = ct.calling_convention,
-			abi_id    = ct.abi_id,
-			is_pure   = ct.is_pure,
-			kind_data = {procedure = {first_local = first_loc, local_count = fpt.field_count, closure_info_id = ci_idx + 1}},
-			checked   = true,
-		})
-	if tsid == 0 {
+	// A thunk has no source name. A probe restores the symbol count, not the module's declaration index.
+	tsid, added := symbol_add(p)
+	if !added {
 		p.local_count = first_loc
 		return 0
+	}
+	p.symbols[tsid] = Symbol_Info {
+		kind = .Proc,
+		name = tname,
+		.module_index,
+		file_index = File_Id(0),
+		decl_node  = parser.NO_NODE,
+		type_id    = fn_proc_tid,
+		calling_convention = ct.calling_convention,
+		abi_id    = ct.abi_id,
+		is_pure   = ct.is_pure,
+		kind_data = {procedure = {first_local = first_loc, local_count = fpt.field_count, closure_info_id = ci_idx + 1}},
+		checked   = true,
 	}
 
 	for pi in u32(0)..<fpt.field_count {
@@ -4328,29 +4618,67 @@ ensure_closure_thunk :: proc(p: ^Program, closure_tid: Type_Id, target_sym: u32,
 		capture_count    = 0,
 		is_thunk         = true,
 		thunk_target_sym = target_sym,
-		closure_type     = comptime_id,
+		closure_type     = closure,
 		plain_proc_type  = plain_tid,
 	}
 	p.closure_count += 1
 	return tsid
 }
 
+@(private = "file")
+write_closure_thunk_name :: proc(p: ^Program, builder: ^strings.Builder, closure, plain: Type_Id, target_sym: u32,
+	module_index: Module_Id, file: File_Id, operand: u32) -> io.Error {
+	if target_sym != 0 {
+		target := &p.symbols[target_sym]
+		append_declaration_scope(p, builder, target.module_index, target.file_index, target.is_private_file) or_return
+		strings.builder_write_byte(builder, '.') or_return
+		_ = strings.builder_write_string(builder, target.name) or_return
+		_ = strings.builder_write_string(builder, "$closure") or_return
+		if !same_callable_shape(p, &p.types[closure], &p.types[plain]) {
+			strings.builder_write_byte(builder, '$') or_return
+			append_type_mangle(p, builder, closure) or_return
+		}
+		return .None
+	}
+	_ = strings.builder_write_string(builder, "closure$") or_return
+	append_type_mangle(p, builder, closure) or_return
+	strings.builder_write_byte(builder, '$') or_return
+	append_type_mangle(p, builder, plain) or_return
+	// Defaults and notes can distinguish signatures with the same structural name.
+	if !p.types[plain].is_canonical_proc && file != NO_FILE && operand != parser.NO_NODE {
+		strings.builder_write_byte(builder, '$') or_return
+		append_declaration_scope(p, builder, module_index, file, true) or_return
+		strings.builder_write_byte(builder, ':') or_return
+		write_source_place(p, builder, file, p.files[file].ast.nodes[operand].token) or_return
+	}
+	return .None
+}
+
 // Helper called by checker whenever an expression of type `src_type` is coerced to `dst_type`.
-maybe_register_closure_coercion :: proc(p: ^Program, dst_type: Type_Id, src_type: Type_Id, file_index: File_Id, expr_node: u32, module_index: Module_Id) #no_bounds_check {
+maybe_register_closure_coercion :: proc(p: ^Program, dst_type: Type_Id, src_type: Type_Id, file_index: File_Id, expr_node: u32, module_index: Module_Id, allow_abi_adapter := false) #no_bounds_check {
 	if dst_type == TYPE_INVALID || u32(dst_type) >= p.type_count do return
 	dk := p.types[dst_type].kind
+	if dk == .Array && src_type != TYPE_INVALID && p.types[src_type].kind == .Proc {
+		element, _ := scalar_fill_shape(p, dst_type, src_type)
+		if element != TYPE_INVALID && p.types[element].kind == .Closure {
+			maybe_register_closure_coercion_slow(p, element, .Closure, src_type, file_index, expr_node, module_index, allow_abi_adapter)
+		}
+		return
+	}
 	if #likely(dk != .Closure && dk != .Distinct) do return
-	maybe_register_closure_coercion_slow(p, dst_type, dk, src_type, file_index, expr_node, module_index)
+	maybe_register_closure_coercion_slow(p, dst_type, dk, src_type, file_index, expr_node, module_index, allow_abi_adapter)
 }
 
 @(cold)
-maybe_register_closure_coercion_slow :: proc(p: ^Program, dst_type: Type_Id, dk: Type_Kind, src_type: Type_Id, file_index: File_Id, expr_node: u32, module_index: Module_Id) #no_bounds_check {
+maybe_register_closure_coercion_slow :: proc(p: ^Program, dst_type: Type_Id, dk: Type_Kind, src_type: Type_Id, file_index: File_Id, expr_node: u32, module_index: Module_Id, allow_abi_adapter: bool) #no_bounds_check {
 	if src_type == TYPE_INVALID || u32(src_type) >= p.type_count do return
 	dt := type_unwrap_distinct(p, dst_type) if dk == .Distinct else dst_type
 	if p.types[dt].kind != .Closure do return
-	st := type_unwrap_distinct(p, src_type)
-	if p.types[st].kind == .Proc {
-		target_sym := expr_const_proc_symbol(p, file_index, expr_node)
-		_ = ensure_closure_thunk(p, dt, target_sym, module_index)
-	}
+	st     := type_unwrap_distinct(p, src_type)
+	source := &p.types[st]
+	target := &p.types[dt]
+	if source.kind != .Proc || source.is_c_vararg || !proc_shape_assignable(p, dt, st) do return
+	if !allow_abi_adapter && !proc_abi_assignable(target, source) do return
+	target_sym := expr_const_proc_symbol(p, file_index, expr_node)
+	_ = ensure_closure_thunk(p, dt, st, target_sym, module_index, file_index, expr_node)
 }

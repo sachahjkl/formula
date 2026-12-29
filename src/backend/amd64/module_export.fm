@@ -1,147 +1,114 @@
 #module amd64
 
-// The entry of an export of a module of modus, which a caller of modus calls with the convention of System V: it
-// moves the arguments into the parameter block of the convention of formula, calls the procedure, and gives its
-// result back in `rax` or `xmm0` (src/md/infrastructure/backends.md, "Step 5: the writers as planned"). Moved from
-// `src/codegen/modus.fm` with landing 7 of step 5: it is code, so it is part of the image of the module.
-
-#import "std:memory"
 encoder :: #import "std:arch/amd64"
+#import "std:binary/modus"
+#import "std:memory"
 #import "../../backend"
 #import "../../checker"
 
-// Emits a SysV x86-64 ABI trampoline for an exported procedure so external Modus
-// callers pass arguments in RDI/RSI/RDX/RCX/R8/R9 (or XMM0..XMM7) and receive
-// the return value in RAX (or XMM0), forwarding seamlessly to the internal ABI.
-emit_module_export_thunk :: proc(cg: ^backend.Codegen, symbol_id: u32) -> u32 {
+// A Modus Integer occupies one general-purpose register or one stack word.
+// Even a small aggregate needs a separate ABI classification.
+module_word :: proc(program: ^checker.Program, type_id: checker.Type_Id) -> bool {
+	base  := checker.type_unwrap_distinct(program, type_id)
+	value := &program.types[base]
+	return backend.is_scalar_type(program, base) && value.kind != .Float &&
+	(value.size == 1 || value.size == 2 || value.size == 4 || value.size == 8)
+}
+
+module_export_error :: proc(program: ^checker.Program, symbol_id: u32, reason: string) -> bool {
+	symbol := &program.symbols[symbol_id]
+	name   := symbol.name if symbol.is_export else modus.ENTRY_EXPORT_NAME
+	checker.codegen_error_message(program, checker.message_one("the Modus export ", checker.subject_name(name), reason), "E7099")
+	return false
+}
+
+emit_module_boolean :: proc(cg: ^backend.Codegen, register: u8) {
+	encoder.emit_test(&cg.code, register, register)
+	encoder.emit_setcc_low_byte(&cg.code, encoder.CC_NE, register)
+	encoder.emit_extend(&cg.code, register, 1, false)
+}
+
+@(require_results)
+emit_module_export_thunk :: proc(cg: ^backend.Codegen, symbol_id: u32) -> (u32, bool) {
 	program   := cg.program
-	symbol    := program.symbols[symbol_id]
-	proc_type := program.types[symbol.type_id]
+	symbol    := &program.symbols[symbol_id]
+	signature := &program.types[symbol.type_id]
+	if symbol.uses_context || symbol.calls_indirect_ctx {
+		return 0, module_export_error(program, symbol_id, " needs an incoming Formula context")
+	}
+	// A custom descriptor can keep the SysV aggregate rule but change the registers.
+	callee := abi_descriptor_for_proc_type(cg, symbol.type_id)
+	system := checker.abi_descriptor_sysv()
+	if signature.is_c_vararg || (!checker.abi_descriptor_equal(callee, system) && !checker.abi_descriptor_equal(callee, checker.abi_descriptor_formula_sysv())) {
+		return 0, module_export_error(program, symbol_id, " needs a fixed SysV calling convention")
+	}
+	if signature.field_count > modus.PARAMETER_CAPACITY {
+		return 0, module_export_error(program, symbol_id, " has too many parameters for the module format")
+	}
+	boolean: [modus.PARAMETER_CAPACITY]bool
+	has_boolean := false
+
+	for index in u32(0)..<signature.field_count {
+		parameter := program.fields[signature.first_field + index].type_id
+		if !module_word(program, parameter) {
+			return 0, module_export_error(program, symbol_id, " has a parameter that is not one integer or pointer word")
+		}
+		boolean[index] = program.types[checker.type_unwrap_distinct(program, parameter)].kind == .Bool
+		has_boolean    = has_boolean || boolean[index]
+	}
+
+	results := signature.kind_data.procedure_returns
+	if results.count > 1 || (results.type_id != checker.TYPE_VOID && !module_word(program, results.type_id)) {
+		return 0, module_export_error(program, symbol_id, " must return at most one integer or pointer word")
+	}
+
+	// SysV leaves the high bits of a narrow result unspecified. Modus reads all of RAX.
+	// Implicit checks in the body or a callee read the failure handler through R15.
+	install_context := callee.context_mode == .Implicit_Register && cg.has_ctx_runtime
+	result_type     := checker.type_unwrap_distinct(program, results.type_id)
+	result := &program.types[result_type]
+	if !install_context && !has_boolean && (signature.is_noreturn || (result.size == 8 && result.kind != .Bool)) {
+		return symbol.code_offset, true
+	}
 
 	thunk_offset := cg.code.length
-
-	has_return := proc_type.kind_data.procedure_returns.type_id != checker.TYPE_VOID
-	sysv\ _abi := abi_descriptor_for(.SysV, .Linux)
-	callee_abi := abi_descriptor_for_proc_type(cg, symbol.type_id)
-	if abi_uses_register_arguments(&callee_abi) && callee_abi.slot_pairing == .Independent && callee_abi.aggregate_rule == .SysV_Eightbyte {
-		// Callee already uses the SysV AMD64 register convention matching Modus external callers.
-		if has_return || proc_type.field_count > u32(sysv_abi.integer_argument_count) {
-			return symbol.code_offset
-		}
-		encoder.emit_push(&cg.code, encoder.RBP)
-		encoder.emit_mov(&cg.code, encoder.RBP, encoder.RSP)
-		call_patch := encoder.emit_call_rel32(&cg.code)
-		backend.add_patch(cg, .Relative_32, .Procedure, call_patch, symbol_id)
-		encoder.emit_mov_immediate(&cg.code, register_hardware_index(sysv_abi.integer_returns[0]), 0)
-		encoder.emit_pop(&cg.code, encoder.RBP)
-		encoder.emit_ret(&cg.code)
-		return thunk_offset
-	}
-
-	return_size  := backend.type_size_safe(program, proc_type.kind_data.procedure_returns.type_id) if has_return else u32(0)
-	return_alloc := u32(memory.align_forward(int(return_size), 16)) if has_return else u32(0)
-	if has_return && return_alloc < 16 do return_alloc = 16
-
-	param_total := backend.param_block_total(program, symbol.type_id)
-	block_size  := u32(memory.align_forward(int(param_total), 16))
-	total_frame := return_alloc + block_size
-
 	encoder.emit_push(&cg.code, encoder.RBP)
 	encoder.emit_mov(&cg.code, encoder.RBP, encoder.RSP)
-	if total_frame > 0 {
-		emit_sub_rsp_probed(cg, total_frame)
+	// Keep the saved R15 above all outgoing stack arguments and any alignment padding.
+	registers    := min(signature.field_count, u32(system.integer_argument_count))
+	stack_words  := int(signature.field_count - registers)
+	save_context := install_context && !signature.is_noreturn
+	frame_size   := memory.align_forward((stack_words + int(save_context)) * 8, 16)
+	if frame_size > 0 do encoder.emit_sub_immediate(&cg.code, encoder.RSP, i32(frame_size))
+	if save_context do encoder.emit_store(&cg.code, encoder.RBP, -8, encoder.R15, 8)
+	if install_context do emit_addr_patchable(cg, encoder.R15, .Data, cg.ctx_def_data_off)
+
+	for index in u32(0)..<registers {
+		if boolean[index] do emit_module_boolean(cg, abi_integer_argument_register(&system, index))
 	}
 
-	gpr_limit        := int(sysv_abi.integer_argument_count)
-	xmm_limit        := int(sysv_abi.float_argument_count)
-	gpr_index        := 0
-	xmm_index        := 0
-	stack_arg_offset := i32(16)
-
-	for param_index in 0..<proc_type.field_count {
-		param_field := program.fields[proc_type.first_field + param_index]
-		param_type  := program.types[param_field.type_id]
-		dest_offset := i32(backend.param_block_offset(program, symbol.type_id, param_index))
-
-		if backend.is_scalar_type(program, param_field.type_id) {
-			if checker.type_is_float(program, param_field.type_id) {
-				if xmm_index < xmm_limit {
-					xmm_reg := abi_float_argument_register(&sysv_abi, u32(xmm_index))
-					if param_type.size == 4 {
-						encoder.emit_movd_gpr_xmm(&cg.code, encoder.RAX, xmm_reg)
-					} else {
-						encoder.emit_movq_gpr_xmm(&cg.code, encoder.RAX, xmm_reg)
-					}
-					encoder.emit_store(&cg.code, encoder.RSP, dest_offset, encoder.RAX, param_type.size)
-					xmm_index += 1
-				} else {
-					encoder.emit_load(&cg.code, encoder.RAX, encoder.RBP, stack_arg_offset, param_type.size, false)
-					encoder.emit_store(&cg.code, encoder.RSP, dest_offset, encoder.RAX, param_type.size)
-					stack_arg_offset += 8
-				}
-			} else {
-				if gpr_index < gpr_limit {
-					encoder.emit_store(&cg.code, encoder.RSP, dest_offset, abi_integer_argument_register(&sysv_abi, u32(gpr_index)), param_type.size)
-					gpr_index += 1
-				} else {
-					encoder.emit_load(&cg.code, encoder.RAX, encoder.RBP, stack_arg_offset, param_type.size, backend.scalar_load_signed(program, param_field.type_id))
-					encoder.emit_store(&cg.code, encoder.RSP, dest_offset, encoder.RAX, param_type.size)
-					stack_arg_offset += 8
-				}
-			}
-		} else {
-			word_count := (param_type.size + 7) / 8
-			if param_type.size <= 16 && gpr_index + int(word_count) <= gpr_limit {
-				encoder.emit_store(&cg.code, encoder.RSP, dest_offset, abi_integer_argument_register(&sysv_abi, u32(gpr_index)), 8)
-				gpr_index += 1
-				if word_count == 2 {
-					encoder.emit_store(&cg.code, encoder.RSP, dest_offset + 8, abi_integer_argument_register(&sysv_abi, u32(gpr_index)), 8)
-					gpr_index += 1
-				}
-			} else {
-				// Copy multi-word aggregate passed on the SysV stack.
-				for word_idx in u32(0)..<word_count {
-					encoder.emit_load(&cg.code, encoder.RAX, encoder.RBP, stack_arg_offset + i32(word_idx * 8), 8, false)
-					encoder.emit_store(&cg.code, encoder.RSP, dest_offset + i32(word_idx * 8), encoder.RAX, 8)
-				}
-
-				stack_arg_offset += i32(word_count * 8)
-			}
-		}
+	for index in 0..<stack_words {
+		offset := i32(index * 8)
+		encoder.emit_load(&cg.code, encoder.RAX, encoder.RBP, 16 + offset, 8, false)
+		if boolean[registers + u32(index)] do emit_module_boolean(cg, encoder.RAX)
+		encoder.emit_store(&cg.code, encoder.RSP, offset, encoder.RAX, 8)
 	}
 
-	if has_return {
-		encoder.emit_lea(&cg.code, encoder.RDI, encoder.RBP, -i32(return_alloc))
-	}
 	call_patch := encoder.emit_call_rel32(&cg.code)
 	backend.add_patch(cg, .Relative_32, .Procedure, call_patch, symbol_id)
-
-	if has_return {
-		int_ret0 := register_hardware_index(sysv_abi.integer_returns[0])
-		if backend.is_scalar_type(program, proc_type.kind_data.procedure_returns.type_id) {
-			encoder.emit_load(&cg.code, int_ret0, encoder.RBP, -i32(return_alloc), return_size, backend.scalar_load_signed(program, proc_type.kind_data.procedure_returns.type_id))
-			if checker.type_is_float(program, proc_type.kind_data.procedure_returns.type_id) {
-				flt_ret0 := register_hardware_index(sysv_abi.float_returns[0])
-				if return_size == 4 {
-					encoder.emit_movd_xmm_gpr(&cg.code, flt_ret0, int_ret0)
-				} else {
-					encoder.emit_movq_xmm_gpr(&cg.code, flt_ret0, int_ret0)
-				}
-			}
-		} else if return_size <= 16 {
-			encoder.emit_load(&cg.code, int_ret0, encoder.RBP, -i32(return_alloc), 8, false)
-			if return_size > 8 {
-				encoder.emit_load(&cg.code, register_hardware_index(sysv_abi.integer_returns[1]), encoder.RBP, -i32(return_alloc) + 8, 8, false)
-			}
-		} else {
-			encoder.emit_mov_immediate(&cg.code, int_ret0, 0)
-		}
-	} else {
-		encoder.emit_mov_immediate(&cg.code, register_hardware_index(sysv_abi.integer_returns[0]), 0)
+	if signature.is_noreturn {
+		encoder.emit_ud2(&cg.code)
+		return thunk_offset, true
 	}
-
-	encoder.emit_mov(&cg.code, encoder.RSP, encoder.RBP)
+	if results.type_id == checker.TYPE_VOID {
+		encoder.emit_mov_immediate(&cg.code, encoder.RAX, 0)
+	} else {
+		encoder.emit_extend(&cg.code, encoder.RAX, result.size, backend.scalar_load_signed(program, result_type))
+		if result.kind == .Bool do emit_module_boolean(cg, encoder.RAX)
+	}
+	if save_context do encoder.emit_load(&cg.code, encoder.R15, encoder.RBP, -8, 8, false)
+	if frame_size > 0 do encoder.emit_mov(&cg.code, encoder.RSP, encoder.RBP)
 	encoder.emit_pop(&cg.code, encoder.RBP)
 	encoder.emit_ret(&cg.code)
-	return thunk_offset
+	return thunk_offset, true
 }

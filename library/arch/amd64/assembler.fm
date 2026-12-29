@@ -5,6 +5,7 @@
 // caller, which also writes the prologue and the epilogue.
 
 #import "std:lang/lexer"
+#import "std:text/strconv"
 
 // The kind of an operand of an instruction of `#asm`.
 Assembler_Operand_Kind :: enum u8 {
@@ -178,6 +179,67 @@ assembler_condition_parse :: proc(name: string) -> (cc: u8, ok: bool) {
 	return 0, false
 }
 
+// One string instruction supplies its implicit registers, the mode-dependent width and its opcode.
+Assembler_String :: struct {
+	opcode:    u8,
+	width:     u8,
+	registers: u32,
+}
+
+// An unsupported mnemonic has width zero. Only CMPSB and SCASB support a repeat while unequal.
+assembler_string_instruction :: proc(name: string) -> Assembler_String {
+	source :: u32(1) << RSI
+	destination :: u32(1) << RDI
+	accumulator :: u32(1) << RAX
+	if len(name) != 5 do return {}
+	if assembler_name_equal(name, "scasb") do return { OPCODE_SCASB, 1, accumulator | destination }
+	if assembler_name_equal(name, "cmpsb") do return { OPCODE_CMPSB, 1, source | destination }
+	width: u8
+	switch name[4] | u8(0x20) {
+	case 'b': width = 1
+	case 'w': width = 2
+	case 'd': width = 4
+	case 'q': width = 8
+	case: return {}
+	}
+	if assembler_name_equal(name[:4], "movs") do return { OPCODE_MOVSB if width == 1 else OPCODE_MOVSD, width, source | destination }
+	if assembler_name_equal(name[:4], "stos") do return { OPCODE_STOSB if width == 1 else OPCODE_STOSD, width, accumulator | destination }
+	if assembler_name_equal(name[:4], "lods") do return { OPCODE_LODSB if width == 1 else OPCODE_LODSD, width, accumulator | source }
+	return {}
+}
+
+// Returns a mask of the general registers that the instruction uses without naming them in an operand.
+// Each bit uses the register number of the encoding. String instructions need the counter only under a repeat prefix.
+assembler_implicit_registers :: proc(mnemonic: string, prefix: u8) -> u32 {
+	accumulator :: u32(1) << RAX
+	counter :: u32(1) << RCX
+	data :: u32(1) << RDX
+	if assembler_name_equal(mnemonic, "cpuid") do return accumulator | (u32(1) << RBX) | counter | data
+	if assembler_name_equal(mnemonic, "syscall") do return accumulator | counter | (u32(1) << R11)
+	if assembler_name_equal(mnemonic, "rdtscp") || assembler_name_equal(mnemonic, "rdmsr") ||
+	assembler_name_equal(mnemonic, "wrmsr") || assembler_name_equal(mnemonic, "xgetbv") ||
+	assembler_name_equal(mnemonic, "xsetbv") do return accumulator | counter | data
+	if assembler_name_equal(mnemonic, "rdtsc") || assembler_name_equal(mnemonic, "cdq") ||
+	assembler_name_equal(mnemonic, "cqo") || assembler_name_equal(mnemonic, "div") ||
+	assembler_name_equal(mnemonic, "idiv") || assembler_name_equal(mnemonic, "mul") ||
+	assembler_name_equal(mnemonic, "in") || assembler_name_equal(mnemonic, "out") do return accumulator | data
+	mask := assembler_string_instruction(mnemonic).registers
+	if mask != 0 && (prefix == PREFIX_REPE || prefix == PREFIX_REPNE) do mask |= counter
+	return mask
+}
+
+// Reports whether the prefix applies to this instruction form. The encoder checks both operands separately.
+assembler_prefix_valid :: proc(prefix: u8, mnemonic: string, destination: Assembler_Operand) -> bool {
+	if prefix == PREFIX_REPE do return assembler_string_instruction(mnemonic).width != 0
+	if prefix == PREFIX_REPNE {
+		opcode := assembler_string_instruction(mnemonic).opcode
+		return opcode == OPCODE_SCASB || opcode == OPCODE_CMPSB
+	}
+	if prefix != PREFIX_LOCK || destination.kind != .Memory do return false
+	return assembler_name_equal(mnemonic, "add") || assembler_name_equal(mnemonic, "or") ||
+	assembler_name_equal(mnemonic, "and") || assembler_name_equal(mnemonic, "sub") || assembler_name_equal(mnemonic, "xor")
+}
+
 // True when the text of `source` between the tokens `first` and `second` holds a new line, which ends an instruction.
 assembler_newline_between :: proc(source: string, first: lexer.Token, second: lexer.Token) -> bool {
 	start := int(first.start + first.length)
@@ -196,10 +258,14 @@ assembler_newline_between :: proc(source: string, first: lexer.Token, second: le
 // Writes the ModRM byte, the SIB byte and the displacement of the memory operand `memory_operand`, with
 // `register_field` as the field `reg`. An operand with no base and no index is an absolute address of 32 bits.
 assembler_emit_memory_operand :: proc(buffer: ^Byte_Buffer, register_field: u8, memory_operand: Assembler_Operand) {
-	if memory_operand.base_register == NO_REGISTER && memory_operand.index_register == NO_REGISTER {
-		// Absolute disp32 via SIB 0x25 (used for `[%gs: displacement]` / `[%fs: displacement]`).
+	if memory_operand.base_register == NO_REGISTER {
+		// The SIB base 5 with mod 0 always takes a disp32, even with an index.
 		emit_modrm(buffer, 0, register_field, 4)
-		emit_u8(buffer, MODRM_ABSOLUTE_DISP32)
+		if memory_operand.index_register == NO_REGISTER {
+			emit_u8(buffer, MODRM_ABSOLUTE_DISP32)
+		} else {
+			emit_u8(buffer, (memory_operand.scale << 6) | ((memory_operand.index_register & 7) << 3) | 5)
+		}
 		emit_i32(buffer, memory_operand.displacement)
 		return
 	}
@@ -224,7 +290,7 @@ assembler_emit_memory_prefix_rex :: proc(buffer: ^Byte_Buffer, w: bool, force_re
 
 // Reads one operand from `tokens` at `cursor`, before `line_end`, and moves `cursor` past it: a register (`%rax`), a
 // memory operand (`qword ptr [%rbx + name * 8 + 16]`, `[%gs: 0x28]`), an integer, or a name of `names`, which reads as
-// its register.
+// its register. A physical register needs `%`. A bare name or `$name` must have a binding.
 assembler_operand_parse :: proc(
 	tokens: []lexer.Token,
 	source: string,
@@ -233,7 +299,7 @@ assembler_operand_parse :: proc(
 	line_end: u32,
 	identifier_names: string = "",
 ) -> (operand: Assembler_Operand, ok: bool) {
-	if cursor^ >= line_end do return Assembler_Operand {}, false
+	if int(line_end) > len(tokens) || cursor^ >= line_end do return Assembler_Operand {}, false
 
 	// Optional explicit memory size keyword (`byte`, `word`, `dword`, `qword`, optional `ptr`).
 	forced_width := u8(0)
@@ -263,85 +329,87 @@ assembler_operand_parse :: proc(
 			base_register  = NO_REGISTER,
 			index_register = NO_REGISTER,
 		}
-		sign := i32(1)
-
-		for cursor^ < line_end && tokens[cursor^].kind != .Right_Bracket {
-			ct := tokens[cursor^]
-			if ct.kind == .Plus {
-				sign     = 1
-				cursor^ += 1
-				continue
-			}
-			if ct.kind == .Minus {
-				sign     = -1
-				cursor^ += 1
-				continue
-			}
-			if ct.kind == .Percent {
-				cursor^ += 1
-				if cursor^ < line_end {
-					register_name := lexer.token_value(source, tokens[cursor^], identifier_names)
-					cursor^       += 1
-					if cursor^ < line_end && tokens[cursor^].kind == .Colon {
-						cursor^ += 1
-						if assembler_name_equal(register_name, "fs") do memory_operand.segment_prefix = PREFIX_FS
-						else if assembler_name_equal(register_name, "gs") do memory_operand.segment_prefix = PREFIX_GS
-						continue
-					}
-					gpr, _, gok := assembler_general_register_parse(register_name)
-					if gok && cursor^ + 1 < line_end && tokens[cursor^].kind == .Star && tokens[cursor^ + 1].kind == .Integer {
-						// `%rcx * 8` is a scaled index, as a name of the procedure is.
-						scale_value, _ := lexer.parse_integer_literal(lexer.token_text(source, tokens[cursor^ + 1]))
-						cursor^        += 2
-						memory_operand.index_register = gpr
-						if scale_value == 2 do memory_operand.scale = 1
-						else if scale_value == 4 do memory_operand.scale = 2
-						else if scale_value == 8 do memory_operand.scale = 3
-					} else if gok {
-						if memory_operand.base_register == NO_REGISTER do memory_operand.base_register = gpr
-						else do memory_operand.index_register = gpr
-					}
-				}
-				continue
-			}
-			if ct.kind == .Dollar {
-				cursor^ += 1
-				if cursor^ >= line_end do break
-				ct = tokens[cursor^]
-			}
-			if ct.kind == .Identifier {
-				name     := lexer.token_value(source, ct, identifier_names)
-				cursor^  += 1
-				register := NO_REGISTER
-				if binding, found := assembler_name_find(names, name); found do register = binding.register
-				if cursor^ + 1 < line_end && tokens[cursor^].kind == .Star && tokens[cursor^ + 1].kind == .Integer {
-					scale_value, _ := lexer.parse_integer_literal(lexer.token_text(source, tokens[cursor^ + 1]))
-					cursor^        += 2
-					memory_operand.index_register = register
-					if scale_value == 2 do memory_operand.scale = 1
-					else if scale_value == 4 do memory_operand.scale = 2
-					else if scale_value == 8 do memory_operand.scale = 3
-				} else if memory_operand.base_register == NO_REGISTER {
-					memory_operand.base_register = register
-				} else {
-					memory_operand.index_register = register
-				}
-				continue
-			}
-			if ct.kind == .Integer {
-				integer_value, _ := lexer.parse_integer_literal(lexer.token_text(source, ct))
-				cursor^ += 1
-				memory_operand.displacement += sign * i32(integer_value)
-				continue
-			}
-			cursor^ += 1
+		if cursor^ + 2 < line_end && tokens[cursor^].kind == .Percent && tokens[cursor^ + 2].kind == .Colon {
+			segment := lexer.token_value(source, tokens[cursor^ + 1], identifier_names)
+			if assembler_name_equal(segment, "fs") do memory_operand.segment_prefix = PREFIX_FS
+			else if assembler_name_equal(segment, "gs") do memory_operand.segment_prefix = PREFIX_GS
+			else do return {}, false
+			cursor^ += 3
 		}
 
-		if cursor^ < line_end && tokens[cursor^].kind == .Right_Bracket {
+		first        := true
+		displacement := i64(0)
+
+		for cursor^ < line_end {
+			kind := tokens[cursor^].kind
+			if kind == .Right_Bracket {
+				if first || displacement < i64(min(i32)) || displacement > i64(max(i32)) do return {}, false
+				memory_operand.displacement = i32(displacement)
+				cursor^ += 1
+				return memory_operand, true
+			}
+			negative := kind == .Minus
+			if negative || kind == .Plus {
+				cursor^ += 1
+				if cursor^ >= line_end do return {}, false
+			} else if !first {
+				return {}, false
+			}
+			first = false
+			kind  = tokens[cursor^].kind
+			if kind == .Integer {
+				value, parsed := strconv.parse_u64(lexer.token_value(source, tokens[cursor^], identifier_names))
+				if !parsed || value > 0x80000000 do return {}, false
+				displacement += -i64(value) if negative else i64(value)
+				cursor^      += 1
+				continue
+			}
+			if negative do return {}, false
+			physical := kind == .Percent
+			if physical || kind == .Dollar do cursor^ += 1
+			if cursor^ >= line_end || !assembler_is_word(tokens[cursor^].kind) do return {}, false
+			name    := lexer.token_value(source, tokens[cursor^], identifier_names)
 			cursor^ += 1
+			register: u8
+			if physical {
+				number, width, found := assembler_general_register_parse(name)
+				if !found || width != 8 do return {}, false
+				register = number
+			} else {
+				binding, found := assembler_name_find(names, name)
+				if !found || binding.width != 8 || binding.register >= 16 do return {}, false
+				register = binding.register
+			}
+
+			scaled := cursor^ < line_end && tokens[cursor^].kind == .Star
+			if !scaled && memory_operand.base_register == NO_REGISTER {
+				memory_operand.base_register = register
+				continue
+			}
+			if memory_operand.index_register != NO_REGISTER do return {}, false
+			if scaled {
+				cursor^ += 1
+				if cursor^ >= line_end || tokens[cursor^].kind != .Integer do return {}, false
+				scale, parsed := strconv.parse_u64(lexer.token_value(source, tokens[cursor^], identifier_names))
+				if !parsed do return {}, false
+				cursor^ += 1
+				if scale == 2 do memory_operand.scale = 1
+				else if scale == 4 do memory_operand.scale = 2
+				else if scale == 8 do memory_operand.scale = 3
+				else if scale != 1 do return {}, false
+			}
+			// RSP can only occupy the base field. R12 uses the same low bits with REX.X.
+			if register == RSP {
+				if memory_operand.scale != 0 || memory_operand.base_register == RSP do return {}, false
+				register = memory_operand.base_register
+				memory_operand.base_register = RSP
+			}
+			memory_operand.index_register = register
 		}
-		return memory_operand, true
+
+		return {}, false
 	}
+	if forced_width != 0 do return {}, false
 
 	// Physical register `%register` / `%crN` / `%drN`.
 	if token.kind == .Percent {
@@ -358,16 +426,17 @@ assembler_operand_parse :: proc(
 		return Assembler_Operand {}, false
 	}
 
-	// Signed or unsigned immediate integer.
-	if token.kind == .Minus && cursor^ + 1 < line_end && tokens[cursor^ + 1].kind == .Integer {
-		integer_value, _ := lexer.parse_integer_literal(lexer.token_text(source, tokens[cursor^ + 1]))
-		cursor^ += 2
-		return Assembler_Operand {kind = .Immediate, immediate = -i64(integer_value)}, true
-	}
-	if token.kind == .Integer {
-		integer_value, _ := lexer.parse_integer_literal(lexer.token_value(source, token, identifier_names))
+	// Preserve the full unsigned bit pattern without treating a large literal as a narrow negative value.
+	if token.kind == .Minus || token.kind == .Integer {
+		negative := token.kind == .Minus
+		if negative do cursor^ += 1
+		if cursor^ >= line_end || tokens[cursor^].kind != .Integer do return {}, false
+		value, parsed := strconv.parse_u64(lexer.token_value(source, tokens[cursor^], identifier_names))
+		if !parsed || (negative && value > 0x8000000000000000) do return {}, false
 		cursor^ += 1
-		return Assembler_Operand {kind = .Immediate, immediate = i64(integer_value)}, true
+		if negative do return Assembler_Operand { kind = .Immediate, immediate = i64(0 - value) }, true
+		width := u8(8) if value > u64(max(i64)) else u8(0)
+		return Assembler_Operand {kind = .Immediate, immediate = i64(value), width = width}, true
 	}
 
 	// Named parameter or result (`name` or `$name`).
@@ -377,13 +446,11 @@ assembler_operand_parse :: proc(
 		token = tokens[cursor^]
 	}
 	if token.kind == .Identifier {
-		name    := lexer.token_text(source, token)
+		name    := lexer.token_value(source, token, identifier_names)
 		cursor^ += 1
 		if binding, found := assembler_name_find(names, name); found {
+			if binding.register >= 16 do return {}, false
 			return Assembler_Operand {kind = .General_Register, register = binding.register, width = binding.width}, true
-		}
-		if gpr, w, gok := assembler_general_register_parse(name); gok {
-			return Assembler_Operand {kind = .General_Register, register = gpr, width = w}, true
 		}
 	}
 	return Assembler_Operand {}, false
@@ -447,9 +514,48 @@ assembler_emit_alu :: proc(buffer: ^Byte_Buffer, base_opcode: u8, extension: u8,
 	}
 }
 
-// Writes the instruction `mnemonic` with its operands. `accumulator_width` is the width of the accumulator that the
-// constraints of the procedure name, which `in` and `out` read. An instruction that the assembler does not know writes
-// nothing.
+@(private)
+assembler_operand_valid :: proc(operand: Assembler_Operand) -> bool {
+	width  := operand.width
+	number := operand.register
+	switch operand.kind {
+	case .None: return true
+	case .General_Register: return number < 16 && (width == 1 || width == 2 || width == 4 || width == 8)
+	case .Control_Register: return width == 8 && (number == 0 || number == 2 || number == 3 || number == 4 || number == 8)
+	case .Debug_Register: return width == 8 && (number <= 3 || number == 6 || number == 7)
+	case .Immediate: return width == 0 || width == 8
+	case .Memory:
+		if width != 0 && width != 1 && width != 2 && width != 4 && width != 8 do return false
+		if operand.segment_prefix != 0 && operand.segment_prefix != PREFIX_FS && operand.segment_prefix != PREFIX_GS do return false
+		if operand.base_register != NO_REGISTER && operand.base_register >= 16 do return false
+		if operand.index_register == NO_REGISTER do return operand.scale == 0
+		return operand.index_register < 16 && operand.index_register != RSP && operand.scale <= 3
+	}
+	return false
+}
+
+@(private)
+assembler_immediate_fits :: proc(value: i64, width: u8, move: bool) -> bool {
+	if width == 1 do return value >= -128 && value <= 255
+	if width == 2 do return value >= -32768 && value <= 65535
+	if width == 4 do return value >= -2147483648 && value <= 0xffffffff
+	// Only MOV has an imm64. The ALU sign-extends imm32 to 64 bits.
+	return move || (value >= -2147483648 && value <= 2147483647)
+}
+
+@(private)
+assembler_register_prefix :: proc(buffer: ^Byte_Buffer, operand: Assembler_Operand) {
+	if operand.width == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
+	if operand.width == 1 && operand.register >= 4 {
+		emit_rex_force(buffer, false, 0, 0, operand.register)
+	} else {
+		emit_rex(buffer, operand.width == 8, 0, 0, operand.register)
+	}
+}
+
+// Writes one instruction. Only implicit port I/O reads `accumulator_width`.
+// False leaves the prefix intact. Only a storage failure sets `buffer.overflowed`.
+@(require_results)
 assembler_emit_instruction :: proc(
 	buffer: ^Byte_Buffer,
 	mnemonic: string,
@@ -457,8 +563,23 @@ assembler_emit_instruction :: proc(
 	operand0: Assembler_Operand,
 	operand1: Assembler_Operand,
 	accumulator_width: u8,
-) {
-	// Zero-operand and prefix x86-64 instructions.
+) -> bool {
+	if operand_count < 0 || operand_count > 2 do return false
+	if (operand_count >= 1) != (operand0.kind != .None) || (operand_count == 2) != (operand1.kind != .None) do return false
+	if !assembler_operand_valid(operand0) || !assembler_operand_valid(operand1) do return false
+
+	// Some emitters reserve the longest displacement before choosing a shorter one.
+	// Stage one architectural instruction so an exact fit succeeds and a short buffer stays intact.
+	bytes: [15]u8
+	instruction := Byte_Buffer {data = raw_data(bytes[:]), capacity = u32(len(bytes))}
+	assembler_encode(&instruction, mnemonic, operand_count, operand0, operand1, accumulator_width)
+	if instruction.length == 0 || instruction.overflowed do return false
+	buffer_append_bytes(buffer, bytes[:instruction.length], buffer.location)
+	return !buffer.overflowed
+}
+
+@(private)
+assembler_emit_implicit :: proc(buffer: ^Byte_Buffer, mnemonic: string) {
 	if assembler_name_equal(mnemonic, "cpuid") { emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_CPUID); return }
 	if assembler_name_equal(mnemonic, "rdtsc") { emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_RDTSC); return }
 	if assembler_name_equal(mnemonic, "rdtscp") { emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_GROUP7); emit_u8(buffer, GROUP7_RDTSCP); return }
@@ -488,56 +609,135 @@ assembler_emit_instruction :: proc(
 	if assembler_name_equal(mnemonic, "popfq") { emit_u8(buffer, OPCODE_POPFQ); return }
 	if assembler_name_equal(mnemonic, "cdq") { emit_u8(buffer, OPCODE_CQO); return }
 	if assembler_name_equal(mnemonic, "cqo") { emit_u8(buffer, REX_W); emit_u8(buffer, OPCODE_CQO); return }
-	if assembler_name_equal(mnemonic, "rep") { emit_u8(buffer, PREFIX_REPE); return }
-	if assembler_name_equal(mnemonic, "repne") { emit_u8(buffer, PREFIX_REPNE); return }
-	if assembler_name_equal(mnemonic, "lock") { emit_u8(buffer, PREFIX_LOCK); return }
-	if assembler_name_equal(mnemonic, "movsb") { emit_u8(buffer, OPCODE_MOVSB); return }
-	if assembler_name_equal(mnemonic, "movsw") { emit_u8(buffer, PREFIX_OPERAND_SIZE); emit_u8(buffer, OPCODE_MOVSD); return }
-	if assembler_name_equal(mnemonic, "movsd") { emit_u8(buffer, OPCODE_MOVSD); return }
-	if assembler_name_equal(mnemonic, "movsq") { emit_u8(buffer, REX_W); emit_u8(buffer, OPCODE_MOVSD); return }
-	if assembler_name_equal(mnemonic, "stosb") { emit_u8(buffer, OPCODE_STOSB); return }
-	if assembler_name_equal(mnemonic, "stosw") { emit_u8(buffer, PREFIX_OPERAND_SIZE); emit_u8(buffer, OPCODE_STOSD); return }
-	if assembler_name_equal(mnemonic, "stosd") { emit_u8(buffer, OPCODE_STOSD); return }
-	if assembler_name_equal(mnemonic, "stosq") { emit_u8(buffer, REX_W); emit_u8(buffer, OPCODE_STOSD); return }
-	if assembler_name_equal(mnemonic, "lodsb") { emit_u8(buffer, OPCODE_LODSB); return }
-	if assembler_name_equal(mnemonic, "lodsw") { emit_u8(buffer, PREFIX_OPERAND_SIZE); emit_u8(buffer, OPCODE_LODSD); return }
-	if assembler_name_equal(mnemonic, "lodsd") { emit_u8(buffer, OPCODE_LODSD); return }
-	if assembler_name_equal(mnemonic, "lodsq") { emit_u8(buffer, REX_W); emit_u8(buffer, OPCODE_LODSD); return }
-	if assembler_name_equal(mnemonic, "scasb") { emit_u8(buffer, OPCODE_SCASB); return }
-	if assembler_name_equal(mnemonic, "cmpsb") { emit_u8(buffer, OPCODE_CMPSB); return }
+	operation := assembler_string_instruction(mnemonic)
+	if operation.width == 0 do return
+	if operation.width == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
+	if operation.width == 8 do emit_u8(buffer, REX_W)
+	emit_u8(buffer, operation.opcode)
+}
 
-	// Port I/O: `in` / `out` (0-op inferred from `%al`/`%ax`/`%eax` or explicit 2-op).
-	if assembler_name_equal(mnemonic, "in") {
-		w := accumulator_width
-		if operand_count >= 1 && operand0.width != 0 do w = operand0.width
-		if w == 0 do w = 1
-		if operand_count == 2 && operand1.kind == .Immediate {
-			if w == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
-			emit_u8(buffer, OPCODE_IN_IMM8 if w == 1 else OPCODE_IN_IMM32)
-			emit_u8(buffer, u8(operand1.immediate))
+@(private)
+assembler_encode :: proc(
+	buffer: ^Byte_Buffer,
+	mnemonic: string,
+	operand_count: int,
+	operand0: Assembler_Operand,
+	operand1: Assembler_Operand,
+	accumulator_width: u8,
+) {
+	input := assembler_name_equal(mnemonic, "in")
+	if input || assembler_name_equal(mnemonic, "out") {
+		width := accumulator_width
+		port  := operand1 if input else operand0
+		if operand_count == 2 {
+			accumulator := operand0 if input else operand1
+			if accumulator.kind != .General_Register || accumulator.register != RAX do return
+			width = accumulator.width
+			if port.kind == .Immediate {
+				if port.immediate < 0 || port.immediate > 255 || port.width != 0 do return
+			} else if port.kind != .General_Register || port.register != RDX || port.width != 2 {
+				return
+			}
+		} else if operand_count != 0 {
+			return
+		}
+		if width != 1 && width != 2 && width != 4 do return
+		if width == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
+		if port.kind == .Immediate {
+			if input do emit_u8(buffer, OPCODE_IN_IMM8 if width == 1 else OPCODE_IN_IMM32)
+			else do emit_u8(buffer, OPCODE_OUT_IMM8 if width == 1 else OPCODE_OUT_IMM32)
+			emit_u8(buffer, u8(port.immediate))
 		} else {
-			if w == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
-			emit_u8(buffer, OPCODE_IN_DX8 if w == 1 else OPCODE_IN_DX32)
+			if input do emit_u8(buffer, OPCODE_IN_DX8 if width == 1 else OPCODE_IN_DX32)
+			else do emit_u8(buffer, OPCODE_OUT_DX8 if width == 1 else OPCODE_OUT_DX32)
 		}
 		return
 	}
-	if assembler_name_equal(mnemonic, "out") {
-		w := accumulator_width
-		if operand_count == 2 && operand1.width != 0 do w = operand1.width
-		if w == 0 do w = 1
-		if operand_count == 2 && operand0.kind == .Immediate {
-			if w == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
-			emit_u8(buffer, OPCODE_OUT_IMM8 if w == 1 else OPCODE_OUT_IMM32)
-			emit_u8(buffer, u8(operand0.immediate))
-		} else {
-			if w == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
-			emit_u8(buffer, OPCODE_OUT_DX8 if w == 1 else OPCODE_OUT_DX32)
-		}
+	if operand_count == 0 {
+		assembler_emit_implicit(buffer, mnemonic)
 		return
 	}
 
-	// `mov` (including control `%cr0..%cr8`, debug `%dr0..%dr7`, segment memory `[%gs: displacement]`, GPR, immediate).
-	if assembler_name_equal(mnemonic, "mov") && operand_count == 2 {
+	width    := operand0.width
+	register := operand0.register
+	if operand_count == 1 {
+		if operand0.kind == .Memory {
+			assembler_emit_system_memory(buffer, mnemonic, operand0)
+			return
+		}
+		if operand0.kind != .General_Register do return
+		if assembler_name_equal(mnemonic, "rdrand") || assembler_name_equal(mnemonic, "rdseed") {
+			if width == 1 do return
+			assembler_register_prefix(buffer, operand0)
+			emit_u8(buffer, OPCODE_ESCAPE)
+			emit_u8(buffer, OPCODE_0F_GROUP9)
+			emit_modrm(buffer, 3, 6 if assembler_name_equal(mnemonic, "rdrand") else 7, register)
+			return
+		}
+		if assembler_name_equal(mnemonic, "bswap") {
+			if width == 4 do emit_bswap_32(buffer, register)
+			else if width == 8 do emit_bswap_64(buffer, register)
+			return
+		}
+		if assembler_name_equal(mnemonic, "push") || assembler_name_equal(mnemonic, "pop") {
+			if width != 2 && width != 8 do return
+			if width == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
+			if assembler_name_equal(mnemonic, "push") do emit_push(buffer, register)
+			else do emit_pop(buffer, register)
+			return
+		}
+		if assembler_name_equal(mnemonic, "ltr") && width == 2 {
+			emit_rex(buffer, false, 0, 0, register)
+			emit_u8(buffer, OPCODE_ESCAPE)
+			emit_u8(buffer, OPCODE_0F_GROUP6)
+			emit_modrm(buffer, 3, 3, register)
+			return
+		}
+		extension := u8(0)
+		if assembler_name_equal(mnemonic, "inc") do extension = 0
+		else if assembler_name_equal(mnemonic, "dec") do extension = 1
+		else if assembler_name_equal(mnemonic, "not") do extension = 2
+		else if assembler_name_equal(mnemonic, "neg") do extension = 3
+		else if assembler_name_equal(mnemonic, "mul") do extension = 4
+		else if assembler_name_equal(mnemonic, "div") do extension = 6
+		else if assembler_name_equal(mnemonic, "idiv") do extension = 7
+		else do return
+		assembler_register_prefix(buffer, operand0)
+		opcode := OPCODE_GROUP5 if extension < 2 else OPCODE_GROUP3_64
+		emit_u8(buffer, opcode - 1 if width == 1 else opcode)
+		emit_modrm(buffer, 3, extension, register)
+		return
+	}
+
+	if operand0.kind == .General_Register {
+		extension := SHIFT_SHL
+		if assembler_name_equal(mnemonic, "shr") do extension = SHIFT_SHR
+		else if assembler_name_equal(mnemonic, "sar") do extension = SHIFT_SAR
+		else if assembler_name_equal(mnemonic, "rol") do extension = SHIFT_ROL
+		else if assembler_name_equal(mnemonic, "ror") do extension = SHIFT_ROR
+		else if !assembler_name_equal(mnemonic, "shl") do extension = 0xff
+		if extension != 0xff {
+			immediate := operand1.kind == .Immediate
+			if immediate {
+				if operand1.width != 0 || operand1.immediate < 0 || operand1.immediate > 255 do return
+			} else if operand1.kind != .General_Register || operand1.register != RCX || operand1.width != 1 {
+				return
+			}
+			assembler_register_prefix(buffer, operand0)
+			opcode := OPCODE_SHIFT_IMM8 if immediate else OPCODE_SHIFT_CL
+			emit_u8(buffer, opcode - 1 if width == 1 else opcode)
+			emit_modrm(buffer, 3, extension, register)
+			if immediate do emit_u8(buffer, u8(operand1.immediate))
+			return
+		}
+	}
+
+	if width != 0 && operand1.width != 0 && width != operand1.width do return
+	move := assembler_name_equal(mnemonic, "mov")
+	if operand1.kind == .Immediate {
+		if operand0.kind != .General_Register || !assembler_immediate_fits(operand1.immediate, width, move) do return
+	}
+	if move {
 		if operand0.kind == .General_Register && operand1.kind == .Control_Register {
 			emit_rex(buffer, false, operand1.register, 0, operand0.register)
 			emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_MOV_R_CR)
@@ -562,151 +762,73 @@ assembler_emit_instruction :: proc(
 			emit_modrm(buffer, 3, operand0.register, operand1.register)
 			return
 		}
-		w := operand0.width
-		if w == 0 do w = operand1.width
-		if w == 0 do w = 8
-		if operand0.kind == .General_Register && operand1.kind == .General_Register {
-			if w == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
-			if w == 1 {
-				if operand0.register >= 4 || operand1.register >= 4 do emit_rex_force(buffer, false, operand1.register, 0, operand0.register)
-				emit_u8(buffer, OPCODE_MOV_RM8_R8)
-				emit_modrm(buffer, 3, operand1.register, operand0.register)
+		if operand0.kind == .General_Register && operand1.kind == .Immediate {
+			// A zero written by XOR destroys the flags of the preceding instruction.
+			if width == 8 && u64(operand1.immediate) > 0xffffffff {
+				_ = emit_movabs(buffer, register, u64(operand1.immediate))
+				return
+			}
+			if width == 8 do emit_rex(buffer, false, 0, 0, register)
+			else do assembler_register_prefix(buffer, operand0)
+			if width == 1 {
+				emit_u8(buffer, 0xb0 + (register & 7))
+				emit_u8(buffer, u8(operand1.immediate))
 			} else {
-				emit_rex(buffer, w == 8, operand1.register, 0, operand0.register)
-				emit_u8(buffer, OPCODE_MOV_RM_R)
-				emit_modrm(buffer, 3, operand1.register, operand0.register)
+				emit_u8(buffer, OPCODE_MOV_R_IMM + (register & 7))
+				if width == 2 do emit_u16(buffer, u16(operand1.immediate))
+				else do emit_u32(buffer, u32(operand1.immediate))
 			}
 			return
 		}
-		if operand0.kind == .General_Register && operand1.kind == .Immediate {
-			emit_mov_immediate(buffer, operand0.register, u64(operand1.immediate))
-			return
-		}
-		if operand0.kind == .General_Register && operand1.kind == .Memory {
-			if w == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
-			assembler_emit_memory_prefix_rex(buffer, w == 8, w == 1 && operand0.register >= 4, operand0.register, operand1)
-			emit_u8(buffer, OPCODE_MOV_R8_RM8 if w == 1 else OPCODE_MOV_R_RM)
-			assembler_emit_memory_operand(buffer, operand0.register, operand1)
-			return
-		}
-		if operand0.kind == .Memory && operand1.kind == .General_Register {
-			if w == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
-			assembler_emit_memory_prefix_rex(buffer, w == 8, w == 1 && operand1.register >= 4, operand1.register, operand0)
-			emit_u8(buffer, OPCODE_MOV_RM8_R8 if w == 1 else OPCODE_MOV_RM_R)
-			assembler_emit_memory_operand(buffer, operand1.register, operand0)
-			return
-		}
+		// MOV shares the four register and memory opcode offsets with the ALU.
+		assembler_emit_alu(buffer, OPCODE_MOV_RM_R, 0, operand0, operand1)
 		return
 	}
-
-	// `lea destination, [memory_operand]`
-	if assembler_name_equal(mnemonic, "lea") && operand_count == 2 && operand0.kind == .General_Register && operand1.kind == .Memory {
-		assembler_emit_memory_prefix_rex(buffer, true, false, operand0.register, operand1)
+	if assembler_name_equal(mnemonic, "lea") {
+		if operand0.kind != .General_Register || width == 1 || operand1.kind != .Memory || operand1.segment_prefix != 0 do return
+		if width == 2 do emit_u8(buffer, PREFIX_OPERAND_SIZE)
+		assembler_emit_memory_prefix_rex(buffer, width == 8, false, register, operand1)
 		emit_u8(buffer, OPCODE_LEA)
-		assembler_emit_memory_operand(buffer, operand0.register, operand1)
+		assembler_emit_memory_operand(buffer, register, operand1)
+		return
+	}
+	if assembler_name_equal(mnemonic, "test") && operand0.kind == .General_Register && operand1.kind == .General_Register {
+		assembler_emit_alu(buffer, OPCODE_TEST_RM_R, 0, operand0, operand1)
 		return
 	}
 
 	// Binary ALU instructions.
-	if assembler_name_equal(mnemonic, "add") && operand_count == 2 { assembler_emit_alu(buffer, ALU_ADD, ALU_EXTENSION_ADD, operand0, operand1); return }
-	if assembler_name_equal(mnemonic, "or") && operand_count == 2 { assembler_emit_alu(buffer, ALU_OR, ALU_EXTENSION_OR, operand0, operand1); return }
-	if assembler_name_equal(mnemonic, "and") && operand_count == 2 { assembler_emit_alu(buffer, ALU_AND, ALU_EXTENSION_AND, operand0, operand1); return }
-	if assembler_name_equal(mnemonic, "sub") && operand_count == 2 { assembler_emit_alu(buffer, ALU_SUB, ALU_EXTENSION_SUB, operand0, operand1); return }
-	if assembler_name_equal(mnemonic, "xor") && operand_count == 2 { assembler_emit_alu(buffer, ALU_XOR, ALU_EXTENSION_XOR, operand0, operand1); return }
-	if assembler_name_equal(mnemonic, "cmp") && operand_count == 2 { assembler_emit_alu(buffer, ALU_CMP, ALU_EXTENSION_CMP, operand0, operand1); return }
-	if assembler_name_equal(mnemonic, "test") && operand_count == 2 && operand0.kind == .General_Register && operand1.kind == .General_Register {
-		emit_test(buffer, operand0.register, operand1.register)
-		return
-	}
+	if assembler_name_equal(mnemonic, "add") { assembler_emit_alu(buffer, ALU_ADD, ALU_EXTENSION_ADD, operand0, operand1); return }
+	if assembler_name_equal(mnemonic, "or") { assembler_emit_alu(buffer, ALU_OR, ALU_EXTENSION_OR, operand0, operand1); return }
+	if assembler_name_equal(mnemonic, "and") { assembler_emit_alu(buffer, ALU_AND, ALU_EXTENSION_AND, operand0, operand1); return }
+	if assembler_name_equal(mnemonic, "sub") { assembler_emit_alu(buffer, ALU_SUB, ALU_EXTENSION_SUB, operand0, operand1); return }
+	if assembler_name_equal(mnemonic, "xor") { assembler_emit_alu(buffer, ALU_XOR, ALU_EXTENSION_XOR, operand0, operand1); return }
+	if assembler_name_equal(mnemonic, "cmp") { assembler_emit_alu(buffer, ALU_CMP, ALU_EXTENSION_CMP, operand0, operand1); return }
+}
 
-	// Shifts and rotates.
-	if (assembler_name_equal(mnemonic, "shl") || assembler_name_equal(mnemonic, "shr") || assembler_name_equal(mnemonic, "sar") || assembler_name_equal(mnemonic, "rol") || assembler_name_equal(mnemonic, "ror")) && operand_count == 2 && operand0.kind == .General_Register {
-		sub := SHIFT_SHL
-		if assembler_name_equal(mnemonic, "shr") do sub = SHIFT_SHR
-		else if assembler_name_equal(mnemonic, "sar") do sub = SHIFT_SAR
-		else if assembler_name_equal(mnemonic, "rol") do sub = SHIFT_ROL
-		else if assembler_name_equal(mnemonic, "ror") do sub = SHIFT_ROR
-		if operand1.kind == .Immediate {
-			emit_shift_immediate(buffer, sub, operand0.register, u8(operand1.immediate))
-		} else {
-			emit_shift_cl(buffer, sub, operand0.register)
-		}
-		return
-	}
-
-	// Single-operand instructions.
-	if operand_count == 1 {
-		if assembler_name_equal(mnemonic, "rdrand") && operand0.kind == .General_Register {
-			emit_rex(buffer, operand0.width == 8, 0, 0, operand0.register)
-			emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_GROUP9); emit_modrm(buffer, 3, 6, operand0.register)
-			return
-		}
-		if assembler_name_equal(mnemonic, "rdseed") && operand0.kind == .General_Register {
-			emit_rex(buffer, operand0.width == 8, 0, 0, operand0.register)
-			emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_GROUP9); emit_modrm(buffer, 3, 7, operand0.register)
-			return
-		}
-		if assembler_name_equal(mnemonic, "bswap") && operand0.kind == .General_Register {
-			if operand0.width == 4 do emit_bswap_32(buffer, operand0.register)
-			else do emit_bswap_64(buffer, operand0.register)
-			return
-		}
-		if assembler_name_equal(mnemonic, "div") && operand0.kind == .General_Register {
-			emit_rex(buffer, operand0.width != 4, 0, 0, operand0.register)
-			emit_u8(buffer, OPCODE_GROUP3_64); emit_modrm(buffer, 3, 6, operand0.register)
-			return
-		}
-		if assembler_name_equal(mnemonic, "idiv") && operand0.kind == .General_Register {
-			emit_rex(buffer, operand0.width != 4, 0, 0, operand0.register)
-			emit_u8(buffer, OPCODE_GROUP3_64); emit_modrm(buffer, 3, 7, operand0.register)
-			return
-		}
-		if assembler_name_equal(mnemonic, "mul") && operand0.kind == .General_Register {
-			emit_mul(buffer, operand0.register)
-			return
-		}
-		if assembler_name_equal(mnemonic, "neg") && operand0.kind == .General_Register { emit_neg(buffer, operand0.register); return }
-		if assembler_name_equal(mnemonic, "not") && operand0.kind == .General_Register { emit_not(buffer, operand0.register); return }
-		if assembler_name_equal(mnemonic, "inc") && operand0.kind == .General_Register {
-			emit_rex(buffer, true, 0, 0, operand0.register); emit_u8(buffer, OPCODE_GROUP5); emit_modrm(buffer, 3, 0, operand0.register); return
-		}
-		if assembler_name_equal(mnemonic, "dec") && operand0.kind == .General_Register {
-			emit_rex(buffer, true, 0, 0, operand0.register); emit_u8(buffer, OPCODE_GROUP5); emit_modrm(buffer, 3, 1, operand0.register); return
-		}
-		if assembler_name_equal(mnemonic, "push") && operand0.kind == .General_Register { emit_push(buffer, operand0.register); return }
-		if assembler_name_equal(mnemonic, "pop") && operand0.kind == .General_Register { emit_pop(buffer, operand0.register); return }
-		if assembler_name_equal(mnemonic, "invlpg") && operand0.kind == .Memory {
-			assembler_emit_memory_prefix_rex(buffer, false, false, 7, operand0)
-			emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_GROUP7); assembler_emit_memory_operand(buffer, 7, operand0); return
-		}
-		if assembler_name_equal(mnemonic, "clflush") && operand0.kind == .Memory {
-			assembler_emit_memory_prefix_rex(buffer, false, false, 7, operand0)
-			emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_FENCE_GROUP); assembler_emit_memory_operand(buffer, 7, operand0); return
-		}
-		if assembler_name_equal(mnemonic, "clwb") && operand0.kind == .Memory {
+@(private)
+assembler_emit_system_memory :: proc(buffer: ^Byte_Buffer, mnemonic: string, operand: Assembler_Operand) {
+	opcode    := OPCODE_0F_GROUP7
+	extension := u8(0)
+	if assembler_name_equal(mnemonic, "clflush") || assembler_name_equal(mnemonic, "clwb") {
+		if operand.width != 0 && operand.width != 1 do return
+		opcode    = OPCODE_0F_FENCE_GROUP
+		extension = 7
+		if assembler_name_equal(mnemonic, "clwb") {
 			emit_u8(buffer, PREFIX_OPERAND_SIZE)
-			assembler_emit_memory_prefix_rex(buffer, false, false, 6, operand0)
-			emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_FENCE_GROUP); assembler_emit_memory_operand(buffer, 6, operand0); return
+			extension = 6
 		}
-		if assembler_name_equal(mnemonic, "lgdt") && operand0.kind == .Memory {
-			assembler_emit_memory_prefix_rex(buffer, false, false, 2, operand0)
-			emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_GROUP7); assembler_emit_memory_operand(buffer, 2, operand0); return
-		}
-		if assembler_name_equal(mnemonic, "lidt") && operand0.kind == .Memory {
-			assembler_emit_memory_prefix_rex(buffer, false, false, 3, operand0)
-			emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_GROUP7); assembler_emit_memory_operand(buffer, 3, operand0); return
-		}
-		if assembler_name_equal(mnemonic, "sgdt") && operand0.kind == .Memory {
-			assembler_emit_memory_prefix_rex(buffer, false, false, 0, operand0)
-			emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_GROUP7); assembler_emit_memory_operand(buffer, 0, operand0); return
-		}
-		if assembler_name_equal(mnemonic, "sidt") && operand0.kind == .Memory {
-			assembler_emit_memory_prefix_rex(buffer, false, false, 1, operand0)
-			emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_GROUP7); assembler_emit_memory_operand(buffer, 1, operand0); return
-		}
-		if assembler_name_equal(mnemonic, "ltr") && operand0.kind == .General_Register {
-			emit_rex(buffer, false, 0, 0, operand0.register)
-			emit_u8(buffer, OPCODE_ESCAPE); emit_u8(buffer, OPCODE_0F_GROUP6); emit_modrm(buffer, 3, 3, operand0.register); return
-		}
+	} else {
+		if operand.width != 0 do return
+		if assembler_name_equal(mnemonic, "sgdt") do extension = 0
+		else if assembler_name_equal(mnemonic, "sidt") do extension = 1
+		else if assembler_name_equal(mnemonic, "lgdt") do extension = 2
+		else if assembler_name_equal(mnemonic, "lidt") do extension = 3
+		else if assembler_name_equal(mnemonic, "invlpg") do extension = 7
+		else do return
 	}
+	assembler_emit_memory_prefix_rex(buffer, false, false, extension, operand)
+	emit_u8(buffer, OPCODE_ESCAPE)
+	emit_u8(buffer, opcode)
+	assembler_emit_memory_operand(buffer, extension, operand)
 }

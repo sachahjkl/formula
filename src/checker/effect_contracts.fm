@@ -4,7 +4,6 @@
 #import "std:lang/parser"
 #import "std:memory"
 #import "std:slice"
-#import "std:threads"
 
 Effect_Call :: struct {
 	caller:       u32,
@@ -182,7 +181,7 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 			}
 			if require_closed && target == 0 {
 				if record_call do return .Opaque
-				builtin := binding >= BUILTIN_SYMBOL_BASE && binding < PATTERN_TAG_SYMBOL_BASE
+				builtin := node_sym_is_builtin(binding)
 				if binding == BUILTIN_SYMBOL_BASE + BUILTIN_SYSCALL || binding == BUILTIN_SYMBOL_BASE + BUILTIN_X86_KERNEL ||
 				(!resolution.indirect && !builtin && !node_sym_is_type(binding)) do return .Opaque
 			}
@@ -196,13 +195,26 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 				if !record_effect_call(p, calls, call) do return .Out_Of_Memory
 			}
 		}
+		parameters: ^Symbol_Info
+		if node.kind == .Expr_Call && int(item.node) < len(file.node_symbols) {
+			parameters = call_comptime_parameters(p, file, node.a, file.node_symbols[item.node])
+			// A changed specialization can change which argument sites the walk visits.
+			if parameters != nil do plan.record = false
+		}
 		mask     := parser.node_child_mask(node.kind)
 		children := [4]u32 {node.a, node.b, node.c, node.d}
 
 		for index in u32(0)..<4 {
 			if mask & (parser.AST_CHILD_A << index) == 0 do continue
 
+			raw_index := u32(0)
+
 			for child := children[index]; child != parser.NO_NODE; child = file.ast.nodes[child].next {
+				if index == 1 && parameters != nil {
+					skip      := call_argument_is_comptime(p, item.file, file.ast.nodes[child], raw_index, parameters)
+					raw_index += 1
+					if skip do continue
+				}
 				if !check_filesystem && parser.node_child_mask(file.ast.nodes[child].kind) == 0 do continue
 				if !collections.stack_push(pending, Effect_Node { item.file, child, item.default_site }) do return .Out_Of_Memory
 			}
@@ -287,35 +299,33 @@ Effect_Worker :: struct {
 }
 
 @(private = "file")
-effect_worker :: proc "contextless" (data: rawptr) {
-	push_context () {
-		worker    := (^Effect_Worker)(data)
-		wave      := worker.wave
-		p         := wave.program
-		allocator := memory.arena_allocator(worker.arena)
-		pending   := collections.stack_make([]Effect_Node {}, allocator)
-		defaults  := collections.map_make(Effect_Default, bool, allocator = allocator)
+effect_worker :: proc(data: rawptr) {
+	worker    := (^Effect_Worker)(data)
+	wave      := worker.wave
+	p         := wave.program
+	allocator := memory.arena_allocator(worker.arena)
+	pending   := collections.stack_make([]Effect_Node {}, allocator)
+	defaults  := collections.map_make(Effect_Default, bool, allocator = allocator)
 
-		for {
-			index := wave.next.add(1, .Relaxed)
-			if int(index) >= len(wave.batches) do return
-			batch      := &wave.batches[index]
-			batch.calls = collections.stack_make([]Effect_Call {}, allocator)
-			first      := 1 + index * EFFECT_BATCH_SIZE
+	for {
+		index := wave.next.add(1, .Relaxed)
+		if int(index) >= len(wave.batches) do return
+		batch      := &wave.batches[index]
+		batch.calls = collections.stack_make([]Effect_Call {}, allocator)
+		first      := 1 + index * EFFECT_BATCH_SIZE
 
-			for caller in first..<min(first + EFFECT_BATCH_SIZE, p.symbol_count) {
-				start  := batch.calls.count
-				status := effect_body_calls(p, caller, &batch.calls, &pending, &defaults, false, false, false, direct_only = true)
-				if status == .Out_Of_Memory do return
-				if status != .Retry do continue
-				pending.count     = 0
-				batch.calls.count = start
-				// Every real edge has a call node. A missing node reserves this caller's position.
-				if !collections.stack_push(&batch.calls, Effect_Call { .caller, node = parser.NO_NODE }) do return
-			}
-
-			batch.complete = true
+		for caller in first..<min(first + EFFECT_BATCH_SIZE, p.symbol_count) {
+			start  := batch.calls.count
+			status := effect_body_calls(p, caller, &batch.calls, &pending, &defaults, false, false, false, direct_only = true)
+			if status == .Out_Of_Memory do return
+			if status != .Retry do continue
+			pending.count     = 0
+			batch.calls.count = start
+			// Every real edge has a call node. A missing node reserves this caller's position.
+			if !collections.stack_push(&batch.calls, Effect_Call { .caller, node = parser.NO_NODE }) do return
 		}
+
+		batch.complete = true
 	}
 }
 
@@ -328,7 +338,7 @@ effect_parallel_calls :: proc(p: ^Program, calls: ^collections.Stack(Effect_Call
 	defer memory.free(batches, context.temp_allocator)
 	wave := Effect_Wave {program = p, .batches}
 	workers: [MAX_COMPILER_THREADS]Effect_Worker
-	handles: [MAX_COMPILER_THREADS]threads.Thread
+	worker_threads: [MAX_COMPILER_THREADS]Compiler_Worker
 	worker_count := min(count, int(min(p.thread_count, MAX_COMPILER_THREADS)))
 
 	for index in 0..<worker_count {
@@ -343,14 +353,13 @@ effect_parallel_calls :: proc(p: ^Program, calls: ^collections.Stack(Effect_Call
 	spawned := 0
 
 	for index in 1..<worker_count {
-		handle := profile_spawn(p.native_profile, spawned, index, effect_worker, rawptr(&workers[index])) or_break
-		handles[spawned] = handle
-		spawned         += 1
+		if !compiler_worker_spawn(&worker_threads[spawned], p.native_profile, spawned, index, effect_worker, rawptr(&workers[index])) do break
+		spawned += 1
 	}
 
 	main_start := profile_time(p.native_profile)
 	effect_worker(rawptr(&workers[0]))
-	profile_join(p.native_profile, .Check, handles[:spawned], main_start)
+	compiler_worker_join(worker_threads[:spawned], p.native_profile, .Check, main_start)
 
 	// If scratch space ran out, retry serially before publishing any edges.
 	for batch in batches do if !batch.complete do return .Opaque

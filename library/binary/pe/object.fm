@@ -85,6 +85,25 @@ CV_BUILD_SOURCE_ID :: 0x1000 // First non-primitive index.
 CV_BUILD_EMPTY_ID :: CV_BUILD_SOURCE_ID + 1
 // CodeView index of the build argument list referenced by the build information symbol.
 CV_BUILD_INFO_ID :: CV_BUILD_EMPTY_ID + 1
+@(private = "file")
+CV_ARGUMENT_LIST_TYPE :: CV_BUILD_INFO_ID + 1
+@(private = "file")
+CV_PROCEDURE_TYPE :: CV_ARGUMENT_LIST_TYPE + 1
+// Maximum aligned length in bytes of a CodeView type or symbol record.
+CV_MAX_RECORD_BYTES :: 0xFF00
+
+// The line number or aligned record length that CodeView cannot represent.
+CodeView_Range_Error :: struct {
+	line:        int,
+	record_size: int,
+}
+
+@(private = "file")
+codeview_record_fits :: proc(size: int, range_error: ^CodeView_Range_Error) -> bool {
+	if size <= CV_MAX_RECORD_BYTES do return true
+	if range_error != nil do range_error.record_size = size
+	return false
+}
 
 // The symbols that a relocation of the start names before the symbol table exists.
 @(private)
@@ -243,15 +262,19 @@ coff_start :: proc(program: image.Image, place: int, code: ^encoder.Byte_Buffer,
 	return start, fixup_count
 }
 
-// LLDB needs the PDB ID stream to read source lines. The linker takes these IDs from `.debug$T`.
+// LLDB needs the ID stream for lines and a procedure type for named frames.
 @(private)
-coff_codeview_ids :: proc(source: string, allocator: Allocator, location: Source_Place) -> []u8 {
+coff_codeview_types :: proc(source: string, allocator: Allocator, location: Source_Place, range_error: ^CodeView_Range_Error) -> []u8 {
 	source_record_size := align_up(8 + len(source) + 1, 4)
-	if source_record_size > 0xFF00 do return nil // Maximum CodeView record size.
-	empty_record_size :: 12
-	build_record_size :: 28
-	build_offset := 4 + source_record_size + empty_record_size
-	bytes, error := memory.make_slice(u8, build_offset + build_record_size, allocator, location)
+	if !codeview_record_fits(source_record_size, range_error) do return nil
+	empty_record\     _size :: 12
+	build_record\     _size :: 28
+	argument_record\  _size :: 8
+	procedure_record\ _size :: 16
+	build\     _offset := 4 + source_record_size + empty_record_size
+	argument\  _offset := build_offset + build_record_size
+	procedure\ _offset := argument_offset + argument_record_size
+	bytes, error       := memory.make_slice(u8, procedure_offset + procedure_record_size, allocator, location)
 	if error != .None do return nil
 
 	put_string_id :: proc(record: []u8, value: string) {
@@ -267,7 +290,7 @@ coff_codeview_ids :: proc(source: string, allocator: Allocator, location: Source
 	put_string_id(bytes[4:4 + source_record_size], source)
 	put_string_id(bytes[4 + source_record_size:build_offset], "")
 
-	build_record := bytes[build_offset:]
+	build_record := bytes[build_offset:argument_offset]
 	put_u16(build_record, 0, build_record_size - 2)
 	put_u16(build_record, 2, CV_LF_BUILDINFO)
 	put_u16(build_record, 4, 5)
@@ -277,13 +300,21 @@ coff_codeview_ids :: proc(source: string, allocator: Allocator, location: Source
 
 	build_record[26] = CV_LF_PAD0 + 2
 	build_record[27] = CV_LF_PAD0 + 1
+
+	// A zero type index drops the whole procedure in LLDB. The image has no source signatures.
+	put_u16(bytes, argument_offset, argument_record_size - 2)
+	put_u16(bytes, argument_offset + 2, 0x1201) // LF_ARGLIST, no parameters
+	put_u16(bytes, procedure_offset, procedure_record_size - 2)
+	put_u16(bytes, procedure_offset + 2, 0x1008) // LF_PROCEDURE
+	put_u32(bytes, procedure_offset + 4, 3) // T_VOID
+	put_u32(bytes, procedure_offset + 12, CV_ARGUMENT_LIST_TYPE)
 	return bytes
 }
 
 // `.debug$S` of CodeView C13: the file tables, build information and each procedure's symbol and lines.
 // The start of each procedure uses a `SECREL` and a `SECTION` relocation against its COFF symbol.
 @(private)
-coff_codeview :: proc(program: image.Image, procedure_symbols: []int, symbols: []Coff_Symbol, allocator: Allocator, location: Source_Place) -> (bytes: []u8, fixups: []Coff_Debug_Fixup, ok: bool) {
+coff_codeview :: proc(program: image.Image, procedure_symbols: []int, symbols: []Coff_Symbol, allocator: Allocator, location: Source_Place, range_error: ^CodeView_Range_Error) -> (bytes: []u8, fixups: []Coff_Debug_Fixup, ok: bool) {
 	file_count := max(len(program.files), 1)
 	size       := 4 + 8 + 1 + 3 + 8 + file_count * 8 + 8 // Includes S_BUILDINFO.
 
@@ -295,10 +326,13 @@ coff_codeview :: proc(program: image.Image, procedure_symbols: []int, symbols: [
 
 	for symbol in procedure_symbols {
 		if symbol == 0 do continue
-		size        += 4 + 4 * 7 + 4 + 2 + 1 + len(symbols[symbol].name) + 1 + 3 + 4 + 40
+		record_size := align_up(39 + len(symbols[symbol].name) + 1, 4)
+		if !codeview_record_fits(record_size, range_error) do return nil, nil, false
+		size        += record_size + 4 + 40 // S_END and space for a declaration without statement rows.
 		fixup_count += 4
 	}
 
+	if size > int(max(u32)) do return nil, nil, false
 	buffer, buffer_ok         := encoder.buffer_make(u32(size), allocator)
 	fixup_bytes, fixups_error := memory.make_slice(Coff_Debug_Fixup, fixup_count + 1, allocator, location)
 	offsets, offsets_error    := memory.make_slice(int, file_count, allocator, location)
@@ -311,7 +345,7 @@ coff_codeview :: proc(program: image.Image, procedure_symbols: []int, symbols: [
 	}
 
 	align4 :: proc(buffer: ^encoder.Byte_Buffer) {
-		for (buffer.length & 3) != 0 do encoder.emit_u8(buffer, 0)
+		for !buffer.overflowed && (buffer.length & 3) != 0 do encoder.emit_u8(buffer, 0)
 	}
 
 	encoder.emit_u32(&buffer, CV_SIGNATURE_C13)
@@ -364,7 +398,7 @@ coff_codeview :: proc(program: image.Image, procedure_symbols: []int, symbols: [
 		encoder.emit_u32(&buffer, u32(procedure.size))
 		encoder.emit_u32(&buffer, 0) // dbg_start
 		encoder.emit_u32(&buffer, u32(procedure.size)) // dbg_end
-		encoder.emit_u32(&buffer, 0) // type_index
+		encoder.emit_u32(&buffer, CV_PROCEDURE_TYPE)
 		fixups[fixup_count]     = Coff_Debug_Fixup {place = int(buffer.length), .symbol, kind = IMAGE_REL_AMD64_SECREL}
 		fixups[fixup_count + 1] = Coff_Debug_Fixup {place = int(buffer.length) + 4, .symbol, kind = IMAGE_REL_AMD64_SECTION}
 		fixup_count += 2
@@ -411,13 +445,19 @@ coff_codeview :: proc(program: image.Image, procedure_symbols: []int, symbols: [
 			for block_end < len(rows) && rows[block_end].file == file do block_end += 1
 
 			row_count := block_end - block_start
-			encoder.emit_u32(&buffer, u32(file * 8) if file >= 0 && file < file_count else 0)
+			if file < 0 || file >= file_count do return nil, nil, false
+			encoder.emit_u32(&buffer, u32(file * 8))
 			encoder.emit_u32(&buffer, u32(row_count))
 			encoder.emit_u32(&buffer, u32(12 + row_count * 8))
 
 			for row in rows[block_start:block_end] {
+				// The two reserved values control stepping in the debugger.
+				if row.line <= 0 || row.line > 0x00ff_ffff || row.line == 0x00f0_0f00 || row.line == 0x00fe_efee {
+					if range_error != nil do range_error.line = row.line
+					return nil, nil, false
+				}
 				encoder.emit_u32(&buffer, u32(row.place - procedure.place))
-				encoder.emit_u32(&buffer, u32((row.line & 0x00FFFFFF) | CV_LINE_STATEMENT_BIT))
+				encoder.emit_u32(&buffer, u32(row.line | CV_LINE_STATEMENT_BIT))
 			}
 
 			block_start = block_end
@@ -435,8 +475,10 @@ coff_codeview :: proc(program: image.Image, procedure_symbols: []int, symbols: [
 // the start of a Windows program when the image has an entry), `.rdata`, `.data` or `.bss`, `.tls$M`, `.drectve`, the
 // resources in the form of `cvtres` (`.rsrc$01`, the tree, and `.rsrc$02`, the data, whose entries an
 // `IMAGE_REL_AMD64_ADDR32NB` relocation names), and `.debug$S` and `.debug$T` when the image has debug data.
-// Nil when the image does not hold its parts or when `resources_layout` refuses `identity`.
-object_file :: proc(program: image.Image, identity: Program_Identity, allocator: Allocator, location := #caller_location) -> []u8 {
+// Returns nil if the image lacks a part, its debug records do not fit, or `resources_layout` refuses `identity`.
+// If supplied, `range_error` receives the line number or record length that CodeView cannot encode.
+object_file :: proc(program: image.Image, identity: Program_Identity, allocator: Allocator, location := #caller_location, range_error: ^CodeView_Range_Error = nil) -> []u8 {
+	if range_error != nil do range_error^ = {}
 	bytes        := program.bytes
 	code_refs    := program.code_references
 	rodata_start := program.rodata_start
@@ -476,11 +518,11 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 		data_size       = tls_index_place + 4
 	}
 	data_is_bss := data_size > 0 && image.data_initialized_size(bytes[:data_start + program.data_size], data_start, program.rebases) == 0
-	debug_bytes, debug_ids: []u8
+	debug_bytes, debug_types: []u8
 	debug_fixups: []Coff_Debug_Fixup
 	procedure_symbols: []int
 	if has_debug {
-		// Symbol 0 is `.text`. A zero entry means the procedure has no symbol.
+		// Symbol 0 is `.text`. A zero entry means the procedure has no range for CodeView.
 		symbols_error: memory.Allocator_Error
 		procedure_symbols, symbols_error = memory.make_slice(int, len(program.procedures), allocator, location)
 		if symbols_error != .None do return nil
@@ -565,7 +607,7 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 	if has_entry {
 		_, seen_exit := image.symbol_find(foreign_table, "ExitProcess")
 		if !seen_exit do image.symbol_set(foreign_table, "ExitProcess", 0)
-		reserved := string.["main", "WinMain", "__formula_crt_startup", "mainCRTStartup", "WinMainCRTStartup"]
+		reserved := string.[image.OBJECT_START_NAME, "WinMain", "__formula_crt_startup", "mainCRTStartup", "WinMainCRTStartup"]
 
 		for name in reserved do image.symbol_set(global_table, name, -1)
 	}
@@ -580,9 +622,10 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 
 	if !has_entry && len(program.foreign) == 0 do foreign_table = nil
 
+	// A procedure in the image can define a symbol without occupying bytes in .text.
 	for procedure, index in program.procedures {
-		if !procedure.exported || procedure.foreign || procedure.size <= 0 || len(procedure.link_name) == 0 do continue
-		procedure_external[index] = image.claim_global(global_table, foreign_table, procedure.link_name, index)
+		if !procedure.exported || procedure.foreign || procedure.place < 0 || procedure.size < 0 || len(procedure.name) == 0 do continue
+		procedure_external[index] = image.claim_global(global_table, foreign_table, procedure.name, index)
 	}
 
 	symbol_count := 0
@@ -617,11 +660,11 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 	}
 
 	for procedure, index in program.procedures {
-		if procedure.foreign || procedure_external[index] || procedure.size <= 0 do continue
-		name := image.object_symbol_name(program, procedure)
+		if procedure.foreign || procedure_external[index] || procedure.place < 0 || procedure.size < 0 do continue
+		name := image.object_symbol_name(procedure)
 		if len(name) == 0 || name == "(literal)" do continue
 		symbol := add(symbols, &symbol_count, name, procedure.place, text_sec_num, IMAGE_SYM_DTYPE_FUNCTION, IMAGE_SYM_CLASS_STATIC)
-		if has_debug do procedure_symbols[index] = symbol
+		if has_debug && procedure.size > 0 do procedure_symbols[index] = symbol
 	}
 
 	tls_start_sym, tls_end_sym := -1, -1
@@ -637,7 +680,7 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 		}
 	}
 	if has_entry {
-		add(symbols, &symbol_count, "main", start.main, text_sec_num, IMAGE_SYM_DTYPE_FUNCTION, IMAGE_SYM_CLASS_EXTERNAL)
+		add(symbols, &symbol_count, image.OBJECT_START_NAME, start.main, text_sec_num, IMAGE_SYM_DTYPE_FUNCTION, IMAGE_SYM_CLASS_EXTERNAL)
 		add(symbols, &symbol_count, "WinMain", start.win_main, text_sec_num, IMAGE_SYM_DTYPE_FUNCTION, IMAGE_SYM_CLASS_EXTERNAL)
 		add(symbols, &symbol_count, "__formula_crt_startup", start.crt_startup, text_sec_num, IMAGE_SYM_DTYPE_FUNCTION, IMAGE_SYM_CLASS_EXTERNAL)
 	}
@@ -653,17 +696,17 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 
 	for procedure, index in program.procedures {
 		if !procedure_external[index] do continue
-		symbol := add(symbols, &symbol_count, procedure.link_name, procedure.place, text_sec_num, IMAGE_SYM_DTYPE_FUNCTION, IMAGE_SYM_CLASS_EXTERNAL)
-		if has_debug do procedure_symbols[index] = symbol
+		symbol := add(symbols, &symbol_count, procedure.name, procedure.place, text_sec_num, IMAGE_SYM_DTYPE_FUNCTION, IMAGE_SYM_CLASS_EXTERNAL)
+		if has_debug && procedure.size > 0 do procedure_symbols[index] = symbol
 	}
 
 	if has_debug {
 		debug_ok: bool
-		debug_bytes, debug_fixups, debug_ok = coff_codeview(program, procedure_symbols, symbols[:symbol_count], allocator, location)
+		debug_bytes, debug_fixups, debug_ok = coff_codeview(program, procedure_symbols, symbols[:symbol_count], allocator, location, range_error)
 		if !debug_ok do return nil
-		source   := program.files[0] if len(program.files) > 0 else "module.fm"
-		debug_ids = coff_codeview_ids(source, allocator, location)
-		if len(debug_ids) == 0 do return nil
+		source     := program.files[0] if len(program.files) > 0 else "module.fm"
+		debug_types = coff_codeview_types(source, allocator, location, range_error)
+		if len(debug_types) == 0 do return nil
 	}
 
 	foreign_or_exit :: proc(symbols: []Coff_Symbol, count: ^int, table: []image.Symbol_Slot, name: string) -> int {
@@ -739,15 +782,15 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 		cursor = resource_data_offset + resources.data_size
 		sections[resource_data_sec_num - 1] = Coff_Section {name = ".rsrc$02", raw_size = resources.data_size, raw_offset = resource_data_offset, flags = COFF_RESOURCE_FLAGS}
 	}
-	debug_raw_offset, reloc_debug_offset, debug_ids_offset := 0, 0, 0
+	debug_raw_offset, reloc_debug_offset, debug_types_offset := 0, 0, 0
 	if debug_s_sec_num > 0 {
 		debug_raw_offset = align_up(cursor, 4)
 		cursor = debug_raw_offset + len(debug_bytes)
 		reloc_debug_offset = relocations_after(&cursor, len(debug_fixups))
 		sections[debug_s_sec_num - 1] = Coff_Section {name = ".debug$S", raw_size = len(debug_bytes), raw_offset = debug_raw_offset, reloc_offset = reloc_debug_offset, reloc_count = len(debug_fixups), flags = COFF_DEBUG_S_FLAGS}
-		debug_ids_offset = align_up(cursor, 4)
-		cursor = debug_ids_offset + len(debug_ids)
-		sections[debug_t_sec_num - 1] = Coff_Section {name = ".debug$T", raw_size = len(debug_ids), raw_offset = debug_ids_offset, flags = COFF_DEBUG_T_FLAGS}
+		debug_types_offset = align_up(cursor, 4)
+		cursor = debug_types_offset + len(debug_types)
+		sections[debug_t_sec_num - 1] = Coff_Section {name = ".debug$T", raw_size = len(debug_types), raw_offset = debug_types_offset, flags = COFF_DEBUG_T_FLAGS}
 	}
 	symtab_offset := align_up(cursor, 4)
 	// The string table starts right after the last symbol.
@@ -765,7 +808,7 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 	if drectve_sec_num > 0 do copy(result[drectve_raw_offset:drectve_raw_offset + len(drectve)], transmute([]u8) drectve)
 	if debug_s_sec_num > 0 {
 		copy(result[debug_raw_offset:debug_raw_offset + len(debug_bytes)], debug_bytes)
-		copy(result[debug_ids_offset:debug_ids_offset + len(debug_ids)], debug_ids)
+		copy(result[debug_types_offset:debug_types_offset + len(debug_types)], debug_types)
 		cursor_debug := coff_relocations_begin(result, reloc_debug_offset, len(debug_fixups))
 
 		for fixup in debug_fixups {
@@ -920,12 +963,8 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 // value writes none. With `entry`, it holds the start of a Windows program, which calls `entry` with `argc` and `argv`
 // and returns its result. Empty when `entry` is not in the image or when `resources_layout` refuses `identity`.
 file_object :: proc(workspace: compiler.Workspace, entry: string = "", identity: Program_Identity = {}) -> []u8 {
-	program, program_ok := image.from_workspace(workspace)
+	program, program_ok := image.from_workspace(workspace, object_entry = entry)
 	if !program_ok do return nil
-	if len(entry) > 0 {
-		program.entry = compiler.procedure_place(workspace, entry)
-		if program.entry < 0 do return nil
-	}
 	return object_file(program, identity, image.compiler_bytes_allocator())
 }
 

@@ -10,6 +10,10 @@ Recursive procedures and linked records need a stable reference when a name chan
 `#this` binds to the checked procedure or the record whose fields are being resolved.
 `#procedure_of_call` keeps the procedure symbol selected by the ordinary call checker.
 The call and its arguments have no runtime effects. A symbol number identifies the target only during compilation.
+Call inspection can create a signature that the checker retires when the inspection ends.
+When the directive produces a value, activate the selected concrete procedure before binding its symbol.
+Keep its original scope and signature. The ordinary body pass can then check it, and emitted references can reach it.
+A type-only inquiry or probe does not activate the procedure. Inspection does not execute an omitted default.
 Use a procedure address in scalar IR and a procedure relocation for each static field or element.
 Repeated selections, imported constants, aliases and values returned by `#run` must all point to the same concrete procedure.
 Keep the checked overload choice. Looking up the group by name loses that choice.
@@ -19,6 +23,50 @@ Keep the literal lazy. Lowering and image emission only read completed bindings.
 The checker and the image writer read the same bound procedure or saved constant value.
 Resolve aliases the same way for scalar and aggregate relocations. Only a nil procedure needs no relocation.
 A call node names its callee. That symbol cannot stand for the call's result in static data.
+A type query binds local procedure literals and their synthesized values in declaration order.
+A local alias of `#bake_arguments` or `#procedure_of_call` names the concrete procedure, even before its body is checked.
+Resolve injected operators in a baked procedure with the same requester scope as an ordinary specialization.
+Keep that scope in the bake cache key, the cloned file and the procedure name.
+The specialization owns its bound values once the checker publishes it. A lookup or a refusal drops only the
+temporary values of that request. A nested check can publish other values between them. Never rewind the value table.
+A module bake and a local bake must read the same projected constant. Keep the target and byte offset of each address.
+Compare baked objects only after both serializations complete. A storage failure stops the lookup.
+Complete the mangled name before publishing a baked specialization. Report a storage failure once at the bake site.
+During ordered replay, a local `#bake_arguments` declaration has the same lifetime as the procedure it selects.
+An unresolved local bake still shadows an outer declaration. A probe cannot use that outer declaration in its place.
+Reuse that selection only for the same concrete syntax and bindings. A different site still evaluates its own arguments.
+Reuse that symbol for the same declaration and specialization when a required input calls the alias.
+Check the selected body only when the input needs it. Keep the lexical scope and specialization bindings with the symbol.
+When an earlier constant becomes available during replay, read its value from the rebuilt declaration scope.
+
+An explicit run in a baked argument supplies a key, just like a required constant argument of a call.
+Check the result against the known parameter type before interpreting it.
+If the declaration omits a parameter type, infer it from its default in the declaration scope with the current bindings.
+If the run is nested in an expression, the constant reader determines which values the key needs and in what order.
+It does not request runs in branches it does not read.
+Type and length queries need this key. An ordered inquiry requests its missing input from the caller instead of running it in the probe.
+Replay the key in the bake's declaration scope. A call in a later key uses the earlier local alias selected in that scope.
+An inspected result type does not bind the run's arguments. Mark the run as unevaluated so replay checks the arguments again.
+A group inspection can defer a key. The decision evaluates it with the group's private effects.
+Refusal discards those effects. Application uses the accepted decision without repeating its runs.
+Compare keys in their parameter representation. For `any`, use the ordinary conversion in a private view during lookup.
+The new header and payload need fresh object IDs. Reusing an existing ID can turn a link to an old object into a cycle.
+Compare the entire graph, including shared links. A mutation can make two earlier keys equal. Select the first match in publication order.
+Keep the converted box only for a new specialization. Convert before a constraint or the specialized body reads the value.
+If the run already owns its result, keep its slot and payload unchanged. Give the specialization a separate slot for the converted value.
+
+A literal used as a key can be folded several times before a declaration is available.
+The attempt owns the bytes of a fixed aggregate without addresses. A nested literal can release its storage after the copy into its parent.
+Keep the bytes only when a projection or a new specialization publishes the literal itself.
+An `is_constant` probe only needs the verdict. It releases the literal when the probe ends.
+If a probe creates a specialization, its private values and objects share one lifetime.
+Keep them together when an ordered input publishes the declaration. Otherwise release both, including any private `any` header.
+A fresh literal already owns the copy that the header needs. A reference to an existing value still needs a separate copy.
+Return each temporary object separately. A later element can already have published a run, a note or an independent constant.
+Prepare every literal in a publication before transferring ownership. A refusal on the last payload must leave no earlier box orphaned.
+Preparation appends a contiguous range of type identities. Remove only that range on failure. Signature checks can already have appended other identities.
+Advance the retained declarations and the published value count together. A failed transfer leaves the probe responsible for the whole unpublished suffix.
+Report a storage refusal at the outer constraint call site as soon as it is stable. A retry can produce a second diagnostic for the invalid callee.
 
 An omitted `#caller_code` parameter binds the original call as a `Code` constant in each expansion.
 Its text and source offset refer to the caller, even when the template comes from another module.
@@ -46,11 +94,302 @@ The IR builder knows whether it serves the interpreter. It supplies `#compile_ti
 
 `#run expression` runs the expression at compile time and puts its value in the program as a constant.
 The destination gives untyped literals their context. A typed operand must satisfy the same assignment rule as the expression without `#run`.
+When the value of a `#run` argument needs its destination, select the parameter before executing the run.
+A rotation of an untyped integer takes its width from a selected concrete parameter.
+The result of a value block or a conditional can need the same context as a shorthand literal.
+A probe can check the expression without executing the run. Use the context-free numeric type for exact matching.
+Keep an untyped number available for inference until the parameter supplies its width or floating-point context.
+For a specialization key, a candidate can fold the checked operand in its own context.
+Keep that fold private. A rejected candidate must leave the run available to the next candidate.
+If the key requires execution, collect the unresolved requests before executing anything.
+Keep each request local while checking the candidate's independent arguments and constraints.
+Before publishing any request, exclude a candidate if a required key must read a runtime value even after its pending run completes.
+Use the argument check to distinguish value reads from type and fixed-length inquiries.
+An unresolved condition does not require either branch yet. A run owns its inputs, and an optional bake can keep a runtime argument.
+Leave the diagnostic to the real binding or group selection.
+Keep binding independent arguments after the first missing key, in parameter order even for named calls.
+Binding order does not select the next run. Among independent required keys, request the first explicit argument in written order.
+Use the enclosing argument's position even when the fold requests a nested run or a local initializer.
+An unresolved Boolean or string run can supply a whole required argument. Its type check must succeed before the request.
+Resolve prerequisites first. Keep the same order for direct calls, groups and signature inquiries.
+In a direct call, inspecting a later argument cannot advance its signature decision past a required run in an earlier argument.
+Use any result type that the inspection can establish without a decision. Leave the decision with the run that needs it.
+If the inspection cannot establish a type, keep checking independent arguments. The ordinary argument check still owns the missing type and its diagnostics.
+Read references from syntax nodes. A selector names a member, and a bare type can name an alias that also names a runtime parameter.
+A pending modifier invalidates conclusions about its bindings. It cannot change a clause that reads none of them.
+A literal refusal can include a literal diagnostic string. Inspect both forms without executing the modifier.
+A literal rejection from `#modify` needs no interpreter. Test a `where` clause only if its inputs are available and no pending `#modify` can change them.
+Use the canonical value of each known key, including floating-point values and both words of wide integers.
+Keep an unbaked optional parameter as a runtime binding in the predicate. Its type is known, but its value cannot satisfy a constant predicate.
+For a predicate with a pending key, only inputs read by the constant fold can prevent a decision.
+A runtime value read rejects the candidate if no missing input can avoid the read. A pending condition can still short-circuit it.
+If a nested `compiles` or `is_constant` probe reads a pending key, its answer is unknown until the retry.
+Keep the probe's locals and runtime reads private. Only the dependency on that key belongs to the enclosing predicate.
+For a pending condition, a known false right operand of `&&` or a known true right operand of `||` fixes the result.
+Use the same constant rules for literals, names and aliases. Inspect the right operand in isolation.
+Never run project code or publish a dependency to prove that result. Keep an unresolved operand for the retry.
+An ignored probe can check its operand, but its pending key cannot change the enclosing result.
+Keep diagnostics for invalid operands. A provisional answer cannot accept a specialization.
+A short-circuited branch cannot keep a rejected candidate in key selection.
+Leave checks that depend on the missing value to the retry. Do not bind a substitute value to build a signature.
+Only the caller can supply a key. Compare requests within the current overload priority.
+If a known parameter requires an array borrow, defer the whole candidate, including its request.
+Keep an undecided conversion at its current priority until its inputs are known.
+Try concrete borrows before polymorphic borrows. Retry the latter in declaration order with the same key checks.
+Compare requests by the supplied argument, even when two declarations put its parameter in different positions.
+Inspect group arguments for their types without executing their runs. Even a typed run can precede an inevitable conflict.
+Nested calls own their argument checks. In an ordinary call, evaluate earlier typed arguments before a common key. An inquiry skips those ordinary arguments.
+The remaining candidates at that priority must agree on the first requested argument, execution and destination in written order.
+If two candidates with settled constraints already require different destinations for any one argument, reject the call before executing a common prefix.
+An unresolved predicate or modifier can still remove a candidate. Allow common earlier requests, then check its constraints again.
+Keep only caller types across probes. Discard the requests of rejected and deferred candidates.
+Retry selection with the completed run. Conflicting destinations need an explicit type.
+An inspection needs the same required value keys as an ordinary call.
+For numeric, boolean and string keys, let the constant fold identify the first missing run.
+An inspection replays only the requested run in its checked type.
+An ordinary call reaches that run through the argument checker. This preserves the order of the explicit runs in ordinary arms.
+Type conversions keep the argument's run policy. Nested procedure calls own their argument checks.
+Leave later runs to the next request or the final binding. Both checks reuse completed runs.
+If selection already knows a key, finish its deferred typed argument in written order with the other arguments.
+Only active operands contribute requests to the key fold. Checking a string join must still reject runtime text.
+Argument inspection checks the join before the key fold. Discard its provisional request, since the join can be in an inactive branch.
+Check the right operand even if the left needs a run. A runtime string on either side still makes the join invalid.
+An ordinary argument can join strings from explicit runs. Its type check can defer the join until it checks those values.
+Direct inspection reports E5009 for a join with a runtime string. A group can reject every candidate and report E4011.
+Keep each request private until the other arguments match.
+An unavailable optional key stays a runtime argument during inspection. In an ordinary call, a pending explicit run can still supply its key.
+For `typeid_of` and `#procedure_of_call`, evaluate only the requested key in its parameter context.
+Keep runtime arguments unevaluated. A probe such as `compiles` or `is_constant` cannot start a run.
+A local constant declaration in `compiles` checks the inputs to its runs, even if the block does not use the constant's value.
+Check the element of an empty computed array too. A fixed length or a type query does not read its operand's value.
+An `is_constant` query can inspect an unevaluated run without diagnosing its runtime inputs.
+Give each speculative check one request: an explicit query, a contextual argument, a group signature, an ordered operand, or a predicate dependency check.
+Select the request with an enum. The bootstrap seed can check an enum switch but cannot emit a type switch.
+Keep the signature and operand state with their callers. A retry uses the same state and a fresh rollback boundary.
+Keep one rollback boundary for these requests. A compiler refusal survives rollback and invalidates the probe.
+Only explicit queries record operand references. Within these queries, `is_constant` leaves diagnostics in the caller's diagnostic mode.
+An ordered operand probe can return a required argument key or condition. Only the original checker can execute it, after rollback.
+An ordered probe also requests a constrained call decision at its call site, for a direct call or a group.
+Replay group selection in the caller's scope. Inspect each candidate before deciding it, and apply only the accepted decision.
+Finish key agreement before replaying a decision that needs those keys.
+If a refusal exposes a later candidate's key, return that demand to its initializer's scope.
+Do not treat an unfinished decision as a nonconstant argument. If no candidate matches, report the error at the group call.
+The discarded check cannot consume a caller's pending write or mark a caller's pattern binding as used.
+The final check records the uses that its operand makes.
+Each probe owns the slots it allocates for folded local declarations. Release only these slots when the probe ends.
+An independent evaluation can publish a value between two folds. Its index must stay valid.
+The polymorphic argument table stores three columns at the same row indices.
+A procedure instance or a bake cache entry owns its argument rows. Release them when the entry is removed.
+An instantiated or partial record also stores the row range in its type declaration.
+Keep those rows even after removing the record from the instance cache. A type ID can still refer to the declaration.
+Procedure aliases, groups, annotations and nested scopes refer to symbols, types or captured values. They do not own cache rows.
+Release ranges by owner, not by the start of the probe. Ordered execution can retain a cache entry while discarding its neighbors.
+Reuse free ranges without moving live rows. Rollback must not need memory to return a range.
+If an ordered replay publishes a procedure, its captured constants must survive with the procedure.
+Keep their identities on the concrete declarations. Never use a shared initializer or a computed iteration as a cache key.
+Explicit runs keep their own execution and publication rules.
+A captured run can supply an untyped scalar. Keep its inferred type until a use supplies a destination.
+A probe can know the type before it binds a conversion or a call for execution.
+Replay the requested initializer in its declaration scope with the same input checks as the original declaration.
+Reuse its published value for subsequent inspections and the final binding.
+A captured initializer or a call with `#modify` can wait for a declaration during operand inspection or the final check.
+If the peer type is pending, resume selection when the declaration arrives.
+Once a workspace waits, block new runs before execution, even for typed operands.
+A retry can reuse a published value without its discarded effects. It can also repeat a change to another workspace.
+Local constants can request execution directly, so an expression check alone cannot enforce this rule.
+The same declarations must give the same result and effect order across workspace waves.
+An initializer can read an earlier deferred run, directly or through a local procedure.
+Keep this dependency with the inspected declaration. Only a use of the declaration requests the earlier input.
+Resolve one dependency per inspection so an unused initializer cannot advance its effects.
+After a prerequisite finishes, a constant argument can still need the local run that depended on it.
+Keep that run's request at its declaration. Signature inspection passes the request to the owning operand without executing it.
+Replay the original initializer with its lexical bindings. A constant argument's use supplies the demand, not the scope or identity of the run.
+Failure to fold a checked run operand is not a constant-initializer error. The run can still supply the value during replay.
+A folded local that needs a pending run carries the same dependency until its initializer can fold.
+Inside a requested input, a variable can have a known type while its initializer still needs a value. Keep that dependency across the block.
+A published run already owns its checked result type. Rechecking its operand can repeat nested effects after the probe restores inner annotations.
+A skipped constant operand checks local initializers in declaration order. It retains their names and types when a run cannot supply a value.
+Keep folding pure initializers for diagnostics and for later declarations that need a known value.
+A fold that reads an unavailable local value stops without requesting execution. A skipped scope cannot replay an ordered input.
+An ordered operand probe resolves a compound literal's declared type without checking its values.
+Use the ordinary type rules, including the bounds, source type or indices that supply an inferred array length.
+If a lower bound is not available, wait for it before requesting an upper bound.
+Leave initializer checks and their effects to the real operand check in its original scope.
+An ordered replay can inspect a local procedure's signature without publishing a body.
+If the input calls the procedure, its declaration and its captured scope belong to the same concrete body.
+A procedure can depend on earlier declarations. A later one cannot contribute to its environment.
+Keep the lexical declarations needed to bind a procedure during replay. A provisional symbol index expires when its probe ends.
+After a required input finishes, retain the declarations that were visible when it ran.
+A call with no parameters can check a body without changing a table count. A literal input can precede a later call.
+Each later inspection borrows the retained signatures by syntax node.
+A later execution can reach a procedure in this prefix. Keep its checked body and captured declarations together.
+If a captured run has a procedure type that the probe created, request its initializer by syntax only.
+Resolve its type again in the declaration scope during replay.
+When an evaluated local constant holds a procedure from an earlier run, activate the stored target as for a direct reference.
+Keep the constant's checked type and the identity of the target. An unevaluated read cannot activate it.
+An unreached signature stays outside the ordinary body pass. No probe can roll back a declaration published by an execution.
+For a local polymorphic procedure, the syntax node owns the template identity. The template has no body to check on its own.
+The existing specialization cache owns a retained instance's signature and concrete bindings.
+A replay can retain a signature without checking its body. A discarded trial cannot keep a cache entry.
+A lambda's result belongs to its specialization. An empty provisional signature does not establish a void result.
+When a type inquiry needs the result, infer it in the specialized declaration scope without executing the lambda.
+Keep the body available for the ordinary check. Only a required input can execute the body or publish its effects.
+Replay a key needed by the result type in the specialized body that declares it.
+If an insert declares the key, replay it at that declaration in the same specialization.
+Keep the completed key with its fragment so later checks reuse the value.
+Keep its value on that specialization. A later body check reuses the value and executes the other active runs in order.
+If an explicit run needs the lambda's value, defer the run itself when its result inspection needs a body key.
+This keeps the body's written order when the caller later requests the run.
+A direct call and a selection by `#procedure_of_call` use the same instance for the same key.
+Resolve each modifier before looking up its rewritten key. A cached signature does not replace a site decision.
+An ordered type inquiry can inspect a procedure selection even when the template comes from outside the operand.
+Keep a provisional selection inside the probe. Replay the selection in its lexical scope when a required input uses it.
+A decision that needs execution belongs to the inquiry's real check. Speculative checks cannot publish its effects.
+For a direct constrained call, replay just its decision at the call site when inspection needs execution.
+Later inspections read the accepted decision by its existing site and key. They do not reuse the probe's procedure symbol.
+An unrelated procedure selection cannot discard the pending initializer of a local constant.
+An evaluated use can activate a retained signature. Check its body in the template's declaration scope with the saved bindings.
+Install the instance parameters after the current captures. Their names shadow homonyms in the declaration scope, even when replay completes a captured value.
+A replayed input binds the procedure literal it calls or reads through an alias, even when an earlier input retained only its signature.
+Bind the reached procedure in the replay's lexical scope. Other retained signatures stay unevaluated.
+Use the same ownership rule for signatures with parameter defaults. Do not copy their fields between procedures.
+The number of retained declarations, signature types and fields grows with the written sites, independently of the number of replays.
+Let the ordered inquiry own requests for local initializers. A sum of local names must keep its normal dependency order.
+Only a key with a nested run needs an extra direct signature check. Apply a completed constraint decision once.
+Each active expression probe owns its binding tables and expression stacks. Nested probes can read their parent's prefix.
+On the first write, a borrowed body detaches its tables. Restore the program bindings before releasing the probe's storage.
+Only captured values and declaration scopes can outlive a probe. Never rewind the program arena across a publication.
+When a probe reaches a retained literal, compare the new suffix against the last shared prefix.
+The identity and order of each captured declaration stay fixed. A deferred run can acquire its published value once.
+Only a result of the same initializer in a concrete scope can complete the capture.
+A probe can lend a folded result to that capture until it publishes or discards the declaration.
+A different binding requires a new suffix.
+Preserve the relative order of constants, static locals and type parameters. A fresh binding number alone does not change lookup.
+Keep a nominal identity for each local type in a concrete scope. All signatures in that scope must use the same identity.
+A second check still validates the declaration and its defaults. A saved identity alone proves no effect has occurred.
+The body that requests the operand owns pending nominal declarations by file and syntax node.
+Allocate the index only when a query saves its first identity. A list scans all earlier declarations on each miss.
+Store only type IDs in the index. A borrowed checker starts without an index so it cannot consume its caller's entries.
+Generated files and cloned nodes separate expansions, insertions and unrolled iterations. A new body check starts with no pending declarations.
+Only a direct ordered query borrows this owner. An independent predicate cannot consume its entries.
+The ordinary declaration consumes the entry and checks its layout again in the live scope.
+Reuse the declaration's own member range and index. No syntax annotation supplies the identity.
+During replay, checking a local signature cannot complete its parameter defaults.
+If the selected input omits an argument, check that default in the declaration's scope before executing the call.
+The retained procedure owns the checked default and its annotations, just as it owns its body.
+Check the other defaults once at the original declaration, even when every call supplied the argument.
+Do not reset a shared table to reclaim a declaration. An unrelated specialization can already refer to its entries.
+The conditional checker selects compile-time branches in their lexical scope.
+An ordered replay rebuilds block bindings while an executed input can publish a checked helper.
+The helper keeps its permanent local numbers. Never move a checked declaration to remove a gap.
+Allocate temporary bindings downwards within the physical local table. Keep each loop's slots in source order.
+The permanent prefix stops at the lowest live temporary slot. The gap belongs to neither range.
+Each child borrows the parent's prefix and temporary range. Restore borrowed flags before releasing the child's slots.
+Workers retry on the coordinator. A storage refusal stops both allocators.
+A run can inspect a temporary binding's type, but cannot read its runtime value.
+If a local type needs a run to finish its layout, retain the request with the type.
+Replay the run when the inquiry needs the layout.
+Only the final check can publish references to the rebuilt bindings.
+The first probe checks closure captures. During replay, rebuild the signature only.
+Lifting the literal again can leave a retained capture pointing into the released suffix.
+Restore the owner of a promoted field with the identifier's annotations. Its local number lives in the syntax node.
+Inspect an argument in its caller before checking overloads. Defer the value when an untyped run still needs the parameter.
+The enclosing call owns the checked calls in a block. Rechecking those calls for every candidate multiplies the work at each level.
+Arithmetic operands can also acquire a type after selection, including a symmetric operator or a primitive numeric conversion.
+Keep an untyped number under `#run` or the selected arm of `#if` available in either operand position.
+For primitive arithmetic, a floating peer sets the calculation type before a run saves its value.
+An untyped conditional can hide that run in either arm. A concrete arm fixes the conditional's own type.
+Use the same type inquiry for the conditional and its peer. A direct modifier assignment can prove the result without running the modifier.
+Check the operands in source order. A floating peer also supplies the context through untyped arithmetic around a run.
+Carry the pending peer through the ordinary result walk. Ask for its type when a run needs its calculation type.
+An untyped integer peer leaves the outer question open. A concrete peer or an operator with its own domain closes it.
+Use the ordinary type inquiry in the peer's lexical scope. A later constant can supply its type without supplying its value.
+A value block passes the question to its result after its declarations. A compile-time choice passes it only to the selected arm.
+A conversion or a free operator owns its operands.
+Keep pending peers on the bounded operator walk. A run-free chain never needs an inquiry about its suffix.
+Keep one scope checkpoint at each crossed value block. A proven untyped integer needs no pending peer.
+Do not execute a condition or a run to prove a peer type.
+If a compile-time choice withholds the peer type, use ordered replay for its required inputs.
+Replay the choice in the peer's scope and retain its selection. Leave the selected value to the operand walk.
+A numeric context selects the calculation domain of an untyped run.
+It does not require the run to return that type. The operator or the conditional still checks the common type.
+Converting a saved integer cannot recover the fraction in `(#run(1 / 2)) + 0.0`.
+Keep an untyped float untyped. A concrete peer supplies its own precision.
+Check both orders like ordinary arithmetic: integer saturation has no floating operation, and typed integers keep their type.
+Inspect only the missing peer type. Leave the values and their effects to the ordinary operand walk.
+The result type of a free operator says nothing about the range of its parameters.
+First let the ordinary operand inquiry settle the prerequisites of the peer. Their effects precede the numeric run.
+A known peer needs no further inspection. If the inquiry finishes without a type, inspect the conditional results in their lexical scope.
+A wait, a compiler refusal or a depth limit interrupts the inquiry. None proves a name absent or permits a second inquiry.
+Use a parameter only when the possible overloads agree on its type and position.
+An absent callee rules out its branch in a complete scope. A deferred modifier can still return a primitive.
+Inspect the modifier's cloned frame only for independent writes to type slots.
+Use the checked local identity and the resolved type of each source. The last direct write to each slot wins.
+Require a single final decision that cannot write the frame. A literal or a separate run meets this condition.
+An optional string literal cannot change the frame. Stop if the diagnostic can write a slot.
+Require a write to each unbound result. A bound result retains its type until a direct write changes it.
+For a two-arm `if` with a separate run as its condition, compare the direct writes from the same frame.
+Each arm must write the same slots once and resolve each slot to the same type.
+The separate run cannot change those slots. Its value and effects are still required in operand order.
+An ignored standalone run has its own frame. Its effects give no evidence about the result type.
+Keep the original inputs unchanged during inspection.
+Stop on aliases, other branch shapes, deferred writes, new declarations, missing bindings or incomplete checks.
+Only the signature can supply a peer type. Leave the decision, its effects and the procedure body to the selected call.
+Primitive comparisons follow the same rule with or without a visible overload.
+The ordered inquiry follows the result through runs, value blocks and selected branches.
+Settle only the keys and branch choices required to determine the peer type.
+The selected signature can supply a numeric width without running its modifier.
+Use the ordinary group ranking to find that signature.
+If a modifier can refuse its candidate, require the same result type from each reachable fallback.
+If a fallback needs another key, leave that key to the ordinary call.
+A required specialization key can read a local constant. Replay its initializer in the scope of its declaration.
+If the probe can read the condition without execution, inspect only the selected branch.
+For an unknown condition, compare the possible operator parameters without executing either branch.
+If they disagree on a type that can change the left integer calculation, settle the required choice before evaluating the left operand.
+Leave unrelated conditions and modifier decisions in operand order. Reject an incompatible late width with E4066.
+A typed destination can give primitive arithmetic its floating context when no free operator can supply the requested result.
+A type inferred from an enclosing operand is only a hint. It does not rule out a free operator with a different result.
+A free operator that can supply that result still needs parameter evidence before it gives a width to an operand.
+Constant initializers use the same operand order when checking for a free operator.
+Check the block prefix once in the parent probe. Borrow its live scope for each result probe.
+Apply the same branch selection to nested conditional results. A conditional inside an argument stays with the ordinary call checker.
+Restore each branch's annotations before checking its sibling. Retain only types that predate the parent probe.
+If a declaration choice or a result type remains unavailable, stop the proof. Only the ordinary check binds the operator.
+For primitive arithmetic on untyped constants, check the range of the whole expression.
+For example, `(#run 300) - 200` fits in a byte and `(#run 200) + 100` does not.
+Operations that need a width, such as rotations, still take it from their context.
+The infix and explicit forms select the same parameters. Both must keep the original operand bindings.
+Keep calls in the same file under one owner until the conversion ends. Reuse an enclosing argument inspection.
+Changing the result type of a value block must preserve its declarations and the order of its reads and writes.
+Each written call runs `#modify` once. Separate operands and later instantiations still own separate effects.
+The decision runs on a private copy of the modifier. Keep the checked arm of each `#if` expression on that copy.
+Both the block and its nested `#run` need this choice during lowering. Repeating selection can repeat effects or read different bindings.
+A nested `#run` reads incoming keys. Ordinary expressions read the current slots. Only a constant can select an arm.
+Keep speculative inspections separate. An effect in a modifier gives no proof of its output type.
+On a workspace retry, identify a call, procedure value, record application or expansion by its concrete file, node, template and input bindings.
+Capture this site before installing the template bindings. The original bindings determine whether the site is concrete.
+Unrolled iterations own distinct nodes. Computed elements also need their backing object and index.
+Keep the checked block across a wait so completed runs retain their annotations.
+A blocked helper also counts as a dependency failure. The wait still owns the block until the helper becomes available.
+For a direct procedure or record predicate, keep completed runs with the concrete call and its bound arguments.
+Restore only these results while checking the predicate. Restore the template annotations on every exit.
+Keep the runs in traversal order. Each pass advances one cursor. Each clause visits only its own runs.
+A saved run does not accept a predicate or publish an instance.
+After acceptance, keep only the rewritten specialization key in the decision table.
+Reserve storage before effects. Probes and inspections cannot publish decisions. Discard failed attempts.
+This keeps declarations in value blocks visible to conditions. A bare condition checked later can bind a different name.
+Keep completed conditions for the selected argument. Runs in discarded arms remain inactive.
+The same operand check selects polymorphic instances and binds callbacks before evaluation.
+The interpreter consumes those bindings. A second walk by name can repeat effects or visit a discarded call.
+An inferable bracket literal still supplies its own type.
 Check the operand before execution so a rejected result cannot change a `#no_reset` global.
 Apply this rule to typed module constants and generic record value arguments, including defaults.
 If inference needs a record argument, evaluate the argument even if an earlier type query only inspected its operand.
 An active probe can read a saved result. It cannot evaluate a new argument.
 Resolve the declared type once. Use it as the operand context and check assignment before the interpreter converts the result.
+Once a typed module constant publishes its explicit `#run` result, its operand check is complete.
+Do not reopen its value block in the declaration validation pass.
+That pass lacks the active checker that identifies the block's local bindings as concrete. It can replay a call's modifier.
 An explicit `#run` in an `any` constant uses the same operand check as any other typed module constant.
 If resolution of a compound literal type reports an error, stop evaluating the constant.
 Leave cycles and pending dependencies to the declaration checker so it can retry them.
@@ -88,7 +427,9 @@ The checker folds the initializer in its declared type. The same request supplie
 Use the indices computed by the running procedure. Do not retry the procedure after this read.
 Taking an address still requires the aggregate. If materialization fails, stop the run without reading or folding the initializer again.
 Check the first direct call reached by a constant initializer before it runs. If its body needs another constant, resolve that constant on the same declaration stack and retry the check.
-Select the call by executing the operand in order. Never prepare a body from an untaken branch.
+Select the call by executing the operand in order. The interpreter cannot request a body through an untaken branch.
+Checking an ordinary conditional can still instantiate a procedure in either arm. Its standalone runs belong to checking.
+An inactive `#if` arm requires no checking.
 Only a prefix without effects can restart. Checking a body that executes another run also ends this prefix.
 An ordered initializer can require a projection after an effect. Save the [run state](../infrastructure/state_machines.md#5-a-run-of-the-interpreter) until that projection can continue.
 A nested run at the execution limit fails without publishing a value.
@@ -97,6 +438,21 @@ The interpreter only lowers a procedure after its body check succeeds. A later `
 An unfinished or invalid dependency blocks the run. Its checker owns the diagnostic, including a cycle that it reports later.
 If execution fails without a diagnostic or a blocked dependency, report the failure at that `#run`.
 Errors in other declarations do not suppress this diagnostic.
+
+### Retained storage (`#no_reset`)
+
+Each `#run` is an independent evaluation. On first use, it loads an allocation from the latest published state.
+All pointers and slices into that allocation share the same private bytes.
+A nested evaluation or suspension preserves the parent's private bytes and addresses.
+A later first use of a different allocation can see a newer publication.
+A nested `#run` cannot see unpublished writes from its parent.
+
+On success, publish the bytes that the evaluation explicitly wrote. Take all other bytes from the latest accepted publication.
+Reads do not claim writes. A write of the existing value still counts, as does a parent write made before a nested `#run`.
+This orders conflicting writes by publication, keeps existing reads stable, and lets a suspended run continue without replay.
+Track writes by allocation and byte range, including writes within a relocated address.
+Validate the composed value with the same typed walk as a value from a single run.
+An evaluation that fails publishes no writes of its own.
 
 ### `#insert`: generate code
 
@@ -133,6 +489,15 @@ Keep an expansion hygienic. To select a caller binding, put a selector on an
 explicit `Scope` parameter in the fragment. Report errors at the quoted
 source, even if it is in another file. Iterator bodies are different: they
 bind in the caller's scope with the iterator's value and index aliases.
+
+An insertion can supply the target of an assignment. The enclosing assignment
+owns the write. Follow the saved file and node through each insertion to find
+the binding. Apply the same restrictions to a parameter, a read-only binding,
+a named type, a procedure and a variable outside a parallel loop.
+The generator is an input. Inspect its names as reads and never run it again
+to recover the target. An inserted expression still needs a value: the discard
+placeholder belongs to the assignment list.
+
 - **A string** is parsed at its place, as if it was written there. The compiler writes it to a generated file, and a fault in it names a line of that file ("The place of generated code", below).
 - **No macro of the text of the source.** `#insert` works on whole declarations, statements and fields, never on a part of a token.
 
@@ -257,6 +622,10 @@ File-level `#if` and `#insert` can be the only declarations in an addition. They
 Visit them even when the symbol count stays fixed. Only the selected branch participates.
 Keep an unresolved directive open until an addition or a closed modification wave can supply its input.
 Record a branch choice or generated file once. A retry must skip completed work, including its `#run`.
+When a directive needs a builtin alias to close a wave, track the binding as long as a directive can shadow it.
+A generated `#if` can hide diagnostics and still retain the alias, even if another operand suspends the condition.
+If a later declaration shadows that builtin, report the cycle at the alias. Replaying the generator can repeat effects.
+Exclude reads inside `compiles(...)`: the probe restores the symbols it changed.
 A declaration can need the same value more than once, during folding, validation and a later workspace wave.
 Keep the original result and type before conversion. If a scalar fold needs a different kind, reject that fold without running the expression again.
 Publish the type that the numeric fold produces for an inferred constant. An untyped operand takes the type of its typed peer.
@@ -266,27 +635,201 @@ Keep a terminal interpreter failure and its diagnostic for the same concrete cal
 Probes, suspended requests and provisional checker diagnostics do not publish a terminal failure.
 Use one concrete site for a saved failure and for a suspended execution. Its syntax identifies a fixed binding or a specialization.
 A computed array also identifies the site by its backing object and current element. The index of a runtime loop still cannot cross into `#run`.
+Keep the backing object and cursor across checks of a concrete local initializer, even when no dependency suspended it.
+Otherwise a second check can change the value while a dependent run still holds its first result.
+Local type aliases and constants belong to their block. Template bindings require separate concrete syntax before a site can retain results.
+Local aggregate storage has no module declaration. Reporting it to a workspace creates another modification wave on every retry.
 The interpreter also matches the owning request and the entry procedure before it resumes.
 An array dimension needed by `len` is a real dependency, even when the operand is a literal or a projection.
 Resolve that dimension in the normal checker so the result and its retained effects become visible together.
 Do not use a speculative value check to find a fixed length. Read the operand's layout without evaluating its elements or index.
+An omitted argument of a call inside a fixed-length operand cannot stop the enclosing expression.
+Completion and write diagnostics must apply this rule before checking a later operand or assignment.
+If a worker cannot inspect the layout, retry on the coordinator before choosing a value check.
 Apply the same rule to module and local constants. Check the operand's types, including its index, even when its value is unused.
 Discard the annotations of a type inquiry before checking a view for its value. Keep completed runs that determined its type.
 A view can still need its bounds or backing value.
+For a projected `cstring`, read the selected pointer and count bytes up to the first zero.
+Its enclosing array gives no information about that count. Keep the index and its effects in the value dependency.
+A conversion to `cstring` as the operand of `len` uses the same checked value as a named constant of that conversion.
+Use the existing view or address relocation. Read only the available storage from that offset, and require a terminator there.
+Keep a completed bound or index when a constant read resumes. A failed check must not fall through to another value read.
+Only a pointer value permits implicit dereference for `len`. A pointer type does not name an array or a vector.
 Use the same container type for layout and value checks of an index through a pointer.
 For one-argument `min` and `max`, recognize a type operand before resolving it. A recognized type can require a dimension before it yields a numeric type.
 In a procedure, a scalar fold can finish a `#run` before the checker knows the rest of a condition.
 Use that result when checking the operand and when resuming the body. Bind local constants again from the saved result.
 Only reuse nodes with fixed bindings. A shared template or computed element can change value between evaluations.
+When a comparison needs a `#run` operand, its checker selects the common type before the folder asks for either value.
+Inspect the peer's type before asking for its value. If that type is available, execute the comparison operands in written order.
+The type inquiry uses the expression probe. Only an existing type or a request for a required input can leave it.
+Restore locals, declaration changes, diagnostics and overload bindings before checking either operand for its value.
+A local constant in the probe can supply its type without its value. A standalone run still belongs to the ordinary check.
+When a required run reads a conditional value, first resolve the deferred inputs of its condition.
+Fold a checked comparison in that condition from left to right. Type checking can still require earlier inputs.
+Inspect the inactive operand for its type only. Its deferred local values are not inputs to the run.
+An ordinary `if` in a required run still checks every clause. A known condition excludes only the execution of the inactive arm.
+Do not request a typed local constant's value for an ordinary reference in that arm.
+Keep value reads needed for checking, such as a dimension or an input to a nested `#run`.
+Use the checked conditional choice in lowering. Do not lower an arm whose deferred values were never requested.
+The same branch rules apply when the inquiry checks an omitted default or the body of a local procedure it reaches.
+If the interpreter must evaluate the condition, prepare both arms before executing the procedure.
+Keep the branch choice in the checked body. Recompute it when a later check uses different bindings.
+During replay, keep an unrelated constant's pending condition with its declaration.
+The condition can contain the first run in the block, even when the initializer itself is an ordinary constant expression.
+The constant must still shadow outer names, but it cannot prevent a later input from selecting the block's type.
+If the initializer has no type yet, keep its dependency on the binding. A direct or captured read can still require it.
+When a required input calls a procedure, inspect the omitted defaults of the selected signature in their declaration scope.
+Use the checker's reads to request deferred initializers. An explicit argument or a rejected signature supplies no default dependency.
+An inspection can validate the type of a nested default without preparing its value.
+Keep validated concrete field indices in a set local to that inspection.
+Record only fields whose validation unblocks a parent. Release the set when the inspection ends.
+Use the probe journal only to restore the previous state.
+When the requested run executes, activate its omitted arguments through the normal default check.
+Identify a request by the outer call, the path of omitted arguments and the run in the last argument.
+Each step records the call site and the parameter in its source. Clones share their source tokens.
+For inserted text, compare the text and the chain of insert sites back to the source tokens.
+A replay can parse the same text again. Its generated token table does not identify the parameter.
+Clones keep their template's insert sites. The source arena keeps those sites alive after the probe drops their file slots.
+When replay keeps a generated file, keep its association with the insert site.
+The next check can then find the completed run in the same concrete default.
+Journal checks of reused generated expressions so a probe cannot leave provisional bindings in the fragment.
+Two specializations of an enclosing procedure can give an inner literal the same name.
+An anonymous signature has no name. File numbers, type indices and binding order can change during replay.
+Keep the path only until the inquiry resolves that input.
+Keep the result on the concrete instance selected by ordinary specialization.
+When a conditional default needs a deferred value, settle its condition before requesting either arm.
+Keep a checked default's condition result with that concrete default across replay.
+Keep a procedure literal's declaration when replay retains its concrete default.
+Use the selected signature to identify a concrete default. Its parameter position can still name the polymorphic template.
+Restore the other expression annotations. Reuse the literal's symbol at the same file and node on the next check.
+Separate literal sites and separate specialization files keep their own declarations.
+A type query that obtains its result from layout alone discards reads of omitted argument values.
+Resolve a required key or branch condition in its original scope. A block can introduce that scope inside an operand.
+Replay the declarations before resolving the input. Export the scalar key or branch choice and repeat the inquiry.
+If the probe cannot obtain the type, check the operands normally. Only that check reports operand errors.
+The selected free operator supplies contextual operand types. A symmetric match swaps parameter positions, not the order of effects.
+A call inside `#run` can still have an untyped result. Use the resolved call's type, including through aliases and selected branches.
+For example, an `f32` parameter makes `#run(min(1 / 2, 1))` equal to 0.5. A typed argument or an ordinary procedure keeps its own arithmetic.
+When a modifier determines the result of a run's call, a speculative inquiry can lack the peer type.
+Check the call to obtain its signature before executing the run. Keep the contextual operand pending until operator selection.
+Keep an operand's explicit type during inspection, including the width of rotations and the type of divisions.
+A type dependency can require a key or a compile-time branch before the checker can select the operand type.
+Keep those results at their original sites. A value check must not repeat a run or a modifier from selection.
+When an ordered type inquiry accepts a direct call, the value check reuses the site's accepted predicate.
+Match the original bindings for the modifier and the rewritten bindings for the predicate.
+An unfinished or refused decision cannot supply acceptance. The procedure instance alone does not identify a call site.
+Resolve a direct operand's compile-time branch in the initializer's scope before probing a possible free operator.
+Otherwise the temporary checker can execute a modifier and discard its signature. An unrelated overload then doubles the effect.
+This rule does not change the ordinary constant arithmetic folder or when an inspection requests a procedure body.
+Primitive scalar arithmetic in a module constant folds the right operand first.
+Every selected free operator calls a procedure. Its use in a module or local constant needs an enclosing `#run`.
+This rule applies to unused constants and to operators inside conversions, aggregate elements, and conditional values.
+A run on an operand does not permit the surrounding operator call.
+Within an enclosing run, operator binding checks and executes the written operands in source order.
+The initializer check uses ordinary operator selection before the folder asks for values.
+A declared aggregate type settles a type inquiry, but an initializer inquiry must still inspect its elements.
+The token table rules out operators with no declarations. Only a selected declaration proves that a call needs `#run`.
+A type probe does not execute the operands of a rejected call. Its temporary bindings do not reach the folder.
+Only check the selected branch of a compile-time conditional. Keep any result needed to select that branch at its original site.
+An inactive logical or conditional operand in a constant can supply a type. It cannot start a run.
+This rule also applies when a directive checks an operand before folding a comparison or interpreting its condition.
+Use the ordinary branch type check for names, operand types and keys needed by those types.
+Do not materialize an inactive computed array or read its subscript for its value.
+Read the type of a named constant in the inactive operand without requesting its value.
+Keep the selected operand's evaluation order and completed runs when the directive later reads its value.
+The enclosing logical operation still decides which comparisons need a value. A skipped comparison starts no execution.
+If inspection of a `#run` operand reports an error, stop checking that operand.
+Trying another representation can repeat both the run and its diagnostic. Keep independent errors from the other operand.
 Argument inference and overload selection can visit an argument several times.
 A procedure call supplies its result type before the surrounding call chooses an overload.
 The outer call keeps a list of the procedure calls checked inside its arguments, including calls inside conversions and operators.
 A candidate reads their results. Rechecking the entire tree at each level makes the cost exponential in the nesting depth.
+An intrinsic can select the operand type after inspecting its arguments. Keep operands that already have that type.
+When a block needs conversion, convert its result in the same argument scope.
+Repeating the statements allocates new locals while cached calls still read the original local slots, including procedure aliases.
+Only an unbound direct name selects the special form of `compiles` or `is_constant`.
+A visible declaration or alias owns its call, including argument checks, effects and reachability.
+Use the checked call binding after lexical scope ends. A probe binds its boolean result, while a procedure keeps its call target.
+Neither special form supplies a value for an alias.
+
+Keep the bound boolean of a completed `compiles` or `is_constant` call in that same argument scope.
+The operand belongs to the probe. Replaying its inputs in the caller can introduce reads, captures or effects.
 Clear those marks on every exit. A later workspace wave can change the bindings. Untyped literals still take the selected parameter type.
 A generic overload probe borrows the operand. Restore its annotations on exit, including completed runs and links to expanded calls.
 The probe can read a completed `#run` argument when a parameter requires a constant. It cannot evaluate a new `#run`.
+The numeric checker can fold an untyped run operand privately to check a candidate's range.
+This fold does not provide a value for an unevaluated run in an `is_constant` operand.
 Build the selected instance outside the probe. A trial cannot publish a `#run` effect or leave the instance in the cache.
 For a call or a procedure value, match the final signature after `#modify` and `where`. Only the winner owns defaults and a body.
+If a known argument cannot match a fixed parameter, reject the direct call or candidate before its `#modify` and `where` clauses.
+If `#modify` can change the binding, the parameter type stays unknown until the modifier runs.
+Distinguish a rejected signature from a decision that needs a fresh `#run` or a change to the host.
+An ordinary probe can inspect the input type. It cannot run the input, change a workspace or write a file.
+If the first remaining member needs a decision, the caller evaluates its constraints in isolation.
+Earlier requests for incompatible argument widths still require an explicit type. A decision cannot choose a width for another member.
+Check the rewritten signature before the decision takes effect. Keep the rewritten bindings for the selected call.
+Do not run the modifier again to publish its instance. A false predicate or a mismatched signature discards the decision.
+An accepted constraint keeps its procedure instances, expansions and completed defaults. A signature trial cannot publish a default.
+Keep the old fields until the outermost decision and its host accept the candidate.
+Restore them in reverse order on rejection. A contextual dependency still owns the changes that it lent to the probe.
+An expansion has no shared procedure instance. A wait in its caller can repeat the selection.
+Keep an accepted predicate with its site, member and rewritten bindings. Publish it only after the signature and the host accept.
+Use separate keys for the modifier and its predicates, including element zero of a computed array.
+Keep the decision kind the same width as the other fields. A map key with padding needs field iteration during bootstrap.
+Separate calls evaluate their predicates independently. A rejected candidate leaves no predicate for a retry.
+Keep a denial separate from an evaluation failure. An explicit `false` permits the next candidate.
+A failed load, arithmetic fault or invalid modifier stops selection. Report the fault at its source before discarding the trial.
+An unresolved dependency still suspends the check. A question that cannot start a run has no decision to report.
+A known argument key permits a decision. It does not imply that the decision has all its inputs.
+A helper can read a module constant whose initializer needs execution. Only the enclosing constant walk can settle that declaration.
+Pass the dependency out of the private decision. Discard its provisional effects and retry the same candidate after the initializer finishes.
+If the caller has already executed an effect, settle the dependency synchronously and retry only the decision.
+Never restart the caller to repeat a published effect.
+A missing value cannot select a later member. Explicit questions have no authority to request this execution.
+An initializer that already reported an error has no value, even when its evaluation is complete.
+Stop selection at that read and propagate the failure without another diagnostic.
+Only a predicate that evaluates to false or a modifier that refuses its input permits the next matching member.
+Only the accepted signature publishes the effects of its constraint.
+The question owns that missing binding across changes of lexical scope. A specialization can temporarily clear the active body.
+An inner question restores the outer answer on exit.
+The signature trial outside the constraint remains speculative. Its errors cannot escape into the caller.
+Keep publications to retained globals and their shared storage in the decision until it accepts.
+Use the decision's current state for first use and publication. A later run in the same decision can see earlier publications there.
+A refused decision publishes nothing to its enclosing scope.
+A constraint can select another group. During inspection, pass the need for execution to the enclosing constraint.
+During its decision, let the child see the current globals and start a new segment of the same undo log.
+If the child fails, restore only its segment. If it succeeds, the parent still owns every change and pending output.
+Only the outermost accepted decision can send output to the host. An explicit expression probe suspends this permission.
+Keep the result of a pure modifier with its selected signature too. Checking it again while binding the winner doubles
+the work at each level of a chain of groups, even with one member per group.
+If the interpreter cannot reserve storage for execution or a retained snapshot, stop the decision.
+Keep the first storage diagnostic on the constraint host. Report it at the caller after the probe releases its clone.
+Within one program, nested decisions share the outer call site. A child workspace owns its own file indices.
+Only a complete snapshot can replace published roots or shared objects. Unsupported operations and ordinary refusals keep their own outcomes.
+A direct call owns one decision across its modifier and predicates, including any accepted child groups.
+Use the same provisional declaration scope as a group decision. The outer call alone owns a persistent decision key.
+Keep child instances visible within that scope. Defer their notes with the concrete bindings until acceptance.
+The deferred note owns its compile-time parameter mask in the program arena.
+Argument inference and expansion release their scratch storage before the enclosing decision completes.
+Run only the notes of the marked parameters when the decision accepts.
+On a wait or refusal, remove only declarations created in the scope. Discard their run results with their effects.
+Otherwise a retry can reuse a child without its writes, or interpret cached code for a reused symbol number.
+An accepted constraint owns the entire declaration prefix at the end of its evaluation.
+Take that checkpoint before the trial signature adds its temporary procedure.
+A helper with no local variables can still declare a nested procedure. Its checked calls refer to that symbol by index.
+Keep the body and its declarations together, including after a child decision. Restore both on refusal or suspension.
+In modification mode a note on a new instance can wait for its helper's wave even with a literal predicate.
+Resume the note with the instance bindings before the body. Only a completed note counts as evaluated.
+A refusal discards retained writes, new workspaces and queued output. Report an execution fault at its source.
+Constraint_Host sends files in order after the outer decision accepts. On the first write failure, report E7039 and skip the remaining files.
+Discard provisional compiler effects. The compiler cannot undo earlier writes. The writer determines the state of the failed file.
+A direct constraint can change only workspaces it creates, as for a group decision.
+Keep `compiles` and `is_constant` inside their own probes, even if a modifier asks the question.
+The answer to a probe that needs an unresolved constraint is false. It cannot start a second selection with effects.
+Do not skip the undecided member inside a probe. Its result type can differ from every later member.
+An ordinary `if` in the modifier tests a condition when the modifier runs. Checking both arms precedes that test.
+Use `#if` to discard an arm before the checker reaches a `#run` in it.
 An expansion follows the same rule as a procedure call. The candidate reads the result type without entering its body again.
 An expansion owns a copy of its body. Each unrolled iteration has its own nodes.
 Reuse results in the same copy. Separate calls and iterations must still evaluate their own expressions.
@@ -320,6 +863,19 @@ A scanner or parser error in a batch of additions identifies `<code_add>`.
 The source span refers to the whole batch, including separators between calls.
 A rejected replacement leaves the original declaration available to the build program.
 
+## Host effects during signature selection
+
+Guard the host call itself. A helper can hide a workspace edit or an output from the signature checker.
+A probe without a decision stops before the effect. Resource and metadata reads keep their usual dependencies.
+
+A decision owns the suffix of the workspace table that it creates. Existing workspaces stay read-only.
+Declaration handles carry their own workspace number. Even a stale handle must leave the previous refusal intact.
+On rejection, destroy the suffix with its child programs. On acceptance, keep the handles in place.
+
+Copy output names and bytes at the call. A child program can reset its arena before the decision ends.
+An inner acceptance appends to the enclosing queue. Only the outer acceptance calls the writer, in order.
+Report a writer failure at the stable decision site. Earlier successful writes cannot be undone.
+
 ## The modification mode
 
 The build program has two modes, which `Workspace_Options.mode` selects:
@@ -342,7 +898,22 @@ On refusal, `modification_refusal` explains which condition failed.
 | After typechecking | `Typechecked` in modification mode | Replace a procedure body while preserving its signature |
 
 - **The procedures:** `declaration_replace(declaration, source)` and `declaration_remove(declaration)` in the `Parsed` window; `body_replace(declaration, source)` in both windows. `declaration_body_source(declaration)` reads the current body.
+- **Reading a note count must not advance the workspace.** At `Parsed`, the caller can still replace the declaration.
+  Count the attached note expressions without evaluating their values. Exclude the `identity` marker and compiler attributes.
+  Only the workspace that checks the declaration can execute its notes and report invalid values.
 - **A new body is typechecked again**, against the type that the declaration keeps. A fault in it names its place by the rule of "The place of generated code".
+  A template edit also replaces the body of each live specialization. Checked calls already name its symbol.
+  Keep that symbol, its signature, notes and operator scope. Save the concrete bindings before entering the original body.
+  A retry must see the parameters without inheriting constants from the discarded body.
+  Give each specialization its own syntax and check it again, including its context calls and closure transfers.
+  A specialization with its own `Typechecked` message accepts a body edit in that window, even if nobody edited the template.
+  Read the header from the current declaration in the cloned syntax. Its source can contain other declarations before the template.
+  An edit of one specialization leaves the template and its other specializations unchanged.
+  Leave unrelated bodies and their compile-time effects alone. A later call with the same arguments reuses the updated symbol.
+  A local template belongs to the discarded body. Retire its concrete instances and the literals in each copy before the next retry.
+  Otherwise a later addition can resume a discarded `#run` or report a diagnostic from an obsolete body.
+  The cache records a procedure before checking its defaults and body. Visit it in that order to reach nested instances in one pass.
+  Follow ownership only. An ordinary call can refer to an instance shared with surviving callers.
 - **Two modifications of one declaration in one wave** apply in the order of the calls. The build program runs on one thread, so that order is fixed.
 
 ### Why the windows are fixed
@@ -439,11 +1010,17 @@ Field validators pass `type_info(T).fields[index].location` to `compiler.error`.
 - **A missing name waits.** Retries preserve completed dependencies and effects. The last check diagnoses unresolved names with waiting disabled.
   See [message rounds](../infrastructure/units.md#message-rounds) for progress, diagnostic ownership and `message.checked`.
   In `examples/commands`, `main` uses `COMMANDS` and `run_command` before the build program generates them.
-- **A procedure group waits as one declaration.** Publish its flattened list only when all names, nested groups and concrete signatures are ready. A later member can change the winner even when an existing member matches. Keep generic members lazy. Reject a recursive group on the active path.
+- **A procedure group waits as one declaration.** Publish its direct members in source order only when all names, nested groups and concrete signatures are ready. A later member can change the winner even when an existing member matches. Keep generic members lazy. Reject a recursive group on the active path.
+- **Count paths only up to two.** Copying each nested list makes a chain quadratic and a shared branch exponential.
+  Readers walk direct edges depth first with a private stack. Visit each symbol twice at most.
+  The first visit preserves generic priority. The second keeps repeated concrete winners ambiguous and exposes duplicates to replacements and `#poke_name`.
+  Keep no traversal state across probes. Demand follows direct edges on its own work queue because it needs only reachability.
 - **A bare alias can delay a procedure group.** If the alias waits for its target, the group cannot know its member's kind yet. If the target never arrives, report the missing name at the alias. If the target is present and neither a procedure nor a group, report an invalid member at the group.
 - **A terminal member error ends dependency checks for the group.** Continue reporting invalid or missing members. Leave the types of other declarations to their own checks so a failed dependency cannot discard an error already found in this group.
 - **A wait belongs to the unfinished check.** Retain published types, completed defaults and saved `#run` results.
   An incomplete attempt cannot publish its body, diagnostics or speculative bindings. Its readers must wait too.
+  If a declaration dependency prevents the return check, leave the body pending. The workspace must not count it as complete.
+  A retry performs the return check before publishing the body and its definitive diagnostics.
 - **Parallel waves and declared inputs.** An incremental workspace checks speculative body waves in parallel and checks waiting units in deterministic order. `compiler.input_file` and `compiler.input_folder` restrict pure workspace `#load` reads to declared paths. The built-in standard library can read its own bundled resources by relative path, including the export lists that the default Windows allocators need. Both the source and the resource must stay inside the built-in library. A project that replaces `std:` must declare its inputs. `result.inputs` lists the normalized paths and 64-character BLAKE3 hashes for source and `#load` files in path order. Cache manifests track `#load` files and invalidate the cache on edits. `--schedule-seed=<N>` changes the worker queue order to verify that outputs remain byte-identical.
 - **The system of a workspace.** Resolve `.Default` from the parent's build target, even under `--impure`. The child receives the same system name in `target.OS` and `#config(TARGET_OS, ...)`. An explicit system overrides both. Match `Workspace_System` members by name: neither declaration order nor the values of `target.Os` define the mapping. `compiler.workspace_system(w)` reports the selected system before and after compilation. Reject an unrepresentable system instead of reporting Linux. Set `.Freestanding` for EFI so the image omits the hosted failure handler.
 - **A build program reports an error with `compiler.error(place, message, help)`**: an error of the compile at `place`, a `Source_Place` that a writer takes with `#caller_location`, in the form of [diagnostics.md](diagnostics.md), with `help` as its `help:` note (none when it is empty). The run stops there, so the `assert` around the writer gives no second error. It returns `false`, so a writer writes `return compiler.error(...)`. Before, a writer returned `false` with no reason, and the build program stopped on its `assert`. A `Source_Place` of the call of a writer comes from its parameter `place := #caller_location`: in a run, as in compiled code, it is the place of the call. Before 2026-12-11 the interpreter evaluated `#caller_location` where the parameter declares it, so a writer named its own declaration. The head of the error moves from the `(` of the call to the start of its callee, as a diagnostic places its head.
@@ -455,6 +1032,17 @@ Field validators pass `type_info(T).fields[index].location` to `compiler.error`.
 - **Measure** (2026-12-02, host load about 100 on 16 threads): `fib(27)`, about 830,000 calls, takes 0.11 s of user time in the compiler built by clang `-O2`, and 2.2 s in the compiler built by chibicc.
 
 ## First-class compile-time scopes and `#expand`
+
+An expansion starts with the compile-time bindings visible at the declaration. Its own arguments shadow those bindings and module declarations.
+Check the signature, notes, defaults and body in that order of name lookup.
+Evaluate explicit runtime arguments in the caller's scope, in the order written, including named arguments.
+Then evaluate omitted runtime defaults in parameter order, before entering the body.
+Lowering and completion follow the same checked bindings. A transfer in an argument skips subsequent arguments, defaults and the body on that path.
+`Code` and `Scope` bind syntax at compile time. Inference and inspection of syntax do not change the caller's runtime capture state.
+An expansion preserves the capture provenance saved when the caller evaluated an argument.
+A closure created in the expansion uses the caller's frame. The caller can use it until that frame ends.
+If the caller returns that closure, E5051 identifies the return that leaves the frame.
+If an expansion declares another procedure, capture only visible bindings. The two procedures can share a body checker without sharing a lexical scope.
 
 Procedures marked `#expand` expand inline at the call site with full hygiene by default: local names inside the macro never capture bindings in the caller. When a macro needs controlled access to a caller's lexical bindings, it receives a compile-time `Scope` parameter defaulted to `#scope_caller`:
 
@@ -478,6 +1066,8 @@ beta :: proc(c1: Scope, c2 := #scope_caller) #expand {
 - **A default cannot depend on itself.** Use the declaration's expression and the concrete polymorphic arguments to detect a cycle across expansion copies. A different specialization can still reach a base case. Reuse the ordinary default-cycle diagnostic.
 - **`return` and `or_return` leave the expansion, not the caller.** The checker types the body against the results of the `#expand` procedure, so `return` gives the results of the expansion, and `or_return` gives the failure as its last result (false for a `bool`) with the named results before it; the code of the caller goes on after the call. Each leaves after the defers of the blocks of the body; a `defer` at the top of the body belongs to the block of the caller ([data_oriented_constructs.md](data_oriented_constructs.md), "Caller-scoped `defer` inside `#expand`"). Reason: a hidden return from the caller would make one call of an `#expand` procedure end the procedure that calls it, with a result that the checker never checked against it.
 - **Named results inside an expansion follow the ordinary return rules.** Before running inner deferred actions, publish explicit return values or the propagated failure to the corresponding named results. Capture the outgoing values and the error decision before cleanup. Later writes change what subsequent deferred actions read, but cannot change the captured result. Keep top-level deferred actions in the caller's scope.
+  An expansion with results needs a return on every normal path, even if it names its results.
+  Use a bare `return` to publish the current named values. Reaching the closing brace cannot replace that return.
   A single 128-bit integer result occupies two words. Capture both in the expansion result slot and make both available to deferred actions before the caller reads the result.
   Nested expansions keep separate named results. Forwarding a call with `return` copies all its results. On failure, `or_return` propagates only the status and preserves the enclosing expansion's earlier named results.
   `first_named_ret` records the local count before result allocation. Publication adds the body’s local offset even for an empty range.

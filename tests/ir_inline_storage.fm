@@ -1,0 +1,134 @@
+#module ir_inline_storage
+
+#import "formula:backend/amd64"
+#import "formula:checker"
+#import "formula:ir"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+
+SOURCE :: `
+square :: proc(x: int) -> int { return x * x }
+caller :: proc(x: int) -> int { return square(x) + x * x }
+
+increment :: proc(x: int) -> int { return x * 7 }
+direct :: proc(x: int) -> int {
+	if x <= 1 do return x
+	return direct(x - 1) + increment(x)
+}
+mutual :: proc(x: int) -> int {
+	if x <= 1 do return x
+	return other(x - 1) + x * 7
+}
+other :: proc(x: int) -> int { return mutual(x) + increment(x) }
+middle :: proc(x: int) -> int { return x + increment(x) }
+root :: proc(x: int) -> int {
+	if x <= 1 do return x
+	return middle(x - 1) + x * 7
+}
+
+consume :: proc(text: string) -> int #force_no_inline { return len(text) }
+first :: proc() -> int { return consume("one\n") }
+second :: proc() -> int { return consume("two\n") }
+literals :: proc() -> int { return first() + second() + first() }
+`
+
+@(test)
+inline_storage :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	machine        := amd64.machine_make(.X86_64)
+	program.machine = &machine
+	program.target_os = "Linux"
+	if !testing.expect(test, checker.load_program(&program, "tests/fixtures/checked_namespace", SOURCE) && checker.check_program(&program), checker.program_error_text(&program, false)) do return
+	program.codegen_mode = .Image
+	// At this limit GVN once kept both multiplications after a cache miss.
+	compare_forms(test, &program, "caller", "square", 3392)
+	compare_forms(test, &program, "direct", "increment", 3648)
+	compare_forms(test, &program, "mutual", "other", 8384)
+	compare_forms(test, &program, "root", "middle", 4096)
+	compare_forms(test, &program, "root", "middle", 6144)
+	compare_forms(test, &program, "literals", "first", 65536)
+}
+
+Cache_State :: enum { Deep, Base, Full, Cold, Absent }
+
+compare_forms :: proc(test: ^testing.T, program: ^checker.Program, name, target: string, limit: int) {
+	view   := checker.semantic_view(program, checker.File_Id(0))
+	caller := checker.semantic_module_symbol(view, name)
+	callee := checker.semantic_module_symbol(view, target)
+	if !testing.expect(test, caller != 0 && callee != 0) do return
+	storage: [16384]u64 = ---
+	pool: [16384]u64    = ---
+	producer_pool: [16384]u64 = ---
+	texts: [2][8192]u8        = ---
+	expected: string
+	remaining: int
+	states := []Cache_State {.Deep, .Base, .Full, .Cold, .Absent}
+
+	for state in states {
+		work  := memory.arena_make(memory.slice_to_bytes(storage[:]))
+		cache := ir.Inline_Cache {arena = memory.arena_make(memory.slice_to_bytes(pool[:]))}
+		// Workers share only the tables. The producer owns every form it publishes.
+		producer := ir.Inline_Cache {arena = memory.arena_make(memory.slice_to_bytes(producer_pool[:]))}
+		if !testing.expect(test, ir.inline_cache_tables_make(&producer, &producer.arena, program.symbol_count)) do return
+		cache.base         = producer.base
+		cache.deep         = producer.deep
+		cache.symbol_count = producer.symbol_count
+		if state == .Full do cache.arena.buffer = cache.arena.buffer[:1]
+		if state == .Deep || state == .Base {
+			form := ir.inline_form(&producer, program, callee, state == .Deep, &work)
+			if !testing.expect(test, form != nil && !form.refused, name) do return
+			if name == "mutual" && state == .Deep do testing.expect(test, ir.inline_met_holds(form.met, caller))
+			testing.expect_value(test, work.used, 0)
+			memory.bytes_fill(work.buffer, 165)
+		}
+		function, failure := ir.lower_procedure(&work, program, caller)
+		if !testing.expect(test, failure.reason == .None, name) do return
+		work.buffer = work.buffer[:work.used + limit]
+		active     := &cache if state != .Absent else nil
+		if !testing.expect(test, ir.optimize_release(&function, program, false, active), name) do return
+		if state == .Full {
+			testing.expect_value(test, cache.arena.used, 0)
+			testing.expect_value(test, cache.base[callee].load(.Acquire), u64(0))
+			testing.expect_value(test, cache.deep[callee].load(.Acquire), u64(0))
+		}
+		memory.bytes_fill(cache.arena.buffer, 173)
+		memory.bytes_fill(producer.arena.buffer, 173)
+		if name == "literals" do check_literals(test, &function)
+		if name == "caller" {
+			first := ir.ir_next_operation(&function, .Multiply)
+			if !testing.expect(test, first < function.value_count) do return
+			testing.expect_value(test, ir.ir_next_operation(&function, .Multiply, first + 1), function.value_count)
+		}
+		index   := 0 if state == .Deep else 1
+		builder := strings.builder_from_bytes(texts[index][:])
+		if !testing.expect(test, ir.ir_print(&builder, &function)) do return
+		if state == .Deep {
+			expected  = strings.to_string(&builder)
+			remaining = memory.arena_remaining(&work)
+		} else {
+			testing.expect_value(test, strings.to_string(&builder), expected)
+			testing.expect_value(test, memory.arena_remaining(&work), remaining)
+		}
+	}
+}
+
+check_literals :: proc(test: ^testing.T, function: ^ir.Ir_Function) {
+	if !testing.expect_value(test, function.string_count, u32(2)) do return
+
+	for index in u32(0)..<function.string_count {
+		literal := function.strings[index]
+		testing.expect_value(test, literal.loaded_file, u32(0))
+		testing.expect_value(test, literal.text, "one\n" if index == 0 else "two\n")
+		before        := function.arena.used
+		duplicate, ok := ir.ir_string_add_literal(function, literal, copy_text = true)
+		testing.expect(test, ok && duplicate == index)
+		testing.expect_value(test, function.arena.used, before)
+	}
+}

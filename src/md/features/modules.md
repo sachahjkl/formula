@@ -42,6 +42,13 @@ Each word has one meaning in formula and in modus:
 - **The first import assigns the source and output paths.** The comparison path stays inside the loader. The first import keeps its normalized path for reading and diagnostics, and its logical path for output. When both paths resolve from the same base, the output reuses the normalized source path in the program arena. Collection prefixes and custom output bases keep their own resolution.
 - **Path normalization owns its result.** A plain path needs only a copy into the requested arena. Paths with dots, backslashes, or repeated or trailing separators use the component rules, which preserve the drive and UNC prefixes.
 - **Keep one component walk.** Use `std:path` for component normalization. The compiler preserves a leading pair of separators for UNC names.
+- **Keep the Windows volume intact.** A parent walk stops at a drive, device volume or UNC share.
+  Windows resolves a leading `..` inside the share. Removing the share instead changes the destination of a source rewrite.
+  Keep the lexical rules in `std:path`. Directory creation and absolute path resolution use the same roots.
+  `path.normalize` must preserve the Windows volume by default. A caller that passes a share needs no extra flag.
+  For example, `//host/share/folder/../../file.fm` resolves to `//host/share/file.fm` on Windows.
+  A run of separators alone has no server or share. Normalize it to one root separator.
+  On Linux two leading slashes cannot turn a directory into a share.
   If storage runs out, discard the whole path. A partial name can select a different module or resource.
 - **Validate the decoded `#load` name before joining it.** An empty name identifies no file. An embedded NUL terminates a host path early.
   Reject both before normalization can hide the invalid component or select a recorded input.
@@ -51,6 +58,8 @@ Each word has one meaning in formula and in modus:
 - **The name of an import** is its own (`s :: #import "..."`) or the last part of its path (`#import "..."`). It is in scope in its file only; the declarations of a source module are in scope in all of its files.
 - **All files of a folder name one module.** A file that names another is a fault of the source. The error names both modules and the other file. When one of the two files is `build.fm`, the error gives the command that runs it, `formula build <folder>/build.fm`; `formula run` on a build program, which has no `main`, gives the same command.
 - **A project keeps its build program at its root and its program in `src/`.** The root holds `build.fm` (`#module build`) and the assets that this file reads with `#load`, such as the icons of `examples/windows_system`. The program is the source module `src/`, and each source module that it imports is a subfolder of `src/`, such as `examples/visualiser/src/ui`. So `formula build <project>/build.fm` builds the project, and `formula run <project>/src` and `formula check <project>/src` read the program as one module. A root folder named `src` gives its output the name of the folder that holds it: `formula build examples/hello/src` writes `hello`, as Cargo names a binary after its package, not after `src`. A build program that is itself the program, as in `examples/visualiser`, keeps its parts in the subfolders of `src/`. The form is that of Zig (`build.zig` and `src/`) and of Cargo (`Cargo.toml` and `src/`). Go's `//go:build ignore` and the convention of Odin, which keep a second program in the folder of a module under a mark that every tool must know and skip, were refused: the mark hides a second module inside the folder of a module.
+
+- **An implicit build output uses the resolved root name.** Resolve relative components lexically from the working directory for naming. A root named `src` takes its parent folder's name. From `<project>/work`, `formula build ../src --emit ir` writes `<project-name>.ir` in `work`. The input path keeps its original spelling. An explicit `-o` supplies the output path directly.
 
 ## The sources that a project does not own
 

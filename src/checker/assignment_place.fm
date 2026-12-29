@@ -1,0 +1,269 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+
+body_is_assignment_target :: proc(bc: ^Body_Checker, node: u32) -> bool #expand {
+	site := bc.assignment_target.site
+	return site.node == node && site.file == bc.file_index
+}
+
+// Checking the target resolves its binding and type. A simple write does not read the binding.
+// A list still needs the target's type for its source when the write is refused.
+check_assignment_target :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, single := false, statement := u32(0)) -> (type: Type_Id, valid: bool) {
+	p := bc.program
+	f := p.files[bc.file_index]
+	previous_target     := bc.assignment_target
+	bc.assignment_target = {site = {file = bc.file_index, .node}, binding = FLOW_NO_BINDING}
+	previous := bc.operator_place
+	if p.operators != nil do bc.operator_place = { file = bc.file_index, root = node, .statement }
+	result := check_expr(bc, node, expected)
+	bc.operator_place = previous
+	binding := bc.assignment_target.binding
+	bc.assignment_target = previous_target
+	bc.flow.last_target  = FLOW_NO_BINDING
+	if result == TYPE_INVALID do return result, false
+	source, operand := expression_source(p, bc.file_index, node)
+	if operand == parser.NO_NODE do return TYPE_INVALID, false
+	file   := p.files[source]
+	target := &file.ast.nodes[operand]
+	symbol := file.node_symbols[operand]
+	token  := f.ast.nodes[node].token
+	if !single && target.kind == .Expr_Context {
+		program_error(p, bc.file_index, token, "pushing a context requires a single assignment target", "E5011")
+		return result, false
+	}
+	closure_expose_scalar(bc, node)
+	// A type name has no storage. A variable of type typeid has its own binding.
+	if node_sym_is_type(symbol) && (target.kind == .Expr_Ident || target.kind == .Expr_Selector) {
+		program_error_named(p, bc.file_index, token, "cannot assign to the type ", node_tok_text(p, source, target.token), "", "E5011")
+		f.node_types[node] = TYPE_INVALID
+		return TYPE_INVALID, false
+	}
+	qualified := target.kind == .Expr_Selector && target.a != parser.NO_NODE && file.node_types[target.a] == TYPE_INVALID
+	if (target.kind == .Expr_Ident || qualified) && symbol > 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Proc {
+		program_error_named(p, bc.file_index, token, "cannot assign to the procedure ", p.symbols[symbol].name, "", "E5011")
+		return TYPE_INVALID, false
+	}
+	// Only a single-target statement can select a bulk write or an indexed store.
+	bc.flow.last_target = binding
+	return result, single || check_assignment_place(bc, node, result)
+}
+
+@(private)
+check_assignment_binding :: proc(bc: ^Body_Checker, node: u32, source: File_Id, operand: u32) -> bool {
+	p      := bc.program
+	file   := p.files[source]
+	target := file.ast.nodes[operand]
+	if target.kind != .Expr_Ident do return true
+	symbol := file.node_symbols[operand]
+	if symbol < LOCAL_SYMBOL_BASE || !borrowed_local(local_bounds(p), symbol - LOCAL_SYMBOL_BASE) do return true
+	local := &p.locals[symbol - LOCAL_SYMBOL_BASE]
+	token := p.files[bc.file_index].ast.nodes[node].token
+	if local.is_param {
+		program_error_named(p, bc.file_index, token, "cannot assign to the parameter ", local.name, "", "E5037")
+		return false
+	}
+	if local.is_readonly {
+		program_error_named(p, bc.file_index, token, "cannot assign to the read-only binding ", local.name, "", "E5011")
+		return false
+	}
+	return true
+}
+
+@(private)
+check_assignment_place :: proc(bc: ^Body_Checker, node: u32, type: Type_Id, bulk := false, next_destination := false, indexed_store := false) -> bool {
+	p := bc.program
+	source, operand := expression_source(p, bc.file_index, node)
+	if operand == parser.NO_NODE do return false
+	target := p.files[source].ast.nodes[operand]
+	if !bulk && !indexed_store {
+		if !check_assignment_binding(bc, node, source, operand) do return false
+		if !next_destination && target.kind == .Expr_Ident && node_tok_text(p, source, target.token) == "_" do return true
+	}
+	// A resolved setter owns the write, but its receiver cannot be a field of context.
+	if indexed_store && !next_destination {
+		if assignment_place_access(p, source, target.a, .Address) != .Context_Field do return true
+		report_context_field_assignment(bc, node)
+		return false
+	}
+	mode := Assignment_Place.Storage
+	if bulk do mode = .View
+	else if next_destination do mode = .Address
+	access := assignment_place_access(p, source, operand, mode)
+	if access == .Context_Field {
+		report_context_field_assignment(bc, node)
+		return false
+	}
+	writable := !indexed_store && access == .Writable
+	if writable && mode == .Address {
+		info    := &p.types[type_unwrap_distinct(p, type)]
+		writable = info.size <= 8 && !info.is_big_endian && (type_is_integer(p, type) || type_is_float(p, type) || type == TYPE_BOOL)
+	}
+	if writable do return true
+	token := p.files[bc.file_index].ast.nodes[node].token
+	if next_destination {
+		program_error(p, bc.file_index, token, "next requires a writable scalar or a numeric slice", "E5026")
+	} else {
+		program_error(p, bc.file_index, token, "the assignment target must be writable", "E5011")
+	}
+	return false
+}
+
+@(private)
+report_context_field_assignment :: proc(bc: ^Body_Checker, node: u32) {
+	p := bc.program
+	program_error(p, bc.file_index, p.files[bc.file_index].ast.nodes[node].token, "cannot assign to a field of `context`", "E5035")
+	program_note(p, .Help, "use `push_context` or `context = value`")
+}
+
+@(private)
+Assignment_Place :: enum u8 { Storage, Address, View }
+
+@(private)
+Assignment_Access :: enum u8 { Read_Only, Writable, Context_Field }
+
+@(private = "file")
+Assignment_Path :: struct {
+	file: File_Id,
+	node: u32,
+	mode: Assignment_Place,
+	borrowed_context_storage: bool,
+}
+
+// Follow only checked projections. A view needs writable elements even when its descriptor is a value.
+@(private)
+assignment_place_access :: proc(p: ^Program, file: File_Id, node: u32, mode: Assignment_Place) -> Assignment_Access {
+	inline_paths: [4]Assignment_Path = ---
+	pending := walk_stack_make(inline_paths)
+	defer collections.stack_release(&pending)
+	path   := Assignment_Path {.file, .node, .mode}
+	access := Assignment_Access.Writable
+
+	for {
+		current := assignment_path_access(p, path, &pending)
+		if current == .Context_Field do return current
+		if current == .Read_Only do access = current
+		if pending.count == 0 do return access
+		pending.count -= 1
+		path = pending.items[pending.count]
+	}
+}
+
+@(private = "file")
+assignment_path_access :: proc(p: ^Program, path: Assignment_Path, pending: ^collections.Stack(Assignment_Path)) -> Assignment_Access {
+	file, node, mode         := path.file, path.node, path.mode
+	borrowed_context_storage := path.borrowed_context_storage
+
+	for node != parser.NO_NODE {
+		file, node = expression_source(p, file, node)
+		if node == parser.NO_NODE do return .Read_Only
+		source   := p.files[file]
+		target   := source.ast.nodes[node]
+		symbol   := source.node_symbols[node]
+		type     := source.node_types[node]
+		elements := mode == .View
+		if elements && type_is_string(p, type) do return .Read_Only
+		base := TYPE_INVALID
+		if target.a != parser.NO_NODE && (target.kind == .Expr_Selector || target.kind == .Expr_Index ||
+			target.kind == .Expr_Slice || target.kind == .Expr_Type_Assert || target.kind == .Expr_Maybe_Unwrap) {
+			base = type_unwrap_distinct(p, source.node_types[target.a])
+		}
+		info := &p.types[base]
+		#partial switch target.kind {
+		case .Expr_Ident:
+			if symbol >= LOCAL_SYMBOL_BASE && borrowed_local(local_bounds(p), symbol - LOCAL_SYMBOL_BASE) {
+				local    := &p.locals[symbol - LOCAL_SYMBOL_BASE]
+				writable := elements || (!local.is_readonly && (mode != .Address || !local.is_soa_ref))
+				return .Writable if writable else .Read_Only
+			}
+			if node_sym_is_using_field(symbol) {
+				return .Writable if elements || !p.locals[target.a - 1].is_readonly else .Read_Only
+			}
+			return .Writable if symbol > 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Global else .Read_Only
+		case .Expr_Context:
+			return .Writable if borrowed_context_storage else .Context_Field
+		case .Expr_Deref:
+			return .Writable
+		case .Expr_Ternary:
+			if !elements do return .Read_Only
+			if selected := checked_conditional_branch(source, node); selected != parser.NO_NODE {
+				node = selected
+				continue
+			}
+			// A probe can leave a choice unpublished. Do not evaluate its condition here.
+			if (target.flags & parser.NODE_FLAG_WHEN) != 0 do return .Writable if p.suppress_errors else .Read_Only
+			walk_push(pending, Assignment_Path {.file, node = target.c, .mode, .borrowed_context_storage})
+			node = target.b
+			continue
+		case .Expr_Index:
+			if p.operators != nil && info.kind == .Struct {
+				operation := index_operator_kind(p, source, node)
+				writable  := operation == INDEX_ADDRESS || (elements && operation == INDEX_READ)
+				return .Writable if writable else .Read_Only
+			}
+			container := &p.types[index_container_type(p, base)]
+			#partial switch container.kind {
+			case .String:
+				return .Read_Only
+			case .Array, .Simd:
+				if container.is_soa && mode == .Address do return .Read_Only
+				if info.kind == .Pointer do return .Writable
+			case .Slice, .Rel_Slice, .Column:
+				if container.is_soa && mode == .Address do return .Read_Only
+				if info.kind == .Pointer do return .Writable
+				mode = .View
+			case .Pointer:
+				base_file, base_node := expression_source(p, file, target.a)
+				if base_node == parser.NO_NODE do return .Read_Only
+				projected := p.files[base_file].ast.nodes[base_node]
+				if projected.kind != .Expr_Selector || projected.a == parser.NO_NODE do return .Writable
+				descriptor := &p.types[type_unwrap_distinct(p, p.files[base_file].node_types[projected.a])]
+				if descriptor.kind != .Slice || !descriptor.is_soa do return .Writable
+				mode = .View
+			case:
+				return .Read_Only
+			}
+		case .Expr_Selector, .Expr_Type_Assert, .Expr_Maybe_Unwrap:
+			if target.a == parser.NO_NODE do return .Read_Only
+			if base == TYPE_INVALID {
+				writable := target.kind == .Expr_Selector && symbol > 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Global
+				return .Writable if writable else .Read_Only
+			}
+			pointer  := info.kind == .Pointer || info.kind == .Rel_Pointer
+			selected := &p.types[type_unwrap_distinct(p, info.element_type if pointer else base)]
+			field    := target.kind == .Expr_Selector || (target.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0
+			if field {
+				if selected.kind == .Bit_Set || selected.kind == .Atomic do return .Read_Only
+				if selected.kind == .Bit_Field && mode == .Address do return .Read_Only
+				if info.kind == .Slice && p.types[type].kind == .Column && !elements do return .Read_Only
+				if symbol < p.field_count && len(field_derefs(&p.fields[symbol])) != 0 do return .Writable
+				// Changing elements of a stored descriptor does not change the descriptor.
+				kind := p.types[type_unwrap_distinct(p, type)].kind
+				if elements && info.kind == .Struct && (kind == .Slice || kind == .Rel_Slice || kind == .Column) {
+					borrowed_context_storage = true
+				}
+				// A SoA field has an address even when its row does not.
+				if mode == .Address do mode = .Storage
+			}
+			if pointer do return .Writable
+		case .Expr_Slice:
+			if !elements do return .Read_Only
+			if info.kind == .Array do mode = .Storage
+			else if info.kind == .Pointer do return .Writable if p.types[index_container_type(p, base)].kind != .String else .Read_Only
+		case .Expr_Cast, .Expr_Call:
+			if !elements do return .Read_Only
+			if target.kind == .Expr_Call && !node_sym_is_type(symbol) do return .Writable
+			node = target.b
+			continue
+		case .Expr_Run, .Expr_String:
+			return .Read_Only
+		case:
+			// A temporary descriptor can still refer to live storage; a temporary value has no place.
+			return .Writable if elements else .Read_Only
+		}
+		node = target.a
+	}
+
+	return .Read_Only
+}

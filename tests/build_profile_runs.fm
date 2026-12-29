@@ -2,10 +2,13 @@
 
 #import "formula:checker"
 #import "formula:ir"
+#import "formula:trace"
 build_profile :: #import "std:devenv/build/profile"
+#import "std:memory"
 #import "std:os"
 #import "std:path"
 #import "std:testing"
+#import "std:threads"
 
 @(test)
 run_ranking :: proc(test: ^testing.T) {
@@ -104,4 +107,229 @@ run_recorder :: proc(test: ^testing.T) {
 	testing.expect(test, observations.count == 1, "count interpreted executions and skip folded expressions")
 	testing.expect(test, observations.correct_source && observations.completed && observations.measured, "record the source, result, clock and arena peak")
 	testing.expect(test, observations.calls == 1 && observations.inputs == 1, "deduplicate observed calls and record the loaded file")
+}
+
+@(private = "file")
+worker_wait_active :: proc(start: i64) -> bool {
+	now := os.monotonic_nanoseconds()
+	return start >= 0 && now >= start && now - start < 10_000_000_000
+}
+
+@(private = "file")
+Worker_Barrier :: struct {
+	arrived:  Atomic(u32),
+	released: Atomic(bool),
+}
+
+@(private = "file")
+worker_barrier_wait :: proc(barrier: ^Worker_Barrier) -> bool {
+	_      = barrier.arrived.add(1, .Release)
+	start := os.monotonic_nanoseconds()
+
+	for worker_wait_active(start) {
+		if barrier.released.load(.Acquire) do return false
+		if barrier.arrived.load(.Acquire) >= 2 do return true
+		threads.yield()
+	}
+
+	barrier.released.store(true, .Release)
+	return false
+}
+
+@(private = "file")
+Worker_Allocator_Probe :: struct {
+	pattern: u8,
+	barrier: ^Worker_Barrier,
+	temporary_allocator_data:      rawptr,
+	heap_allocator\    _procedure: rawptr,
+	temporary_allocator_procedure: rawptr,
+	allocated:      bool,
+	unchanged:      bool,
+	passed_barrier: bool,
+}
+
+@(private = "file")
+worker_allocator_callback :: proc(data: rawptr) {
+	state := (^Worker_Allocator_Probe)(data)
+	state.heap_allocator_procedure      = context.allocator.procedure
+	state.temporary_allocator_procedure = context.temp_allocator.procedure
+	state.temporary_allocator_data      = context.temp_allocator.data
+	buffer, allocation_error := memory.make_slice(u8, 128, context.temp_allocator)
+	if allocation_error == .None && len(buffer) == 128 {
+		for &byte in buffer do byte = state.pattern
+
+		state.allocated = true
+	}
+	state.passed_barrier = worker_barrier_wait(state.barrier)
+	if state.allocated {
+		unchanged := true
+
+		for byte in buffer do if byte != state.pattern { unchanged = false; break }
+
+		state.unchanged = unchanged
+		memory.free_all(context.temp_allocator)
+	}
+}
+
+@(test)
+worker_allocators_are_private :: proc(test: ^testing.T) {
+	parent_memory := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&parent_memory)
+	parent_allocator := memory.growing_arena_allocator(&parent_memory)
+	reference_arena: memory.Growing_Arena
+	expected_heap\    _procedure := os.heap_allocator().procedure
+	expected_temporary_procedure := memory.growing_arena_allocator(&reference_arena).procedure
+	push_context (temp_allocator = parent_allocator) {
+		sentinel, error := memory.make_slice(u8, 64, context.temp_allocator)
+		if !testing.expect_value(test, error, memory.Allocator_Error.None) do return
+
+		for &byte in sentinel do byte = 0x5A
+
+		parent_temporary_data := context.temp_allocator.data
+		barrier: Worker_Barrier
+		states: [2]Worker_Allocator_Probe
+		workers: [2]checker.Compiler_Worker
+		spawned := 0
+
+		for &state, index in states {
+			state.pattern = u8(0xA1 + index * 0x11)
+			state.barrier = &barrier
+			if checker.compiler_worker_spawn(&workers[index], nil, index, index, worker_allocator_callback, rawptr(&state)) do spawned += 1
+			else do break
+		}
+
+		if spawned < 2 do barrier.released.store(true, .Release)
+		checker.compiler_worker_join(workers[:spawned], nil, .Check)
+		if !testing.expect_value(test, spawned, 2) do return
+
+		for &state in states {
+			testing.expect_value(test, state.passed_barrier, true)
+			testing.expect_value(test, state.heap_allocator_procedure, expected_heap_procedure)
+			testing.expect_value(test, state.temporary_allocator_procedure, expected_temporary_procedure)
+			testing.expect(test, state.temporary_allocator_data != nil, "the worker owns a temporary arena")
+			testing.expect(test, state.temporary_allocator_data != parent_temporary_data, "the worker does not borrow the parent temporary arena")
+			testing.expect_value(test, state.allocated, true)
+			testing.expect_value(test, state.unchanged, true)
+		}
+
+		testing.expect(test, states[0].temporary_allocator_data != states[1].temporary_allocator_data, "each worker owns a separate temporary arena")
+		unchanged := true
+
+		for byte in sentinel do if byte != 0x5A { unchanged = false; break }
+
+		testing.expect(test, unchanged, "worker temporary resets leave the parent arena intact")
+		testing.expect_value(test, context.temp_allocator.data, parent_temporary_data)
+	}
+}
+
+@(private = "file")
+Worker_Profile_State :: struct {
+	ran: bool,
+}
+
+@(private = "file")
+worker_profile_callback :: proc(data: rawptr) {
+	(^Worker_Profile_State)(data).ran = true
+}
+
+@(test)
+worker_profile_measures_the_callback :: proc(test: ^testing.T) {
+	profile := checker.Native_Profile {}
+	state: Worker_Profile_State
+	workers: [1]checker.Compiler_Worker
+	started := checker.compiler_worker_spawn(&workers[0], &profile, checker.PAGE_WORKER_SLOT, checker.PAGE_WORKER_SLOT, worker_profile_callback, rawptr(&state))
+	if !testing.expect(test, started, "spawn a profiled worker") do return
+	checker.compiler_worker_join(workers, &profile, .Check)
+	job := &profile.jobs[checker.PAGE_WORKER_SLOT]
+	testing.expect(test, workers[0].job == job, "the worker keeps its profile job until the join")
+	testing.expect_value(test, job.slot, u32(checker.PAGE_WORKER_SLOT))
+	testing.expect_value(test, profile.workers[checker.PAGE_WORKER_SLOT].used, true)
+	testing.expect_value(test, state.ran, true)
+}
+
+@(private = "file")
+Worker_Join_Failure :: struct {
+	started: Atomic(bool),
+	witness: int,
+}
+
+// Give each profile event a distinct tick even on hosts with a coarse clock.
+@(private = "file")
+worker_ticks: Atomic(i64)
+
+@(private = "file")
+worker_clock :: proc() -> trace.Tick {
+	return trace.Tick(worker_ticks.add(1, .Release) + 1)
+}
+
+@(private = "file")
+worker_join_failure_callback :: proc(data: rawptr) {
+	state       := (^Worker_Join_Failure)(data)
+	before_join := worker_ticks.load(.Acquire)
+	state.started.store(true, .Release)
+	// The join takes the next timestamp after the callback starts.
+	start := os.monotonic_nanoseconds()
+
+	for worker_ticks.load(.Acquire) == before_join {
+		if !worker_wait_active(start) do return
+		threads.yield()
+	}
+
+	state.witness = 42
+}
+
+@(private = "file")
+Worker_Spans :: struct {
+	work, no_task, no_worker: int,
+}
+
+@(private = "file")
+worker_count_spans :: proc(data: rawptr, record: ^trace.Record) {
+	if record.thread != 2 || trace.Kind(record.kind) != .Phase do return
+	spans := (^Worker_Spans)(data)
+	switch (^trace.Phase_Result)(record.fields).activity {
+	case .Work: spans.work += 1
+	case .No_Task: spans.no_task += 1
+	case .No_Worker: spans.no_worker += 1
+	case .Join, .Finalize:
+	}
+}
+
+@(test)
+worker_failed_join_waits_for_completion :: proc(test: ^testing.T) {
+	log      := trace.trace_make()
+	log.clock = worker_clock
+	spans: Worker_Spans
+	added := trace.add_sink(&log, {kinds = trace.kind_bit(.Phase), receive = worker_count_spans, data = &spans})
+	if !testing.expect(test, added, "add the phase sink") do return
+	profile       := checker.Native_Profile {log = &log}
+	profile.origin = checker.profile_time(&profile)
+	state: Worker_Join_Failure
+	workers: [1]checker.Compiler_Worker
+	spawned := checker.compiler_worker_spawn(&workers[0], &profile, 0, 1, worker_join_failure_callback, rawptr(&state))
+	if !testing.expect(test, spawned, "spawn the worker") do return
+	start := os.monotonic_nanoseconds()
+
+	for !state.started.load(.Acquire) {
+		if !worker_wait_active(start) do break
+		threads.yield()
+	}
+
+	testing.expect(test, state.started.load(.Acquire), "the callback starts before the join")
+	real_handle      := workers[0].handle
+	workers[0].handle = {}
+	checker.compiler_worker_join(workers, &profile, .Check)
+	completed := workers[0].finished.load(.Acquire)
+	testing.expect(test, threads.thread_join(&real_handle), "reap the real worker thread")
+	testing.expect(test, completed, "a failed join waits for the callback")
+	testing.expect_value(test, state.witness, 42)
+	job    := &profile.jobs[0]
+	worker := &profile.workers[1]
+	testing.expect(test, job.joined > job.end && job.end > job.start, "publish the completed job")
+	testing.expect(test, worker.used && worker.joined == job.joined, "publish the worker completion")
+	testing.expect_value(test, worker.cpu_nanoseconds, job.cpu_nanoseconds)
+	checker.profile_finish_workers(&profile, checker.profile_time(&profile))
+	testing.expect_value(test, spans.work, 1)
+	testing.expect_value(test, spans.no_task, 1)
+	testing.expect_value(test, spans.no_worker, 2)
 }

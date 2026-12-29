@@ -1,0 +1,429 @@
+#module ir_selection_storage
+
+#import "formula:backend"
+#import "formula:backend/amd64"
+#import "formula:buildcache"
+#import "formula:checker"
+#import "formula:ir"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+Table :: enum { Jump, Return, Switch, Shift, Area }
+
+append_entry :: proc(emitter: ^amd64.Ssa_Emitter, table: Table, index: u32) -> int {
+	switch table {
+	case .Jump:
+		amd64.ssa_add_jump_patch(emitter, index, ir.Block_Id(index))
+		return emitter.jump_patches.count
+	case .Return:
+		amd64.ssa_add_ret_patch(emitter, index)
+		return int(emitter.ret_patches.count)
+	case .Switch:
+		amd64.ssa_add_jtab(emitter, amd64.Ssa_Jtab {tlist = index, tcount = 1})
+		return emitter.jtabs.count
+	case .Shift:
+		amd64.ssa_add_shift_stub(emitter, amd64.Ssa_Shift_Stub {jump = index})
+		return emitter.shift_stubs.count
+	case .Area:
+		amd64.ssa_add_area_patch(emitter, index)
+		return int(emitter.area_patches.count)
+	}
+	return 0
+}
+
+@(test)
+selection_tables :: proc(test: ^testing.T) {
+	storage: [4096]u8
+
+	for table in Table.[.Jump, .Return, .Switch, .Shift, .Area] {
+		generator := backend.Codegen {ssa_arena = memory.arena_make(storage[:])}
+		emitter   := amd64.Ssa_Emitter {cg = &generator}
+
+		for index in u32(0)..<33 {
+			count := append_entry(&emitter, table, index)
+			if !testing.expect(test, count == int(index) + 1 && generator.report.storage == .None, "Append through growth") do return
+		}
+
+		required := generator.ssa_arena.used
+
+		for budget in 0..=required {
+			generator = backend.Codegen {ssa_arena = memory.arena_make(storage[:budget])}
+			emitter   = amd64.Ssa_Emitter {cg = &generator}
+			count    := 0
+
+			for index in u32(0)..<33 {
+				count = append_entry(&emitter, table, index)
+				if count == int(index) do break
+			}
+
+			if budget < required {
+				if !testing.expect(test, count < 33 && generator.report.storage == .Selection && !generator.failed && !generator.code.overflowed, "Refuse selection when the table cannot grow") do return
+			} else {
+				testing.expect(test, count == 33 && generator.report.storage == .None && !generator.failed, "The exact budget suffices")
+			}
+		}
+	}
+}
+
+@(test)
+bounds_storage :: proc(test: ^testing.T) {
+	worker    := memory.arena_make(nil)
+	generator := backend.Codegen {arena = &worker, ssa_arena = memory.arena_make(nil)}
+	amd64.cg_push_bounds_stub(&generator, amd64.Cold_Bounds_Stub {})
+	testing.expect(test, generator.failed && generator.report.storage == .None && generator.bounds_stub_count == 0, "Retry a worker without stub storage")
+	generator.failed = false
+	generator.bounds_stub_count = 1
+	amd64.flush_bounds_stubs(&generator)
+	testing.expect(test, generator.report.storage == .Selection && !generator.failed, "Refuse a missing SSA lookup table")
+}
+
+@(test)
+worker_constant_offset :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	machine        := amd64.machine_make(.X86_64)
+	program.machine = &machine
+	program.target_os = "Linux"
+	// Eight procedures exercise the worker merge. The constant precedes it and the literal goes through its log.
+	source := `TABLE :: [2]u32 {11, 22}
+	read :: proc(index: int) -> u32 #no_bounds_check { return TABLE[index & 1] }
+	text :: proc() -> string { return "deferred" }
+	first :: proc() {}
+	second :: proc() {}
+	third :: proc() {}
+	fourth :: proc() {}
+	fifth :: proc() {}
+	sixth :: proc() {}`
+	if !testing.expect(test, checker.load_program(&program, "tests/fixtures/checked_namespace", source) && checker.check_program(&program), checker.program_error_text(&program, false)) do return
+	view  := checker.semantic_view(&program, checker.File_Id(0))
+	table := checker.semantic_module_symbol(view, "TABLE")
+	if !testing.expect(test, table != 0 && program.symbols[table].const_is_array) do return
+	// Set the placed offset directly so the regression needs no multi-gigabyte allocation.
+	program.symbols[table].rodata_offset = 0x8000_0000
+	reachable, allocated := memory.arena_allocate_slice(&arena, bool, int(program.symbol_count))
+	if !testing.expect(test, allocated) do return
+
+	for name in string.["read", "text", "first", "second", "third", "fourth", "fifth", "sixth"] {
+		symbol := checker.semantic_module_symbol(view, name)
+		if !testing.expect(test, symbol != 0 && program.symbols[symbol].checked) do return
+		reachable[symbol] = true
+	}
+
+	for workers in u32.[1, 2] {
+		program.thread_count = workers
+		code: [4096]u8
+		data: [128]u8
+		generator := backend.Codegen {
+			program = &program, machine = &machine, arena = &arena, target = .Linux, reachable = reachable,
+			code   = {data = &code[0], capacity = len(code)},
+			rodata = {data = &data[0], capacity = len(data)},
+		}
+		if !testing.expect(test, backend.emit_all_procedures(&generator, reachable, .Ud2), checker.program_error_text(&program, false)) do return
+		if !testing.expect_value(test, generator.patch_count, u32(2)) do return
+		placed  := generator.patches[0]
+		literal := generator.patches[1]
+		testing.expect(test, placed.target_kind == .Rodata && placed.target == 0x8000_0000, "Keep every bit of a placed constant offset")
+		testing.expect(test, literal.target_kind == .Rodata && literal.target == 0 && generator.rodata.length >= 8, "Resolve the deferred literal")
+	}
+}
+
+@(test)
+selection_cache :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the compiler arena") do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created, "Create the compiler program") do return
+	defer checker.program_destroy(&program)
+	machine        := amd64.machine_make(.X86_64)
+	program.machine = &machine
+	program.target_os = "Linux"
+	source := `choose :: proc(value: int) -> int {
+		if value < 0 do return 1
+		return 2
+	}
+	equal :: proc(left, right: f64) -> int {
+		if left == right do return 1
+		return 2
+	}
+	callee :: #force_no_inline proc(value: int) -> int { return value }
+	forward :: proc(value: int) -> int { return callee(value) }
+	text :: proc() -> string { return "literal" }`
+	if !testing.expect(test, checker.load_program(&program, "tests/fixtures/checked_namespace", source) && checker.check_program(&program), checker.program_error_text(&program, false)) do return
+	program.codegen_mode = .Image
+	symbol := checker.semantic_module_symbol(checker.semantic_view(&program, checker.File_Id(0)), "choose")
+	if !testing.expect(test, symbol != 0, "Find the checked procedure") do return
+	storage, allocated := memory.arena_allocate_bytes_uninitialized(&arena, 1 << 20)
+	if !testing.expect(test, allocated, "Reserve selection storage") do return
+	code: [4096]u8
+	cache := buildcache.Procedure_Cache {workspace = true}
+	result: buildcache.Procedure_Result
+	generator := backend.Codegen {
+		program = &program, machine = &machine, arena = &arena, target = .Linux,
+		proc_symbol = symbol, procedure_cache = &cache, procedure_result = &result,
+		code = {data = &code[0], capacity = len(code)},
+	}
+	check_selection_places(test, &generator, symbol, storage)
+	equal := checker.semantic_module_symbol(checker.semantic_view(&program, checker.File_Id(0)), "equal")
+	if !testing.expect(test, equal != 0, "Find the floating-point branch") do return
+	check_worker_report(test, &generator, equal, storage)
+	check_cached_patch(test, generator, storage)
+	check_literal_storage(test, generator, storage)
+
+	// Locate the last allocation without depending on the size of the lowered procedure.
+	low, high := 1, len(storage)
+
+	for low < high {
+		budget := (low + high) / 2
+		generator.ssa_arena   = memory.arena_make(storage[:budget])
+		generator.code.length = 0
+		generator.report      = {}
+		result = {}
+		if amd64.ssa_emit_procedure(&generator, symbol) do high = budget
+		else do low = budget + 1
+	}
+
+	generator.ssa_arena   = memory.arena_make(storage[:high])
+	generator.code.length = 0
+	generator.report      = {}
+	result = {}
+	if !testing.expect(test, amd64.ssa_emit_procedure(&generator, symbol) && result.valid && result.multiblock && generator.code.length > 0, "Cache a complete branch") do return
+	generator.ssa_arena   = memory.arena_make(storage[:high - 1])
+	generator.code.length = 0
+	generator.report      = {}
+	result    = {}
+	accepted := amd64.ssa_emit_procedure(&generator, symbol)
+	testing.expect(test, !accepted && generator.report.storage == .Selection && !generator.failed, "Reject the incomplete branch")
+	testing.expect(test, !result.valid && generator.code.length == 0 && program.symbols[symbol].code_size == 0, "Keep refused code out of the image and cache")
+
+	frames, ready := memory.arena_allocate_slice(&arena, backend.Stack_Frame, int(program.symbol_count))
+	if !testing.expect(test, ready) do return
+	generator.stack_frames     = frames
+	generator.procedure_result = nil
+	backend.emit_procedure(&generator, symbol)
+	testing.expect(test, generator.report.storage == .Selection && frames[symbol].bytes == 0 && frames[symbol].calls == nil, "Discard the frame of a refused procedure")
+	generator.stack_frames     = nil
+	generator.procedure_result = &result
+
+	worker := memory.arena_make(nil)
+	generator.ssa_arena = memory.arena_make(storage[:high])
+	generator.code      = {data = &code[0], capacity = 1, allocator = memory.arena_allocator(&worker)}
+	generator.report    = {}
+	result   = {}
+	accepted = amd64.ssa_emit_procedure(&generator, symbol)
+	testing.expect(test, !accepted && !result.valid && generator.code.overflowed && generator.report.storage == .None, "Retry an exhausted code buffer")
+	testing.expect_value(test, generator.code.length, u32(0))
+}
+
+check_cached_patch :: proc(test: ^testing.T, original: backend.Codegen, storage: []u8) {
+	generator := original
+	cache     := buildcache.Procedure_Cache {workspace = true}
+	result: buildcache.Procedure_Result
+	generator.procedure_cache  = &cache
+	generator.procedure_result = &result
+	generator.ssa_arena        = memory.arena_make(storage)
+	symbol := checker.semantic_module_symbol(checker.semantic_view(generator.program, checker.File_Id(0)), "forward")
+	if !testing.expect(test, symbol != 0) do return
+	generator.proc_symbol = symbol
+	if !testing.expect(test, amd64.ssa_emit_procedure(&generator, symbol) && result.valid && result.patch_count == 1, "Cache a complete call") do return
+	plan: buildcache.Procedure_Write_Plan
+	length := generator.code.length
+	if !testing.expect(test, buildcache.procedure_cache_plan_entry(&plan, length, 1, false)) do return
+	output := buildcache.procedure_cache_begin(&cache, generator.arena, plan)
+	buildcache.procedure_cache_collect(&output, result.key, 0, length, 1)
+	buildcache.procedure_cache_order(&output)
+	patches := buildcache.procedure_cache_write_code(&output, 0, generator.code.data[:length])
+	patches[0].offset = u16le(generator.patches[0].code_offset)
+	buildcache.procedure_cache_finish(&cache, output)
+	table, ok := buildcache.procedure_cache_read(cache.key, cache.output)
+	if !testing.expect(test, ok) do return
+	cache.table  = table
+	cache.output = nil
+
+	// The bytes fit. The call patch has no storage. Keep the existing code prefix.
+	empty := memory.arena_make(nil)
+	generator.arena        = &empty
+	generator.patches      = nil
+	generator.patch_count  = 0
+	generator.code.length  = 1
+	generator.code.data[0] = 0xCC
+	generator.program.symbols[symbol].code_offset = 1
+	result    = {}
+	accepted := amd64.ssa_emit_procedure(&generator, symbol)
+	testing.expect(test, !accepted && generator.failed && !result.valid && !result.reused, "Reject a cached call without its relocation")
+	testing.expect(test, generator.patch_count == 0 && generator.code.length == 1 && generator.code.data[0] == 0xCC, "Keep the prefix after a refused cache hit")
+	testing.expect_value(test, generator.program.symbols[symbol].code_size, u32(0))
+	generator.arena  = original.arena
+	generator.failed = false
+	backend.emit_procedure(&generator, symbol)
+	testing.expect(test, result.valid && result.reused && generator.patch_count == 1 && generator.code.length == length + 1, "Restore the complete cached call on retry")
+}
+
+check_literal_storage :: proc(test: ^testing.T, original: backend.Codegen, storage: []u8) {
+	generator := original
+	generator.ssa_arena = memory.arena_make(storage)
+	symbol := checker.semantic_module_symbol(checker.semantic_view(generator.program, checker.File_Id(0)), "text")
+	if !testing.expect(test, symbol != 0) do return
+	generator.proc_symbol = symbol
+	empty := memory.arena_make(nil)
+	generator.rodata.allocator = memory.fixed_arena_allocator(&empty)
+	accepted := amd64.ssa_emit_procedure(&generator, symbol)
+	testing.expect(test, !accepted && generator.rodata.overflowed && generator.code.length == 0 && generator.patch_count == 0, "A missing literal invalidates the procedure")
+	testing.expect_value(test, generator.program.symbols[symbol].code_size, u32(0))
+}
+
+// Floating-point equality emits two jumps. The first can lose its patch just before the second runs out of code bytes.
+check_worker_report :: proc(test: ^testing.T, original: ^backend.Codegen, symbol: u32, storage: []u8) {
+	buffer, allocated := memory.arena_allocate_bytes(original.arena, backend.PARALLEL_WORKER_LOW_WATERMARK + 4096)
+	if !testing.expect(test, allocated) do return
+	empty := memory.arena_make(nil)
+	code: [256]u8
+	generator := backend.Codegen {
+		program = original.program, machine = original.machine, target = original.target,
+		arena = original.arena, proc_symbol = symbol,
+		code = {data = &code[0], capacity = 1, allocator = memory.fixed_arena_allocator(&empty)},
+	}
+	// Find the smallest arena that reaches the first instruction. It cannot also hold the jump patches.
+	low, high := 1, len(storage)
+
+	for low < high {
+		budget := (low + high) / 2
+		trial  := generator
+		trial.ssa_arena = memory.arena_make(storage[:budget])
+		_ = amd64.ssa_emit_procedure(&trial, symbol)
+		if trial.code.overflowed do high = budget
+		else do low = budget + 1
+	}
+
+	retry, refused := false, false
+
+	for capacity in 1..=len(code) {
+		trial := generator
+		trial.code.capacity = u32(capacity)
+		trial.ssa_arena     = memory.arena_make(storage[:high])
+		tasks    := backend.Proc_Emit_Task.[{sym_id = symbol}]
+		dispatch := u64.[0]
+		next: Atomic(u32)
+		worker := backend.Codegen_Worker_State {
+			worker_cg = &trial, worker_arena = memory.arena_make(buffer), init_ok = true,
+			tasks = tasks[:], dispatch = dispatch[:], next_index = &next,
+		}
+		backend.codegen_worker_run(&worker)
+		task := &tasks[0]
+		if trial.report.storage == .Selection {
+			refused = true
+			if !testing.expect(test, !task.retry_on_main_thread && task.report != nil && task.report.storage == .Selection, "Keep the first refusal across both jumps") do return
+		} else {
+			retry = true
+			if !testing.expect(test, task.retry_on_main_thread && task.report == nil, "Retry only a worker buffer refusal") do return
+		}
+		if !testing.expect(test, task.code_len == 0 && trial.code.length == 0 && trial.patch_count == 0, "Discard unresolved jumps") do return
+	}
+
+	testing.expect(test, retry && refused, "Reach both refusal orders")
+}
+
+// A return needs a jump to the epilogue before its source position can be recorded.
+check_selection_places :: proc(test: ^testing.T, original: ^backend.Codegen, symbol: u32, storage: []u8) {
+	worker := memory.arena_make(nil)
+	places: [64]checker.Workspace_Source_Place = ---
+	generator := original^
+	generator.procedure_cache  = nil
+	generator.procedure_result = nil
+	generator.source_places    = {allocator = memory.fixed_arena_allocator(&worker), data = raw_data(places[:]), capacity = len(places)}
+	low, high := 1, len(storage)
+
+	for low < high {
+		budget := (low + high) / 2
+		trial  := generator
+		trial.ssa_arena = memory.arena_make(storage[:budget])
+		if amd64.ssa_emit_procedure(&trial, symbol) do high = budget
+		else do low = budget + 1
+	}
+
+	control := generator
+	control.ssa_arena = memory.arena_make(storage[:high])
+	if !testing.expect(test, amd64.ssa_emit_procedure(&control, symbol) && control.source_places.count > 0) do return
+	selection, retry := false, false
+
+	for capacity in 0..=control.source_places.count {
+		trial := generator
+		trial.source_places.capacity = capacity
+		trial.ssa_arena = memory.arena_make(storage[:high - 1])
+		if !testing.expect(test, !amd64.ssa_emit_procedure(&trial, symbol)) do return
+		if trial.report.storage == .Selection {
+			selection = true
+			testing.expect(test, !trial.failed, "Keep the first refusal when a source position cannot fit")
+			testing.expect(test, trial.code.length == 0 && trial.source_places.count == 0, "Discard the refused positions and code")
+		} else {
+			retry = true
+			testing.expect(test, trial.failed, "Retry if the position buffer failed first")
+		}
+	}
+
+	testing.expect(test, selection && retry, "Reach both refusal orders")
+}
+
+@(test)
+selection_limits :: proc(test: ^testing.T) {
+	storage: [256]u8
+
+	for absolute in bool.[false, true] {
+		generator := backend.Codegen {ssa_arena = memory.arena_make(storage[:]), release = true, fixed_image = absolute}
+		emitter   := amd64.Ssa_Emitter {cg = &generator}
+		count     := u32(0x1000_0000) if absolute else u32(0x2000_0000)
+		amd64.ssa_add_jtab(&emitter, amd64.Ssa_Jtab {tcount = count})
+		testing.expect(test, emitter.jtabs.count == 1 && emitter.jtab_area_size == 0x8000_0000, "Accept the last addressable entry")
+		amd64.ssa_add_jtab(&emitter, amd64.Ssa_Jtab {offset = emitter.jtab_area_size, tcount = count})
+		testing.expect(test, generator.report.layout != .None && emitter.jtabs.count == 1 && emitter.jtab_area_size == 0x8000_0000, "Reject an unrepresentable table start")
+		generator.report = {}
+		width := u32(8) if absolute else u32(4)
+		emitter.jtab_area_size -= width
+		amd64.ssa_add_jtab(&emitter, amd64.Ssa_Jtab {offset = emitter.jtab_area_size, tcount = 2})
+		testing.expect(test, emitter.jtabs.count == 2 && emitter.jtab_area_size == 0x8000_0000 + width, "The table index can address the second entry")
+	}
+
+	generator := backend.Codegen {bounds_stub_count = 0x4000_0001}
+	amd64.flush_bounds_stubs(&generator)
+	testing.expect(test, generator.report.storage == .Selection, "Reject an unrepresentable hash capacity")
+}
+
+@(test)
+jump_table_storage :: proc(test: ^testing.T) {
+	empty := memory.arena_make(nil)
+	data: [32]u8
+	patches: [1]backend.Patch
+
+	for absolute in bool.[false, true] {
+		for truncated in bool.[false, true] {
+			generator := backend.Codegen {
+				arena = &empty, patches = patches[:],
+				rodata = {data = &data[0], length = 1, capacity = len(data)},
+			}
+			data[0]  = 0xCC
+			entries := "0123456789ABCDEF" if absolute else "01234567"
+			if truncated do entries = entries[:len(entries) - 1]
+			_ = backend.rodata_add_jump_tables(&generator, entries, 1, absolute)
+			testing.expect(test, generator.failed || generator.rodata.overflowed, "Refuse a truncated table or an incomplete patch list")
+			testing.expect(test, generator.patch_count == 0 && generator.rodata.length == 1 && data[0] == 0xCC, "Keep the prefix when the table cannot fit")
+		}
+	}
+}
+
+@(test)
+codegen_log_limits :: proc(test: ^testing.T) {
+	storage: [512]u8
+	arena     := memory.arena_make(storage[:])
+	patches   := backend.Patch.[{target = 73}]
+	generator := backend.Codegen {arena = &arena, patches = patches[:], patch_count = 1}
+	testing.expect(test, !backend.reserve_patches(&generator, max(u32)) && generator.failed, "Reject a count larger than the patch index")
+	testing.expect(test, generator.patch_count == 1 && generator.patches[0].target == 73 && arena.used == 0, "Keep the existing patch list")
+	generator.failed = false
+	backend.add_patch(&generator, .Relative_32, .Procedure, 1, 84)
+	testing.expect(test, !generator.failed && generator.patch_count == 2 && generator.patches[0].target == 73 && generator.patches[1].target == 84, "Grow the patch list on retry")
+}

@@ -1,0 +1,1348 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+
+Normal_Completion :: struct {
+	normal:      bool,
+	truth:       Completion_Truth,
+	return_file: File_Id,
+	return_node: u32,
+	outgoing_break:       bool,
+	outgoing_continue:    bool,
+	outgoing_fallthrough: bool,
+	can_write:      bool,
+	untracked_exit: bool,
+}
+
+@(private = "file")
+Completion_Operation :: enum u8 {
+	Node, Sequence, Choice, Alternative, Join, Optional, Read_Truth, Negate, Logical_Right, Stop, Return, Redispatch, Break, Continue, Fallthrough,
+	Call_Argument, Call_Default, Call_Default_End, Call_Exit, Expand_Argument, Assert_Message,
+	Expansion, Expansion_End, Insertion_End,
+	Scope_Node, Scope_End, Scope_Restore, Clean, Clean_Scope, Clean_Suffix_End, Cleanup_Body_End, Finish_Return, Finish_Transfer, Finish_Redispatch,
+	Loop_Condition, Loop, Loop_Body, Loop_Post, Loop_End, Switch, Switch_Test, Switch_Alternative, Switch_Match, Switch_Case_Guard, Switch_Guard, Switch_Next,
+	Switch_Body, Switch_Body_End, Failure, Failure_End,
+	Pattern, Pattern_Node, Pattern_Fields, Pattern_Miss, Pattern_End,
+}
+
+@(private = "file")
+Completion_Work :: struct {
+	operation: Completion_Operation,
+	file:      File_Id,
+	node:      u32,
+	other:     u32,
+	label:     u32,
+	cleanup:   u32,
+	reachable: bool,
+	condition: bool,
+	truth:     Completion_Truth,
+}
+
+@(private)
+Completion_Truth :: enum u8 { Unknown, True, False }
+
+@(private)
+Completion_Test :: enum u8 { Value, Condition, Pattern, Call_Defaults }
+
+@(private = "file")
+Completion_Outcome :: enum u8 { Unknown, Normal, Stops }
+
+@(private = "file")
+Completion_Default_Result :: struct {
+	completion: Completion_Outcome,
+	fails:      bool,
+}
+
+@(private = "file")
+Completion_Registration :: struct {
+	reachable: bool,
+	head:      u32,
+}
+
+@(private = "file")
+Completion_Target_Kind :: enum u8 { Loop, Switch, Switch_Expression, Expansion, Insertion, Cleanup, Default }
+
+@(private = "file")
+Completion_Target :: struct {
+	kind: Completion_Target_Kind,
+	parent_iterator: u32,
+	parent_default:  u32,
+	traversal:       u32,
+	scope_depth:     u32,
+	cleanup:         u32,
+	proc_type:       Type_Id,
+	label:       string,
+	exits:       bool,
+	finite_loop: bool,
+	threaded:    bool,
+	continues:   bool,
+	falls_to_case, matched, search: Completion_Registration,
+	subject\ _truth: Completion_Truth,
+	result\  _truth: Completion_Truth,
+	first\ _case:    u32,
+	next\  _case:    u32,
+}
+
+@(private = "file")
+Completion_Cleanup :: struct {
+	file: File_Id,
+	node, parent, alternative, outer, outer_skip, scope_count, scope_depth: u32,
+	on_error: bool,
+	body:     Completion_Outcome,
+	result:   [2]Completion_Outcome,
+	next:     [2]u32,
+}
+
+@(private = "file")
+Completion_Walk :: struct {
+	program: ^Program,
+	pending: collections.Stack(Completion_Work),
+	targets: collections.Stack(Completion_Target),
+	// One-based expansion return target. A standalone traversal has no enclosing caller to visit.
+	iterator:       u32,
+	default_target: u32,
+	cleanups:       collections.Stack(Completion_Cleanup),
+	active_cleanup, scope_depth: u32,
+	results: Type_Procedure_Returns,
+	cases:   collections.Stack(Completion_Registration),
+	pattern_misses: collections.Stack(Completion_Registration),
+	failures:       collections.Stack(u32),
+	defaults:       collections.Map(u32, Completion_Default_Result),
+	path:   Normal_Completion,
+	replay: ^Body_Checker,
+	truth:  Completion_Truth,
+	checked_array_loops: bool,
+	track_cleanups:      bool,
+	out_of_memory:       bool,
+}
+
+// Closure flow uses checked array lengths. Return obligations use the default
+// completion rules. Neither proof depends on the warning pass.
+stmt_can_fallthrough :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
+	return semantic_completion(p, file, node, checked_array_loops = true).normal
+}
+
+// Ordinary checking and semantic replay use the same checked loop test.
+checked_loop_condition :: proc(p: ^Program, file: File_Id, node: u32) -> Normal_Completion {
+	if node == parser.NO_NODE do return { normal = true, truth = .True }
+	path := semantic_completion(p, file, node, test = .Condition)
+	if !path.normal {
+		path.truth = .False
+	} else if path.truth == .Unknown && !path.can_write {
+		if value, known := eval_const_int(p, file, node); known do path.truth = .True if value != 0 else .False
+	}
+	return path
+}
+
+// A statement list has one entry and no implicit target of its own.
+semantic_completion :: proc(p: ^Program, file: File_Id, node: u32, sequence := false, failure_symbol := u32(0),
+	test: Completion_Test = .Value, replay: ^Body_Checker = nil,
+	initial_results: Type_Procedure_Returns = {}, checked_array_loops := false, write_flow: ^Body_Flow = nil) -> Normal_Completion {
+	work\ _buffer: [32]Completion_Work         = ---
+	target_buffer: [8]Completion_Target        = ---
+	case\ _buffer: [16]Completion_Registration = ---
+	pattern_buffer: [8]Completion_Registration = ---
+	failure_buffer: [8]u32 = ---
+	cleanup_buffer: [8]Completion_Cleanup = ---
+	allocator := context.temp_allocator
+	walk := Completion_Walk {
+		program = p, path = {normal = true}, .replay, results = initial_results,
+		checked_array_loops = checked_array_loops || replay != nil || write_flow != nil,
+		track_cleanups      = replay != nil || write_flow != nil,
+		pending = collections.stack_make(work_buffer, allocator),
+		targets = collections.stack_make(target_buffer, allocator),
+		cases   = collections.stack_make(case_buffer, allocator),
+		pattern_misses = collections.stack_make(pattern_buffer, allocator),
+		failures       = collections.stack_make(failure_buffer, allocator),
+		cleanups       = collections.stack_make(cleanup_buffer, allocator),
+		// The map can replace its storage out of order during a walk.
+		defaults = {allocator = context.allocator},
+	}
+	defer collections.stack_release(&walk.pending)
+	defer collections.stack_release(&walk.targets)
+	defer collections.stack_release(&walk.cases)
+	defer collections.stack_release(&walk.pattern_misses)
+	defer collections.stack_release(&walk.failures)
+	defer collections.stack_release(&walk.cleanups)
+	defer collections.map_destroy(&walk.defaults)
+	if failure_symbol != 0 do walk.out_of_memory = !collections.stack_push(&walk.failures, failure_symbol)
+	operation := Completion_Operation.Sequence if sequence else .Node
+	if test == .Pattern do operation = .Pattern
+	completion_scope_enter(&walk, file)
+	if test == .Call_Defaults {
+		completion_call_defaults(&walk, file, node)
+	} else {
+		completion_push(&walk, operation, file, node, condition = test == .Condition)
+	}
+
+	for index := initial_results.count; index != 0; index -= 1 {
+		field := &p.fields[initial_results.first_field + index - 1]
+		if .Has_Default in field.flags do completion_push(&walk, .Node, field.file_index, field.default_node)
+	}
+
+	for walk.pending.count != 0 && !walk.out_of_memory {
+		walk.pending.count -= 1
+		item := walk.pending.items[walk.pending.count]
+		completion_step(&walk, item)
+	}
+
+	if walk.out_of_memory {
+		if write_flow != nil {
+			write_flow.on = false
+			return {normal = true}
+		}
+		storage_error(p, file, p.files[file].ast.nodes[node].token, "the completion proof ran out of memory", "E5004")
+		return {normal = true}
+	}
+	if test != .Value do walk.path.truth = walk.truth
+	return walk.path
+}
+
+@(private = "file")
+completion_push :: proc(walk: ^Completion_Walk, operation: Completion_Operation, file: File_Id, node := parser.NO_NODE,
+	other := parser.NO_NODE, label := u32(0), reachable := false, condition := false, truth := Completion_Truth.Unknown) #expand {
+	walk.out_of_memory |= !collections.stack_push(&walk.pending, Completion_Work {
+			.operation, .file, .node, .other, .label, cleanup = walk.active_cleanup, .reachable, .condition, .truth,
+		})
+}
+
+@(private = "file")
+completion_transfer_target :: proc(walk: ^Completion_Walk, operation: Completion_Operation, label: string) -> u32 {
+	for index := walk.targets.count; index != 0; index -= 1 {
+		target := &walk.targets.items[index - 1]
+		if target.kind == .Expansion || target.kind == .Cleanup || target.kind == .Default do break
+		if target.kind == .Insertion {
+			if operation == .Fallthrough || operation == .Redispatch || (label != "" && target.label != label) {
+				if target.parent_iterator == 0 do break
+				index = target.parent_iterator
+				continue
+			}
+			if target.traversal == 0 do break
+			return target.traversal
+		} else if label != "" && target.label != label do continue
+		#partial switch operation {
+		case .Break:
+			if target.kind == .Switch_Expression do continue
+		case .Continue:
+			if target.kind != .Loop {
+				if label != "" do return 0
+				continue
+			}
+		case .Fallthrough:
+			if target.kind == .Loop do continue
+		case .Redispatch:
+			if !target.threaded do continue
+		}
+		return index
+	}
+
+	return 0
+}
+
+@(private = "file")
+completion_transfer :: proc(walk: ^Completion_Walk, item: Completion_Work, label: string) {
+	target := completion_transfer_target(walk, item.operation, label)
+	depth  := walk.targets.items[target - 1].scope_depth if target != 0 else u32(0)
+	completion_push(walk, .Finish_Transfer, item.file, other = u32(item.operation), label = target)
+	completion_push(walk, .Clean, item.file, other = depth)
+}
+
+@(private = "file")
+completion_finish_transfer :: proc(walk: ^Completion_Walk, operation: Completion_Operation, target: u32) {
+	if target != 0 {
+		destination := &walk.targets.items[target - 1]
+		#partial switch operation {
+		case .Break:
+			if destination.kind == .Switch {
+				completion_target_exit(walk, destination, completion_cleanup_at(walk, destination.scope_depth))
+			} else do destination.exits = true
+		case .Continue: destination.continues = true
+		case .Fallthrough:
+			completion_merge_cleanup(walk, &destination.falls_to_case, completion_cleanup_at(walk, destination.scope_depth))
+		}
+		return
+	}
+	#partial switch operation {
+	case .Break: walk.path.outgoing_break = true
+	case .Continue: walk.path.outgoing_continue = true
+	case .Fallthrough: walk.path.outgoing_fallthrough = true
+	}
+}
+
+@(private = "file")
+completion_scope_enter :: proc(walk: ^Completion_Walk, file: File_Id) #expand {
+	if walk.track_cleanups {
+		walk.scope_depth += 1
+		completion_push(walk, .Scope_End, file, other = walk.active_cleanup)
+	}
+}
+
+@(private = "file")
+completion_register_cleanup :: proc(walk: ^Completion_Walk, file: File_Id, node: parser.Ast_Node) {
+	parent := walk.active_cleanup
+	outer, scope_count, outer_skip := parent, u32(1), parent
+	if parent != 0 {
+		previous := &walk.cleanups.items[parent - 1]
+		if previous.scope_depth == walk.scope_depth {
+			outer, scope_count, outer_skip = previous.outer, previous.scope_count, previous.outer_skip
+		} else {
+			scope_count = previous.scope_count + 1
+			if previous.outer_skip != 0 {
+				earlier := &walk.cleanups.items[previous.outer_skip - 1]
+				before  := walk.cleanups.items[earlier.outer_skip - 1].scope_count if earlier.outer_skip != 0 else u32(0)
+				if previous.scope_count - earlier.scope_count == earlier.scope_count - before do outer_skip = earlier.outer_skip
+			}
+		}
+	}
+	index := walk.cleanups.count + 1
+	walk.out_of_memory |= !collections.stack_push(&walk.cleanups, Completion_Cleanup {
+			.file, node = node.a, .parent, .outer, .outer_skip, .scope_count, scope_depth = walk.scope_depth,
+			on_error = node.flags & parser.NODE_FLAG_DEFER_ON_ERROR != 0, next = {index, index},
+		})
+	walk.active_cleanup = index
+}
+
+// Both paths entered the scope with the same enclosing history. If one did
+// not register a cleanup here, it already proves an exit to that history.
+@(private = "file")
+completion_join_cleanup :: proc(walk: ^Completion_Walk, left, right: u32) -> u32 {
+	if left == right do return left
+	if left == 0 || right == 0 do return 0
+	first, second := &walk.cleanups.items[left - 1], &walk.cleanups.items[right - 1]
+	if first.scope_depth != second.scope_depth do return left if first.scope_depth < second.scope_depth else right
+	index := walk.cleanups.count + 1
+	walk.out_of_memory |= !collections.stack_push(&walk.cleanups, Completion_Cleanup {
+			parent = left, alternative = right, outer = first.outer, outer_skip = first.outer_skip, scope_count = first.scope_count,
+			scope_depth = first.scope_depth, next = {index, index},
+		})
+	return index
+}
+
+@(private = "file")
+completion_merge_cleanup :: proc(walk: ^Completion_Walk, target: ^Completion_Registration, head: u32) {
+	target.head      = completion_join_cleanup(walk, target.head, head) if target.reachable else head
+	target.reachable = true
+}
+
+@(private = "file")
+completion_target_exit :: proc(walk: ^Completion_Walk, target: ^Completion_Target, head: u32) {
+	target.cleanup      = completion_join_cleanup(walk, target.cleanup, head) if target.exits else head
+	target.result_truth = .Unknown if target.exits && target.result_truth != walk.truth else walk.truth
+	target.exits        = true
+}
+
+@(private = "file")
+completion_cleanup_at :: proc(walk: ^Completion_Walk, depth: u32) -> u32 {
+	current := walk.active_cleanup
+
+	for current != 0 {
+		entry := &walk.cleanups.items[current - 1]
+		if entry.scope_depth <= depth do break
+		current = entry.outer_skip if entry.outer_skip != 0 && walk.cleanups.items[entry.outer_skip - 1].scope_depth > depth else entry.outer
+	}
+
+	return current
+}
+
+// Skip scopes that already proved completion for this exit mode.
+@(private = "file")
+completion_cleanup_next :: proc(walk: ^Completion_Walk, start, mode: u32) -> u32 {
+	current := start
+
+	for current != 0 {
+		entry := &walk.cleanups.items[current - 1]
+		next  := entry.next[mode]
+		if next == current do break
+		if next != 0 do entry.next[mode] = walk.cleanups.items[next - 1].next[mode]
+		current = entry.next[mode]
+	}
+
+	return current
+}
+
+@(private = "file")
+completion_clean :: proc(walk: ^Completion_Walk, item: Completion_Work) {
+	if !walk.path.normal do return
+	// With unknown status, a possible success exit suffices. Adding error
+	// cleanups cannot restore a path stopped by an ordinary cleanup.
+	mode  := u32(item.truth == .False)
+	index := completion_cleanup_next(walk, walk.active_cleanup, mode)
+	if index == 0 do return
+	entry := &walk.cleanups.items[index - 1]
+	if entry.scope_depth <= item.other do return
+	if entry.result[mode] == .Stops {
+		walk.path.normal = false
+		return
+	}
+	completion_push(walk, .Clean, item.file, other = item.other, truth = item.truth)
+	completion_push(walk, .Clean_Scope, item.file, label = index, truth = item.truth)
+}
+
+@(private = "file")
+completion_cleanup_result :: proc(walk: ^Completion_Walk, index, mode: u32, result: Completion_Outcome) {
+	entry := &walk.cleanups.items[index - 1]
+	entry.result[mode] = result
+	if result == .Normal do entry.next[mode] = entry.outer
+}
+
+@(private = "file")
+completion_clean_scope :: proc(walk: ^Completion_Walk, item: Completion_Work) {
+	mode  := u32(item.truth == .False)
+	entry := &walk.cleanups.items[item.label - 1]
+	if entry.result[mode] != .Unknown do return
+	if entry.alternative == 0 && (mode != 0 || !entry.on_error) {
+		if entry.body == .Stops {
+			completion_cleanup_result(walk, item.label, mode, .Stops)
+			return
+		}
+		if entry.body == .Unknown {
+			completion_push(walk, .Clean_Scope, item.file, label = item.label, truth = item.truth)
+			completion_push(walk, .Cleanup_Body_End, entry.file, label = item.label, reachable = walk.path.untracked_exit, truth = walk.truth)
+			walk.path.untracked_exit = false
+			walk.active_cleanup      = 0
+			walk.out_of_memory      |= !collections.stack_push(&walk.targets, Completion_Target {kind = .Cleanup})
+			completion_push(walk, .Scope_Node, entry.file, entry.node)
+			return
+		}
+	}
+	if entry.parent == entry.outer {
+		completion_cleanup_result(walk, item.label, mode, .Normal)
+		return
+	}
+	completion_push(walk, .Clean_Suffix_End, item.file, other = entry.parent, label = item.label, truth = item.truth)
+	completion_push(walk, .Clean_Scope, item.file, label = entry.parent, truth = item.truth)
+}
+
+@(private = "file")
+completion_clean_suffix_end :: proc(walk: ^Completion_Walk, item: Completion_Work) {
+	mode   := u32(item.truth == .False)
+	result := walk.cleanups.items[item.other - 1].result[mode]
+	entry  := &walk.cleanups.items[item.label - 1]
+	if result == .Stops && entry.alternative != 0 && item.other == entry.parent {
+		completion_push(walk, .Clean_Suffix_End, item.file, other = entry.alternative, label = item.label, truth = item.truth)
+		completion_push(walk, .Clean_Scope, item.file, label = entry.alternative, truth = item.truth)
+		return
+	}
+	completion_cleanup_result(walk, item.label, mode, result)
+}
+
+@(private = "file")
+completion_return_status :: proc(walk: ^Completion_Walk, file: File_Id, values: u32, results: Type_Procedure_Returns) -> Completion_Truth {
+	if values == parser.NO_NODE || results.count == 0 do return .Unknown
+	p         := walk.program
+	source    := p.files[file]
+	last_type := p.fields[results.first_field + results.count - 1].type_id
+	if !defer_on_error_type_allowed(p, last_type) do return .Unknown
+	last, count := values, u32(1)
+
+	for source.ast.nodes[last].next != parser.NO_NODE {
+		last   = source.ast.nodes[last].next
+		count += 1
+	}
+
+	if count != results.count do return .Unknown
+	if source.ast.nodes[last].kind == .Expr_Nil do return .True
+	if !type_is_boolean(p, last_type) && !type_is_error_enum(p, last_type) do return .Unknown
+	view   := semantic_view(p, file)
+	status := completion_truth(view, last)
+	if status == .Unknown && walk.replay != nil do status = completion_truth(view, last, walk.replay)
+	return status
+}
+
+@(private = "file")
+completion_return :: proc(walk: ^Completion_Walk, item: Completion_Work, failure := false) {
+	target  := walk.iterator
+	depth   := u32(0)
+	results := walk.results
+	if target != 0 && target != NO_INDEX_U32 {
+		frame := &walk.targets.items[target - 1]
+		depth  = frame.scope_depth
+		if frame.proc_type != TYPE_INVALID do results = walk.program.types[frame.proc_type].kind_data.procedure_returns
+	}
+	if failure && walk.default_target != 0 && target == walk.targets.items[walk.default_target - 1].parent_iterator {
+		target = walk.default_target
+		depth  = 0
+	}
+	status := Completion_Truth.False if failure else Completion_Truth.Unknown
+	if !failure && walk.active_cleanup != 0 {
+		status = completion_return_status(walk, item.file, walk.program.files[item.file].ast.nodes[item.node].a, results)
+	}
+	completion_push(walk, .Finish_Return, item.file, item.node if !failure else parser.NO_NODE, label = target)
+	completion_push(walk, .Clean, item.file, other = depth, truth = status)
+}
+
+// A caller that already checked its supplied arguments needs only the omitted suffix.
+@(private = "file")
+completion_call_defaults :: proc(walk: ^Completion_Walk, file: File_Id, node: u32) {
+	defaults := call_defaults_begin(walk.program, file, node)
+	if defaults.next_field < defaults.end_field {
+		completion_push(walk, .Call_Default, file, defaults.named_argument, defaults.next_field, defaults.end_field)
+	}
+}
+
+@(private = "file")
+completion_default_result :: proc(walk: ^Completion_Walk, item: Completion_Work, result: Completion_Default_Result) {
+	walk.path.normal = result.completion != .Stops
+	if result.fails {
+		if walk.path.normal do completion_push(walk, .Join, item.file, reachable = true, truth = walk.truth)
+		walk.path.normal = true
+		completion_return(walk, item, failure = true)
+	}
+}
+
+@(private = "file")
+completion_boolean_conversion :: proc(view: Semantic_View, node: u32, expression: parser.Ast_Node) -> bool {
+	if expression.kind != .Expr_Cast && (expression.kind != .Expr_Call || !node_sym_is_type(semantic_symbol(view, node))) do return false
+	p := semantic_program(view)
+	return type_is_boolean(p, semantic_type(view, node)) && type_is_boolean(p, semantic_type(view, expression.b))
+}
+
+@(private)
+completion_literal_truth :: proc(view: Semantic_View, node: u32) -> Completion_Truth {
+	if node == parser.NO_NODE do return .Unknown
+	expression := semantic_node(view, node)
+	if expression.kind != .Expr_Bool do return .Unknown
+	return .True if semantic_token_kind(view, expression.token) == .Keyword_True else .False
+}
+
+// Return the operand and the value it needs for the test to succeed.
+@(private)
+completion_boolean_test :: proc(view: Semantic_View, source: u32) -> (u32, Completion_Truth) {
+	node       := source
+	expression := semantic_node(view, node)
+	expected   := Completion_Truth.True
+
+	for semantic_symbol(view, node) == 0 {
+		operator := semantic_token_kind(view, expression.token)
+		if expression.kind == .Expr_Unary && operator == .Bang {
+			expected = completion_case_truth(.False, expected)
+			node     = expression.a
+		} else if expression.kind == .Expr_Binary && (operator == .Equal_Equal || operator == .Bang_Equal) {
+			literal := completion_literal_truth(view, expression.b)
+			operand := expression.a
+			if literal == .Unknown {
+				literal = completion_literal_truth(view, expression.a)
+				operand = expression.b
+			}
+			if literal == .Unknown do return node, .Unknown
+			match   := completion_case_truth(literal, .True if operator == .Equal_Equal else .False)
+			expected = completion_case_truth(expected, match)
+			node     = operand
+		} else do break
+		expression = semantic_node(view, node)
+	}
+
+	return node, expected
+}
+
+// A boolean succeeds when true. An enum status succeeds when zero.
+@(private)
+completion_truth :: proc(view: Semantic_View, source: u32, replay: ^Body_Checker = nil) -> Completion_Truth {
+	if replay != nil {
+		operand, expected := completion_boolean_test(view, source)
+		return completion_case_truth(expected, closure_parameter_truth(replay, view, operand))
+	}
+	node       := source
+	expression := semantic_node(view, node)
+
+	for completion_boolean_conversion(view, node, expression) {
+		node       = expression.b
+		expression = semantic_node(view, node)
+	}
+
+	if literal := completion_literal_truth(view, node); literal != .Unknown do return literal
+	type := semantic_underlying_type(view, semantic_type(view, node))
+	kind := semantic_type_info(view, type).kind
+	if kind != .Bool && kind != .Untyped_Bool && kind != .Enum do return .Unknown
+	value := semantic_bound_integer(view, node)
+	if !value.ok do return .Unknown
+	zero := value.value == 0 && value.high == 0
+	return .True if zero == (kind == .Enum) else .False
+}
+
+// A binding tests the match itself. A boolean value must equal the saved subject.
+@(private)
+completion_case_test :: proc(p: ^Program, file: File_Id, node: u32, test: Completion_Test, subject: Completion_Truth) -> (Completion_Test, Completion_Truth) {
+	if test == .Condition do return .Condition, .True
+	if test == .Pattern && (subject == .Unknown || pattern_is_irrefutable(p, file, node)) do return .Pattern, .True
+	if subject == .Unknown do return .Value, .Unknown
+	return .Condition, subject
+}
+
+@(private)
+completion_case_truth :: proc(expected, actual: Completion_Truth) -> Completion_Truth {
+	if expected == .Unknown || actual == .Unknown do return .Unknown
+	return .True if expected == actual else .False
+}
+
+@(private = "file")
+completion_step :: proc(walk: ^Completion_Walk, item: Completion_Work) {
+	p    := walk.program
+	file := p.files[item.file]
+	node := file.ast.nodes[item.node]
+	#partial switch item.operation {
+	case .Node:
+		if !walk.path.normal do return
+		if item.node != parser.NO_NODE do completion_visit(walk, item, node, file)
+		else if item.condition do walk.truth = .True
+	case .Sequence:
+		if !walk.path.normal || item.node == parser.NO_NODE do return
+		completion_push(walk, .Sequence, item.file, node.next)
+		completion_push(walk, .Node, item.file, item.node)
+	case .Choice:
+		if !walk.path.normal do return
+		alternative := node.next if node.kind == .If_Clause else node.c
+		statement   := node.kind == .Stmt_If || node.kind == .If_Clause
+		arm         := Completion_Operation.Scope_Node if statement && walk.track_cleanups else .Node
+		if walk.truth == .Unknown {
+			completion_push(walk, .Alternative, item.file, alternative, label = u32(arm), condition = item.condition)
+			completion_push(walk, arm, item.file, node.b, condition = item.condition)
+		} else {
+			completion_push(walk, arm, item.file, node.b if walk.truth == .True else alternative, condition = item.condition)
+		}
+	case .Alternative:
+		completion_push(walk, .Join, item.file, reachable = walk.path.normal, truth = walk.truth)
+		walk.path.normal    = true
+		walk.active_cleanup = item.cleanup
+		completion_push(walk, Completion_Operation(item.label), item.file, item.node, condition = item.condition)
+	case .Join:
+		if item.reachable {
+			if !walk.path.normal {
+				walk.truth = item.truth
+				walk.active_cleanup = item.cleanup
+			} else {
+				if walk.truth != item.truth do walk.truth = .Unknown
+				walk.active_cleanup = completion_join_cleanup(walk, item.cleanup, walk.active_cleanup)
+			}
+		}
+		walk.path.normal |= item.reachable
+	case .Optional:
+		if !walk.path.normal do return
+		completion_push(walk, .Join, item.file, reachable = true)
+		completion_push(walk, .Node, item.file, item.node)
+	case .Read_Truth:
+		view      := semantic_view(p, item.file)
+		walk.truth = completion_truth(view, item.node)
+		if walk.truth == .Unknown && walk.replay != nil do walk.truth = completion_truth(view, item.node, walk.replay)
+	case .Negate:
+		walk.truth = completion_case_truth(.False, walk.truth)
+	case .Logical_Right:
+		if !walk.path.normal do return
+		short_result := Completion_Truth.True if file.ast.tokens[node.token].kind == .Logical_Or else .False
+		if walk.truth != short_result {
+			completion_push(walk, .Join, item.file, reachable = walk.truth == .Unknown, truth = short_result)
+			completion_push(walk, .Node, item.file, node.b, condition = true)
+		}
+	case .Stop:
+		walk.path.normal = false
+	case .Call_Exit:
+		if walk.path.normal do walk.path.normal = closure_completion_call(walk.replay, { file = item.file, node = item.node }, item.label)
+	case .Redispatch:
+		if !walk.path.normal do return
+		target := completion_transfer_target(walk, .Redispatch, "")
+		depth  := walk.targets.items[target - 1].scope_depth if target != 0 else u32(0)
+		completion_push(walk, .Finish_Redispatch, item.file)
+		completion_push(walk, .Clean, item.file, other = depth)
+	case .Finish_Redispatch:
+		// Redispatch can reach an earlier case. This walk does not follow that edge.
+		walk.path.untracked_exit |= walk.path.normal
+		walk.path.normal = false
+	case .Return:
+		if walk.path.normal do completion_return(walk, item)
+	case .Finish_Return:
+		if !walk.path.normal do return
+		if item.label != 0 {
+			if item.label != NO_INDEX_U32 {
+				target := &walk.targets.items[item.label - 1]
+				completion_target_exit(walk, target, completion_cleanup_at(walk, target.scope_depth))
+			}
+		} else if item.node == parser.NO_NODE {
+			walk.path.untracked_exit = true
+		} else if walk.path.return_node == parser.NO_NODE {
+			walk.path.return_file = item.file
+			walk.path.return_node = item.node
+		}
+		walk.path.normal = false
+	case .Scope_Node:
+		if !walk.path.normal do return
+		completion_scope_enter(walk, item.file)
+		completion_push(walk, .Node, item.file, item.node, condition = item.condition)
+	case .Scope_End:
+		if walk.path.normal && walk.active_cleanup != item.other {
+			completion_push(walk, .Scope_Restore, item.file, other = item.other)
+			completion_push(walk, .Clean, item.file, other = walk.scope_depth - 1)
+		} else {
+			walk.active_cleanup = item.other
+			walk.scope_depth   -= 1
+		}
+	case .Scope_Restore:
+		walk.active_cleanup = item.other
+		walk.scope_depth   -= 1
+	case .Clean:
+		completion_clean(walk, item)
+	case .Clean_Scope:
+		completion_clean_scope(walk, item)
+	case .Clean_Suffix_End:
+		completion_clean_suffix_end(walk, item)
+	case .Cleanup_Body_End:
+		walk.targets.count -= 1
+		walk.cleanups.items[item.label - 1].body = .Normal if walk.path.normal || walk.path.untracked_exit else .Stops
+		walk.path.normal         = true
+		walk.active_cleanup      = item.cleanup
+		walk.path.untracked_exit = item.reachable
+		walk.truth = item.truth
+	case .Call_Argument:
+		if !walk.path.normal || item.node == parser.NO_NODE do return
+		call       := file.ast.nodes[item.other]
+		parameters := call_comptime_parameters(p, file, call.a, file.node_symbols[item.other])
+		completion_push(walk, .Call_Argument, item.file, node.next, item.other, label = item.label + 1)
+		if !call_argument_is_comptime(p, item.file, node, item.label, parameters) do completion_push(walk, .Node, item.file, item.node)
+	case .Call_Default:
+		if !walk.path.normal do return
+		defaults := Call_Defaults {item.file, item.node, item.other, item.label}
+		field_index, found := call_defaults_next(p, &defaults)
+		if !found do return
+		completion_push(walk, .Call_Default, item.file, defaults.named_argument, defaults.next_field, defaults.end_field)
+
+		if result, seen := collections.map_get(&walk.defaults, field_index); seen {
+			// A repeated active omission cannot prove divergence.
+			completion_default_result(walk, item, result)
+			return
+		}
+		if collections.map_set(&walk.defaults, field_index, Completion_Default_Result {}) != .None {
+			walk.out_of_memory = true
+			return
+		}
+		field := &p.fields[field_index]
+		// The checked default has its own control-flow scope and cannot read caller locals.
+		completion_push(walk, .Call_Default_End, item.file, label = field_index, truth = walk.truth)
+		if walk.track_cleanups {
+			walk.active_cleanup = 0
+			walk.out_of_memory |= !collections.stack_push(&walk.targets, Completion_Target {
+					kind = .Default, parent_default = walk.default_target, parent_iterator = walk.iterator,
+				})
+			walk.default_target = walk.targets.count
+		}
+		completion_push(walk, .Node, field.file_index, field.default_node)
+	case .Call_Default_End:
+		// A nested default can grow the map, so look up the slot again.
+		result := collections.get_ptr(&walk.defaults, item.label)
+		result.completion = .Normal if walk.path.normal else .Stops
+		walk.truth        = item.truth
+		if walk.track_cleanups {
+			walk.targets.count -= 1
+			target      := &walk.targets.items[walk.targets.count]
+			result.fails = target.exits
+			walk.default_target = target.parent_default
+			walk.active_cleanup = item.cleanup
+			completion_default_result(walk, item, result^)
+		}
+	case .Expansion:
+		if !walk.path.normal do return
+		walk.out_of_memory |= !collections.stack_push(&walk.targets, Completion_Target {
+				kind = .Expansion, parent_iterator = walk.iterator, scope_depth = walk.scope_depth,
+				proc_type = Type_Id(item.label),
+			})
+		walk.iterator = walk.targets.count
+		completion_push(walk, .Expansion_End, item.file)
+		if walk.track_cleanups && node.kind == .Stmt_Block && node.flags & parser.NODE_FLAG_NEXT == 0 {
+			completion_push(walk, .Sequence, item.file, node.a)
+		} else {
+			completion_push(walk, .Node, item.file, item.node)
+		}
+	case .Expansion_End:
+		walk.targets.count -= 1
+		target := &walk.targets.items[walk.targets.count]
+		if walk.replay != nil {
+			signature        := &p.types[target.proc_type]
+			walk.path.normal &= !signature.is_noreturn && signature.kind_data.procedure_returns.count == 0
+		}
+		if walk.track_cleanups && target.exits {
+			if walk.path.normal do walk.active_cleanup = completion_join_cleanup(walk, target.cleanup, walk.active_cleanup)
+			else do walk.active_cleanup = target.cleanup
+		}
+		walk.path.normal |= target.exits
+		walk.iterator     = target.parent_iterator
+	case .Insertion_End:
+		walk.targets.count -= 1
+		walk.iterator       = item.other
+	case .Expand_Argument:
+		if !walk.path.normal || item.label == item.other do return
+		argument := &p.expand_args[item.label]
+		completion_push(walk, .Expand_Argument, item.file, other = item.other, label = item.label + 1)
+		if !argument.is_caller_loc && !argument.is_var_slice do completion_push(walk, .Node, argument.arg_file, argument.arg_node)
+	case .Assert_Message:
+		if !walk.path.normal do return
+		succeeds, fails := walk.truth != .False, walk.truth != .True
+		if fails {
+			completion_push(walk, .Join, item.file, reachable = succeeds)
+			completion_push(walk, .Stop, item.file)
+			completion_push(walk, .Node, item.file, item.node)
+		}
+	case .Break, .Continue, .Fallthrough:
+		if !walk.path.normal do return
+		label := node_tok_text(p, item.file, item.label - 1) if item.label != 0 else ""
+		completion_transfer(walk, item, label)
+	case .Finish_Transfer:
+		if !walk.path.normal do return
+		completion_finish_transfer(walk, Completion_Operation(item.other), item.label)
+		walk.path.normal = false
+	case .Failure:
+		if walk.path.normal do completion_failure(walk, item, node, file)
+	case .Failure_End:
+		walk.failures.count -= 1
+	case .Loop_Condition:
+		if !walk.path.normal do return
+		// Header jumps belong to enclosing targets. .Loop installs this target.
+		saved := walk.active_cleanup
+		if walk.track_cleanups do walk.scope_depth += 1
+		completion_push(walk, .Loop, item.file, item.node, other = saved, label = item.label)
+		completion_push(walk, .Node, item.file, node.b, condition = true)
+	case .Loop:
+		completion_loop(walk, item, node, file)
+	case .Loop_Body:
+		target      := &walk.targets.items[walk.targets.count - 1]
+		target.exits = walk.path.normal
+		walk.path.normal = item.reachable
+		completion_push(walk, .Node, item.file, item.node)
+	case .Loop_Post:
+		target := &walk.targets.items[walk.targets.count - 1]
+		walk.path.normal |= target.continues
+		target.continues  = false
+		completion_push(walk, .Scope_Node, item.file, item.node)
+	case .Loop_End:
+		walk.targets.count -= 1
+		target := &walk.targets.items[walk.targets.count]
+		walk.path.normal = target.exits || (target.finite_loop && (walk.path.normal || target.continues))
+	case .Pattern, .Pattern_Node, .Pattern_Fields, .Pattern_Miss, .Pattern_End:
+		completion_pattern(walk, item, node, file)
+	case:
+		completion_switch(walk, item, node, file)
+	}
+}
+
+@(private = "file")
+completion_visit :: proc(walk: ^Completion_Walk, item: Completion_Work, node: parser.Ast_Node, file: ^Source_File) {
+	p := walk.program
+	if item.condition do walk.truth = .Unknown
+	if has_expression_flag(file, item.node, .Unevaluated) do return
+	// A test can change a subject held by reference. A call through an
+	// overloaded operator has the same effect as a written call.
+	#partial switch node.kind {
+	case .Stmt_Assign, .Stmt_Replace, .Stmt_Defer, .Stmt_Push_Context:
+		walk.path.can_write = true
+	case .Expr_Binary, .Expr_Unary, .Expr_Index:
+		symbol := file.node_symbols[item.node]
+		if symbol != 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Proc do walk.path.can_write = true
+	}
+	if item.condition {
+		// These forms derive the result from a child. Other forms use only checked constants.
+		#partial switch node.kind {
+		case .Expr_Binary:
+			operator := file.ast.tokens[node.token].kind
+			if operator != .Logical_And && operator != .Logical_Or do completion_push(walk, .Read_Truth, item.file, item.node)
+		case .Expr_Unary:
+			if file.ast.tokens[node.token].kind != .Bang do completion_push(walk, .Read_Truth, item.file, item.node)
+		case .Expr_Call, .Expr_Cast:
+			if completion_boolean_conversion(semantic_view(p, item.file), item.node, node) {
+				completion_push(walk, .Node, item.file, node.b, condition = true)
+				return
+			}
+			completion_push(walk, .Read_Truth, item.file, item.node)
+		case .Expr_Ternary, .Expr_Block, .Expr_Yield_Block, .Expr_Branch_Hint, .Expr_Insert, .Expr_Is, .Expr_Switch:
+		case:
+			completion_push(walk, .Read_Truth, item.file, item.node)
+		}
+	}
+	#partial switch node.kind {
+	case .File, .Stmt_Block:
+		if node.kind == .Stmt_Block && node.flags & parser.NODE_FLAG_NEXT == 0 do completion_scope_enter(walk, item.file)
+		completion_push(walk, .Sequence, item.file, node.a)
+	case .Stmt_When:
+		binding := file.node_symbols[item.node]
+		if binding == 1 do completion_push(walk, .Node, item.file, node.b)
+		if binding == 2 do completion_push(walk, .Node, item.file, node.c)
+	case .Stmt_Insert, .Stmt_Comptime_For, .Expr_Insert:
+		binding := file.node_symbols[item.node]
+		if binding != 0 && binding - 1 < p.file_count {
+			generated := File_Id(binding - 1)
+			root      := p.files[generated].ast.root
+			child     := p.files[generated].ast.nodes[root].a
+			if p.files[generated].iterator_body do completion_insertion(walk, generated)
+			completion_push(walk, .Node if node.kind == .Expr_Insert else .Sequence, generated, child, condition = item.condition)
+		}
+	case .Stmt_Labeled:
+		completion_push(walk, .Node, item.file, node.a, label = node.token + 1)
+	case .Stmt_Return, .Stmt_Continue_Switch:
+		completion_push(walk, .Return if node.kind == .Stmt_Return else .Redispatch, item.file, item.node)
+		completion_push(walk, .Sequence, item.file, node.a)
+	case .Stmt_Break, .Stmt_Continue:
+		completion_push(walk, .Break if node.kind == .Stmt_Break else .Continue, item.file, label = node.a)
+	case .Stmt_Fallthrough:
+		completion_push(walk, .Fallthrough, item.file)
+	case .Stmt_Defer:
+		if walk.track_cleanups do completion_register_cleanup(walk, item.file, node)
+	case .Stmt_If, .If_Clause:
+		completion_scope_enter(walk, item.file)
+		completion_push(walk, .Choice, item.file, item.node)
+		completion_push(walk, .Node, item.file, node.a, condition = true)
+		completion_push(walk, .Node, item.file, node.d)
+	case .Stmt_For, .Stmt_For_Range, .Stmt_For_In, .Stmt_For_Zip:
+		if is_iterator_expansion(file, item.node) {
+			walk.path.can_write = true
+			completion_expand(walk, item.file, item.node)
+			return
+		}
+		condition := node.kind == .Stmt_For && file.node_symbols[item.node] < LOCAL_SYMBOL_BASE
+		completion_scope_enter(walk, item.file)
+		if condition {
+			completion_push(walk, .Loop_Condition, item.file, item.node, label = item.label)
+		} else {
+			completion_push(walk, .Loop, item.file, item.node, label = item.label)
+			completion_push(walk, .Sequence if node.kind == .Stmt_For_Zip else .Node, item.file, node.b)
+		}
+		if node.kind == .Stmt_For || node.kind == .Stmt_For_Range do completion_push(walk, .Node, item.file, node.a)
+	case .Stmt_Switch, .Expr_Switch:
+		completion_scope_enter(walk, item.file)
+		boolean := node.a != parser.NO_NODE && type_is_boolean(p, file.node_types[node.a]) && !has_expression_flag(file, item.node, .Switch_Reference)
+		completion_push(walk, .Switch, item.file, item.node, node.a if boolean else parser.NO_NODE, label = item.label, condition = item.condition)
+		completion_push(walk, .Node, item.file, node.a, condition = boolean)
+		completion_push(walk, .Node, item.file, node.c)
+	case .Stmt_Var_Decl:
+		if node.flags & (parser.NODE_FLAG_STATIC | parser.NODE_FLAG_THREAD_LOCAL) == 0 do completion_push(walk, .Sequence, item.file, node.c)
+	case .Stmt_Assign:
+		operator := file.ast.tokens[node.token].kind
+		if file.ast.nodes[node.a].next != parser.NO_NODE {
+			completion_push(walk, .Sequence, item.file, node.a)
+			completion_push(walk, .Sequence, item.file, node.b)
+		} else {
+			operation := Completion_Operation.Optional if operator == .Logical_And_Assign || operator == .Logical_Or_Assign else .Sequence
+			completion_push(walk, operation, item.file, node.b)
+			completion_push(walk, .Node, item.file, node.a)
+		}
+	case .Stmt_Replace, .Expr_Slice:
+		completion_push(walk, .Node, item.file, node.c)
+		completion_push(walk, .Node, item.file, node.b)
+		completion_push(walk, .Node, item.file, node.a)
+	case .Stmt_Push_Context:
+		completion_scope_enter(walk, item.file)
+		completion_push(walk, .Node, item.file, node.b)
+		completion_push(walk, .Sequence if node.flags & parser.NODE_FLAG_KEYED_INIT != 0 else .Node, item.file, node.a)
+	case .Expr_Call:
+		symbol := file.node_symbols[item.node]
+		if completion_query(p, file, symbol, node.b) || effect_query(p, { item.file, item.node }) do return
+		if !node_sym_is_type(symbol) do walk.path.can_write = true
+		if symbol >= EXPAND_SYMBOL_BASE && symbol < BUILTIN_SYMBOL_BASE {
+			completion_expand(walk, item.file, item.node)
+			return
+		}
+		if semantic_call_is_noreturn(semantic_view(p, item.file), item.node) {
+			completion_push(walk, .Stop, item.file)
+		} else if walk.replay != nil {
+			if target, direct := effect_direct_call(p, symbol, node.a); direct && target != 0 {
+				completion_push(walk, .Call_Exit, item.file, item.node, label = target)
+			}
+		}
+		if symbol == BUILTIN_SYMBOL_BASE + BUILTIN_TRAP do return
+		if symbol == BUILTIN_SYMBOL_BASE + BUILTIN_ASSERT {
+			completion_push(walk, .Assert_Message, item.file, file.ast.nodes[node.b].next)
+			completion_push(walk, .Node, item.file, node.b, condition = true)
+			return
+		}
+		completion_call_defaults(walk, item.file, item.node)
+		if call_comptime_parameters(p, file, node.a, symbol) != nil {
+			completion_push(walk, .Call_Argument, item.file, node.b, item.node)
+		} else {
+			completion_push(walk, .Sequence, item.file, node.b)
+		}
+		completion_push(walk, .Node, item.file, node.a)
+	case .Expr_Ternary:
+		taken := checked_conditional_branch(file, item.node)
+		if taken != parser.NO_NODE {
+			completion_push(walk, .Node, item.file, taken, condition = item.condition)
+		} else if node.flags & parser.NODE_FLAG_WHEN == 0 {
+			completion_push(walk, .Choice, item.file, item.node, condition = item.condition)
+			completion_push(walk, .Node, item.file, node.a, condition = true)
+		}
+	case .Expr_Or_Block, .Expr_Or_Else, .Expr_Or_Return, .Expr_Or_Break, .Expr_Or_Continue:
+		completion_push(walk, .Failure, item.file, item.node)
+		completion_push(walk, .Node, item.file, node.a, condition = node.flags & parser.NODE_FLAG_OR_SINGLE != 0)
+	case .Expr_Binary:
+		operator     := file.ast.tokens[node.token].kind
+		scalar_logic := (operator == .Logical_And || operator == .Logical_Or) && type_is_boolean(p, file.node_types[item.node])
+		if scalar_logic {
+			completion_push(walk, .Logical_Right, item.file, item.node)
+		} else {
+			completion_operator_exit(walk, item)
+			completion_push(walk, .Node, item.file, node.b)
+		}
+		completion_push(walk, .Node, item.file, node.a, condition = scalar_logic)
+	case .Expr_Index, .Switch_Range:
+		if node.kind == .Expr_Index do completion_operator_exit(walk, item)
+		completion_push(walk, .Node, item.file, node.b)
+		completion_push(walk, .Node, item.file, node.a)
+	case .Expr_Block, .Expr_Yield_Block:
+		completion_scope_enter(walk, item.file)
+		completion_push(walk, .Node, item.file, node.b, condition = item.condition)
+		if walk.track_cleanups do completion_push(walk, .Sequence, item.file, file.ast.nodes[node.a].a)
+		else do completion_push(walk, .Node, item.file, node.a)
+	case .Expr_Unary:
+		negates := item.condition && file.ast.tokens[node.token].kind == .Bang
+		if negates do completion_push(walk, .Negate, item.file)
+		completion_operator_exit(walk, item)
+		completion_push(walk, .Node, item.file, node.a, condition = negates)
+	case .Expr_Branch_Hint:
+		completion_push(walk, .Node, item.file, node.a, condition = item.condition)
+	case .Stmt_Expr, .Expr_Selector, .Expr_Type_Assert, .Expr_Maybe_Unwrap, .Expr_Deref:
+		completion_push(walk, .Node, item.file, node.a)
+	case .Expr_Is:
+		completion_push(walk, .Pattern, item.file, node.b)
+		completion_push(walk, .Node, item.file, node.a)
+	case .Expr_Cast, .Expr_Transmute:
+		completion_push(walk, .Node, item.file, node.b)
+	case .Field_Init:
+		completion_push(walk, .Node, item.file, node.a)
+		if node.flags & parser.NODE_FLAG_KEYED_INIT != 0 do completion_push(walk, .Node, item.file, node.b)
+	case .Expr_Compound:
+		if node.c == parser.NO_NODE {
+			completion_push(walk, .Sequence, item.file, node.b)
+		} else {
+			completion_iteration(walk, item.file, file.node_types[item.node], node.b)
+			source := file.ast.nodes[node.c]
+			// The checked length supplies the upper bound. Only the lower bound runs.
+			completion_push(walk, .Node, item.file, source.a if source.kind == .Switch_Range else node.c)
+		}
+	case .Expr_Find:
+		completion_iteration(walk, item.file, file.node_types[node.b], node.c)
+		completion_push(walk, .Node, item.file, node.b)
+	}
+}
+
+@(private = "file")
+completion_operator_exit :: proc(walk: ^Completion_Walk, item: Completion_Work) {
+	if walk.replay == nil do return
+	p    := walk.program
+	file := p.files[item.file]
+	if !implicit_operator(p, file, item.node) do return
+	symbol := resolve_symbol_alias(p, file.node_symbols[item.node])
+	completion_push(walk, .Call_Exit, item.file, item.node, label = symbol)
+}
+
+// A runtime length can skip the first evaluation. A fixed length decides whether it runs.
+@(private = "file")
+completion_iteration :: proc(walk: ^Completion_Walk, file: File_Id, collection: Type_Id, body: u32) {
+	p    := walk.program
+	info := &p.types[type_unwrap_distinct(p, collection)]
+	if info.kind != .Array {
+		completion_push(walk, .Optional, file, body)
+	} else if info.array_length != 0 {
+		completion_push(walk, .Node, file, body)
+	}
+}
+
+// Between tests, the current path still matches. Accumulate paths that already missed.
+// Both bounds of a range run before it can miss; a tag test can skip its payload.
+@(private = "file")
+completion_pattern :: proc(walk: ^Completion_Walk, item: Completion_Work, node: parser.Ast_Node, file: ^Source_File) {
+	p := walk.program
+	#partial switch item.operation {
+	case .Pattern:
+		if !walk.path.normal do return
+		walk.out_of_memory |= !collections.stack_push(&walk.pattern_misses, Completion_Registration {})
+		completion_push(walk, .Pattern_End, item.file)
+		completion_push(walk, .Pattern_Node, item.file, item.node)
+	case .Pattern_Node:
+		if !walk.path.normal || item.node == parser.NO_NODE do return
+		if node_sym_is_pattern_tag(file.node_symbols[item.node]) {
+			completion_merge_cleanup(walk, &walk.pattern_misses.items[walk.pattern_misses.count - 1], walk.active_cleanup)
+			if node.kind == .Expr_Call do completion_push(walk, .Pattern_Node, item.file, node.b)
+			if node.kind == .Expr_Compound do completion_push(walk, .Pattern_Fields, item.file, node.b)
+			return
+		}
+		if node.kind == .Expr_Compound {
+			info := &p.types[type_unwrap_distinct(p, file.node_types[item.node])]
+			if info.kind == .Struct || info.kind == .Array {
+				completion_push(walk, .Pattern_Fields, item.file, node.b)
+				return
+			}
+		} else if pattern_is_irrefutable(p, item.file, item.node) {
+			return
+		}
+		completion_push(walk, .Pattern_Miss, item.file)
+		completion_push(walk, .Node, item.file, item.node)
+	case .Pattern_Fields:
+		if !walk.path.normal || item.node == parser.NO_NODE do return
+		completion_push(walk, .Pattern_Fields, item.file, node.next)
+		completion_push(walk, .Pattern_Node, item.file, node.a if node.kind == .Field_Init else item.node)
+	case .Pattern_Miss:
+		if walk.path.normal do completion_merge_cleanup(walk, &walk.pattern_misses.items[walk.pattern_misses.count - 1], walk.active_cleanup)
+	case .Pattern_End:
+		walk.pattern_misses.count -= 1
+		misses := walk.pattern_misses.items[walk.pattern_misses.count]
+		if misses.reachable {
+			walk.truth = .Unknown if walk.path.normal else .False
+			walk.active_cleanup = completion_join_cleanup(walk, misses.head, walk.active_cleanup) if walk.path.normal else misses.head
+		}
+		else do walk.truth = .True
+		walk.path.normal |= misses.reachable
+	}
+}
+
+@(private = "file")
+completion_expand :: proc(walk: ^Completion_Walk, file: File_Id, node: u32) {
+	p     := walk.program
+	index := p.files[file].node_symbols[node] - EXPAND_SYMBOL_BASE
+	if index >= p.expand_instance_count do return
+	instance := &p.expand_instances[index]
+	if instance.body_node == parser.NO_NODE do return
+	if is_iterator_expansion(p.files[file], node) || walk.replay != nil {
+		completion_push(walk, .Expansion, instance.body_file, instance.body_node, label = u32(instance.proc_type))
+		if walk.replay != nil {
+			results := p.types[instance.proc_type].kind_data.procedure_returns
+
+			for field_number := results.count; field_number != 0; field_number -= 1 {
+				field := &p.fields[results.first_field + field_number - 1]
+				if .Has_Default in field.flags do completion_push(walk, .Node, field.file_index, field.default_node)
+			}
+		}
+	} else if semantic_call_is_noreturn(semantic_view(p, file), node) do completion_push(walk, .Stop, file)
+	completion_push(walk, .Expand_Argument, file, other = instance.first_arg + instance.arg_count, label = instance.first_arg)
+}
+
+// Expose the nearest traversal loop under the caller's label. Skip the
+// traversal's other targets when a jump names an enclosing caller loop.
+@(private = "file")
+completion_insertion :: proc(walk: ^Completion_Walk, file: File_Id) {
+	traversal := walk.targets.count
+
+	for traversal != 0 && walk.targets.items[traversal - 1].kind != .Loop do traversal -= 1
+
+	boundary := walk.iterator
+	completion_push(walk, .Insertion_End, file, other = boundary)
+	if boundary == 0 || boundary == NO_INDEX_U32 {
+		boundary      = 0
+		walk.iterator = NO_INDEX_U32
+	} else {
+		walk.iterator = walk.targets.items[boundary - 1].parent_iterator
+	}
+	walk.out_of_memory |= !collections.stack_push(&walk.targets, Completion_Target {
+			kind = .Insertion, .traversal, parent_iterator = boundary, label = walk.program.files[file].iterator_label,
+		})
+}
+
+@(private = "file")
+completion_query :: proc(p: ^Program, file: ^Source_File, symbol, argument: u32) -> bool {
+	#partial switch symbol {
+	case BUILTIN_SYMBOL_BASE + BUILTIN_SIZE_OF, BUILTIN_SYMBOL_BASE + BUILTIN_ALIGN_OF, BUILTIN_SYMBOL_BASE + BUILTIN_OFFSET_OF,
+		BUILTIN_SYMBOL_BASE + BUILTIN_TYPE_IS, BUILTIN_SYMBOL_BASE + BUILTIN_TYPE_PROC_PARAM_COUNT, BUILTIN_SYMBOL_BASE + BUILTIN_TYPE_PROC_RETURN_COUNT,
+		BUILTIN_SYMBOL_BASE + BUILTIN_TYPE_PROC_PARAM_TYPE, BUILTIN_SYMBOL_BASE + BUILTIN_TYPE_ELEM_TYPE:
+		return true
+	case BUILTIN_SYMBOL_BASE + BUILTIN_LEN:
+		info := &p.types[type_unwrap_distinct(p, file.node_types[argument])]
+		if info.kind == .Pointer && !info.is_multi do info = &p.types[type_unwrap_distinct(p, info.element_type)]
+		return info.kind == .Array || info.kind == .Simd
+	}
+	return false
+}
+
+@(private = "file")
+completion_failure :: proc(walk: ^Completion_Walk, item: Completion_Work, node: parser.Ast_Node, file: ^Source_File) {
+	succeeds := true
+	if node.flags & parser.NODE_FLAG_OR_SINGLE != 0 {
+		if walk.truth == .True do return
+		succeeds = walk.truth != .False
+	}
+	if file.ast.nodes[node.a].kind == .Expr_Ident {
+		for symbol in walk.failures.items[:walk.failures.count] {
+			if file.node_symbols[node.a] == symbol {
+				succeeds = false
+				break
+			}
+		}
+	}
+	#partial switch node.kind {
+	case .Expr_Or_Block, .Expr_Or_Else:
+		if succeeds do completion_push(walk, .Join, item.file, reachable = true)
+		if node.kind == .Expr_Or_Block {
+			symbol := file.node_symbols[item.node]
+			if symbol >= LOCAL_SYMBOL_BASE {
+				walk.out_of_memory |= !collections.stack_push(&walk.failures, symbol)
+				completion_push(walk, .Failure_End, item.file)
+			}
+			// A handler has no value on its failure path.
+			completion_push(walk, .Stop, item.file)
+		}
+		completion_push(walk, .Node, item.file, node.b)
+	case .Expr_Or_Break, .Expr_Or_Continue, .Expr_Or_Return:
+		if succeeds do completion_push(walk, .Join, item.file, reachable = true)
+		if node.kind == .Expr_Or_Return {
+			if walk.track_cleanups {
+				completion_return(walk, item, failure = true)
+			} else {
+				walk.path.untracked_exit = true
+				walk.path.normal         = false
+			}
+		} else {
+			item.operation = .Break if node.kind == .Expr_Or_Break else .Continue
+			completion_transfer(walk, item, "")
+		}
+	}
+}
+
+@(private = "file")
+completion_loop :: proc(walk: ^Completion_Walk, item: Completion_Work, node: parser.Ast_Node, file: ^Source_File) {
+	is_condition := node.kind == .Stmt_For && file.node_symbols[item.node] < LOCAL_SYMBOL_BASE
+	if !walk.path.normal {
+		if is_condition && walk.track_cleanups do completion_push(walk, .Scope_End, item.file, other = item.other)
+		return
+	}
+	body := node.d if node.kind == .Stmt_For else node.c
+	enters, exits := true, true
+	finite_loop   := false
+	if is_condition do enters, exits = walk.truth != .False, walk.truth != .True
+	if node.kind == .Stmt_For_Range {
+		bounds := loop_checked_range(walk.program, item.file, item.node)
+		if bounds.known {
+			enters      = bounds.enters
+			exits       = !enters
+			finite_loop = enters
+		}
+	} else if walk.checked_array_loops && file.node_symbols[item.node] >= LOCAL_SYMBOL_BASE && node.b != parser.NO_NODE {
+		// Header operands have already run. A fixed array's type gives its
+		// length even if another operand changes the original binding.
+		zip := node.kind == .Stmt_For_Zip
+		nonempty_arrays := true
+		p := walk.program
+
+		for header := node.b; header != parser.NO_NODE; header = file.ast.nodes[header].next {
+			array := &p.types[type_unwrap_distinct(p, file.node_types[header])]
+			if array.kind == .Pointer && (zip || !array.is_multi) do array = &p.types[type_unwrap_distinct(p, array.element_type)]
+			if array.kind != .Array {
+				nonempty_arrays = false
+			} else if array.array_length == 0 {
+				enters = false
+				break
+			}
+			if !zip do break
+		}
+
+		finite_loop = enters && nonempty_arrays
+		exits       = !finite_loop
+	}
+	label := node_tok_text(walk.program, item.file, item.label - 1) if item.label != 0 else ""
+	separate_condition := is_condition && walk.track_cleanups
+	depth := walk.scope_depth - u32(separate_condition)
+	walk.out_of_memory |= !collections.stack_push(&walk.targets, Completion_Target {
+			kind = .Loop, .label, exits = exits && !separate_condition, .finite_loop, scope_depth = depth,
+		})
+	completion_push(walk, .Loop_End, item.file)
+	if enters && is_condition && node.c != parser.NO_NODE do completion_push(walk, .Loop_Post, item.file, node.c)
+	if separate_condition {
+		completion_push(walk, .Scope_End, item.file, other = item.other)
+		completion_push(walk, .Loop_Body, item.file, body, reachable = enters)
+		walk.path.normal = exits
+		if exits do completion_push(walk, .Clean, item.file, other = depth)
+	} else if enters {
+		completion_push(walk, .Scope_Node, item.file, body)
+	}
+}
+
+@(private = "file")
+completion_switch :: proc(walk: ^Completion_Walk, item: Completion_Work, node: parser.Ast_Node, file: ^Source_File) {
+	p := walk.program
+	if item.operation == .Switch {
+		if !walk.path.normal do return
+		kind  := Completion_Target_Kind.Switch_Expression if node.kind == .Expr_Switch else .Switch
+		label := node_tok_text(p, item.file, item.label - 1) if item.label != 0 else ""
+		subject_truth := walk.truth if item.other != parser.NO_NODE else Completion_Truth.Unknown
+		walk.out_of_memory |= !collections.stack_push(&walk.targets, Completion_Target {
+				.kind, .label, .subject_truth, first_case = walk.cases.count, scope_depth = walk.scope_depth,
+				threaded = node.flags & parser.NODE_FLAG_THREADED != 0,
+			})
+		completion_push(walk, .Switch_Body, item.file, node.b, item.node, condition = item.condition)
+		completion_push(walk, .Switch_Test, item.file, node.b, item.node)
+		return
+	}
+	target      := &walk.targets.items[walk.targets.count - 1]
+	switch_node := file.ast.nodes[item.other]
+	#partial switch item.operation {
+	case .Switch_Test:
+		if item.node == parser.NO_NODE {
+			target.search    = {reachable = walk.path.normal && !has_expression_flag(file, item.other, .Switch_Covers_Subject), head = walk.active_cleanup}
+			target.next_case = target.first_case
+			return
+		}
+		target.matched = {}
+		completion_push(walk, .Switch_Test, item.file, node.next, item.other)
+		completion_push(walk, .Switch_Next, item.file)
+		if node.a == parser.NO_NODE || !walk.path.normal do return
+		if node.c != parser.NO_NODE do completion_push(walk, .Switch_Case_Guard, item.file, node.c)
+		if switch_node.flags & parser.NODE_FLAG_PATTERN_SWITCH == 0 && switch_node.flags & parser.NODE_FLAG_TYPE_SWITCH != 0 {
+			target.matched = {reachable = true, head = walk.active_cleanup}
+		} else {
+			completion_push(walk, .Switch_Alternative, item.file, node.a, item.other)
+		}
+	case .Switch_Alternative:
+		if !walk.path.normal || item.node == parser.NO_NODE do return
+		test := Completion_Test.Value
+		if switch_node.flags & parser.NODE_FLAG_PATTERN_SWITCH != 0 do test = .Pattern
+		else if switch_node.a == parser.NO_NODE do test = .Condition
+		mode, expected := completion_case_test(p, item.file, item.node, test, target.subject_truth)
+		completion_push(walk, .Switch_Match, item.file, item.node, item.other, truth = expected)
+		completion_push(walk, .Pattern if mode == .Pattern else .Node, item.file, item.node, condition = mode == .Condition)
+	case .Switch_Match:
+		if !walk.path.normal do return
+		truth := completion_case_truth(item.truth, walk.truth)
+		if truth != .False do completion_merge_cleanup(walk, &target.matched, walk.active_cleanup)
+		walk.path.normal = truth != .True
+		completion_push(walk, .Switch_Alternative, item.file, node.next, item.other)
+	case .Switch_Case_Guard:
+		if !target.matched.reachable do return
+		// A miss skips the guard. Only a matched path tests its value.
+		completion_push(walk, .Switch_Guard, item.file, reachable = walk.path.normal)
+		walk.path.normal    = true
+		walk.active_cleanup = target.matched.head
+		completion_push(walk, .Node, item.file, item.node, condition = true)
+	case .Switch_Guard:
+		target.matched    = {reachable = walk.path.normal && walk.truth != .False, head = walk.active_cleanup}
+		walk.path.normal &= walk.truth != .True
+		if item.reachable {
+			walk.active_cleanup = completion_join_cleanup(walk, item.cleanup, walk.active_cleanup) if walk.path.normal else item.cleanup
+			walk.path.normal    = true
+		}
+	case .Switch_Next:
+		walk.out_of_memory |= !collections.stack_push(&walk.cases, target.matched)
+	case .Switch_Body:
+		if item.node == parser.NO_NODE {
+			if target.falls_to_case.reachable do completion_target_exit(walk, target, target.falls_to_case.head)
+			if target.kind == .Switch && !switch_covers_subject(p, item.file, item.other) && target.search.reachable {
+				completion_target_exit(walk, target, target.search.head)
+			}
+			walk.path.normal    = target.exits
+			walk.active_cleanup = target.cleanup
+			if item.condition do walk.truth = target.result_truth
+			walk.cases.count    = target.first_case
+			walk.targets.count -= 1
+			return
+		}
+		direct := target.search if node.a == parser.NO_NODE else walk.cases.items[target.next_case]
+		target.next_case += 1
+		walk.path.normal  = direct.reachable || target.falls_to_case.reachable
+		if direct.reachable {
+			walk.active_cleanup = direct.head
+			if target.falls_to_case.reachable do walk.active_cleanup = completion_join_cleanup(walk, direct.head, target.falls_to_case.head)
+		} else do walk.active_cleanup = target.falls_to_case.head
+		target.falls_to_case = {}
+		completion_push(walk, .Switch_Body, item.file, node.next, item.other, condition = item.condition)
+		completion_push(walk, .Switch_Body_End, item.file)
+		if item.condition {
+			completion_push(walk, .Scope_Node, item.file, node.b, condition = true)
+		} else {
+			completion_scope_enter(walk, item.file)
+			completion_push(walk, .Sequence, item.file, node.b)
+		}
+	case .Switch_Body_End:
+		if walk.path.normal do completion_target_exit(walk, target, walk.active_cleanup)
+	}
+}

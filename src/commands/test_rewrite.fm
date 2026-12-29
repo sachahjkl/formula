@@ -1,0 +1,162 @@
+#module commands
+
+#import "std:memory"
+#import "std:os"
+#import "std:sort"
+#import "std:strings"
+#import "std:sync"
+#import "../checker"
+
+@(private)
+Test_Rewrite_Identity :: struct {
+	device, inode: u64,
+}
+
+@(private)
+Test_Rewrite_Batch :: struct {
+	paths:   []string,
+	files:   []Test_IR_Rewrite,
+	targets: []Test_Rewrite_Identity,
+	// Shared identities need a second reader when the first reader is the target itself.
+	readers:   [][2]int, // File indexes plus one, in file order. Zero means no reader.
+	lock:      sync.Mutex,
+	remaining: Atomic(int),
+}
+
+@(private)
+Test_IR_Rewrite :: struct {
+	batch:        ^Test_Rewrite_Batch,
+	file:         int,
+	identity:     Test_Rewrite_Identity,
+	unknown_read: bool,
+	read_own_source:   bool,
+	read_own_resource: bool,
+	original:       string,
+	read_ok:        bool,
+	candidate:      strings.Builder,
+	canonical_path: string,
+	written:        int,
+	pattern_checks: int, // Count the original assertions when one expands into several IR lines.
+	refused:        bool,
+	passed:         bool,
+}
+
+@(private = "file")
+test_rewrite_identity :: proc(path: string) -> Test_Rewrite_Identity {
+	file, opened := os.open(path, {.Read, .Non_Blocking})
+	if opened != .None do return {}
+	defer _ = os.close(file)
+	stamp := file_stamp(file) or { return {} }
+	return {device = stamp.device, inode = stamp.inode}
+}
+
+@(private = "file")
+test_rewrite_identity_less :: proc(left, right: Test_Rewrite_Identity) -> bool {
+	if left.device != right.device do return left.device < right.device
+	return left.inode < right.inode
+}
+
+// Keep target keys immutable while the workers record readers. Aliases share the first slot of their file identity.
+@(private)
+test_rewrite_batch_init :: proc(batch: ^Test_Rewrite_Batch, arena: ^memory.Arena, paths: []string) -> bool {
+	files   := memory.arena_allocate_slice(arena, Test_IR_Rewrite, len(paths)) or_return
+	targets := memory.arena_allocate_slice(arena, Test_Rewrite_Identity, len(paths)) or_return
+	count   := 0
+
+	for path, index in paths {
+		identity    := test_rewrite_identity(path)
+		files[index] = Test_IR_Rewrite {.batch, file = index, .identity, passed = true}
+		if identity.inode == 0 do continue
+		targets[count] = identity
+		count         += 1
+	}
+
+	batch.paths   = paths
+	batch.files   = files
+	batch.targets = targets[:count]
+	if count != 0 do batch.readers = memory.arena_allocate_slice(arena, [2]int, count) or_return
+	if count > 1 do sort.sort_slice(batch.targets, test_rewrite_identity_less)
+	batch.remaining.store(len(paths), .Relaxed)
+	return true
+}
+
+@(private)
+test_rewrite_record_read :: proc(data: rawptr, path: string, kind: checker.Host_Read_Kind) {
+	rewrite  := (^Test_IR_Rewrite)(data)
+	identity := test_rewrite_identity(path)
+	batch    := rewrite.batch
+	index    := sort.lower_bound(batch.targets, identity, test_rewrite_identity_less)
+	if identity.inode != 0 && (index == len(batch.targets) || batch.targets[index] != identity) do return
+
+	sync.mutex_lock(&batch.lock)
+	defer sync.mutex_unlock(&batch.lock)
+	if identity.inode == 0 {
+		rewrite.unknown_read = true
+		return
+	}
+	if identity == rewrite.identity {
+		if kind == .Resource do rewrite.read_own_resource = true
+		else do rewrite.read_own_source = true
+	}
+	reader  := rewrite.file + 1
+	readers := &batch.readers[index]
+	if readers[0] == reader || readers[1] == reader do return
+	if readers[0] == 0 || reader < readers[0] {
+		readers[1] = readers[0]
+		readers[0] = reader
+	} else if readers[1] == 0 || reader < readers[1] {
+		readers[1] = reader
+	}
+}
+
+@(private)
+observe_test_reads :: proc(program: ^checker.Program, rewrite: ^Test_IR_Rewrite) {
+	if rewrite == nil do return
+	program.host_read      = test_rewrite_record_read
+	program.host_read_data = rawptr(rewrite)
+}
+
+@(private)
+destroy_test_program :: proc(program: ^checker.Program) {
+	if program == nil || program.arena == nil do return
+	checker.program_destroy(program)
+	program.arena = nil
+}
+
+@(private)
+test_rewrite_reads_safe :: proc(run: ^Test_Run, rewrite: ^Test_IR_Rewrite, path: string) -> bool {
+	if rewrite == nil do return true
+	if reason := test_rewrite_own_read_issue(rewrite); reason != "" do return ir_rewrite_problem(run, path, reason)
+	if rewrite.unknown_read do return ir_rewrite_problem(run, path, "cannot verify all file reads of ", path)
+	return true
+}
+
+@(private = "file")
+test_rewrite_own_read_issue :: proc(rewrite: ^Test_IR_Rewrite) -> string {
+	if rewrite.identity.inode == 0 do return "cannot verify the identity of the file"
+	if rewrite.read_own_resource do return "#load reads the file being rewritten"
+	if rewrite.read_own_source do return "the compiler reads the file being rewritten"
+	return ""
+}
+
+@(private)
+test_rewrite_publication_issue :: proc(batch: ^Test_Rewrite_Batch, rewrite: ^Test_IR_Rewrite, unknown_reader: string) -> (reason, subject: string) {
+	reason = test_rewrite_own_read_issue(rewrite)
+	if reason != "" do return reason, ""
+	path := batch.paths[rewrite.file]
+	if test_rewrite_identity(path) != rewrite.identity do return "cannot verify the identity of the file", ""
+	index   := sort.lower_bound(batch.targets, rewrite.identity, test_rewrite_identity_less)
+	readers := batch.readers[index]
+	reader  := readers[1] if readers[0] == rewrite.file + 1 else readers[0]
+	if reader > 0 do return "the file was read by ", batch.paths[reader - 1]
+	if unknown_reader != "" do return "cannot verify all file reads of ", unknown_reader
+	return "", ""
+}
+
+@(private)
+test_rewrite_release :: proc(rewrite: ^Test_IR_Rewrite) {
+	if rewrite.written == 0 do return
+	strings.destroy(&rewrite.candidate)
+	memory.free(transmute([]u8) rewrite.canonical_path, context.allocator)
+	memory.free(transmute([]u8) rewrite.original, context.allocator)
+}

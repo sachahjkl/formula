@@ -54,7 +54,26 @@ Measured on the merge of the fallback branches (`fb-merge`, 2026-12-09):
 
 The allocator builds the floating-point register masks only if an interval needs that register class. This includes vector intervals. Splitting an interval preserves its register class, so the initial intervals suffice.
 
+A native frame uses signed 32-bit offsets on both sides of the frame pointer. The entry procedure also owns slots in the unsigned 32-bit data section.
+Compute each aligned end in a wider type before storing an offset. Include split intervals, spills, register homes and saved registers.
+Four live 1 GiB slots once wrapped the frame to zero. A 1024-byte stack budget then passed for a frame that the target cannot address.
+Reject that layout before selection, cache publication or budget checks. An unrepresentable offset and an exhausted compiler arena require different diagnostics.
+On AMD64, the saved frame pointer and return address precede the incoming stack arguments.
+With three 1 GiB arguments, the third address once became `rbp - 0x7ffffff0` instead of `rbp + 0x80000010`.
+Check the full argument area even if the procedure has no local slots. A foreign caller can reach an exported procedure directly.
+The caller also needs space for register arguments, indirect calls and saved results. Check the aligned size before emitting a stack adjustment.
+The interpreter has its own unsigned frame offsets. Its limit follows its address representation.
+
+Check the full span of a constant before reading or writing either half. The high half of a 16-byte scalar once wrapped to byte zero.
+An address relocation requires the entire pointer in both the source and the destination. A partial overlap cannot encode that address.
+If a patch fails, discard the image. Never record a rebase for a missing pointer or one whose target wrapped.
+
+The register allocator numbers block boundaries and instructions in steps of two. Odd positions remain available for split intervals.
+Stop before the next position wraps. A use carries its block number and a bit for a phi edge.
+The verifier counts all operands, including repeated uses of one value. A value index can fit in 32 bits while the sum of uses exceeds that range.
+
 - **A library of `formula:backend` for the register machines**: the liveness, the stack slots (`x64_slots.fm` becomes `stack_slots.fm`) and the linear scan (`x64_ra.fm` becomes `register_allocate.fm`). The amd64 and arm64 backends call it; it is no stage that each backend passes through. WASM is a stack machine: it allocates no register, and its locals are the locals of WASM.
+  The [WebAssembly local assignments](one_ir.md#webassembly-locals) share the sparse liveness walk. Only the selector decides which values require a local.
 - **Shared by each backend**: the patches with neutral kinds (`Relative_32`, not `Proc_Rip32`), and the helpers of legalization (the lane forms of a vector operation).
 - **For each architecture**, in `formula:backend/amd64`, `formula:backend/arm64` and `formula:backend/wasm`: the legalization, the selection and the data of its `Machine`.
 - **A fixed sequence of registers for one operation belongs to the selection; a form through memory belongs to the legalization.** The table names an operation native when the selection computes it in registers, with no slot and no branch: in one instruction, or in a fixed sequence, as the product of 32-bit lanes on amd64 below x86-64-v3 ("The product of 32-bit lanes on amd64"). The legalization writes the forms that need slots, blocks or values for the shared passes to clean: the lanes, two halves, a loop. Reason: the vectorizer runs after the legalization and writes only what the table names native, so an operation that the legalization rewrites never reaches the loops of the vectorizer; and the shared passes have nothing to clean in a sequence of registers.
@@ -302,17 +321,45 @@ Implemented on 2026-12-10. Each file moved with `git mv`, so its history follows
   - The decoder knows the encodings that the module writes, not all of x86: a byte that it does not know ends the text with the bytes that remain. Its text is the syntax of `#asm` without the `%` of the registers (`mov rax, [rbx + rcx * 8 + 16]`, `mov rax, [gs: 40]`), with the size of a memory operand where no register gives it. A number from -128 to 255 is decimal, another one hexadecimal. Reason: a line of the disassembly is a line of `#asm` once each register takes its `%`, and the patterns of a test use the mnemonics that an author of `#asm` knows.
   - `tests/stdlib_arch_amd64_decode.fm` decodes each emit procedure that takes registers with each register over its whole class (16 general registers, 16 vector registers of SSE and VEX, 32 of EVEX) while the others hold registers that need no REX, VEX or EVEX bit, each load, store and `lea` with each register, base, index, scale and size of displacement, and each mnemonic of the assembler, whose decoded text is its source without `%`. The expected text comes from the arguments and the names of the registers, never from a run of the encoder: a first form of the test copied the output, and kept `setl dh` where the encoder meant `setl sil` (review of 2026-12-10). Besides `emit_setcc_low_byte`, which wrote no REX, the loops over the registers found two more faults of the encoder: the EVEX forms dropped the bit 4 of a register in `rm`, and `emit_memory_register_operation` wrote no REX for `sil` and the ModRM of `[base]` by hand, wrong for `rsp`, `rbp`, `r12` and `r13`. When the cases were written, `objdump` read the same instructions from the same bytes, as it did from the 5.8 million instructions of the compiler in debug, in release, with `--cpu x86-64-v3` and `x86-64-v4`, and of the SIMD benchmarks (2026-12-10).
   - `Byte_Buffer` holds an `Allocator`, not a `^memory.Arena` (`stdlib_check`): its growth, cold, calls the allocator. The compiler passes `memory.arena_allocator` of its arena.
-  - The assembler reads the tokens and the source of the body, and the names of the procedure as `Assembler_Name` (a name, a register, a width), where it read the `Program` and the bindings of `asm.fm`. A parameter comes before a result of the same name, as before.
+    Compute the required end before narrowing to the 32-bit image offset. A wrapped end can select the fast path past the last byte.
+    If a write cannot fit, keep the prefix and record the refusal. Growth from zero and growth past the last doubling must terminate.
+    A buffer without an allocator has fixed storage. Alignment uses the encoder's reservation rule for the padding and payload together.
+    A branch within one procedure can exceed the signed displacement range even when both offsets fit in the buffer.
+    Keep the rejected displacement for E7095. Another worker cannot shorten the branch.
+    A relative jump table entry holds the target offset in the procedure plus its own offset in the area.
+    Check the sum before storing it. The writer subtracts the place of the entry, leaving a distance from the area base.
+    The indexed instruction encodes the table start as a signed displacement. The index can reach entries beyond that displacement.
+    The area length and the unpatched entry each use an unsigned 32-bit field. Report the first limit that the table exceeds.
+    Reserve all patches before appending a table. A partial table cannot be replayed.
+    Count patches and deferred data requests before narrowing the next index. Widen both products in a table occupancy test.
+  - The assembler reads tokens, source bytes and a list of `Assembler_Name` values (name, register, width).
+    The checker writes an immutable plan for each checked assembly procedure. Only these symbols need plans.
+    Keep the assigned registers, flag conditions, register mask and encoded body in the program arena.
+    Workers read this plan. A retry or a second image reuses exactly the instructions that passed the check.
+    A second parser in the emitter used to ignore malformed constraints and truncate the parameter list.
+    A checked instruction must have one encoding. Reject unknown mnemonics, unsupported operand forms, missing or surplus operands,
+    invalid scales and numbers that the encoding cannot represent. A refusal leaves the byte prefix intact.
+    The encoder reports failure separately from buffer exhaustion. A larger buffer cannot repair an invalid instruction.
+    The checker and emitter use one plan for the constraints. Assign each input and result only once. Check both ends of a tie.
+    Reserve the stack and frame pointers for the wrapper. Keep a clobbered register out of the free set.
+    The body can still use physical stack and frame registers. The fiber switch saves and restores them on different stacks.
+    Include registers that the instructions use implicitly and those that the wrapper needs for indirect results.
+    In particular, Win64 preserves the destination register used to write the result tuple.
+    Capture every flag result before any operation that changes flags. The scratch slots for parameters and results can overlap:
+    the body consumes all parameters before the wrapper stores any result.
+    Fail when the set is empty. The low bits of the absent register used to name a real register.
+    Validate the entire body during checking, including unused procedures. Reject labels and branches without an encoding.
+    A prefix can occupy a line of its own. It still belongs to the instruction that follows it.
   - The names are complete words but the names of the instruction set, which keep their canonical form: the mnemonics (`emit_movdqu_load`, `emit_pshufd`), the registers (`RAX`, `XMM0`) and the fields of the encoding (`rex`, `modrm`, `sib`, `disp8`, `imm8`). `x64`, a name that this file refuses, left the names: `X64_OP_LEA` became `OPCODE_LEA`, `X64_2B_CPUID` `OPCODE_0F_CPUID`, `X64_PFX_FS` `PREFIX_FS`. The suffixes of the forms became words: `emit_mov_rr` is `emit_mov`, `emit_mov_ri64` `emit_mov_immediate`, `emit_load_sib` `emit_load_indexed`, `emit_alu_rm` `emit_alu_memory`, `buf_make` `buffer_make`.
 - **`formula:backend`** (`src/backend/`): `Machine` and its `Registers`, the seam of the legalization, the lane forms, and the library of the register machines: `register_allocate.fm` (was `src/ir/x64_ra.fm`; `x64_allocate` is `register_allocate`, `X64_Allocation` `Register_Allocation`, `X64_Convention` `Register_Convention`) and `stack_slots.fm` (was `src/ir/x64_slots.fm`; `x64_layout_slots` is `stack_slots_place`).
 - **`formula:backend/amd64`** (`src/backend/amd64/`): its `Machine` with its registers (`registers_make`), its legalization, the selection `select.fm` (was `src/codegen/ssa_emit.fm`, with `ssa_emit_multiply_lanes_32`), the classification of the calling conventions `abi.fm` (was `src/codegen/abi.fm`), the helpers that write code into the output of `codegen` (`emit.fm`, from `state.fm`: `emit_addr_patchable`, `emit_global_addr` and the thread-local addresses, `emit_sub_rsp_probed`), and the `#asm` procedures (`asm_procedure.fm`, from `asm.fm`: the constraints, the registers of the names, the callee-saved registers and the marshaling by the convention).
 - **`src/codegen/`** keeps the jobs of code generation and their seam (`parallel.fm`), the output that they fill (`state.fm`: `Codegen`, the code, the read-only data, the patches), RTTI, the reachability, the writers, and the AST backend of WASM. Step 7 names it in the `formula:` collection.
 
 Runtime descriptor marks cover the live type IDs. The checker reserves address space for unused IDs, so its table length cannot size the marks.
-Both layout and lazy note evaluation can create types. Grow the marks in the code generation arena after each such call, before following references.
-Keep earlier marks and clear new slots. Visit new IDs in the same ascending pass and revisit earlier IDs on the next pass.
-This preserves note evaluation order and descriptor bytes. Local types can miss the eager pass over declaration notes.
-If allocation fails, stop before reading a new mark. A failed generator must not evaluate further notes.
+The checker completes layouts and [typed notes](../features/field_metadata.md) before emission.
+The image fixes its symbol and type ranges when it marks reachable code and data.
+Allocate the marks once. If allocation fails, stop before writing descriptors.
+Evaluating a note here once added a symbol beyond the image tables. It also let a build publish an executable after a checker error.
 
 ### The registers in the table
 
@@ -334,7 +381,7 @@ If allocation fails, stop before reading a new mark. A failed generator must not
 
 - **The rest of `src/codegen` stays**, by the import graph: each file reads `Codegen` or is a writer.
   - `parallel.fm`, the jobs and the seam, and `state.fm`, the output: they move to `formula:backend` together, after step 5 makes the patch kinds neutral. A move now would carry the x86 relocations into the shared module.
-  - `rtti.fm` writes the tables of types into the read-only data of `Codegen`, and names no machine fact.
+  - The checker builds the [type table](../features/runtime_type_info.md) as constant data. Each writer places its objects in the image.
   - `reachability.fm` is shared and neutral; other work changes it.
   - `executable.fm`, `elf_obj.fm`, `coff_obj.fm`, `pe.fm`, `modus.fm`, `workspace_img.fm` and `elf_executable.fm` (the writer of a static Linux executable, which was at the end of `encoder.fm` and is no encoder) wait for step 5, which replaces them with `std:binary/*`.
   - `wasm_*.fm` wait for step 6 of [one_ir.md](one_ir.md), which replaces them with a selection of the IR.
@@ -385,7 +432,9 @@ Proposed on 2026-12-10, for the decision of the owner. Measured on master 60f07e
 - **One rule of roots** (`image_roots`, in `reachability.fm`), by the purpose of the image:
   - **an executable**, on each system: `main`, each `@(init)`, and the start of the system (`start.startup` on Windows);
   - **an object**: `main`, each `@(init)` and each `@(export)`. An object with no `main` is a library, whose interface is its root module: each of its procedures and globals is a root. This is a need of the format: a linker joins the object to code that names these symbols. The `main` of C that an object with `main` holds calls `os.init_args` when `main` reads its arguments, a root of that `main`;
-  - **a module of modus**: each `@(export)`, else `entry` or `main`. A module is its exports;
+  - **a module of modus**: each `@(export)`, else a concrete procedure named `entry`, else `main`.
+    A value, a type or an unspecialized declaration named `entry` does not hide `main`.
+    A selected procedure with an incompatible signature still needs a diagnostic;
   - **a WebAssembly module**: each `@(export)`, each `@(init)` and `main` if present. The start section runs only reachable initializers and does not call `main`. The backend checks the shadow stack limit for emitted procedures. It discovers imports from emitted IR and static data, since a checked reference need not survive lowering.
   - **the image of a build program, and the tools that read a procedure by its name** (`formula code`, the assembly patterns of the tests): `main` and each procedure and global of the root module, as before. This is a need of their interface, not of a format: a build program names its entry and its symbols after the compile (`pe.write_windows(workspace, "entry", ...)` of `examples/windows_system`), so the compile cannot know them, and a pattern names a procedure that nothing calls. A first form of landing 1 gave the image of a build program the roots of an executable: `examples/windows_system`, `examples/first_module` and six tests lost their entry (2026-12-10).
   - Each output then lowers the same procedures. Test (`tests/image_roots.fm`): a procedure that nothing calls, whose body calls `intrinsics.refuse_lowering()`, builds as an executable for Linux and Windows, as an object with `main` for both, and as a module; the build for Windows failed before. A library object, with no `main`, lowers it and fails.
@@ -422,7 +471,7 @@ Decided on 2026-12-10, before landing 5, from the code of both paths.
 - **The library writes both objects already, for build programs.** `elf.file_object` and `pe.file_object` read the image of a workspace: its rebases and its code references give each relocation. `formula build --emit obj` does not call them: `elf_obj.fm` and `coff_obj.fm` lay out their own code and data, and add what the library lacks: the thread-local block, the lines (DWARF v4, CodeView), the start of a C program (`main(argc, argv, envp)` with `os.hosted_initialize_args` and `posix.environ` on Linux; `main`, `WinMain`, `__formula_crt_startup`, the `.drectve` and the fallbacks of `_tls_index` and `_tls_used` on Windows), and the choice of the global symbols.
 - **An object takes the image of `compile_image(.Object)`, and its bytes change.** Its layout differed from the image in four places: the image holds the default context at the start of the constant data, it puts the zero globals after the others, it writes the first value of each global (an object with `main` left them to `main`), and the object had a thread-local block. Keeping the bytes would copy the layout of the object into `compile_image` as a branch: the drift that step 5 removes. Measured: the size of each object of `src/driver`, and the steps that link an object (`raylib`, the COFF job of the CI).
 - **The purpose `.Object` changes three facts of the image, each a fact of an object:** its thread-local globals go to a block of their own (`emit_obj_tls`), as a linker joins it to the block of the program; it has no weak slots, as the linker resolves each import (`windows.available` is true); and it records the facts of a C start: the place of `main`, of the default context in the data, of `os.hosted_initialize_args` when `main` reads its arguments, and of `posix.environ` when the program reads it.
-- **The record grows** (`image.Image`): `data_size`, `entry`, `context_default`, `initialize_arguments`, `environment`, `thread_local_size`, `thread_local_align`, `thread_locals` (name, place in the block, size); two kinds of code reference, 4 for `Thread_Offset_32` (its target is the index of the variable in `thread_locals`) and 5 for `Thread_Index_Relative_32`; for each procedure its `link_name`, whether it is `exported`, and the `file` and `line` of its declaration; and with `--debug`, `files` and `lines` (place, file, line, column). `from_workspace` gives -1 or nothing for the facts that a build program does not have, and marks each named procedure exported, as `file_object` did.
+- **The image record** (`image.Image`) describes data, startup, context and thread-local storage. `Thread_Offset_32` identifies a variable by its index in `thread_locals`. `Thread_Index_Relative_32` references the thread index. Each procedure has one output `name`, an `exported` flag, an `object_entry` flag and a declaration `file` and `line`. Debug images also supply `files` and `lines` (place, file, line, column). `from_workspace` marks each named procedure exported. It records an explicit startup entry by declaration name. Unavailable debug locations have file index -1.
 - **The start of a C program belongs to the writer of its format**, as the stub of an executable: the facts of its system (the convention of C, the CRT of Windows) are facts of the format, and the writer writes their code with `std:arch/amd64`. The start loads `context_default` into `r15`, or `context_place` when the image has none, as the start of a build program did. The entry is the local symbol `__formula_main` when the image does not export it (the `main` of `formula build`, or its runner of tests) or when it is named `main`, which the start takes; an exported entry of another name keeps its symbol (an entry that a build program names).
 - **The stub of an executable fills `os.args`, as the start of an object does** (2026-12-10, found with landing 7: a program of `formula build` read an empty `os.args` on Linux and on Windows, and only `os.command_line_arguments` gave its arguments). The image records `initialize_arguments` for an executable as for an object: the place of `os.hosted_initialize_args` when `main` reaches `os.args`, a root more. The stub of each executable calls it before the entry: on Linux with `argc` and `argv`, which it keeps for the entry; on Windows with no argument, as `std:os` reads the command line of the process there (`start.STUB_ARGUMENTS`). An executable whose `main` does not read `os.args` keeps its stub and its bytes. Refused: an `@(init)` of `std:os` that reads the arguments, which each program that imports `std:os` would run at its start; and `/proc/self/cmdline` on Linux, where the stub holds `argc` and `argv`. Each output of `src/driver` and the 66 builds of `benchmarks/` keep their bytes, as none reads `os.args`. Cost: 0 (debug +0.00002%, release +0.00002%, `check` +0.00002%). Test: `tests/os_arguments.fm` (`os.args` of its runner, and the stub of each executable that reads `os.args` or not, run on Linux).
 - **A procedure is a global symbol when the image marks it exported**: `formula build` marks each `@(export)`, and in a library object with no `@(export)` each public procedure of the root module, as `elf_obj.fm` did.
@@ -507,6 +556,12 @@ Decided on 2026-12-11 (night mode).
   Build each file as an object first to preserve its roots and exports. If E7096 is the only error and the parser finds a test procedure,
   rebuild with `--test --emit obj`. The generated `__fm_test_main` supplies startup for dynamic initializers.
   Applying `--test` to every file changes the roots and defines `TEST`.
+
+  A test of workspace checking can verify its own result on both architectures. Keep the checks of declarations, edits and messages.
+  On arm64, require exactly one E7051 from the inner workspace and no image. The outer build must still reach instruction selection.
+  On a target with instruction selection, require a successful build and an available image.
+  An assertion failure alone cannot distinguish the missing instruction selector from a broken declaration or an incorrect edit.
+  Keep declarations without bodies in the reach test, including direct `---` imports that name another architecture's convention.
 
   Tests of amd64 features and tests that need target code during `#run` stay in the native suite.
   Each entry in `ARM64_REACH_EXCLUDED` must run in both modes and produce its listed diagnostic without E7096.

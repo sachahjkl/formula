@@ -1,0 +1,99 @@
+#module commands
+
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/linux"
+
+// Backslashes are ordinary bytes. A trailing slash makes lstat follow the final link.
+@(private)
+output_parent :: proc(name: string) -> string {
+	trimmed := strings.trim_right(name, "/")
+	if trimmed == "" && name != "" do return "/"
+	separator := strings.last_index_byte(trimmed, '/')
+	if separator < 0 do return "."
+	parent := strings.trim_right(trimmed[:separator], "/")
+	return "/" if parent == "" else parent
+}
+
+@(private)
+stage_existing_file :: proc(arena: ^memory.Arena, original: os.File, staged: string) -> (os.File, string) {
+	file, opened := os.open(staged, {.Write, .Create, .Excl})
+	if opened != .None do return {}, os.error_string(opened)
+	if !copy_file_metadata(arena, original, file) {
+		_ = os.close(file)
+		_ = os.remove(staged)
+		return {}, "cannot preserve the file permissions or attributes"
+	}
+	return file, ""
+}
+
+@(private = "file")
+copy_file_attribute :: proc(arena: ^memory.Arena, original, replacement: os.File, name: cstring) -> bool {
+	memory.arena_scope(arena)
+	size, status := linux.fgetxattr(original.descriptor, name, nil)
+	if status != .NONE do return false
+	value       := memory.arena_allocate_bytes_uninitialized(arena, size, 1) or_return
+	count, read := linux.fgetxattr(original.descriptor, name, value)
+	if read != .NONE || count != size do return false
+	return linux.fsetxattr(replacement.descriptor, name, value) == .NONE
+}
+
+// Security labels, signatures and capabilities do not describe the new contents.
+@(private = "file")
+copy_file_attributes :: proc(arena: ^memory.Arena, original, replacement: os.File) -> bool {
+	memory.arena_scope(arena)
+	access :: "system.posix_acl_access"
+	size, status := linux.flistxattr(original.descriptor, nil)
+	if status == .EOPNOTSUPP {
+		_, query := linux.fgetxattr(original.descriptor, access, nil)
+		if query != .EOPNOTSUPP do return false
+		_, staged := linux.fgetxattr(replacement.descriptor, access, nil)
+		return staged == .EOPNOTSUPP
+	}
+	if status != .NONE do return false
+	names := memory.arena_allocate_bytes_uninitialized(arena, size, 1) or_return
+	if size > 0 {
+		count, read := linux.flistxattr(original.descriptor, names)
+		if read != .NONE || count != size do return false
+	}
+	has_access_list := false
+
+	for len(names) != 0 {
+		end := strings.index_byte(string(names), 0)
+		if end <= 0 do return false
+		name := string(names[:end])
+		if name == access || strings.has_prefix(name, "user.") {
+			if !copy_file_attribute(arena, original, replacement, cstring(raw_data(names))) do return false
+			if name == access do has_access_list = true
+		}
+		names = names[end + 1:]
+	}
+
+	if has_access_list do return true
+
+	// A default list from the staging directory must not grant new access.
+	_, query := linux.fgetxattr(original.descriptor, access, nil)
+	if query == .ENODATA {
+		removed := linux.fremovexattr(replacement.descriptor, access)
+		if removed != .NONE && removed != .ENODATA do return false
+	} else if query != .EOPNOTSUPP {
+		return false
+	}
+	_, staged := linux.fgetxattr(replacement.descriptor, access, nil)
+	return staged == query
+}
+
+@(private = "file")
+copy_file_metadata :: proc(arena: ^memory.Arena, original, replacement: os.File) -> bool {
+	before, after: linux.File_Status
+	if linux.file_status_fd(original.descriptor, &before) < 0 || linux.file_status_fd(replacement.descriptor, &after) < 0 do return false
+	if before.mode & 0o7000 != 0 do return false
+	if before.user_id != after.user_id || before.group_id != after.group_id {
+		if linux.fchown(replacement.descriptor, before.user_id, before.group_id) != .NONE do return false
+	}
+
+	// With an access list, the group bits are the mask for named users and groups.
+	if linux.fchmod(replacement.descriptor, transmute(linux.Mode)(before.mode & 0o777)) != .NONE do return false
+	return copy_file_attributes(arena, original, replacement)
+}

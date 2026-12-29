@@ -7,6 +7,7 @@ Iterator_Expansion :: struct {
 	caller_file:   File_Id,
 	caller_module: Module_Id,
 	caller_scope:  Scope_Id,
+	caller_exits:  ^Expansion_Exits,
 	bindings:      Saved_Nested_Scope,
 	loop: u32,
 	receiver_type: Type_Id,
@@ -43,7 +44,7 @@ check_iterator :: proc(bc: ^Body_Checker, node: u32, receiver_type: Type_Id) -> 
 		name  = node_tok_text(p, bc.file_index, token)
 	}
 	symbol := u32(0)
-	if named && (file.ast.nodes[loop.d].kind == .Expr_Selector || body_find_local_binding(bc, name) >= 0) {
+	if named && (file.ast.nodes[loop.d].kind == .Expr_Selector || local_reference(p, bc, name).kind != .None) {
 		saved    := bc.callee
 		bc.callee = {file = bc.file_index, node = loop.d}
 		errors   := p.error_count
@@ -102,17 +103,31 @@ check_iterator :: proc(bc: ^Body_Checker, node: u32, receiver_type: Type_Id) -> 
 	}
 	if (loop.flags & parser.NODE_FLAG_BY_REF) != 0 do iterator.flags |= 1
 	if (loop.flags & parser.NODE_FLAG_REVERSE) != 0 do iterator.flags |= 2
+	selection: Group_Constraint
+	group: ^Group_Constraint
 	if p.symbols[symbol].kind == .Proc_Group {
+		group = &selection
 		// Code and flags have fixed types. Their source location is the loop.
 		nodes := [loop.b, node, node]
 		types := [receiver_type, TYPE_CODE, TYPE_FOR_FLAGS]
 		contextual: [3]Argument_Context
-		winner, found := select_group_member(bc, symbol, node, nodes, types, contextual, &iterator)
+		inspection: Argument_Inspection = ---
+		begin_argument_inspection(bc, &inspection, token)
+		defer end_argument_inspection(bc, &inspection)
+		if receiver_type == TYPE_INVALID {
+			ready: bool
+			contextual[0], types[0], ready = inspect_group_argument(bc, loop.b, p.error_count)
+			if !ready do return true
+		}
+		// Probes clear place annotations. Let each probe check array addressability again.
+		if p.types[receiver_type].kind == .Array do iterator.receiver_type = TYPE_INVALID
+		winner, found := select_group_member(bc, symbol, node, nodes, types, contextual, &selection, &iterator)
 		if !found do return true
+		iterator.receiver_type = receiver_type
 		symbol = winner
 	}
 	errors := p.error_count
-	result := expand_macro_call(bc, symbol, node, &iterator)
+	result := expand_macro_call(bc, symbol, node, &iterator, group = group)
 	if result == TYPE_VOID && !iterator.inserted && errors == p.error_count && !bc.hit_polymorphic_call {
 		program_error(p, bc.file_index, token, "the iterator must insert its body", "E6235")
 	}
@@ -147,28 +162,102 @@ insert_iterator_body :: proc(bc: ^Body_Checker, node: u32) -> bool {
 	// statement list header so a single do statement also has a parent.
 	target, root, ok := clone_subtree_for_expand(p, iterator.caller_file, iterator.loop, bc.file_index, statement.token)
 	if !ok do return true
+	traversal  := isolate_expansion_exits(bc)
+	_, entered := body_enter_lexical_scope(bc, iterator.caller_scope, target, iterator.caller_module)
+	if !entered {
+		restore_expansion_exits(bc, &traversal)
+		return true
+	}
 	header := &p.files[target].ast.nodes[root]
 	body   := header.d if header.kind == .Stmt_For else header.c
 	header^ = parser.Ast_Node {kind = .Stmt_Block, token = header.token, a = body}
+	p.files[target].iterator_body = true
+	labels := iterator.caller_exits.targets.labels
+	if labels.count != 0 {
+		label := labels.items[labels.count - 1]
+		if label.file == iterator.caller_file && label.node == iterator.loop do p.files[target].iterator_label = label.name
+	}
 	file.node_symbols[node] = u32(target) + 1
-	saved_file      := bc.file_index
-	saved_module    := bc.module_index
-	saved_scope     := bc.current_scope
-	saved_bindings  := save_compile_bindings(p)
-	bc.file_index    = target
-	bc.module_index  = iterator.caller_module
-	bc.current_scope = iterator.caller_scope
-	bc.iterator      = iterator.parent
+	saved_file        := bc.file_index
+	saved_module      := bc.module_index
+	saved_bindings    := save_compile_bindings(p)
+	bc.file_index      = target
+	bc.module_index    = iterator.caller_module
+	saved_prefix      := bc.constant_prefix
+	bc.constant_prefix = nil
+	bc.iterator        = iterator.parent
+	restore_expansion_exits(bc, iterator.caller_exits)
+	caller_loop     := bc.closure_loop
+	bc.closure_loop  = traversal.targets.closure_loop
+	caller_dead     := bc.closure_dead
+	bc.closure_dead |= traversal.targets.closure_dead
+	base := bc.closure_depth_base
+	bc.loop_depth += 1
+	// Only the nearest traversal loop is visible through the caller's iterator label.
+	labelled := p.files[target].iterator_label != "" && bc.closure_loop != nil
+	if labelled {
+		label       := &bc.labels.items[labels.count - 1]
+		label.file   = bc.closure_loop.file
+		label.node   = bc.closure_loop.node
+		label.active = true
+	}
+	if bc.closure_loop != nil do bc.closure_depth_base = bc.closure_loop.depth - bc.loop_depth
 	restore_compile_bindings(p, &iterator.bindings)
-	body_push_scope(bc)
 	if iterator.value_name != "_" do body_binding_push(bc, Scope_Binding { name = iterator.value_name, local_id = value, depth = bc.scope_depth, scope_id = bc.current_scope })
 	if iterator.index_name != "_" do body_binding_push(bc, Scope_Binding { name = iterator.index_name, local_id = index, depth = bc.scope_depth, scope_id = bc.current_scope })
 	check_stmt(bc, body)
 	body_pop_scope(bc)
+	if labelled {
+		label       := &bc.labels.items[labels.count - 1]
+		label.file   = iterator.caller_file
+		label.node   = iterator.loop
+		label.active = false
+	}
+	bc.closure_depth_base = base
+	bc.closure_loop       = caller_loop
+	bc.closure_dead       = caller_dead
+	bc.loop_depth        -= 1
+	// Nested labels can grow the caller's stacks and move their storage.
+	iterator.caller_exits^ = isolate_expansion_exits(bc)
+	restore_expansion_exits(bc, &traversal)
 	restore_compile_bindings(p, &saved_bindings)
-	bc.iterator      = iterator
-	bc.current_scope = saved_scope
-	bc.module_index  = saved_module
-	bc.file_index    = saved_file
+	bc.iterator        = iterator
+	bc.constant_prefix = saved_prefix
+	bc.module_index    = saved_module
+	bc.file_index      = saved_file
 	return true
+}
+
+Expansion_Exits :: struct {
+	closure_return:  Closure_Return_Target,
+	targets:         Jump_Targets,
+	proc_type:       Type_Id,
+	default_returns: Default_Returns,
+	in_yield_block:  bool,
+	defer_depth:     u32,
+}
+
+isolate_expansion_exits :: proc(bc: ^Body_Checker) -> Expansion_Exits {
+	// An inserted body restores its caller's exit frame even at nonzero expansion depth.
+	previous     := bc.closure_return
+	caller_scope := bc.scope_depth - 1
+	if previous.depth != 0 && previous.scope == caller_scope do caller_scope = previous.caller_scope
+	bc.closure_return = {depth = bc.expand_depth + 1, scope = bc.scope_depth, .caller_scope}
+	return {
+		closure_return  = previous,
+		targets         = isolate_jump_targets(bc),
+		proc_type       = bc.proc_type,
+		default_returns = bc.default_returns,
+		in_yield_block  = bc.in_yield_block,
+		defer_depth     = bc.defer_depth,
+	}
+}
+
+restore_expansion_exits :: proc(bc: ^Body_Checker, exits: ^Expansion_Exits) {
+	bc.closure_return = exits.closure_return
+	restore_jump_targets(bc, &exits.targets)
+	bc.proc_type       = exits.proc_type
+	bc.default_returns = exits.default_returns
+	bc.in_yield_block  = exits.in_yield_block
+	bc.defer_depth     = exits.defer_depth
 }

@@ -1,0 +1,530 @@
+#module checker
+
+#import "std:collections"
+#import "std:memory"
+#import "../backend"
+
+ABI_EIGHTBYTES_IN_MEMORY :: u8(0xFF)
+
+Abi_Eightbyte_Class :: enum u8 {
+	No_Class = 0,
+	Integer  = 1,
+	Float    = 2,
+	Memory   = 3,
+}
+
+Abi_Eightbytes :: struct {
+	classes: [2]Abi_Eightbyte_Class,
+	sizes:   [2]u8,
+	count:   u8, // 0 = empty, 1..2 = register eightbytes, ABI_EIGHTBYTES_IN_MEMORY = memory
+}
+
+abi_merge_eightbyte_classes :: proc(left: Abi_Eightbyte_Class, right: Abi_Eightbyte_Class) -> Abi_Eightbyte_Class {
+	if left == right do return left
+	if left == .No_Class do return right
+	if right == .No_Class do return left
+	if left == .Memory || right == .Memory do return .Memory
+	if left == .Integer || right == .Integer do return .Integer
+	return .Float
+}
+
+@(private = "file")
+Abi_Eightbyte_Part :: struct {
+	type_id:  Type_Id,
+	offset:   u32,
+	overlaps: bool,
+}
+
+@(private = "file")
+Abi_Eightbyte_Walk :: enum u8 { Complete, Memory, Storage }
+
+// Pending parts use the same walk for records, variants and arrays. Only paths that can share storage need a table.
+@(private = "file")
+abi_classify_eightbyte_fields :: proc(program: ^Program, type_id: Type_Id, classes: ^[2]Abi_Eightbyte_Class) -> Abi_Eightbyte_Walk {
+	first: [8]Abi_Eightbyte_Part = ---
+	pending := walk_stack_make(first)
+	defer collections.stack_release(&pending)
+	visited := collections.map_make(u64, bool, 0, pending.allocator)
+	defer collections.map_destroy(&visited)
+	if !collections.stack_push(&pending, Abi_Eightbyte_Part { .type_id }) do return .Storage
+
+	for pending.count != 0 {
+		pending.count -= 1
+		part     := pending.items[pending.count]
+		resolved := type_unwrap_distinct(program, part.type_id)
+		info     := &program.types[resolved]
+		if info.size == 0 do continue
+
+		offset   := part.offset
+		overlaps := part.overlaps || info.is_raw_union || info.has_placed_fields || info.kind == .Union
+		if overlaps {
+			key := (u64(resolved) << 32) | u64(offset)
+			if collections.map_has(&visited, key) do continue
+			if collections.map_set(&visited, key, true) != .None do return .Storage
+		}
+
+		switch info.kind {
+		case .Struct, .Tuple, .Union:
+			variants := info.kind == .Union
+			if variants {
+				tag := info.kind_data.union_tag
+				if tag.size != 0 {
+					position := offset + tag.offset
+					if position % tag.size != 0 || position + tag.size > 16 do return .Memory
+					classes[position / 8] = abi_merge_eightbyte_classes(classes[position / 8], .Integer)
+				}
+			}
+
+			for index := info.field_count; index != 0; index -= 1 {
+				field := &program.fields[info.first_field + index - 1]
+				if program.types[field.type_id].size == 0 do continue
+				position := offset if variants else offset + field.offset
+				if !collections.stack_push(&pending, Abi_Eightbyte_Part { type_id = field.type_id, offset = position, .overlaps }) do return .Storage
+			}
+		case .Array:
+			element_size := program.types[info.element_type].size
+			if element_size == 0 do continue
+
+			for index := info.array_length; index != 0; index -= 1 {
+				position := offset + (index - 1) * element_size
+				if !collections.stack_push(&pending, Abi_Eightbyte_Part { type_id = info.element_type, offset = position, .overlaps }) do return .Storage
+			}
+		case:
+			if !abi_classify_eightbyte_leaf(info, offset, classes) do return .Memory
+		}
+	}
+
+	return .Complete
+}
+
+@(private = "file")
+abi_classify_eightbyte_leaf :: proc(info: ^Type_Info, byte_offset: u32, classes: ^[2]Abi_Eightbyte_Class) -> bool {
+	size       := info.size
+	alignment  := info.size
+	class      := Abi_Eightbyte_Class.Integer
+	both_parts := false
+
+	switch info.kind {
+	case .Bool, .Int, .Enum, .Bit_Set, .Bit_Field:
+		both_parts = size == 16
+	case .Pointer, .Rawptr, .Proc, .Cstring, .Typeid:
+		size      = 8
+		alignment = 8
+	case .Rel_Pointer, .Rel_Slice:
+		alignment  = info.align
+		both_parts = (byte_offset + size - 1) / 8 != byte_offset / 8
+	case .Float:
+		class = .Float
+	case .Slice, .String, .Any, .Closure:
+		size       = 16
+		alignment  = 16
+		both_parts = true
+	case:
+		return false
+	}
+
+	if byte_offset % alignment != 0 || byte_offset + size > 16 do return false
+	part         := byte_offset / 8
+	classes[part] = abi_merge_eightbyte_classes(classes[part], class)
+	if both_parts do classes[1] = abi_merge_eightbyte_classes(classes[1], class)
+	return true
+}
+
+// Classify a value by the System V eightbyte rule.
+@(require_results)
+abi_classify_eightbytes :: proc(program: ^Program, type_id: Type_Id) -> (Abi_Eightbytes, bool) {
+	result: Abi_Eightbytes
+	size := program.types[type_id].size if type_id_valid(program, type_id) && type_id != TYPE_VOID else u32(0)
+	if size == 0 {
+		result.count = 0
+		return result, true
+	}
+	if size > 16 {
+		result.classes[0] = .Memory
+		result.count      = ABI_EIGHTBYTES_IN_MEMORY
+		return result, true
+	}
+	classes := [2]Abi_Eightbyte_Class {.No_Class, .No_Class}
+	walk    := abi_classify_eightbyte_fields(program, type_id, &classes)
+	if walk == .Storage do return {}, false
+	if walk == .Memory {
+		result.classes[0] = .Memory
+		result.count      = ABI_EIGHTBYTES_IN_MEMORY
+		return result, true
+	}
+	eightbyte_count := u8(2) if size > 8 else u8(1)
+	if eightbyte_count == 2 && classes[1] == .No_Class {
+		eightbyte_count = 1
+	}
+	if classes[0] == .No_Class {
+		if eightbyte_count == 1 {
+			result.count = 0
+			return result, true
+		}
+		result.classes[0] = .Memory
+		result.count      = ABI_EIGHTBYTES_IN_MEMORY
+		return result, true
+	}
+	result.classes[0] = classes[0]
+	result.classes[1] = classes[1] if eightbyte_count == 2 else .No_Class
+	result.sizes[0]   = u8(8) if size > 8 else u8(size)
+	result.sizes[1]   = u8(size - 8) if eightbyte_count == 2 else u8(0)
+	result.count      = eightbyte_count
+	return result, true
+}
+
+abi_eightbytes_fit :: proc(info: Abi_Eightbytes, int_used: u32, max_int: u32, flt_used: u32, max_flt: u32) -> bool {
+	if info.count != 1 && info.count != 2 do return false
+	needed_int := u32(0)
+	needed_flt := u32(0)
+
+	for index in u8(0)..<info.count {
+		if info.classes[index] == .Float {
+			needed_flt += 1
+		} else {
+			needed_int += 1
+		}
+	}
+
+	return int_used + needed_int <= max_int && flt_used + needed_flt <= max_flt
+}
+
+abi_power_of_two_in_register :: proc(program: ^Program, type_id: Type_Id) -> bool {
+	if !type_id_valid(program, type_id) || type_id == TYPE_VOID do return false
+	if program.types[type_unwrap_distinct(program, type_id)].kind == .Rel_Slice do return false
+	size := program.types[type_id].size
+	return size == 1 || size == 2 || size == 4 || size == 8
+}
+
+Abi_Result_Kind :: enum u8 { Unresolved, Empty, Scalar, Aggregate, Indirect, Impossible, Storage }
+
+Abi_Result :: struct {
+	kind:  Abi_Result_Kind,
+	parts: Abi_Eightbytes,
+	// The source field of a refusal, and the reason it cannot cross the call.
+	field:   u32,
+	failure: string,
+}
+
+// Classify the transport only. The selector assigns the parts to registers and lays out the frame.
+abi_result :: proc(program: ^Program, descriptor: ^Abi_Descriptor, signature: ^Type_Info) -> Abi_Result {
+	results := signature.kind_data.procedure_returns
+	if results.type_id == TYPE_VOID do return { kind = .Empty }
+	if !type_id_valid(program, results.type_id) || !program.types[results.type_id].layout_done do return {}
+	size := program.types[results.type_id].size
+	if size == 0 do return { kind = .Empty }
+
+	source := results.first_field
+	if results.count > 1 {
+		nonempty := false
+
+		for index in results.first_field..<results.first_field + results.count {
+			if program.types[program.fields[index].type_id].size == 0 do continue
+			if nonempty && descriptor.indirect_return_mode == .None {
+				return {kind = .Impossible, field = index, failure = "a second nonempty result requires an indirect result address"}
+			}
+			if !nonempty do source = index
+			nonempty = true
+		}
+	}
+
+	if descriptor.indirect_return_mode != .Dedicated_Register {
+		if results.count == 1 && backend.is_scalar_type(program, results.type_id) {
+			floating := type_is_float(program, results.type_id)
+			count    := descriptor.float_return_count if floating else descriptor.integer_return_count
+			if count == 0 {
+				return { kind = .Impossible, field = source, failure = "the scalar result needs a floating-point return register" if floating else "the scalar result needs an integer return register" }
+			}
+			part := Abi_Eightbyte_Class.Float if floating else Abi_Eightbyte_Class.Integer
+			return {kind = .Scalar, parts = {classes = {part}, sizes = {u8(size)}, count = 1}}
+		}
+
+		// With the hidden-pointer convention, multiple source results use the tuple in memory.
+		if results.count == 1 || descriptor.indirect_return_mode == .None {
+			if descriptor.aggregate_rule == .SysV_Eightbyte && program.types[type_unwrap_distinct(program, results.type_id)].kind != .Rel_Slice {
+				parts := abi_classify_eightbytes(program, results.type_id) or { return { kind = .Storage, field = source } }
+				if abi_eightbytes_fit(parts, 0, u32(descriptor.integer_return_count), 0, u32(descriptor.float_return_count)) {
+					return {kind = .Aggregate, .parts}
+				}
+			} else if descriptor.aggregate_rule == .Power_Of_Two_Or_Indirect && descriptor.integer_return_count != 0 &&
+			abi_power_of_two_in_register(program, results.type_id) {
+				return {kind = .Aggregate, parts = {classes = {.Integer}, sizes = {u8(size)}, count = 1}}
+			}
+		}
+	}
+
+	failure := ""
+	switch descriptor.indirect_return_mode {
+	case .None:
+		failure = "the aggregate result needs an indirect result address"
+	case .Hidden_First_Integer_Argument:
+		if descriptor.integer_argument_count == 0 do failure = "the result address needs a first integer argument register"
+	case .Dedicated_Register:
+		if descriptor.integer_argument_count != 0 || descriptor.float_argument_count != 0 {
+			failure = "a dedicated result address requires a stack argument block"
+		}
+	}
+	if len(failure) == 0 && descriptor.indirect_return_in_return_register && descriptor.integer_return_count == 0 {
+		failure = "the result address needs an integer return register for its mirror"
+	}
+	if len(failure) != 0 do return { kind = .Impossible, field = source, .failure }
+	return {kind = .Indirect}
+}
+
+@(private)
+abi_builtin_signature :: proc(program: ^Program, id: Abi_Id) -> bool {
+	for builtin in program.abi_convention_ids {
+		if id == builtin do return true
+	}
+
+	return false
+}
+
+@(private)
+abi_signature_needs_check :: proc(program: ^Program, id: Abi_Id, convention: Calling_Convention) -> bool {
+	if u32(id) >= program.abi_descriptor_count || id == program.abi_convention_ids[int(convention)] do return false
+	return program.abi_descriptors[id].architecture == .X86_64 && !abi_builtin_signature(program, id)
+}
+
+Abi_Pending_Signature :: struct {
+	type_id: Type_Id,
+	owner:   Type_Id,
+	layout:  Type_Id,
+	closure_environment: bool,
+}
+
+Abi_Probe_Signatures :: struct {
+	first:    u32,
+	observed: collections.Stack(Type_Id),
+}
+
+// A speculative check can borrow an older layout without taking ownership of its fields.
+Abi_Signature_Scope :: struct {
+	first:       u32,
+	layout:      Type_Id,
+	layout_type: Type_Id,
+	probe:       ^Abi_Probe_Signatures,
+}
+
+@(private)
+abi_signature_scope_begin :: proc(program: ^Program, probe: ^Abi_Probe_Signatures = nil) -> Abi_Signature_Scope {
+	saved := program.abi_signature_scope
+	program.abi_signature_scope = { first = program.type_count, probe = probe if probe != nil else saved.probe }
+	return saved
+}
+
+@(private)
+abi_probe_observe_layout :: proc(program: ^Program, type_id: Type_Id) {
+	// A repeated query can reuse a layout without creating another signature.
+	probe := program.abi_signature_scope.probe
+	if probe == nil || u32(type_id) >= probe.first do return
+	pending := &program.abi_pending_signatures
+
+	for entry in pending.data[:pending.count] {
+		if u32(entry.owner) >= probe.first do continue
+		if entry.owner != type_id && entry.layout != type_id && entry.type_id != type_id do continue
+		if !abi_probe_observe_signature(program, probe, entry.type_id) do return
+	}
+}
+
+@(private = "file")
+abi_probe_observe_signature :: proc(program: ^Program, probe: ^Abi_Probe_Signatures, type_id: Type_Id) -> bool {
+	if abi_probe_observed(probe, type_id) || collections.stack_push(&probe.observed, type_id) do return true
+	abi_classification_storage_error(program, program.place_file, program.place_token)
+	return false
+}
+
+@(private = "file")
+abi_probe_observed :: proc(probe: ^Abi_Probe_Signatures, type_id: Type_Id) -> bool {
+	if probe == nil do return false
+
+	for observed in probe.observed.items[:probe.observed.count] {
+		if observed == type_id do return true
+	}
+
+	return false
+}
+
+@(private)
+abi_signature_layout_borrowed :: proc(program: ^Program) -> bool {
+	scope := program.abi_signature_scope
+	return scope.layout != TYPE_INVALID && u32(scope.layout) < scope.first
+}
+
+@(private = "file")
+Abi_Signature_Status :: enum u8 { Pending, Valid, Invalid }
+
+@(private)
+abi_signature_fields_pending :: proc(program: ^Program, fields: []Signature_Field) -> bool {
+	for field in fields {
+		if type_id_valid(program, field.type_id) && !program.types[field.type_id].layout_done do return true
+	}
+
+	return false
+}
+
+@(private)
+abi_signature_check_or_defer :: proc(program: ^Program, type_id: Type_Id, closure_environment: bool) -> bool {
+	scope := program.abi_signature_scope
+	owner := scope.layout if scope.layout != TYPE_INVALID else type_id
+	if !abi_signature_layout_borrowed(program) {
+		switch abi_signature_validate(program, &program.types[type_id], closure_environment) {
+		case .Valid: return true
+		case .Invalid: return false
+		case .Pending:
+		}
+	}
+	pending := &program.abi_pending_signatures
+	pending.allocator = memory.arena_allocator(program.arena)
+	if collections.array_append(pending, Abi_Pending_Signature { .type_id, .owner, layout = scope.layout_type, .closure_environment }) != .None {
+		abi_classification_storage_error(program, program.place_file, program.place_token)
+		return false
+	}
+	if scope.probe != nil && u32(owner) < scope.probe.first do return abi_probe_observe_signature(program, scope.probe, type_id)
+	return true
+}
+
+@(private)
+Abi_Signature_Finish :: enum u8 { Sweep, Probe, Constraint }
+
+// Only the coordinator queues source signatures. Closure entries borrow their parameter and result locations.
+@(private)
+abi_signatures_finalize :: proc(program: ^Program, first: u32, finish: Abi_Signature_Finish = .Sweep) -> bool {
+	if program.parallel_mode do return true
+	pending := &program.abi_pending_signatures
+	scope   := program.abi_signature_scope
+	if finish != .Sweep {
+		// Completing a layout can append checks or run a nested probe. Earlier checks keep their owner's lifetime.
+		for index := 0; index < pending.count; index += 1 {
+			if program.table_full || declaration_type_blocked(program) do break
+			entry := pending.data[index]
+			if u32(entry.type_id) >= first && u32(entry.owner) >= scope.first do ensure_abi_signature_layouts(program, entry.type_id)
+		}
+	}
+	keep  := 0
+	valid := true
+
+	for entry in pending.data[:pending.count] {
+		if u32(entry.owner) < scope.first {
+			if finish == .Probe && abi_probe_observed(scope.probe, entry.type_id) &&
+			abi_pending_signature_status(program, entry, borrowed = true) != .Valid do valid = false
+		} else if u32(entry.type_id) >= first {
+			status := abi_pending_signature_status(program, entry, borrowed = false)
+			if status == .Valid do continue
+			if status == .Invalid || finish != .Sweep {
+				// Only the owner can retire a failed or unfinished signature.
+				program.types[entry.type_id].kind = .Invalid
+				valid = false
+				continue
+			}
+		}
+		pending.data[keep] = entry
+		keep += 1
+	}
+
+	pending.count = keep
+	return valid
+}
+
+@(private = "file")
+abi_pending_signature_status :: proc(program: ^Program, entry: Abi_Pending_Signature, borrowed: bool) -> Abi_Signature_Status {
+	if program.table_full || declaration_type_blocked(program) do return .Pending
+	saved: Suppressed_Errors
+	if borrowed do saved = suppress_begin(program, keep_syntax = true)
+	defer if borrowed do _ = suppress_end(program, saved)
+	return abi_signature_validate(program, &program.types[entry.type_id], entry.closure_environment)
+}
+
+@(private = "file")
+abi_signature_validate :: proc(program: ^Program, signature: ^Type_Info, closure_environment: bool) -> Abi_Signature_Status {
+	if signature.kind_data.procedure_returns.type_id == TYPE_INVALID do return .Valid
+	descriptor := &program.abi_descriptors[signature.abi_id]
+	parameters := program.fields[signature.first_field:signature.first_field + signature.field_count]
+
+	for parameter in parameters {
+		if type_id_valid(program, parameter.type_id) && !program.types[parameter.type_id].layout_done do return .Pending
+	}
+
+	result := abi_result(program, descriptor, signature)
+	if result.kind == .Unresolved do return .Pending
+	if result.kind == .Storage || result.kind == .Impossible {
+		file, token := abi_signature_field_place(program, signature, &program.fields[result.field])
+		if result.kind == .Storage do abi_classification_storage_error(program, file, token)
+		else do program_error(program, file, token, result.failure, "E6193")
+		return .Invalid
+	}
+
+	integer_count := u32(descriptor.integer_argument_count)
+	float\ _count := u32(descriptor.float_argument_count)
+	shared        := descriptor.slot_pairing == .Shared
+	slot := u32(1) if result.kind == .Indirect && descriptor.indirect_return_mode == .Hidden_First_Integer_Argument else u32(0)
+	if closure_environment do slot += 1
+	valid := true
+
+	for &parameter in parameters {
+		if .C_Vararg in parameter.flags {
+			failure := ""
+			switch descriptor.variadic_arguments_rule {
+			case ABI_VARIADIC_VECTOR_COUNT:
+				if shared || integer_count + float_count == 0 {
+					failure = "the variadic vector count requires independent argument registers"
+				} else if abi_variadic_count_overlaps_arguments(descriptor) {
+					failure = "the variadic vector count overlaps an integer argument register"
+				}
+			case .Win64_Shadow_Mirror:
+				if !shared || integer_count + float_count == 0 {
+					failure = "the variadic float mirror requires shared argument registers"
+				} else if slot < integer_count && float_count < integer_count {
+					failure = "the variadic float mirror requires an integer and a float register in each shared register slot"
+				}
+			case .None:
+				// The syntax check reports a missing variadic rule.
+			}
+			if len(failure) != 0 {
+				file, token := abi_signature_field_place(program, signature, &parameter)
+				program_error(program, file, token, failure, "E6195")
+				valid = false
+			}
+			break
+		}
+		if shared && slot >= float_count && slot < integer_count && type_is_float(program, parameter.type_id) {
+			file, token := abi_signature_field_place(program, signature, &parameter)
+			program_error(program, file, token, "the floating-point parameter has no register in its shared slot", "E6194")
+			valid = false
+		}
+		slot += 1
+	}
+
+	return .Valid if valid else .Invalid
+}
+
+// A synthetic field can borrow the position of another field in its signature.
+@(private = "file")
+abi_signature_field_place :: proc(program: ^Program, signature: ^Type_Info, field: ^Field_Info) -> (File_Id, u32) {
+	if field.name_token != 0 do return field.file_index, field.name_token
+	results := signature.kind_data.procedure_returns
+
+	for candidate in program.fields[signature.first_field:signature.first_field + signature.field_count] {
+		if candidate.name_token != 0 do return candidate.file_index, candidate.name_token
+	}
+
+	for candidate in program.fields[results.first_field:results.first_field + results.count] {
+		if candidate.name_token != 0 do return candidate.file_index, candidate.name_token
+	}
+
+	owner := results.metadata & ~PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS
+	if owner != 0 && owner < program.symbol_count {
+		symbol := &program.symbols[owner]
+		if u32(symbol.file_index) < program.file_count {
+			source := program.files[symbol.file_index]
+			if symbol.decl_node < source.ast.node_count do return symbol.file_index, source.ast.nodes[symbol.decl_node].token
+		}
+	}
+	return program.place_file, program.place_token
+}
+
+@(private)
+@(cold)
+abi_classification_storage_error :: proc(program: ^Program, file: File_Id, token: u32) {
+	storage_error(program, file, token, "the checker cannot store the calling convention classification", "E5004")
+}

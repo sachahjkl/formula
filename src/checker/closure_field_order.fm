@@ -1,0 +1,213 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:slice"
+#import "std:sort"
+
+Closure_Field_Position :: struct {
+	caller, callee: u32,
+}
+
+Closure_Field_Order :: struct {
+	element:         Type_Id,
+	pinned, changed: bool,
+	offsets:         collections.Stack(u32),
+	positions:       collections.Map(u32, Closure_Field_Position),
+}
+
+// Exact reads and forwarding preserve slot identity under any permutation.
+closure_forwards_callback_slots :: proc(p: ^Program, symbol: u32, steps: []Closure_Deferred_Step) -> bool {
+	declaration := &p.symbols[symbol]
+	if closure_entry(p, declaration) != nil do return false
+	signature := &p.types[declaration.type_id]
+	results   := signature.kind_data.procedure_returns
+	if results.count != 1 do return false
+	result  := type_unwrap_distinct(p, p.fields[results.first_field].type_id)
+	element := result
+	if p.types[result].kind == .Pointer do element = type_unwrap_distinct(p, p.types[result].element_type)
+	if !closure_callable_kind(p.types[element].kind) do return false
+	first := declaration.kind_data.procedure.first_local
+
+	for index in signature.first_field..<signature.first_field + signature.field_count {
+		type_id := p.fields[index].type_id
+		if !closure_value_type(p, type_id) do continue
+		layout := &p.types[type_unwrap_distinct(p, type_id)]
+		if layout.kind != .Pointer || type_unwrap_distinct(p, layout.element_type) != element do return false
+	}
+
+	recursive := false
+
+	for step in steps {
+		if step.expansion_depth != 0 do return false
+		file := p.files[step.file]
+		#partial switch step.kind {
+		case .If, .If_Arm, .Pending, .Return_End:
+		case .Call:
+			if step.source != symbol || file.ast.nodes[step.node].kind != .Expr_Call ||
+			file.node_symbols[step.node] != symbol do return false
+			recursive = true
+		case .Snapshot, .Return_Value:
+			node := step.source if step.kind == .Snapshot else step.node
+			if node == parser.NO_NODE do continue
+			type_id := file.node_types[node]
+			if !closure_value_type(p, type_id) do continue
+			expression := file.ast.nodes[node]
+			if expression.kind == .Expr_Call && file.node_symbols[node] == symbol do continue
+			// A dereference has zero displacement. An index or a dereference
+			// through another expression does not prove a read of one parameter slot.
+			if expression.kind == .Expr_Deref {
+				node       = expression.a
+				expression = file.ast.nodes[node]
+			}
+			if expression.kind != .Expr_Ident || file.node_symbols[node] < LOCAL_SYMBOL_BASE do return false
+			local := file.node_symbols[node] - LOCAL_SYMBOL_BASE
+			if local < first || local - first >= signature.field_count do return false
+			pointer := &p.types[type_unwrap_distinct(p, file.node_types[node])]
+			if pointer.kind != .Pointer || type_unwrap_distinct(p, pointer.element_type) != element do return false
+		case:
+			return false
+		}
+	}
+
+	return recursive
+}
+
+// All uses of one address must agree on its width. A slice, an indirect alias or
+// a pointer to the record makes the physical relation between its fields observable.
+@(private = "file")
+closure_collect_field :: proc(bc: ^Body_Checker, order: ^Closure_Field_Order, offset: u32, element: Type_Id) -> bool {
+	if order.pinned do return true
+	if element == TYPE_INVALID || (order.element != TYPE_INVALID && order.element != element) {
+		order.pinned = true
+		return true
+	}
+	if order.element == TYPE_INVALID {
+		order.element = element
+		order.offsets.allocator   = memory.growing_arena_allocator(bc.closure_scratch)
+		order.positions.allocator = order.offsets.allocator
+	}
+	if collections.map_has(&order.positions, offset) do return true
+	if collections.map_set(&order.positions, offset, Closure_Field_Position {}) != .None {
+		closure_call_failure(bc)
+		return false
+	}
+	return closure_transfer_push(bc, &order.offsets, offset)
+}
+
+@(private = "file")
+closure_order_fields :: proc(bc: ^Body_Checker, order: ^Closure_Field_Order) -> bool {
+	if order.pinned || order.offsets.count < 2 do return true
+	original        := order.offsets.items[:order.offsets.count]
+	sorted, failure := slice.clone(original, order.offsets.allocator)
+	if failure != .None {
+		closure_call_failure(bc)
+		return false
+	}
+	sort.heap_sort(sorted, proc(left, right: u32) -> bool { return left < right })
+	width := bc.program.types[order.element].size
+
+	for index in 1..<len(sorted) {
+		if sorted[index] - sorted[index - 1] < width do return true
+	}
+
+	for offset, index in original {
+		slot := sorted[index]
+		collections.get_ptr(&order.positions, slot).caller   = offset
+		collections.get_ptr(&order.positions, offset).callee = slot
+		if offset != slot do order.changed = true
+	}
+
+	return true
+}
+
+@(private)
+closure_field_offset :: proc(arguments: ^Closure_Arguments, cell, offset: u32, returning: bool) -> u32 {
+	if int(cell) >= len(arguments.fields) || !arguments.fields[cell].changed do return offset
+	position, found := collections.map_get(&arguments.fields[cell].positions, offset)
+	if !found do return offset
+	return position.caller if returning else position.callee
+}
+
+// Only this call's private input graph changes coordinates. The caller and the
+// retained answers never share mutable addresses with it.
+@(private)
+closure_number_fields :: proc(bc: ^Body_Checker, arguments: ^Closure_Arguments, parameters: u32) -> bool {
+	if arguments.cell_count == 0 || arguments.ports.count - arguments.cell_count < 2 do return true
+	p      := bc.program
+	base   := closure_cell_base(p)
+	ports  := arguments.ports.items[:arguments.ports.count]
+	cells  := ports[arguments.ports.count - arguments.cell_count:]
+	orders := closure_call_slice(bc, Closure_Field_Order, len(cells))
+	if closure_transfer_refused(bc) do return false
+
+	for port, index in cells {
+		layout := &p.types[type_unwrap_distinct(p, port.type_id)]
+		orders[index].pinned = port.multiple || (layout.kind != .Struct && layout.kind != .Array) ||
+		layout.is_raw_union || layout.has_placed_fields || layout.is_soa
+	}
+
+	for port in ports {
+		list := port.aliases
+		if list == nil do continue
+		element := TYPE_INVALID
+		if port.position <= parameters && list.next == nil && list.span.repeat == nil && list.header == nil &&
+		list.entry == 0 && list.view == (Closure_View {}) && list.projection == nil {
+			layout := &p.types[type_unwrap_distinct(p, port.type_id)]
+			if layout.kind == .Pointer {
+				candidate := type_unwrap_distinct(p, layout.element_type)
+				if closure_callable_kind(p.types[candidate].kind) do element = candidate
+			}
+		}
+
+		for item := list; item != nil; item = item.next {
+			if item.header != nil {
+				if port.position > parameters && item.span.repeat != nil do orders[port.position - parameters - 1].pinned = true
+
+				for address := item.header; address != nil; address = address.next {
+					if address.local != NO_INDEX_U32 do orders[address.local - base].pinned = true
+				}
+			} else if item.local != NO_INDEX_U32 {
+				if !closure_collect_field(bc, &orders[item.local - base], item.offset, element) do return false
+			}
+		}
+	}
+
+	origins := arguments.origins.items[:arguments.origins.count]
+
+	for origin in origins {
+		if origin.position > parameters && origin.span.repeat != nil do orders[origin.position - parameters - 1].pinned = true
+	}
+
+	changed := false
+
+	for &order in orders {
+		if !closure_order_fields(bc, &order) do return false
+		changed |= order.changed
+	}
+
+	if !changed do return true
+	arguments.fields = orders
+
+	for port in ports {
+		if port.position > parameters {
+			cell := port.position - parameters - 1
+			if !orders[cell].changed do continue
+
+			for field := port.aliases; field != nil; field = field.next {
+				field.local = closure_field_offset(arguments, cell, field.local, false)
+			}
+		} else if address := port.aliases; address != nil && address.header == nil && address.local != NO_INDEX_U32 {
+			address.offset = closure_field_offset(arguments, address.local - base, address.offset, false)
+		}
+	}
+
+	for &origin in origins {
+		if origin.position <= parameters do continue
+		cell := origin.position - parameters - 1
+		if orders[cell].changed do origin.span = closure_point(closure_field_offset(arguments, cell, origin.span.first, false))
+	}
+
+	return true
+}

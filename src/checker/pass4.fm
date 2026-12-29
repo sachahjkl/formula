@@ -1,11 +1,11 @@
 #module checker
 
+#import "std:collections"
 #import "std:lang/lexer"
 // `check_program` orchestrator, `check_single_proc_body`, parallel Pass 4 workers,
 // and demand-driven BFS reachability checking.
 
 #import "std:memory"
-#import "std:threads"
 #import "std:lang/parser"
 #import "../trace"
 
@@ -40,12 +40,13 @@ U64_BIT_INDEX_MASK :: 63
 // procedures declared inside an active branch are visible to all module declarations regardless of source order.
 // Conditions that depend on `#run` or `#insert` defer to Pass 2c of `check_program`. A workspace calls it too: a
 // library such as std:strings declares its vector types in such a block.
-expand_top_level_when_blocks :: proc(p: ^Program) {
+expand_top_level_when_blocks :: proc(p: ^Program, wave: ^Declaration_Alias_Wave = nil) {
 	changes := walk_stack_make([]Condition_Alias_Change {})
 	p.condition_alias_changes = &changes
 	defer finish_condition_aliases(p)
 
 	for {
+		_ = pending_directives(p, wave)
 		when_expanded := false
 
 		for mi in 0..<int(p.module_count) {
@@ -66,15 +67,30 @@ expand_top_level_when_blocks :: proc(p: ^Program) {
 	}
 }
 
-pending_directives :: proc(p: ^Program) -> bool {
+pending_directives :: proc(p: ^Program, wave: ^Declaration_Alias_Wave = nil) -> bool {
+	if wave != nil {
+		for &module in wave.publishers do module = {}
+
+		wave.names.count = 0
+		wave.has_builtin_publishers = false
+	}
+	pending := false
+
 	for fi in u32(0)..<p.file_count {
 		f := p.files[fi]
-		if f.foreign_libraries_pending do return true
+		if f.foreign_libraries_pending {
+			if wave == nil do return true
+			pending = true
+		}
 		if !f.has_decl_insert && !f.has_decl_when do continue
-		if pending_directives_in_list(p, File_Id(fi), f.ast.nodes[f.ast.root].a) do return true
+		if wave != nil && wave.publishers[f.module_index].insertion do continue
+		if pending_directives_in_list(p, File_Id(fi), f.ast.nodes[f.ast.root].a, wave) {
+			if wave == nil do return true
+			pending = true
+		}
 	}
 
-	return false
+	return pending
 }
 
 // Resolves the declarations of the symbols from `sym_start`: their types, signatures and constants, then the `#insert`
@@ -82,19 +98,36 @@ pending_directives :: proc(p: ^Program) -> bool {
 // the procedure groups and the module selectors and the values of the constants. `check_program` and a workspace both
 // call it, so a workspace checks the declarations that a build checks. Before 2026-12-09 a workspace resolved the
 // symbols only: an `#insert` declaration and an `#if` block that waits for `#run` declared nothing there.
-resolve_declarations :: proc(p: ^Program, sym_start: u32) {
+resolve_declarations :: proc(p: ^Program, sym_start: u32) -> bool {
+	wave := declaration_alias_wave_begin(p)
+	if wave == nil do return false
+	defer declaration_alias_wave_end(p, wave)
+	return resolve_declaration_waves(p, sym_start, wave)
+}
+
+resolve_declaration_waves :: proc(p: ^Program, sym_start: u32, wave: ^Declaration_Alias_Wave) -> bool {
 	workspace := p.waiting_mode
+	pending   := pending_directives(p, wave)
 	// A list can request an unfinished constant before the first symbol wave.
 	p.waiting_mode = true
 	_ = bind_foreign_libraries(p)
-	p.waiting_mode = workspace || pending_directives(p)
+	p.waiting_mode = workspace || (pending && pending_directives(p))
 	retry         := p.waiting_mode && !workspace
 	if sym_start < p.symbol_count do resolve_symbol_range(p, sym_start)
 
+	fallback := false
+
 	for {
-		sym_before := p.symbol_count
-		expanded   := expand_declaration_wave(p, p.file_count)
-		bound      := bind_foreign_libraries(p)
+		sym_before   := p.symbol_count
+		wave.fallback = retry && !p.waiting_mode
+		expanded     := expand_with_builtin_aliases(p, wave, sym_before) if fallback else expand_declaration_wave(p, p.file_count)
+		wave.fallback = false
+		if p.table_full || check_builtin_alias_cycles(p, wave) do return false
+		if expanded {
+			_ = pending_directives(p, wave)
+			if retry do p.waiting_mode = true
+		}
+		bound := bind_foreign_libraries(p)
 		if p.symbol_count > sym_before do resolve_symbol_range(p, sym_before)
 		if workspace {
 			if !expanded && !bound do break
@@ -105,8 +138,16 @@ resolve_declarations :: proc(p: ^Program, sym_start: u32) {
 			resumed := workspace_retry_types(p, sym_before)
 			resumed += workspace_retry_constants(p, sym_before)
 			if p.waiting_mode {
-				if expanded || bound || resumed != 0 do continue
+				if expanded || bound || resumed != 0 {
+					fallback = false
+					continue
+				}
+				if !fallback && wave.has_builtin_publishers {
+					fallback = true
+					continue
+				}
 				// Only a closed build can conclude that no more names will arrive.
+				fallback       = false
 				p.waiting_mode = false
 				p.waiting_hit  = false
 				continue
@@ -134,6 +175,33 @@ resolve_declarations :: proc(p: ^Program, sym_start: u32) {
 			check_module_constant_initializer(p, sid)
 		}
 	}
+	return true
+}
+
+@(private = "file")
+expand_with_builtin_aliases :: proc(p: ^Program, wave: ^Declaration_Alias_Wave, symbol_limit: u32) -> bool {
+	buffer: [8]u32
+	released := walk_stack_make(buffer)
+	defer collections.stack_release(&released)
+	defer for symbol in released.items[:released.count] {
+		entry := &p.symbols[symbol]
+		if !entry.const_evaluated && entry.alias_target == 0 do entry.delivery += { .Type_Waited }
+	}
+	release_builtin_alias_waits(p, &released)
+	if released.count == 0 || p.table_full do return false
+
+	wave.fallback = true
+	defer wave.fallback = false
+	first := workspace_ready_constants(p, symbol_limit)
+	defer for symbol in first..<symbol_limit {
+		entry := &p.symbols[symbol]
+		if .Constant_Ready not_in entry.delivery do continue
+		entry.delivery -= {.Constant_Ready}
+		if !entry.const_evaluated && entry.alias_target == 0 do entry.delivery += { .Constant_Waited }
+	}
+	_     = workspace_retry_types(p, symbol_limit)
+	first = min(first, workspace_ready_constants(p, symbol_limit))
+	return !p.table_full && expand_declaration_wave(p, p.file_count)
 }
 
 @(private = "file")
@@ -243,6 +311,7 @@ check_defaults_and_global_values :: proc(p: ^Program, sym_start: u32, end := u32
 			if p.error_count > errors do sym.delivery += { .Failed }
 		} else if p.has_global_decls && sym.kind == .Global && !sym.is_polymorphic && !sym.is_static_local {
 			before := check_attempt_begin(p)
+			cycles := p.cycle_count
 			defer if p.error_count > before.errors do sym.delivery += { .Failed }
 			sym.delivery -= {.Value_Waited}
 			gf    := p.files[sym.file_index]
@@ -272,19 +341,20 @@ check_defaults_and_global_values :: proc(p: ^Program, sym_start: u32, end := u32
 					}
 					continue
 				}
-				if gdecl.a != parser.NO_NODE && !types_assignable(p, sym.type_id, gt) {
-					program_error_type(p, sym.file_index, error_place_node(gdecl.b), "value", gt, sym.type_id)
+				if gdecl.a != parser.NO_NODE {
+					_ = finish_initializer_conversion(&gbc, gdecl.b, sym.type_id, gt, before.errors, cycles, "value")
 					continue
 				}
-				checker_record_any_coercion(&gbc, gdecl.b, sym.type_id, gt)
-				if gdecl.a != parser.NO_NODE do continue
 				// A variable with no declared type took its type from the form of its value before the bodies
 				// (`infer_default_param_type`). A value of another type is an error: until 2026-12-10 it was converted to
 				// the type of that guess with no error, `int` for a form that the guess did not know.
 				// An untyped value has the type that it takes alone: `#insert "2.5"` is an `f64`.
+				if p.error_count == before.errors do check_default_integer(p, sym.file_index, gdecl.b, gt)
 				value_type := type_default_concrete(p, gt) if gt != TYPE_INVALID && type_is_untyped(p, gt) else gt
 				if !types_assignable(p, sym.type_id, value_type) {
 					program_error_name_type(p, sym.file_index, gdecl.token, "the type of ", sym.name, " is not known from its value of the type ", value_type, ": declare it", "E5102")
+				} else if sym.type_id == TYPE_ANY {
+					_ = finish_initializer_conversion(&gbc, gdecl.b, sym.type_id, gt, before.errors, cycles, "value")
 				}
 			}
 		}
@@ -318,6 +388,8 @@ check_typed_constant_value :: proc(p: ^Program, sid: u32, has_conversion: bool) 
 	f    := p.files[sym.file_index]
 	decl := f.ast.nodes[sym.decl_node]
 	if decl.kind != .Decl_Const || (decl.c | decl.d) != 0 || decl.b == parser.NO_NODE do return
+	// The run checks assignment before publishing its value. Reopening its scope can repeat specialization effects.
+	if f.ast.nodes[decl.b].kind == .Expr_Run && sym.const_evaluated do return
 	declared := TYPE_INVALID
 	if decl.a != parser.NO_NODE {
 		if sym.const_evaluated && sym.type_id == TYPE_INVALID do return
@@ -364,7 +436,12 @@ check_typed_constant_value :: proc(p: ^Program, sid: u32, has_conversion: bool) 
 // each `#add_context`, before constants (which may contain `#run` reading `context`) are evaluated. `check_program`
 // and a workspace both call it, before `resolve_declarations`.
 prepare_declarations :: proc(p: ^Program) -> bool {
-	expand_top_level_when_blocks(p)
+	{
+		wave := declaration_alias_wave_begin(p)
+		if wave == nil do return false
+		defer declaration_alias_wave_end(p, wave)
+		expand_top_level_when_blocks(p, wave)
+	}
 	build_context_type(p)
 	return p.types[p.context_type].layout_done && !p.table_full
 }
@@ -384,15 +461,14 @@ check_context_default_values :: proc(p: ^Program, retry := false) {
 			cbc: Body_Checker = ---
 			body_checker_init(&cbc, p, cd.file_index, p.files[cd.file_index].module_index, 0, 0)
 			before := check_attempt_begin(p)
+			cycles := p.cycle_count
 			actual := check_expr(&cbc, cd.value_node, cf.type_id)
 			if p.checking_workspace_value {
 				p.context_defaults[ci].waited = check_attempt_waited(p, before)
 				if p.context_defaults[ci].waited do continue
 				if cd.waited do p.workspace_progress = true
 			}
-			if actual != TYPE_INVALID && !types_assignable(p, cf.type_id, actual) {
-				program_error_type(p, cd.file_index, error_place_node(cd.value_node), "context default", actual, cf.type_id)
-			}
+			_ = finish_initializer_conversion(&cbc, cd.value_node, cf.type_id, actual, before.errors, cycles, "context default")
 		}
 	}
 }
@@ -428,7 +504,7 @@ check_program :: proc(p: ^Program, check_steps: ^Check_Steps = nil, closed_execu
 
 	// Pass 2a & 2b: resolve all type layouts, global types, proc signatures, and constants.
 	check_step_advance(&recorder, .Resolve_Declarations)
-	resolve_declarations(p, 1)
+	if !resolve_declarations(p, 1) do return false
 	if p.table_full || check_cancelled(p) do return false
 
 	// Pass 3: check top-level #assert declarations (including active `when` branches).
@@ -452,11 +528,38 @@ check_program :: proc(p: ^Program, check_steps: ^Check_Steps = nil, closed_execu
 	return finish_program_checks(p, &recorder, closed_executable)
 }
 
+// A note can instantiate another type. Finish each new range before publishing a checked program.
+@(private = "file")
+complete_checked_types :: proc(p: ^Program, first: u32) -> bool {
+	cursor := first
+
+	for cursor < p.type_count {
+		finalize_deferred_type_layouts(p, cursor)
+		if p.table_full || check_cancelled(p) do return false
+		end := p.type_count
+
+		for index in cursor..<end {
+			info := &p.types[index]
+			if !info.layout_done || info.note_check == .Provisional do continue
+			#partial switch info.kind {
+			case .Struct, .Bit_Field, .Union, .Enum, .Distinct, .Proc, .Closure:
+				ensure_type_notes(p, Type_Id(index))
+				if p.table_full do return false
+			}
+		}
+
+		cursor = end
+	}
+
+	return true
+}
+
 @(private)
 finish_program_checks :: proc(p: ^Program, recorder: ^Check_Step_Recorder, closed_executable := false) -> bool {
-	// Finish layout for any deferred types created inside procedure bodies.
 	check_step_advance(recorder, .Finalize_Deferred_Type_Layouts)
-	finalize_deferred_type_layouts(p)
+	if !complete_checked_types(p, u32(TYPE_FIRST_USER)) do return false
+	checked_types := p.type_count
+	_ = check_closure_calls(p)
 	if p.table_full do return false
 
 	if p.error_count == 0 {
@@ -497,6 +600,7 @@ finish_program_checks :: proc(p: ^Program, recorder: ^Check_Step_Recorder, close
 
 	identity_constant_check(p)
 	if p.target_arch == "wasm64p32" && p.error_count == 0 do settle_wasm_addressable_constants(p)
+	if !complete_checked_types(p, checked_types) do return false
 	if p.table_full do return false
 	// Policy errors must not stop the mandatory checks or top-level runs.
 	p.semantic_check_passed = p.error_count == 0
@@ -572,7 +676,7 @@ check_simd_bytes :: proc(p: ^Program, sid: u32, token: u32, instance: bool) {
 
 // The program tables also serve type and constant expressions that have no body checker.
 nested_scope_enter :: proc(p: ^Program, scope: ^Nested_Scope, saved: ^Saved_Nested_Scope, parameter_default := false) -> bool {
-	saved^      = save_compile_bindings(p, replace = true)
+	saved^      = save_compile_bindings(p)
 	p.active_bc = nil
 	if parameter_default {
 		saved.signature = p.signature_parameters
@@ -584,6 +688,12 @@ nested_scope_enter :: proc(p: ^Program, scope: ^Nested_Scope, saved: ^Saved_Nest
 		p.current_record       = TYPE_INVALID
 		p.current_enum_type    = TYPE_INVALID
 	}
+	return install_scope_bindings(p, scope)
+}
+
+@(private)
+install_scope_bindings :: proc(p: ^Program, scope: ^Nested_Scope) -> bool {
+	clear_compile_bindings(p)
 	if scope == nil do return true
 	// Reserve both lists before publishing the first captured name.
 	values := 0
@@ -593,16 +703,19 @@ nested_scope_enter :: proc(p: ^Program, scope: ^Nested_Scope, saved: ^Saved_Nest
 	}
 
 	if !binding_room(p, p.place_file, p.place_token, &p.poly_bindings, 0, len(scope.poly_bindings)) do return false
-	if !binding_room(p, p.place_file, p.place_token, &p.local_consts, 0, values + len(scope.local_consts)) do return false
+	if !binding_room(p, p.place_file, p.place_token, &p.local_consts, 0, values + len(scope.baked_constants)) do return false
 
 	for binding in scope.poly_bindings {
 		if !push_poly_binding(p, p.place_file, p.place_token, binding) do return false
 	}
 
-	for constant in scope.local_consts {
-		if constant.comptime_id != 0 && constant.comptime_id < p.comptime_value_count {
-			push_program_constant(p, constant.name, p.comptime_values[constant.comptime_id].int_val, constant.comptime_id)
-		}
+	p.inherited_constants = scope.constants
+	if scope.constants != nil do p.local_binding_order = max(p.local_binding_order, scope.constants.max_order)
+
+	for constant in scope.baked_constants {
+		p.local_binding_order = max(p.local_binding_order, constant.order)
+		value := p.comptime_values[constant.comptime_id].int_val if constant.comptime_id < p.comptime_value_count else 0
+		push_program_constant(p, constant.name, value, constant.comptime_id, constant.order, constant.type_id)
 	}
 
 	return true
@@ -620,17 +733,22 @@ nested_scope_leave :: proc(p: ^Program, saved: ^Saved_Nested_Scope, parameter_de
 }
 
 nested_scope_bind_constants :: proc(bc: ^Body_Checker, scope: ^Nested_Scope) -> bool {
-	if !body_local_const_room(bc, bc.program.place_token, len(scope.local_consts)) do return false
+	if scope.constants != nil {
+		body_ensure_root_scope(bc)
+		body_lex_scopes(bc)[bc.current_scope].constants = scope.constants
+	}
+	if !body_local_const_room(bc, bc.program.place_token, len(scope.baked_constants)) do return false
 
-	for constant in scope.local_consts {
-		bc.local_consts[bc.local_const_count] = Local_Const {
-			name        = constant.name,
-			comptime_id = constant.comptime_id,
-			type_id     = constant.type_id,
-			proc_sym    = constant.proc_sym,
-		}
-		bc.local_const_count += 1
-		if builtin_type_name(constant.name) do bc.local_builtin_type_name = true
+	for constant in scope.baked_constants {
+		body_push_constant(bc, {
+				name        = constant.name,
+				order       = constant.order,
+				comptime_id = constant.comptime_id,
+				type_id     = constant.type_id,
+				proc_sym    = constant.proc_sym,
+				depth       = bc.scope_depth,
+				scope_id    = bc.current_scope,
+			})
 	}
 
 	return true
@@ -639,7 +757,7 @@ nested_scope_bind_constants :: proc(bc: ^Body_Checker, scope: ^Nested_Scope) -> 
 // Add statics after parameters, named returns and explicit captures to preserve their local indices.
 nested_scope_bind_statics :: proc(bc: ^Body_Checker, scope: ^Nested_Scope) -> bool {
 	p := bc.program
-	parameters := bc.local_consts[len(scope.local_consts):bc.local_const_count]
+	parameters := bc.local_consts[len(scope.baked_constants):bc.local_const_count]
 
 	statics: for index := len(scope.static_locals) - 1; index >= 0; index -= 1 {
 		static_local := scope.static_locals[index]
@@ -651,26 +769,90 @@ nested_scope_bind_statics :: proc(bc: ^Body_Checker, scope: ^Nested_Scope) -> bo
 		if _, exists := body_lookup_local(bc, static_local.name); !exists {
 			local_id := body_add_local(bc, static_local.name, static_local.type_id, false, 0) or_return
 			p.locals[local_id].static_symbol = static_local.static_symbol
+			body_bindings(bc)[bc.scope_count - 1].order = static_local.order
 		}
 	}
 
 	return true
 }
 
-@(private = "file")
-publish_proc_body :: proc(p: ^Program, symbol: ^Symbol_Info, failed, from_run: bool, diagnostics: u32) {
-	if p.table_full || p.parallel_abort do return
+@(private)
+procedure_body_waiting :: proc(p: ^Program, default_request: ^Default_Use = nil) -> bool {
+	return declaration_type_blocked(p) || (p.waiting_mode && p.waiting_hit) ||
+	(default_request != nil && default_request.field != NO_INDEX_U32)
+}
+
+@(private)
+defer_procedure_body :: proc(p: ^Program, symbol: ^Symbol_Info, before: Check_Attempt, cycles: u32) {
+	if p.table_full || p.parallel_abort || p.parallel_mode || p.checking_probe do return
+	symbol.delivery += {.Body_Waited}
+	// A diagnostic from a completed dependency belongs to that dependency.
+	if p.cycle_count == cycles do check_attempt_restore(p, before)
+}
+
+@(private)
+publish_proc_body :: proc(p: ^Program, symbol: ^Symbol_Info, failed, retain_errors: bool, diagnostics: u32, recording: ^Closure_Defer_Recording = nil) {
+	if p.table_full || p.parallel_abort || procedure_body_waiting(p) do return
 	// A caller can restore its diagnostic checkpoint after this body finishes.
-	if from_run && failed {
-		if !comptime_can_publish(p) || declaration_type_blocked(p) do return
+	if retain_errors && failed {
+		if !comptime_can_publish(p) do return
 		if !retain_check_errors(p, diagnostics) do return
 	}
+	if recording != nil && recording.procedure && (!failed || (!recording.invalid_entry && recording.owner.saw_capture)) &&
+	closure_transfer_body(p, symbol) {
+		declaration     := p.files[symbol.file_index].ast.nodes[symbol.decl_node]
+		body, allocated := memory.arena_allocate(p.arena, Closure_Body)
+		if !allocated {
+			storage_error(p, symbol.file_index, declaration.token, "the checker cannot store procedure transfers", "E5004")
+			return
+		}
+		body.steps         = recording.steps.items[:recording.steps.count]
+		body.pending_count = recording.owner.closure_return.peak
+		body.captures      = recording.owner.saw_capture
+		body.normal        = !failed && stmt_can_fallthrough(p, symbol.file_index, declaration.c)
+		body.forwards_callback_slots = !failed && recording.has_call &&
+		closure_forwards_callback_slots(p, recording.owner.proc_symbol, body.steps)
+		if p.table_full do return
+		symbol.kind_data.procedure.closure_body = body
+	}
+	if p.table_full do return
 	symbol.body_check_failed = failed
 	symbol.checked = true
 }
 
+@(private)
+procedure_body_complete :: proc(body: ^Body_Checker, errors, cycles: u32) -> bool {
+	p := body.program
+	return !p.table_full && !p.parallel_abort && !body.hit_polymorphic_call && !procedure_body_waiting(p, body.default_field_request) &&
+	p.error_count == errors && p.cycle_count == cycles && body.reported_dependency_failures == 0
+}
+
+@(private)
+check_procedure_return :: proc(p: ^Program, file: File_Id, declaration: parser.Ast_Node, type: Type_Id, expansion := false) {
+	if type == TYPE_INVALID do return
+	signature := &p.types[type]
+	result    := signature.kind_data.procedure_returns.type_id
+	if !signature.is_noreturn && (result == TYPE_VOID || result == TYPE_INVALID) do return
+	completion := semantic_completion(p, file, declaration.c)
+	if p.table_full do return
+	if signature.is_noreturn {
+		if completion.return_node != parser.NO_NODE {
+			token := p.files[completion.return_file].ast.nodes[completion.return_node].token
+			program_error(p, completion.return_file, token, "a procedure declared `-> !` cannot return", "E5113")
+		} else if completion.normal {
+			program_error(p, file, declaration.token, "a procedure declared `-> !` can reach the end of its body", "E5113")
+		}
+	} else if completion.normal {
+		if expansion {
+			program_error(p, file, declaration.token, "#expand procedure with return value must end with a return", "E6144")
+		} else {
+			program_error(p, file, declaration.token, "procedure with return value must end with a return", "E5108")
+		}
+	}
+}
+
 check_single_proc_body :: proc(p: ^Program, sid: u32, from_run := false) {
-	if p.table_full || p.parallel_abort do return
+	if p.codegen_mode == .Static_Data || p.table_full || p.parallel_abort do return
 	sym := &p.symbols[sid]
 	if p.waiting_mode && .Type_Waited in sym.delivery {
 		p.waiting_hit = true
@@ -683,11 +865,25 @@ check_single_proc_body :: proc(p: ^Program, sid: u32, from_run := false) {
 	// (`comptime_fail_run_cycle`). Until 2026-12-11 the check recursed until the stack of the thread ended (found by
 	// `formulatool fuzz` in a mutant: `return intrinsics.syscall(#run host_pid())` in `host_pid`).
 	if sym.body_checking do return
+	if from_run && deciding_constraint(p) && !save_probe_body(p, sid, true) do return
+	if procedure_body_waiting(p) {
+		if !p.parallel_mode && !p.checking_probe do sym.delivery += { .Body_Waited }
+		return
+	}
 	// A run can finish this body before the ordinary pass. A worker only prepares a candidate.
-	defer if p.waiting_mode && !p.parallel_mode && sym.checked {
-		if .Body_Waited in sym.delivery do p.workspace_progress = true
+	defer if !p.parallel_mode && sym.checked {
+		if p.waiting_mode {
+			if .Body_Waited in sym.delivery do p.workspace_progress = true
+			p.workspace_checked_units += 1
+		}
 		sym.delivery -= {.Body_Waited}
-		p.workspace_checked_units += 1
+	}
+	inquiry_scope: Nested_Scope
+	scope := inquiry_body_scope(p, sid, &inquiry_scope)
+	if scope != nil && scope.inquiry_instance != nil {
+		if p.parallel_mode do p.parallel_abort = true
+		else do check_inquiry_instance_body(p, sid, scope)
+		return
 	}
 	// Workers relocate local references only inside the body. Result defaults precede that range.
 	if p.parallel_mode && signature_has_result_defaults(p, sym.type_id) {
@@ -706,62 +902,50 @@ check_single_proc_body :: proc(p: ^Program, sid: u32, from_run := false) {
 		}
 	}
 	sym.body_check_failed = false
+	sym.kind_data.procedure.closure_body = nil
 	if !p.parallel_mode && sid >= p.small_body_roots.start && sid < p.small_body_roots.end do p.small_body_roots = {}
 	f := p.files[sym.file_index]
 	n := f.ast.nodes[sym.decl_node]
 	if n.c == parser.NO_NODE do return
-	diagnostics  := p.diagnostic_count
-	entry_errors := p.error_count
+	before        := Check_Attempt {p.error_count, p.diagnostic_count, p.note_open}
+	entry_errors  := before.errors
+	cycles_before := p.cycle_count
+	defer if !sym.checked && procedure_body_waiting(p) do defer_procedure_body(p, sym, before, cycles_before)
 	if n.attribute_metadata != parser.NO_NODE {
 		token := parser.attribute_tokens(f.ast.nodes, n.attribute_metadata).simd_bytes
 		if token != 0 do check_simd_bytes(p, sid, token, false)
 	}
-	if sym.is_asm {
-		// The text of an `#asm` procedure is x86: its declaration needs an amd64 scope, as an x86 intrinsic does.
-		if !amd64_scope_proven(p, sym.file_index, n.token) do x86_scope_error(p, sym.file_index, n.token, "the #asm procedure ", node_tok_text(p, sym.file_index, n.token))
-		pt := p.types[sym.type_id]
-
-		for pi in 0..<pt.field_count {
-			pf := p.fields[pt.first_field + pi]
-			t  := p.types[type_unwrap_distinct(p, pf.type_id)]
-			if t.size == 0 || t.size > 8 || t.kind == .Float || t.kind == .Struct || t.kind == .Array || t.kind == .Slice || t.kind == .Union || t.kind == .Simd {
-				program_error(p, sym.file_index, n.token, "asm parameter must be a scalar integer, bool, or pointer", "E5105")
-			}
-		}
-
-		for ri in 0..<pt.kind_data.procedure_returns.count {
-			rf := p.fields[pt.kind_data.procedure_returns.first_field + ri]
-			t  := p.types[type_unwrap_distinct(p, rf.type_id)]
-			if t.size == 0 || t.size > 8 || t.kind == .Float || t.kind == .Struct || t.kind == .Array || t.kind == .Slice || t.kind == .Union || t.kind == .Simd {
-				program_error(p, sym.file_index, n.token, "asm return must be a scalar integer, bool, or pointer", "E5106")
-			}
-		}
-
-		validate_asm_proc(p, sid)
-		publish_proc_body(p, sym, p.error_count != entry_errors, from_run, diagnostics)
-		return
-	}
-
 	// A C variadic parameter is read by the callee of C, which formula never writes: only a foreign procedure takes one.
 	// Until 2026-12-11 a body with one passed the check, and the lowering refused it with an internal error (found by the
 	// audit of the lowering, src/md/infrastructure/compiler_architecture.md, "The check guards the lowering").
 	if sym.type_id != TYPE_INVALID && p.types[sym.type_id].is_c_vararg {
 		program_error_named(p, sym.file_index, n.token, "", sym.name, " has a body, so it takes no `#c_vararg` parameter: only a foreign procedure does", "E5107")
-		publish_proc_body(p, sym, true, from_run, diagnostics)
+		publish_proc_body(p, sym, true, from_run, before.diagnostics)
+		return
+	}
+	if sym.is_asm {
+		if !amd64_scope_proven(p, sym.file_index, n.token) {
+			x86_scope_error(p, sym.file_index, n.token, "the #asm procedure ", node_tok_text(p, sym.file_index, n.token))
+		} else if sym.type_id != TYPE_INVALID {
+			validate_asm_proc(p, sid)
+		}
+		publish_proc_body(p, sym, p.error_count != entry_errors, from_run, before.diagnostics)
 		return
 	}
 	sym.body_checking = true
 	bc: Body_Checker  = ---
 	body_checker_init(&bc, p, sym.file_index, sym.module_index, sid, sym.type_id)
 	defer p.symbols[sid].body_checking = false
-	scope := sym.kind_data.procedure.nested_scope
 	saved_scope: Saved_Nested_Scope = ---
 	// An early #run can reach a module procedure while the caller still has local bindings.
 	ready := nested_scope_enter(p, scope, &saved_scope)
 	defer nested_scope_leave(p, &saved_scope)
 	if !ready || (scope != nil && !nested_scope_bind_constants(&bc, scope)) do return
+	if scope != nil && .Body_Waited in sym.delivery && !sym.notes_evaluated {
+		check_instance_notes(&bc, sid, n)
+		if procedure_body_waiting(p) || p.table_full do return
+	}
 	sym.kind_data.procedure.first_local = p.local_count
-	cycles_before := p.cycle_count
 	// The marks of the warnings, in a module that gets them (`Module_Info.warnings`).
 	bc.warnings       = int(sym.module_index) < int(p.module_count) && p.modules[sym.module_index].warnings
 	bc.variable_marks = BINDING_UNREAD if bc.warnings else 0
@@ -781,6 +965,8 @@ check_single_proc_body :: proc(p: ^Program, sid: u32, from_run := false) {
 		}
 	}
 
+	recording: Closure_Defer_Recording
+	if !p.parallel_mode && closure_transfer_body(p, sym) do closure_record_body(&bc, &recording)
 	first_result, named_count, reserved := reserve_results(&bc, pt.kind_data.procedure_returns)
 	if !reserved do return
 	if named_count != 0 do bind_results(&bc, pt.kind_data.procedure_returns, first_result)
@@ -797,29 +983,24 @@ check_single_proc_body :: proc(p: ^Program, sid: u32, from_run := false) {
 		}
 	}
 	if scope != nil && !nested_scope_bind_statics(&bc, scope) do return
+	// All paths depend on the result initializers and entry bindings.
+	recording.invalid_entry    = body_failure_count(&bc) != u64(entry_errors)
 	flow_storage: Flow_Storage = ---
 	if bc.warnings do flow_begin(&bc, &flow_storage)
 	// Both replay paths exclude multiple results and named result locals.
 	results := pt.kind_data.procedure_returns
-	if p.semantic_queries == nil || scope != nil ||
+	if recording.procedure || p.semantic_queries == nil || scope != nil ||
 	sym.kind_data.procedure.closure_info_id != 0 || results.count > 1 ||
 	(results.count == 1 && len(p.fields[results.first_field].name) != 0) || !semantic_body(&bc, n.c) {
 		check_stmt(&bc, n.c)
 	}
-	if p.table_full || p.parallel_abort || constant_dependency_blocked(p) do return
+	if p.table_full || p.parallel_abort || procedure_body_waiting(p) do return
 	if bc.hit_polymorphic_call {
 		sym.is_polymorphic = true
 		return
 	}
-	if p.waiting_mode && p.waiting_hit {
-		if !p.parallel_mode do sym.delivery += { .Body_Waited }
-		return
-	}
-	if pt.kind_data.procedure_returns.type_id != TYPE_VOID && pt.kind_data.procedure_returns.type_id != TYPE_INVALID {
-		if stmt_can_fallthrough(p, sym.file_index, n.c) {
-			program_error(p, sym.file_index, n.token, "procedure with return value must end with a return", "E5108")
-		}
-	}
+	if procedure_body_complete(&bc, entry_errors, cycles_before) do check_procedure_return(p, sym.file_index, n, sym.type_id)
+	if procedure_body_waiting(p) do return
 	sym.kind_data.procedure.local_count = p.local_count - sym.kind_data.procedure.first_local
 	if check_unused_parameters do quality_finish_parameters(&bc)
 	if bc.warnings {
@@ -833,7 +1014,7 @@ check_single_proc_body :: proc(p: ^Program, sid: u32, from_run := false) {
 	}
 	// A later `#run` must not lower a body whose check already reported an error.
 	failed := p.error_count != entry_errors || p.cycle_count != cycles_before || bc.reported_dependency_failures != 0
-	publish_proc_body(p, sym, failed, from_run, diagnostics)
+	publish_proc_body(p, sym, failed, from_run, before.diagnostics, &recording)
 	if sym.checked && !p.parallel_mode && p.progress != nil do p.progress.procedures_checked.add(1, .Relaxed)
 }
 
@@ -852,8 +1033,8 @@ Instance_Miss :: struct {
 }
 
 Pending_Any_Coercion :: struct {
-	concrete_type: Type_Id,
-	temporary:     u32,
+	identity:  Type_Id,
+	temporary: u32,
 }
 
 Pass4_Proc_Result :: struct {
@@ -862,9 +1043,10 @@ Pass4_Proc_Result :: struct {
 	any_records:   []Pending_Any_Coercion,
 	expansion:     ^Expansion_Result,
 	instance_miss: Instance_Miss,
-	pending_t_start: u32,
-	pending_t_count: u32,
-	has_context_use: bool,
+	pending_t_start:  u32,
+	pending_t_count:  u32,
+	has_context_use:  bool,
+	serial_transfers: bool,
 	ready: bool,
 }
 
@@ -917,8 +1099,9 @@ reset_worker_body :: proc(sym: ^Symbol_Info, f: ^Source_File, body, body_end: u3
 	}
 
 	sym.checked = false
-	sym.kind_data.procedure.first_local = 0
-	sym.kind_data.procedure.local_count = 0
+	sym.kind_data.procedure.closure_body = nil
+	sym.kind_data.procedure.first_local  = 0
+	sym.kind_data.procedure.local_count  = 0
 	sym.uses_context       = false
 	sym.has_push_context   = false
 	sym.calls_indirect_ctx = false
@@ -953,6 +1136,10 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 			idx := int(w.sched_idx[s_pos])
 			sid := w.proc_sids[idx]
 			sym := &wp.symbols[sid]
+			if w.results[idx].serial_transfers {
+				w.deferred_count += 1
+				continue
+			}
 			w.results[idx] = {}
 			if sym.kind != .Proc || sym.is_polymorphic || sym.is_expand || sym.is_foreign || sym.checked || sym.alias_target != 0 {
 				continue
@@ -1039,11 +1226,8 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 	}
 }
 
-pass4_worker_entry :: proc "contextless" (raw: rawptr) {
-	push_context () {
-		worker := (^Pass4_Worker_State)(raw)
-		pass4_worker_run(worker)
-	}
+pass4_worker_entry :: proc(raw: rawptr) {
+	pass4_worker_run((^Pass4_Worker_State)(raw))
 }
 
 run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32, giant_end: int, results: []Pass4_Proc_Result, enable_pending: bool = false, wave_slot: u8 = 0, deferred_count: ^int = nil) -> bool {
@@ -1079,6 +1263,16 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 	}
 	if worker_count < 2 || !reserve_pending_bodies(p) do return false
 
+	// Only the coordinator can cache type reachability and retain final local indices.
+	for index in sched_idx {
+		symbol := &p.symbols[proc_sids[index]]
+		if symbol.kind == .Proc && !symbol.checked && !symbol.is_polymorphic && closure_transfer_body(p, symbol) {
+			results[index] = {serial_transfers = true}
+		}
+	}
+
+	if p.table_full do return false
+
 	use_pending := enable_pending && !p.allow_parallel_type_lock && wave_slot < PENDING_WAVES
 
 	workers: [MAX_COMPILER_THREADS]Pass4_Worker_State = ---
@@ -1109,9 +1303,12 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 
 	for wi in 0..<worker_count {
 		w := &workers[wi]
-		w.next_index = &next_idx
-		w.wp.arena   = worker_arenas[wi]
+		w.next_index       = &next_idx
+		w.wp.arena         = worker_arenas[wi]
+		w.wp.integer_width = {}
 		clear_compile_bindings(&w.wp)
+		w.wp.declaration_alias_wave        = nil
+		w.wp.spare_declaration_alias_waves = nil
 		w.wp.parallel_mode    = true
 		w.wp.semantic_queries = nil
 		if p.semantic_queries != nil && p.semantic_queries.replay_only && p.previous_queries != nil {
@@ -1155,14 +1352,12 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 		}
 	}
 
-	handles: [MAX_COMPILER_THREADS]threads.Thread
+	worker_threads: [MAX_COMPILER_THREADS]Compiler_Worker
 	spawned := 0
 
 	for wi in 1..<worker_count {
-		th, tok := profile_spawn(p.native_profile, spawned, wi, pass4_worker_entry, rawptr(&workers[wi]))
-		if tok {
-			handles[spawned] = th
-			spawned         += 1
+		if compiler_worker_spawn(&worker_threads[spawned], p.native_profile, spawned, wi, pass4_worker_entry, rawptr(&workers[wi])) {
+			spawned += 1
 		} else {
 			pass4_worker_run(&workers[wi])
 		}
@@ -1170,7 +1365,7 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 
 	main_start := profile_time(p.native_profile)
 	pass4_worker_run(&workers[0])
-	profile_join(p.native_profile, .Check, handles[:spawned], main_start)
+	compiler_worker_join(worker_threads[:spawned], p.native_profile, .Check, main_start)
 
 	deferred := 0
 
@@ -1388,10 +1583,6 @@ demand_enqueue_sym :: proc(p: ^Program, sid_in: u32, reachable: []Atomic(bool), 
 		// An operator selected by #procedure_of_call has no name in the token scan.
 		target := constant_procedure(p, sid)
 		if target != 0 && target < p.symbol_count do demand_enqueue_sym(p, target, reachable, queue, q_tail)
-	} else if s.kind == .Proc_Group {
-		for mi in u32(0)..<s.kind_data.group.member_count {
-			demand_enqueue_sym(p, p.group_members[s.kind_data.group.first_member + mi], reachable, queue, q_tail)
-		}
 	}
 }
 
@@ -1559,6 +1750,15 @@ demand_import_mask :: proc(program: ^Program, file: File_Id) -> u64 {
 }
 
 demand_scan_symbol :: proc(p: ^Program, s: ^Symbol_Info, import_mask: u64, mod_blooms: []Demand_Mod_Bloom, reachable: []Atomic(bool), queue: []u32, tail: ^int) {
+	if s.kind == .Proc_Group {
+		group := s.kind_data.group
+
+		for member in p.group_members[group.first_member:group.first_member + group.member_count] {
+			demand_enqueue_sym(p, member, reachable, queue, tail)
+		}
+
+		return
+	}
 	if u32(s.file_index) >= p.file_count || u32(s.module_index) >= p.module_count || s.decl_node == parser.NO_NODE do return
 	if s.kind != .Proc && s.kind != .Global && s.kind != .Const do return
 	bloom := &mod_blooms[s.module_index]
@@ -1694,35 +1894,32 @@ demand_scan_roots :: proc(work: ^Demand_Work, pending: []u32) {
 	}
 }
 
-demand_worker_entry :: proc "contextless" (raw: rawptr) {
-	push_context () {
-		worker := (^Demand_Worker)(raw)
-		mark   := memory.arena_mark(worker.arena)
-		defer memory.arena_reset(worker.arena, mark)
-		// Each symbol enters at most one stack. Only the used prefix touches pages.
-		pending, ok := memory.arena_allocate_slice_uninitialized(worker.arena, u32, len(worker.work.reachable))
-		if ok do demand_scan_roots(worker.work, pending)
-	}
+demand_worker_entry :: proc(raw: rawptr) {
+	worker := (^Demand_Worker)(raw)
+	mark   := memory.arena_mark(worker.arena)
+	defer memory.arena_reset(worker.arena, mark)
+	// Each symbol enters at most one stack. Only the used prefix touches pages.
+	pending, ok := memory.arena_allocate_slice_uninitialized(worker.arena, u32, len(worker.work.reachable))
+	if ok do demand_scan_roots(worker.work, pending)
 }
 
 demand_walk_roots :: proc(work: ^Demand_Work, scratch: []u32) {
 	program      := work.program
 	worker_count := min(int(program.thread_count), int(MAX_COMPILER_THREADS), len(work.roots) / PASS4_MIN_PARALLEL_PROCS)
 	workers: [MAX_COMPILER_THREADS]Demand_Worker
-	handles: [MAX_COMPILER_THREADS]threads.Thread
+	worker_threads: [MAX_COMPILER_THREADS]Compiler_Worker
 	spawned := 0
 
 	for index := 1; index < worker_count; index += 1 {
 		arena         := program_worker_arena(program, index) or_break
 		workers[index] = Demand_Worker {.work, .arena}
-		handle        := profile_spawn(program.native_profile, spawned, index, demand_worker_entry, rawptr(&workers[index])) or_break
-		handles[spawned] = handle
-		spawned         += 1
+		if !compiler_worker_spawn(&worker_threads[spawned], program.native_profile, spawned, index, demand_worker_entry, rawptr(&workers[index])) do break
+		spawned += 1
 	}
 
 	main_start := profile_time(program.native_profile) if spawned > 0 else 0
 	demand_scan_roots(work, scratch)
-	if spawned > 0 do profile_join(program.native_profile, .Check, handles[:spawned], main_start)
+	if spawned > 0 do compiler_worker_join(worker_threads[:spawned], program.native_profile, .Check, main_start)
 }
 
 check_pass4_demand_driven :: proc(p: ^Program) {

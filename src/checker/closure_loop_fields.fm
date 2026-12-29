@@ -1,0 +1,472 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+
+// This source carries an environment created in the loop, not a local index.
+CLOSURE_GENERATED :: NO_INDEX_U32
+
+closure_loop_bound_fits :: proc(p: ^Program, bound: Constant_Int, signed: bool) -> bool {
+	if !bound.ok || bound.extended do return false
+	high := constant_wide_high(p, bound)
+	sign := ~u64(0) if signed && bound.value < 0 else 0
+	return high == sign
+}
+
+loop_checked_bound_value :: proc(p: ^Program, file: File_Id, node: u32) -> Constant_Int {
+	source     := p.files[file]
+	expression := source.ast.nodes[node]
+	kind       := expression.kind
+	if kind == .Expr_Int {
+		text := node_tok_text(p, file, source.ast.nodes[node].token)
+		low, high, overflow, ok := lexer.parse_u128_literal(text)
+		return constant_untyped(low, high) if ok && !overflow else {}
+	}
+	if kind == .Expr_Char {
+		text      := node_tok_text(p, file, source.ast.nodes[node].token)
+		value, ok := lexer.unescape_character(text)
+		return constant_untyped(value, 0) if ok else {}
+	}
+	if kind == .Expr_Call && expression.b != parser.NO_NODE && source.ast.nodes[expression.b].next == parser.NO_NODE {
+		callee := source.node_symbols[expression.a]
+		if callee == BUILTIN_SYMBOL_BASE + BUILTIN_MIN || callee == BUILTIN_SYMBOL_BASE + BUILTIN_MAX {
+			type_id := source.node_types[node]
+			base    := p.types[type_unwrap_distinct(p, type_id)].kind
+			if (base == .Int || base == .Enum) && source.node_types[expression.b] == type_id {
+				bound: Constant_Int
+				_, _ = eval_type_min_max(p, type_id, callee == BUILTIN_SYMBOL_BASE + BUILTIN_MAX, &bound)
+				return bound
+			}
+		}
+	}
+	if kind == .Expr_Unary && source.ast.tokens[expression.token].kind == .Minus &&
+	source.ast.nodes[expression.a].kind == .Expr_Int {
+		type_id := source.node_types[node]
+		if type_id == TYPE_UNTYPED_INT || type_is_signed(p, type_id) {
+			operand := source.ast.nodes[expression.a]
+			text    := node_tok_text(p, file, operand.token)
+			low, high, overflow, ok := lexer.parse_u128_literal(text)
+			if ok && !overflow && high == 0 && low <= u64(1) << 63 {
+				return {value = i64(0 - low), ok = true, type_id = TYPE_UNTYPED_INT}
+			}
+		}
+	}
+	return semantic_bound_integer(semantic_view(p, file), node)
+}
+
+// Read the checked conversion and complement chain without evaluating arbitrary expressions.
+loop_checked_bound :: proc(p: ^Program, file: File_Id, root: u32, array_index := false) -> Constant_Int {
+	source        := p.files[file]
+	buffer: [8]u32 = ---
+	operations    := collections.stack_make(buffer, context.temp_allocator)
+	defer collections.stack_release(&operations)
+	node := root
+
+	for {
+		expression := source.ast.nodes[node]
+		target     := source.node_types[node]
+		if expression.kind == .Expr_Ternary && expression.flags & parser.NODE_FLAG_WHEN != 0 {
+			node = checked_conditional_branch(source, node)
+			if node == parser.NO_NODE do return {}
+			continue
+		}
+		if array_index && expression.kind == .Expr_Block {
+			if target == TYPE_INVALID || expression.b == parser.NO_NODE do return {}
+			node = expression.b
+			continue
+		}
+		conversion := expression.kind == .Expr_Cast ||
+		(expression.kind == .Expr_Call && node_sym_matches_type(source.node_symbols[node], target))
+		complement := expression.kind == .Expr_Unary && source.ast.tokens[expression.token].kind == .Tilde && source.node_symbols[node] == 0
+		if !conversion && !complement do break
+		input := expression.a if complement else expression.b
+		if target == TYPE_INVALID || input == parser.NO_NODE do return {}
+		operand := source.node_types[input]
+		if operand == TYPE_INVALID || source.ast.nodes[input].next != parser.NO_NODE do return {}
+		operand_kind := p.types[type_unwrap_distinct(p, operand)].kind
+		if !type_is_integer(p, operand) && !(conversion && array_index && operand_kind == .Enum) do return {}
+		base := type_unwrap_distinct(p, target)
+		if conversion && array_index && p.types[base].kind == .Enum do base = p.types[base].element_type
+		layout := &p.types[base]
+		if layout.kind != .Int || layout.size == 0 do return {}
+		if !collections.stack_push(&operations, node) {
+			storage_error(p, file, expression.token, "the checker cannot store the range bound operations", "E5004")
+			return {}
+		}
+		node = input
+	}
+
+	bound := semantic_enum_member(semantic_view(p, file), node) if array_index else Constant_Int {}
+	if !bound.ok do bound = loop_checked_bound_value(p, file, node)
+	if !bound.ok do return {}
+
+	for index := operations.count; index != 0; index -= 1 {
+		operation := operations.items[index - 1]
+		target    := source.node_types[operation]
+		if source.ast.nodes[operation].kind == .Expr_Unary {
+			bound = eval_const_int_unary(p, file, operation, bound)
+			if !bound.ok do return {}
+			continue
+		}
+		base := type_unwrap_distinct(p, target)
+		if array_index && p.types[base].kind == .Enum do base = p.types[base].element_type
+		if p.types[base].size == 16 {
+			bound.high     = constant_wide_high(p, bound)
+			bound.wide     = true
+			bound.extended = !type_is_signed(p, target) && bound.high >> 63 != 0
+		} else {
+			bound = {value = truncate_const(p, base, bound.value), ok = true}
+		}
+		bound.type_id = target
+	}
+
+	return bound
+}
+
+Loop_Range_Bounds :: struct {
+	known:      bool,
+	enters:     bool,
+	count:      u64,
+	full_count: bool,
+	first_index, final_index: u64,
+}
+
+loop_checked_range :: proc(p: ^Program, file: File_Id, node: u32) -> Loop_Range_Bounds {
+	source     := p.files[file]
+	expression := source.ast.nodes[node]
+	type_id    := source.node_types[node]
+	if type_id == TYPE_INVALID || p.types[type_unwrap_distinct(p, type_id)].size > 8 do return {}
+	first     := loop_checked_bound(p, file, expression.a)
+	last      := loop_checked_bound(p, file, expression.b)
+	inclusive := (expression.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
+	signed    := type_is_signed(p, type_id)
+	if !closure_loop_bound_fits(p, first, signed) || !closure_loop_bound_fits(p, last, signed) do return {}
+	base := type_unwrap_distinct(p, type_id)
+	if p.types[base].kind == .Enum do base = p.types[base].element_type
+	lower  := truncate_const(p, base, first.value)
+	upper  := truncate_const(p, base, last.value)
+	enters := lower < upper if signed else u64(lower) < u64(upper)
+	if lower == upper do enters = inclusive
+	if !enters do return { known = true }
+	count      := u64(upper) - u64(lower)
+	full_count := inclusive && count == ~u64(0)
+	if inclusive && !full_count do count += 1
+	low     := u64(lower)
+	high    := u64(upper) if inclusive else u64(upper) - 1
+	reverse := (expression.flags & parser.NODE_FLAG_REVERSE) != 0
+	return {known = true, enters = true, .count, .full_count,
+		first_index = high if reverse else low, final_index = low if reverse else high }
+}
+
+// Each dependency names a source field at loop entry and a field in the current value.
+closure_copy_sources :: proc(bc: ^Body_Checker, incoming, stored: ^Closure_Copy, start, size, destination: u32) -> ^Closure_Copy {
+	return closure_clip_copies(bc, incoming, stored, start, size, destination, true)
+}
+
+closure_replace_dependency :: proc(bc: ^Body_Checker, incoming, stored: ^Closure_Copy, dependency: ^Closure_Copy) -> ^Closure_Copy {
+	result := incoming
+	span   := closure_span(dependency, true)
+
+	for item := stored; item != nil; item = item.next {
+		if item.projection != nil {
+			result = closure_project_source(bc, result, item^, {kind = .Point, place = span, destination = dependency.offset})
+			continue
+		}
+		if closure_span_intersects(closure_span(item, true), dependency.offset, 1) {
+			result = closure_add_span(bc, result, item^, span, true)
+		}
+	}
+
+	return result
+}
+
+closure_project_record :: proc(bc: ^Body_Checker, incoming, stored, sources: ^Closure_Copy, start, size, destination: u32, dependencies: bool) -> ^Closure_Copy {
+	if dependencies do return closure_copy_sources(bc, incoming, sources, start, size, destination)
+	return closure_copy_fields(bc, incoming, stored, start, size, destination)
+}
+
+closure_bound_sources :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, local: u32, depth: u8, sources: ^Closure_Copy) -> ^Closure_Copy {
+	if local >= frame.local_limit || u32(depth) >= frame.depth do return sources
+	p := bc.program
+	Field_Path :: struct {
+		type_id: Type_Id,
+		offset:  u32,
+	}
+	buffer: [8]Field_Path = ---
+	pending := walk_stack_make(buffer)
+	defer collections.stack_release(&pending)
+	if !closure_transfer_push(bc, &pending, Field_Path { type_id = closure_local(bc, local).type_id }) do return nil
+	result := sources
+
+	for pending.count != 0 {
+		pending.count -= 1
+		path   := pending.items[pending.count]
+		layout := &p.types[type_unwrap_distinct(p, path.type_id)]
+		if layout.kind == .Struct {
+			for index in layout.first_field..<layout.first_field + layout.field_count {
+				field := &p.fields[index]
+				if !closure_transfer_push(bc, &pending, Field_Path { type_id = field.type_id, offset = path.offset + field.offset }) do return nil
+			}
+		} else if layout.kind == .Array && !layout.is_soa && closure_value_type(p, layout.element_type) {
+			result = closure_source_clip(bc, result, {.local}, path.offset, layout.size, path.offset)
+		} else if layout.kind == .Closure || layout.kind == .Any || layout.kind == .Union {
+			result = closure_copy_add(bc, result, local, path.offset, path.offset)
+		}
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return result
+}
+
+closure_loop_holds_field :: proc(bc: ^Body_Checker, local, offset: u32) -> bool {
+	info := closure_local(bc, local)
+	if info.holds_local_closure do return true
+	if !closure_aggregate_kind(bc.program.types[type_unwrap_distinct(bc.program, info.type_id)].kind) do return false
+	fields, _ := collections.map_get(&bc.closure_storage, local)
+	return closure_field_captures(fields, offset)
+}
+
+closure_carry_value :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, local: u32, sources: ^Closure_Copy, value: Closure_Value) -> Closure_Value {
+	result    := value
+	p         := bc.program
+	aggregate := closure_valid_local(bc, local) && closure_aggregate_kind(p.types[type_unwrap_distinct(p, closure_local(bc, local).type_id)].kind)
+	if frame.array_loop != nil {
+		if closure_transfer_refused(bc) do return {}
+		scratch := memory.growing_arena_make(os.page_allocator())
+		defer memory.growing_arena_destroy(&scratch)
+		output := bc.closure_scratch
+		bc.closure_scratch = &scratch
+		fields := closure_evaluate_loop_sources(bc, frame.array_loop, frame.array_prefix, sources, {generated = true})
+		bc.closure_scratch = output
+		if closure_transfer_refused(bc) do return {}
+		if aggregate {
+			fields         = closure_retain_captures(bc, fields)
+			result.storage = closure_copy_union(bc, result.storage, fields)
+		} else {
+			result.holds |= fields != nil
+		}
+		if closure_transfer_refused(bc) do return {}
+		return result
+	}
+
+	for source := sources; source != nil; source = source.next {
+		if source.local == CLOSURE_GENERATED do continue
+		origin, _ := collections.map_get(&frame.locals, source.local)
+		if !closure_loop_holds_field(bc, source.local, source.offset) || closure_field_captures(origin.last_fields, source.offset) do continue
+		if !aggregate {
+			result.holds = true
+			break
+		}
+		result.storage = closure_add_span(bc, result.storage, {}, closure_span(source, true), false)
+	}
+
+	return result
+}
+
+// Compose the same one-iteration transfer at powers of two. A generated
+// capture is a constant source, so it remains generated under composition.
+Closure_Loop_Transfers :: [65]collections.Map(u64, ^Closure_Copy)
+
+closure_loop_power :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, joined: ^collections.Map(u32, Closure_Join),
+	transfers: ^Closure_Loop_Transfers, local, offset, power: u32) -> ^Closure_Copy {
+	if local == CLOSURE_GENERATED do return closure_copy_add(bc, nil, local)
+	write, changed := collections.map_get(joined, local)
+	if !changed do return closure_copy_add(bc, nil, local, offset)
+	key   := u64(local) << 32 | u64(offset)
+	table := &transfers[power]
+	if cached, found := collections.map_get(table, key); found do return cached
+	result: ^Closure_Copy
+	if power == 0 {
+		state, _ := collections.map_get(&frame.locals, local)
+		result    = closure_copy_sources(bc, nil, state.sources, offset, 1, 0)
+		if result == nil && (write.holds || closure_field_captures(write.storage, offset)) {
+			result = closure_copy_add(bc, nil, CLOSURE_GENERATED)
+		}
+		if write.next_exit != 0 do result = closure_copy_add(bc, result, local, offset)
+	} else {
+		half := closure_loop_power(bc, frame, joined, transfers, local, offset, power - 1)
+
+		for source := half; source != nil; source = source.next {
+			next  := closure_loop_power(bc, frame, joined, transfers, source.local, source.offset, power - 1)
+			result = closure_copy_union(bc, result, next)
+		}
+	}
+	table.allocator = memory.arena_allocator(bc.program.arena)
+	if collections.map_set(table, key, result) != .None {
+		storage_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
+	}
+	return result
+}
+
+// The point transfer cannot represent variable destinations.
+closure_loop_has_variable_fields :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, joined: ^collections.Map(u32, Closure_Join)) -> bool {
+	p := bc.program
+
+	for entry in joined.entries {
+		if entry.state != .Occupied || entry.key >= frame.local_limit do continue
+		kind := p.types[type_unwrap_distinct(p, closure_local(bc, entry.key).type_id)].kind
+		if closure_alias_kind(kind) || kind == .Array do return true
+		state, _ := collections.map_get(&frame.locals, entry.key)
+		if closure_has_repeated_positions(entry.value.storage) || closure_has_repeated_positions(state.sources) do return true
+	}
+
+	return false
+}
+
+closure_resolve_fixed_exits :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, joined: ^collections.Map(u32, Closure_Join), limit: u64) {
+	transfers: Closure_Loop_Transfers
+	defer for &table in transfers do collections.map_destroy(&table)
+	p := bc.program
+
+	for &entry in joined.entries {
+		local := entry.key
+		if entry.state != .Occupied || local >= frame.local_limit do continue
+		kind     := p.types[type_unwrap_distinct(p, closure_local(bc, local).type_id)].kind
+		state, _ := collections.map_get(&frame.locals, local)
+		if kind != .Struct && kind != .Closure && kind != .Any && kind != .Union do continue
+		fields := entry.value.storage
+		if kind != .Struct {
+			fields = closure_copy_add(bc, nil, 0)
+		} else {
+			for source := state.sources; source != nil; source = source.next {
+				fields = closure_copy_add(bc, fields, source.destination)
+			}
+		}
+		state.fixed_exit = true
+		result: ^Closure_Copy
+
+		for field := fields; field != nil; field = field.next {
+			if field.header != nil {
+				state.final_storage = closure_copy_insert(bc, state.final_storage, field^)
+				if closure_transfer_refused(bc) do return
+				continue
+			}
+			sources := closure_copy_add(bc, nil, local, field.local)
+			if frame.full_count {
+				// The inclusive range of a 64-bit type has 2^64 iterations.
+				sources = closure_loop_power(bc, frame, joined, &transfers, local, field.local, 64)
+			} else {
+				remaining := limit
+
+				for power := u32(0); remaining != 0 && sources != nil; power += 1 {
+					if (remaining & 1) != 0 {
+						next: ^Closure_Copy
+
+						for source := sources; source != nil; source = source.next {
+							expansion := closure_loop_power(bc, frame, joined, &transfers, source.local, source.offset, power)
+							next       = closure_copy_union(bc, next, expansion)
+						}
+
+						sources = next
+					}
+					remaining >>= 1
+				}
+			}
+			result = closure_copy_sources(bc, result, sources, 0, 1, field.local)
+
+			for source := sources; source != nil; source = source.next {
+				if source.local != CLOSURE_GENERATED && !closure_loop_holds_field(bc, source.local, source.offset) do continue
+				if kind == .Struct do state.final_storage = closure_copy_add(bc, state.final_storage, field.local)
+				else do state.final_holds = true
+				break
+			}
+		}
+
+		closure_loop_save(bc, frame, local, state)
+		if bc.closure_loop != nil do entry.value.sources = closure_outer_sources(bc, frame, result, 1)
+	}
+}
+
+closure_apply_fixed_exits :: proc(bc: ^Body_Checker, frame: ^Closure_Loop) {
+	for entry in frame.locals.entries {
+		if entry.state != .Occupied || !entry.value.fixed_exit do continue
+		local := entry.key
+		state := entry.value
+		closure_set(bc, local, state.final_holds, closure_local(bc, local).closure_write_depth,
+			closure_local_sources(bc, local), state.final_storage)
+	}
+}
+
+// Propagate each (local, offset) from its first reaching generation. The final
+// generation can leave the loop but cannot feed a return, break or fallthrough.
+closure_propagate_copies :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, limit: u64, token: u32) {
+	p         := bc.program
+	allocator := memory.arena_allocator(p.arena)
+	destinations := collections.Map(u64, ^Closure_Copy) {.allocator}
+	defer collections.map_destroy(&destinations)
+	pending := collections.Stack(u64) {.allocator}
+	defer collections.stack_release(&pending)
+
+	for entry in frame.locals.entries {
+		if entry.state != .Occupied || entry.key >= frame.local_limit do continue
+
+		for source := entry.value.sources; source != nil; source = source.next {
+			if source.local == CLOSURE_GENERATED do continue
+			key         := u64(source.local) << 32 | u64(source.offset)
+			head, found := collections.map_get(&destinations, key)
+			link, allocated := memory.arena_allocate(p.arena, Closure_Copy)
+			if !allocated {
+				storage_error(p, bc.file_index, token, "the arena of the checker is exhausted", "E5004")
+				return
+			}
+			link^ = {local = entry.key, destination = source.destination, span = source.span, next = head}
+			if collections.map_set(&destinations, key, link) != .None ||
+			(!found && closure_loop_holds_field(bc, source.local, source.offset) && !collections.stack_push(&pending, key)) {
+				storage_error(p, bc.file_index, token, "the arena of the checker is exhausted", "E5004")
+				return
+			}
+		}
+	}
+
+	start := u32(0)
+
+	for iteration := u64(1); start < pending.count && iteration < limit; iteration += 1 {
+		end := pending.count
+
+		for index in start..<end {
+			head, _ := collections.map_get(&destinations, pending.items[index])
+
+			for link := head; link != nil; link = link.next {
+				info       := closure_local(bc, link.local)
+				storage, _ := collections.map_get(&bc.closure_storage, link.local)
+				span       := closure_span(link, true)
+				if span.repeat == nil && closure_loop_holds_field(bc, link.local, span.first) do continue
+				holds := !closure_aggregate_kind(p.types[type_unwrap_distinct(p, info.type_id)].kind) || info.holds_local_closure
+				if !holds {
+					added := closure_add_span(bc, storage, {}, span, false)
+					if added == storage do continue
+					storage = added
+				}
+				sources := closure_local_sources(bc, link.local)
+				closure_set(bc, link.local, holds, info.closure_write_depth, sources, storage)
+				if iteration + 1 == limit {
+					state, _         := collections.map_get(&frame.locals, link.local)
+					state.last_fields = closure_add_span(bc, state.last_fields, {}, span, false)
+					closure_loop_save(bc, frame, link.local, state)
+					continue
+				}
+				if span.repeat == nil {
+					key := u64(link.local) << 32 | u64(span.first)
+					if !collections.stack_push(&pending, key) {
+						storage_error(p, bc.file_index, token, "the arena of the checker is exhausted", "E5004")
+						return
+					}
+				} else {
+					for entry in destinations.entries {
+						if entry.state != .Occupied || u32(entry.key >> 32) != link.local do continue
+						if !closure_span_intersects(span, u32(entry.key), 1) do continue
+						if !collections.stack_push(&pending, entry.key) {
+							storage_error(p, bc.file_index, token, "the arena of the checker is exhausted", "E5004")
+							return
+						}
+					}
+				}
+			}
+		}
+
+		start = end
+	}
+}

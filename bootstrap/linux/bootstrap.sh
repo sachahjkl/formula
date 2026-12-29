@@ -104,6 +104,7 @@ say "bootstrap: bridge ($(size_of "$SEED_OUT/bridge") B)"
 "$SEED_OUT/bridge" -o "$SEED_OUT/seed.hex2" \
 	"$BOOT_DIR/seed/os_linux.fm" \
 	"$BOOT_DIR/seed/ast.fm" \
+	"$BOOT_DIR/seed/wide.fm" \
 	"$BOOT_DIR/seed/lexer.fm" \
 	"$BOOT_DIR/seed/parser.fm" \
 	"$BOOT_DIR/seed/loader.fm" \
@@ -111,6 +112,7 @@ say "bootstrap: bridge ($(size_of "$SEED_OUT/bridge") B)"
 	"$BOOT_DIR/seed/checker_body.fm" \
 	"$BOOT_DIR/seed/x64.fm" \
 	"$BOOT_DIR/seed/codegen.fm" \
+	"$BOOT_DIR/seed/codegen_wide.fm" \
 	"$BOOT_DIR/seed/codegen_expr.fm" \
 	"$BOOT_DIR/seed/output.fm" \
 	"$BOOT_DIR/seed/main.fm"
@@ -125,8 +127,7 @@ say "bootstrap: stages/bootstrap ($(size_of "$STAGES_OUT/bootstrap") B)"
 if [ "$RUN_TESTS" -eq 1 ]; then
 	VERIFY_OUT="$OUT_DIR/verify"
 	mkdir -p "$VERIFY_OUT"
-	pos_count=0
-	neg_count=0
+	proto_count=0
 
 	# Positive proto tests (hello, fib, and closed-loop hex0 reproduction)
 	for name in hello fib; do
@@ -137,7 +138,7 @@ if [ "$RUN_TESTS" -eq 1 ]; then
 			cat "$VERIFY_OUT/$name.out" >&2
 			exit 1
 		}
-		pos_count=$((pos_count + 1))
+		proto_count=$((proto_count + 1))
 	done
 
 	"$SEED_OUT/proto" "$BOOT_DIR/tests/hex0_proto.fm" "$VERIFY_OUT/hex0_proto.hex2"
@@ -147,70 +148,82 @@ if [ "$RUN_TESTS" -eq 1 ]; then
 		echo "bootstrap: FAIL: proto(hex0_proto.fm) did not reproduce hex0 byte-for-byte" >&2
 		exit 1
 	}
-	pos_count=$((pos_count + 1))
+	proto_count=$((proto_count + 1))
+	say "bootstrap: proto tests ok ($proto_count)"
 
-	# Positive seed tests
-	for name in seed_limits seed_load seed_constants seed_slice_borrow seed_or_forms seed_generic_bindings seed_alignment seed_lexer seed_record_default; do
-		"$SEED_OUT/seed" build "$BOOT_DIR/tests/$name" -o "$VERIFY_OUT/$name" > "$VERIFY_OUT/$name.log" 2>&1 || {
+	pos_count=0
+	neg_count=0
+	cr=$(printf '\r')
+
+	programs="$BOOT_DIR/tests/seed_programs.txt"
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=${line%"$cr"}
+		name=${line%% *}
+		case "$name" in
+			*[!a-z0-9_]*) name= ;;
+			seed_?*) ;;
+			*) name= ;;
+		esac
+		if [ -z "$name" ]; then echo "bootstrap: FAIL: invalid entry in $programs: $line" >&2; exit 1; fi
+		case "$line" in
+			"$name") target=linux; bin="$VERIFY_OUT/$name" ;;
+			"$name windows") target=windows; bin="$VERIFY_OUT/$name.exe" ;;
+			*) echo "bootstrap: FAIL: invalid entry in $programs: $line" >&2; exit 1 ;;
+		esac
+		"$SEED_OUT/seed" --target "$target" build "$BOOT_DIR/tests/$name" -o "$bin" </dev/null > "$VERIFY_OUT/$name.log" 2>&1 || {
 			echo "bootstrap: FAIL: seed failed to build $name:" >&2
 			cat "$VERIFY_OUT/$name.log" >&2
 			exit 1
 		}
-		"$VERIFY_OUT/$name" > "$VERIFY_OUT/$name.out" 2>&1 || {
-			status=$?
-			echo "bootstrap: FAIL: $name exited with status $status:" >&2
-			cat "$VERIFY_OUT/$name.out" >&2
-			exit 1
-		}
+		if [ "$target" = linux ]; then
+			"$bin" </dev/null > "$VERIFY_OUT/$name.out" 2>&1 || {
+				status=$?
+				echo "bootstrap: FAIL: $name exited with status $status:" >&2
+				cat "$VERIFY_OUT/$name.out" >&2
+				exit 1
+			}
+		fi
 		pos_count=$((pos_count + 1))
-	done
+	done < "$programs"
+	if [ "$pos_count" -eq 0 ]; then echo "bootstrap: FAIL: $programs is empty" >&2; exit 1; fi
 
-	"$SEED_OUT/seed" --target windows build "$BOOT_DIR/tests/seed_windows_imports" -o "$VERIFY_OUT/seed_windows_imports.exe" > "$VERIFY_OUT/seed_windows_imports.log" 2>&1 || {
-		echo "bootstrap: FAIL: seed failed to build seed_windows_imports:" >&2
-		cat "$VERIFY_OUT/seed_windows_imports.log" >&2
-		exit 1
-	}
-	pos_count=$((pos_count + 1))
-
-	# Negative seed tests: output is captured and only shown if seed unexpectedly succeeds
-	for case_dir in "$BOOT_DIR"/tests/seed_constants_refused/*/; do
-		case_name=$(basename "$case_dir")
-		if "$SEED_OUT/seed" build "$case_dir" -o "$VERIFY_OUT/refused_$case_name" > "$VERIFY_OUT/refused_$case_name.log" 2>&1; then
-			echo "bootstrap: FAIL: seed accepted seed_constants_refused/$case_name" >&2
-			exit 1
-		fi
-		neg_count=$((neg_count + 1))
-	done
-
-	for name in seed_refuses seed_string_order seed_split_keyword seed_empty_part; do
-		source_path="$BOOT_DIR/tests/$name"
-		expected=""
-		case "$name" in
-			seed_split_keyword) expected="cannot split a keyword" ;;
-			seed_empty_part) expected="expected spaces and an identifier part after backslash" ;;
+	refusals="$BOOT_DIR/tests/seed_refusals.txt"
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=${line%"$cr"}
+		source_name=${line%% *}
+		expected=${line#* }
+		case "$source_name" in
+			seed_constants_refused/*) name=refused_${source_name#*/} ;;
+			seed_*) name=${source_name%.txt} ;;
+			*) name= ;;
 		esac
-		if [ -n "$expected" ]; then
-			cat "$source_path.txt" > "$VERIFY_OUT/$name.fm"
-			source_path="$VERIFY_OUT/$name.fm"
-		fi
-		if "$SEED_OUT/seed" build "$source_path" -o "$VERIFY_OUT/$name" > "$VERIFY_OUT/$name.log" 2>&1; then
-			echo "bootstrap: FAIL: seed accepted $name" >&2
+		case "$name" in
+			""|seed_|refused_|*[!a-z0-9_]*) echo "bootstrap: FAIL: invalid refusal: $source_name" >&2; exit 1 ;;
+		esac
+		if [ "$line" = "$source_name" ] || [ -z "$expected" ]; then
+			echo "bootstrap: FAIL: missing expected diagnostic for $name in $refusals" >&2
 			exit 1
 		fi
-		if [ -n "$expected" ]; then
-			case "$(cat "$VERIFY_OUT/$name.log")" in
-				*"error: $expected"*) ;;
-				*) echo "bootstrap: FAIL: $name: expected $expected" >&2; cat "$VERIFY_OUT/$name.log" >&2; exit 1 ;;
-			esac
+		source_path="$BOOT_DIR/tests/$source_name"
+		case "$source_name" in
+			*.txt) cat "$source_path" > "$VERIFY_OUT/$name.fm"; source_path="$VERIFY_OUT/$name.fm" ;;
+		esac
+		target=linux
+		if [ "$name" = seed_foreign_library ]; then target=windows; fi
+		status=0
+		"$SEED_OUT/seed" --target "$target" build "$source_path" -o "$VERIFY_OUT/$name" > "$VERIFY_OUT/$name.log" 2>&1 || status=$?
+		if [ "$status" -ne 1 ]; then
+			echo "bootstrap: FAIL: $name: expected exit status 1, got $status" >&2
+			cat "$VERIFY_OUT/$name.log" >&2
+			exit 1
 		fi
+		case "$(cat "$VERIFY_OUT/$name.log")" in
+			*"error: $expected"*) ;;
+			*) echo "bootstrap: FAIL: $name: expected $expected" >&2; cat "$VERIFY_OUT/$name.log" >&2; exit 1 ;;
+		esac
 		neg_count=$((neg_count + 1))
-	done
-
-	if "$SEED_OUT/seed" --target windows build "$BOOT_DIR/tests/seed_foreign_library" -o "$VERIFY_OUT/seed_foreign_library.exe" > "$VERIFY_OUT/seed_foreign_library.log" 2>&1; then
-		echo "bootstrap: FAIL: seed accepted seed_foreign_library" >&2
-		exit 1
-	fi
-	neg_count=$((neg_count + 1))
+	done < "$refusals"
+	if [ "$neg_count" -eq 0 ]; then echo "bootstrap: FAIL: $refusals is empty" >&2; exit 1; fi
 
 	say "bootstrap: seed tests ok ($pos_count positive, $neg_count negative)"
 fi

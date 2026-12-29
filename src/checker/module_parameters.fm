@@ -1,8 +1,12 @@
 #module checker
 
+#import "std:bytes"
 #import "std:collections"
+#import "std:hash/blake3"
+#import "std:io"
 #import "std:lang/parser"
 #import "std:memory"
+#import "std:os"
 #import "std:strings"
 
 // The source graph has one vertex per path. During checking each edge can select
@@ -12,6 +16,7 @@ Module_Resolution :: struct {
 	templates: []Module_Template,
 	edges:     []Module_Edge,
 	requested: u32, // One plus the edge that blocks the current expression.
+	walk:      Module_Name_Walk,
 	active:    bool,
 }
 
@@ -37,19 +42,46 @@ Module_Edge :: struct {
 
 @(private)
 Module_Template :: struct {
-	parameters: []Module_Parameter,
-	count:      int,
-	incoming:   u32,
-	instances:  ^Module_Instance,
-	trees:      []parser.Ast,
+	parameters:  []Module_Parameter,
+	count:       int,
+	incoming:    u32,
+	instances:   ^Module_Instance,
+	trees:       []parser.Ast,
+	source_name: string,
 }
+
+@(private)
+MODULE_INSTANCE_PREFIX :: "///instance/"
 
 @(private)
 Module_Instance_State :: enum u8 { Binding, Ready }
 
 @(private)
+Module_Name_Walk :: struct {
+	tail:        ^Module_Instance,
+	count:       u32,
+	whole_graph: bool,
+	failure:     io.Error,
+}
+
+@(private)
+Module_Name_User :: struct {
+	instance: ^Module_Instance,
+	next:     ^Module_Name_User,
+}
+
+@(private)
 Module_Instance :: struct {
-	module: Module_Id,
+	module:       Module_Id,
+	binding_name: string,
+	// A reference is valid only inside the current rooted walk.
+	reference:     string,
+	walk_next:     ^Module_Instance,
+	users:         ^Module_Name_User,
+	missing_names: u32,
+	named:         bool,
+	file:  File_Id,
+	token: u32,
 	values, defaults: []Module_Value,
 	next, parent:     ^Module_Instance,
 	source: Module_Id,
@@ -149,9 +181,12 @@ module_interface :: proc(p: ^Program, file: File_Id, declaration: u32, value: Mo
 	if value.type_id != TYPE_TYPEID do return false
 	pattern    := p.files[file].ast.nodes[declaration].a
 	parameters := [declaration]
-	names, _   := procedure_parameters(p, file, parameters, nil, true)
-	bindings   := parameter_list(p, Poly_Binding, len(names)) or_return
-	count      := u32(0)
+	work       := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&work)
+	names, _ := procedure_parameters(p, &work, file, parameters, nil, true)
+	if p.table_full || p.parallel_abort do return false
+	bindings := parameter_list(p, Poly_Binding, len(names), &work) or_return
+	count    := u32(0)
 	return unify_poly_type(p, file, pattern, Type_Id(value.bits), bindings, &count, true)
 }
 
@@ -271,8 +306,8 @@ copy_module_files :: proc(p: ^Program, original, instance: Module_Id, template: 
 	for tree, offset in template.trees {
 		file := p.files[int(source.first_file) + offset]
 		clone := Source_File {
-			path = file.path, resolved_path = file.resolved_path, file_private = file.file_private,
-			insert_file = file.insert_file, insert_token = file.insert_token,
+			path = file.path, resolved_path = file.resolved_path, output_path = file.output_path, file_private = file.file_private,
+			insert_file = file.insert_file, insert_token = file.insert_token, insert_parent = file.insert_parent,
 			place_file = file.place_file, place_token = file.place_token,
 			module_index = instance, first_import = p.import_count, import_count = file.import_count,
 			analysis = file.analysis, analysis_allows = file.analysis_allows, analysis_allow_scopes = file.analysis_allow_scopes,
@@ -291,36 +326,232 @@ copy_module_files :: proc(p: ^Program, original, instance: Module_Id, template: 
 			p.imports[p.import_count]   = {file_index = id, token = p.imports[edge].token, alias = p.imports[edge].alias, target_module = item.source}
 			p.import_count += 1
 		}
-
-		register_file_decls(p, instance, id)
-		if p.table_full do return false
 	}
 
 	return true
 }
 
 @(private = "file")
-create_module_instance :: proc(p: ^Program, source: Module_Id, template: ^Module_Template, parent: ^Module_Instance) -> (item: ^Module_Instance, ok: bool) {
-	item        = memory.arena_allocate(p.arena, Module_Instance) or_return
-	item.module = source
-	item.next   = template.instances
-	item.source = source
-	item.parent = parent
-	item.values = parameter_list(p, Module_Value, template.count) or_return
+module_name_word :: proc(hasher: ^blake3.Hasher, value: u64) {
+	word: [8]u8
+	bytes.unchecked_put_u64_le(word, value)
+	blake3.update(hasher, word)
+}
+
+@(private = "file")
+module_name_text :: proc(hasher: ^blake3.Hasher, text: string) {
+	module_name_word(hasher, u64(len(text)))
+	blake3.update(hasher, transmute([]u8) text)
+}
+
+// Each edge writes its local reference inside the framed type name. Only a
+// first visit appends a vertex. The queue also records missing direct inputs.
+@(private)
+module_name_reference :: proc(p: ^Program, item: ^Module_Instance) -> string {
+	walk := &p.module_resolution.walk
+	if walk.failure != .None do return ""
+	if item.reference != "" do return item.reference
+	if !walk.whole_graph && item.named do return p.modules[item.module].qualifier
+	walk.tail.walk_next = item
+	walk.tail      = item
+	item.walk_next = nil
+	walk.count    += 1
+	if !walk.whole_graph {
+		item.reference = "///pending"
+	} else {
+		builder         := strings.builder_make(32, memory.arena_allocator(p.arena))
+		_, prefix_error := strings.builder_write_string(&builder, MODULE_INSTANCE_PREFIX + "r")
+		_, number_error := strings.builder_write_u64(&builder, u64(walk.count))
+		if prefix_error != .None || number_error != .None do walk.failure = .Out_Of_Memory
+		item.reference = strings.to_string(&builder)
+	}
+	return item.reference
+}
+
+@(private = "file")
+module_name_vertex :: proc(p: ^Program, item: ^Module_Instance, hasher: ^blake3.Hasher, type_name: ^strings.Builder) -> io.Error {
+	source := p.module_resolution.templates[item.source].source_name
+	count  := item.next_parameter
+	module_name_text(hasher, source)
+	module_name_word(hasher, u64(count))
+
+	for index in 0..<count {
+		value := item.values[index]
+		type_name.length = 0
+		append_type_mangle(p, type_name, value.type_id) or_return
+		module_name_text(hasher, strings.to_string(type_name))
+		switch value.type_id {
+		case TYPE_STRING, TYPE_UNTYPED_STRING:
+			module_name_text(hasher, value.text)
+		case TYPE_TYPEID:
+			type_name.length = 0
+			append_type_mangle(p, type_name, Type_Id(value.bits)) or_return
+			module_name_text(hasher, strings.to_string(type_name))
+		case:
+			module_name_word(hasher, transmute(u64) value.bits)
+		}
+	}
+
+	return p.module_resolution.walk.failure
+}
+
+@(private = "file")
+module_name_digest :: proc(p: ^Program, root: ^Module_Instance, whole_graph: bool) -> (blake3.Digest, io.Error) {
+	mark := memory.arena_mark(p.arena)
+	defer memory.arena_reset(p.arena, mark)
+	walk := &p.module_resolution.walk
+	walk^ = {tail = root, .whole_graph}
+	root.reference = "///self"
+	root.walk_next = nil
+	defer {
+		for item := root; item != nil; item = item.walk_next do item.reference = ""
+
+		walk^ = {}
+	}
+	hasher    := blake3.init()
+	type_name := strings.builder_make(0, memory.arena_allocator(p.arena))
+
+	for item := root; item != nil; item = item.walk_next {
+		module_name_vertex(p, item, &hasher, &type_name) or_return
+		if !whole_graph do break
+	}
+
+	return blake3.final(&hasher)
+}
+
+@(private)
+module_instance_name :: proc(p: ^Program, item: ^Module_Instance, domain: string, whole_graph: bool) -> (string, io.Error) {
+	key := module_name_digest(p, item, whole_graph) or_return
+	if !whole_graph && item.walk_next != nil do return ""
+	digest        := blake3.digest_hex(key)
+	name, failure := strings.concatenate({MODULE_INSTANCE_PREFIX, domain, string(digest[:])}, memory.arena_allocator(p.arena))
+	return name, io.error_from_allocator(io.Error, failure)
+}
+
+@(private)
+mangled_owner_name :: proc(p: ^Program, owner: u32) -> (string, io.Error) {
+	symbol := &p.symbols[owner]
+	graph  := p.module_resolution
+	if graph != nil && (graph.walk.tail != nil || !graph.active) {
+		// A walk needs local references. Finalization cannot depend on publication order.
+		for instance in p.poly_instances[:p.poly_instance_count] {
+			if instance.is_proc && instance.result_id == owner && instance.template_sym != 0 {
+				return specialization_output_name(p, instance)
+			}
+		}
+	}
+	if symbol.link != nil && symbol.link.output_name != "" do return symbol.link.output_name
+	return symbol.name
+}
+
+@(private = "file")
+specialization_output_name :: proc(p: ^Program, instance: Poly_Instance) -> (string, io.Error) {
+	first := instance.first_arg
+	end   := first + instance.arg_count
+	return polymorphic_instance_name(p, p.symbols[instance.template_sym].name, p.poly_type_args[first:end],
+		p.poly_arg_is_val[first:end], p.poly_arg_vals[first:end], instance.operator_scope)
+}
+
+// Process acyclic dependencies from leaves to users. Only roots that reach
+// a cycle need a full walk. Such a walk ignores all cached names.
+@(private = "file")
+finish_module_names :: proc(p: ^Program) -> bool {
+	pending := parameter_list(p, ^Module_Instance, int(p.module_count)) or_return
+	names   := collections.Map(string, bool) {allocator = memory.arena_allocator(p.arena)}
+
+	for whole_graph in [false, true] {
+		count := 0
+
+		for module in p.modules[:p.module_count] {
+			if module.instance == nil || module.instance.named do continue
+			pending[count] = module.instance
+			count         += 1
+		}
+
+		for count > 0 {
+			count -= 1
+			item  := pending[count]
+			name, failure := module_instance_name(p, item, "k", whole_graph)
+			if failure != .None {
+				storage_error(p, item.file, item.token, "the checker cannot store the module instance key name", "E5004")
+				return false
+			}
+			if name == "" {
+				for input := item.walk_next; input != nil; input = input.walk_next {
+					user, allocated := memory.arena_allocate(p.arena, Module_Name_User)
+					if !allocated {
+						storage_error(p, item.file, item.token, "the checker cannot store the module name dependency", "E5004")
+						return false
+					}
+					user^       = {instance = item, next = input.users}
+					input.users = user
+					item.missing_names += 1
+				}
+
+				continue
+			}
+			if _, found := collections.map_get(&names, name); found {
+				program_error_named(p, item.file, item.token, "distinct module instances have the same qualifier ", name, "", "E6251")
+				return false
+			}
+			if collections.map_set(&names, name, true) != .None {
+				storage_error(p, item.file, item.token, "the checker cannot store the module name index", "E5004")
+				return false
+			}
+			p.modules[item.module].qualifier = name
+			item.named = true
+			if whole_graph do continue
+
+			for user := item.users; user != nil; user = user.next {
+				user.instance.missing_names -= 1
+				if user.instance.missing_names != 0 do continue
+				pending[count] = user.instance
+				count         += 1
+			}
+		}
+	}
+
+	return true
+}
+
+@(private = "file")
+create_module_instance :: proc(p: ^Program, source: Module_Id, template: ^Module_Template, parent: ^Module_Instance,
+	file: File_Id, token: u32) -> (item: ^Module_Instance, ok: bool) {
+	allocated: bool
+	item, allocated = memory.arena_allocate(p.arena, Module_Instance)
+	if !allocated {
+		storage_error(p, file, token, "the checker cannot store the module instance", "E5004")
+		return nil, false
+	}
+	item.module   = source
+	item.file     = file
+	item.token    = token
+	item.next     = template.instances
+	item.source   = source
+	item.parent   = parent
+	item.values   = parameter_list(p, Module_Value, template.count) or_return
 	item.defaults = parameter_list(p, Module_Value, template.count) or_return
 	if item.next != nil {
 		original := p.modules[source]
-		id       := module_add(p, original.path, original.output_path, original.collection, false, original.is_library)
-		if id == 0 do return
-		name := strings.builder_make(0, memory.arena_allocator(p.arena))
-		_, _  = strings.builder_write_string(&name, original.qualifier)
-		_, _  = strings.builder_write_string(&name, "/#instance/")
-		_, _  = strings.builder_write_u64(&name, u64(id))
-		p.modules[id].qualifier = strings.to_string(&name)
-		p.modules[id].name      = original.name
+		id := module_add(p, original.path, original.output_path, original.collection, false, original.is_library,
+			file = file, token = token, qualifier = template.source_name)
+		if id == 0 do return nil, false
+		p.modules[id].name        = original.name
+		first_file, first_import := p.file_count, p.import_count
+		if !copy_module_files(p, source, id, template) {
+			p.file_count, p.import_count = first_file, first_import
+			p.module_count = u32(id)
+			p.modules[id]  = {}
+			if p.error_count == 0 do storage_error(p, file, token, "the checker cannot store the module instance files", "E5004")
+			return nil, false
+		}
+
+		for copied in first_file..<p.file_count {
+			register_file_decls(p, id, File_Id(copied))
+			if p.table_full do return nil, false
+		}
+
 		item.module = id
-		p.modules[id].instance = item
-		if !copy_module_files(p, source, id, template) do return
 	}
 	p.modules[item.module].instance = item
 	template.instances = item
@@ -432,7 +663,7 @@ select_module_instance :: proc(p: ^Program, source: Module_Id, file: File_Id, to
 			}
 		}
 	}
-	return create_module_instance(p, source, template, parent)
+	return create_module_instance(p, source, template, parent, file, token)
 }
 
 @(private = "file")
@@ -584,6 +815,8 @@ prepare_module_parameters :: proc(p: ^Program) -> bool {
 		for &tree, offset in template.trees {
 			tree = file_ast_cache_clone_nodes(p.arena, p.files[int(module.first_file) + offset].ast) or_return
 		}
+
+		template.source_name = module.qualifier if module.qualifier != "" else module.name
 	}
 
 	// Collect program settings before the first importer can consume a default.
@@ -630,6 +863,26 @@ bind_module_parameters :: proc(p: ^Program) -> bool {
 		} else {
 			return false
 		}
+	}
+
+	if !finish_module_names(p) do return false
+	graph.active = false
+
+	// A template can belong to a different module. Its scope cannot disambiguate
+	// types from two instances that published the same prefix during binding.
+	for instance in p.poly_instances[:p.poly_instance_count] {
+		if !instance.is_proc || instance.template_sym == 0 do continue
+		template      := &p.symbols[instance.template_sym]
+		name, failure := specialization_output_name(p, instance)
+		if failure != .None {
+			storage_error(p, template.file_index, 0, "the checker cannot store the final specialization name", "E5004")
+			return false
+		}
+		symbol := &p.symbols[instance.result_id]
+		if name == symbol.name do continue
+		if symbol.link == nil do symbol.link = symbol_link_create(p, symbol.file_index, 0, "")
+		if symbol.link == nil do return false
+		symbol.link.output_name = name
 	}
 
 	return p.error_count == 0

@@ -5,11 +5,16 @@
 The Modus entry point starts with an empty context. The build supplies both allocators from its own arena.
 No allocation in the compiler depends on a host context or outlives the synchronous call.
 
-On modus a reservation consumes the process budget even before the first write. The caller can limit each scratch arena of a worker or interpreter. Each nested workspace inherits the outer program's arena capacity for both disk and borrowed inputs. Hosts with sparse reservations keep the default address range for large procedures.
+On Modus an arena charges its capacity to the process before the first write. The caller can limit each worker or interpreter scratch arena.
+Each nested workspace inherits the outer program's arena capacity for both disk and borrowed inputs.
+The four checker tables need stable addresses across the full index space. Reserve uncommitted objects for them.
+The process pays for their frame lists at reservation and for data pages at commit. A nested build owns a separate reservation.
 
 Use the full reservation for a nested workspace. On Windows the buffer length counts only the pages committed so far.
 
 Build programs write to the output procedure of the caller. The procedure sees the file name and borrows the bytes only for the call. It can refuse an unexpected name or size. The caller publishes the results only after the entire build succeeds.
+The compiler inside Modus has no host file writer. Refuse a host path if a call lacks its output procedure.
+Keep that refusal separate from the Linux and Windows writers so the module imports no host file operations.
 
 The native compiler receives a closed table of borrowed files. The caller keeps the paths and bytes alive through code generation. Paths use the same normalized spelling as imports. Strict byte order rejects duplicate names and gives each folder the order of a host build. An absent path stays absent. Project discovery, disk caches and editor overrides cannot supply a missing input. Nested workspaces inherit the table. The caller binds collections explicitly and receives the same module bytes that the command line writes.
 
@@ -111,6 +116,15 @@ This catches differences in the address layout that the host compiler uses for `
 Keep WABT outside the bootstrap. The Linux development shell supplies it.
 For Windows CI, verify the release archive against a pinned digest before adding its tools to the search path.
 
+## Native Windows checks
+
+The Windows runner supplies NTFS, LLD and LLDB. Keep the tests in `tests/windows_native` separate from the portable suite.
+Wine can change a security descriptor during creation. Run the inherited and protected permission checks on native files.
+Remove `FORMULA_TEST_TRAP` and clear `FORMULA_TEST_FILTER`. An empty trap variable still selects the trap child.
+Check the volume of the test directory and the number of tests that ran in each mode. A filter can select zero tests and still return success.
+Load the PDB with the native reader. Keep the debugger transcript for each build mode so a line lookup cannot stand in for a stop and resume.
+Keep the transcripts on failure too. Each test shares a deadline across its child tools. Reserve time for job cleanup within the runner's limit.
+
 ## The pin of modus
 
 The pinned revision predates error enums. Apply the status declarations in
@@ -124,6 +138,12 @@ Constant array projections retain the element type in arithmetic. The pinned Int
 uses the resulting `int` constants at four `u64` boundaries. Apply
 `nix/modus-iwl-firmware-u64.patch` to convert the byte and page counts at those boundaries.
 Remove this patch when the pin contains the four conversions.
+An enum can hold an unnamed value even when a switch covers every named member.
+Apply `nix/modus-unnamed-enum-values.patch` to reject these values in eight procedures.
+Return after each switch so the checker still reports missing named members.
+An unknown Git method has no media type. Reject it before comparing response headers,
+since an empty Content-Type can otherwise match the empty result.
+Remove this patch when the pin handles all eight exits and rejects unknown methods in Git responses.
 Check the patches against the pinned tree. Remove each patch when the pin contains its edits.
 
 - **One checkout supplies both hashes and the reader.** `lexicon.lex` names `sachahjkl/modus`. `formulatool pin-modus <full-git-revision>` checks the revision that Nix returns before it updates `pins.lex`. It keeps the explicit fields and replaces only the commit, Nix archive hash and tree hash. It hashes the Nix store path with `std:vendor` so Formula needs no vendored copy of Modus.

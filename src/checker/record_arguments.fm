@@ -146,16 +146,17 @@ require_complete_record :: proc(p: ^Program, file: File_Id, token: u32, type: Ty
 	return TYPE_INVALID
 }
 
-apply_generic_record :: proc(p: ^Program, symbol, arguments: u32, file: File_Id, token: u32) -> Type_Id {
+apply_generic_record :: proc(p: ^Program, symbol: u32, file: File_Id, node: u32) -> Type_Id {
+	call := p.files[file].ast.nodes[node]
 	type := resolve_type_symbol(p, symbol)
 	if type == TYPE_INVALID do return TYPE_INVALID
 	if !p.symbols[symbol].is_polymorphic {
-		program_error(p, file, token, "type is not polymorphic", "E6016")
+		program_error(p, file, call.token, "type is not polymorphic", "E6016")
 		return TYPE_INVALID
 	}
 	fixed    := partial_record(p, type)
 	template := fixed.poly_origin_sym if fixed != nil else symbol
-	return resolve_poly_struct_call(p, template, arguments, file, token, fixed)
+	return resolve_poly_struct_call(p, template, call.b, file, node, fixed)
 }
 
 call_names_generic_record :: proc(p: ^Program, file: File_Id, callee: u32, body: ^Body_Checker = nil) -> bool {
@@ -163,16 +164,13 @@ call_names_generic_record :: proc(p: ^Program, file: File_Id, callee: u32, body:
 	node       := p.files[file].ast.nodes[callee]
 	live_scope := body != nil && body.file_index == file
 	if node.kind == .Expr_Ident {
-		name := node_tok_text(p, file, node.token)
-		if live_scope {
-			if body_find_local_binding(body, name) >= 0 do return false
-			if _, found := body_lookup_local_const(body, name); found do return false
-		}
-		if bound, found := lookup_poly_binding(p, name); found do return partial_record(p, bound) != nil
+		name      := node_tok_text(p, file, node.token)
+		reference := local_reference(p, body if live_scope else nil, name)
+		if reference.kind != .None do return local_reference_names_type(p, reference) && partial_record(p, p.poly_bindings[reference.index].type_id) != nil
 	}
 	if live_scope && node.kind == .Expr_Selector && node.a != parser.NO_NODE && p.files[file].ast.nodes[node.a].kind == .Expr_Ident {
 		name := node_tok_text(p, file, p.files[file].ast.nodes[node.a].token)
-		if body_find_local_binding(body, name) >= 0 do return false
+		if local_reference(p, body, name).kind == .Variable do return false
 	}
 	symbol := location_entity_symbol(p, file, callee)
 	if symbol == 0 && (p.record_scope_count != 0 || p.namespace_extensions != nil) {
@@ -308,24 +306,64 @@ resolve_record_argument :: proc(p: ^Program, file: File_Id, node: u32, type: Typ
 	return type, true, value, ok
 }
 
-// Bind slots before evaluating them. A default sees earlier slots in the template's lexical scope.
-resolve_poly_struct_call :: proc(p: ^Program, template_sym: u32, arg_list: u32, call_file: File_Id, call_tok: u32, fixed: ^Type_Declaration = nil, bake := false) -> Type_Id {
-	parameter_nodes, slots, ok := record_argument_slots(p, template_sym, fixed, call_file, call_tok, arg_list)
-	if !ok do return TYPE_INVALID
-	return apply_record_slots(p, template_sym, parameter_nodes, slots, call_file, call_tok, fixed, bake)
+Record_Default_Site :: struct {
+	call:      Comptime_Run_Site,
+	template:  u32,
+	parameter: u32,
 }
 
-apply_record_slots :: proc(p: ^Program, template_sym: u32, parameter_nodes, slots: []u32, call_file: File_Id, call_tok: u32, fixed: ^Type_Declaration, bake: bool, pattern: ^Interface_Arguments = nil) -> Type_Id {
-	ok := false
+// An omitted argument supplies part of the instance key. Only the application exists at this point.
+@(private = "file")
+record_default_syntax :: proc(p: ^Program, site: Record_Default_Site, node: u32, concrete: bool) -> (File_Id, bool) {
+	if concrete {
+		if file, found := collections.map_get(&p.record_defaults, site); found do return file, true
+	}
+	source      := p.symbols[site.template].file_index
+	token       := p.files[site.call.file].ast.nodes[site.call.node].token
+	file, _, ok := clone_subtree_for_expand(p, source, node, site.call.file, token)
+	if !ok do return NO_FILE, false
+	p.files[file].concrete_record_syntax = true
+	if concrete && comptime_can_publish(p) {
+		p.record_defaults.allocator = memory.arena_allocator(p.arena)
+		if collections.map_set(&p.record_defaults, site, file) != .None {
+			storage_error(p, site.call.file, token, "the checker cannot store the record argument default", "E5004")
+			return NO_FILE, false
+		}
+	}
+	return file, true
+}
+
+// Bind slots before evaluating them. A default sees earlier slots in the template's lexical scope.
+resolve_poly_struct_call :: proc(p: ^Program, template_sym: u32, arg_list: u32, call_file: File_Id, call_node: u32, fixed: ^Type_Declaration = nil, bake := false) -> Type_Id {
+	call_tok := p.files[call_file].ast.nodes[call_node].token
+	parameter_nodes, slots, ok := record_argument_slots(p, template_sym, fixed, call_file, call_tok, arg_list)
+	if !ok do return TYPE_INVALID
+	return apply_record_slots(p, template_sym, parameter_nodes, slots, call_file, call_node, fixed, bake)
+}
+
+apply_record_slots :: proc(p: ^Program, template_sym: u32, parameter_nodes, slots: []u32, call_file: File_Id, call_node: u32, fixed: ^Type_Declaration, bake: bool, pattern: ^Interface_Arguments = nil) -> Type_Id {
+	call_tok := p.files[call_file].ast.nodes[call_node].token
+	ok       := false
 	failure: ^Interface_Failure
 	if pattern != nil do failure = pattern.failure
 	args, args_ready     := parameter_list(p, Type_Id, len(slots))
 	flags, flags_ready   := parameter_list(p, bool, len(slots))
 	values, values_ready := parameter_list(p, i64, len(slots))
 	if !args_ready || !flags_ready || !values_ready do return TYPE_INVALID
-	symbol     := p.symbols[template_sym]
-	source     := p.files[symbol.file_index]
-	modifies   := record_modify_block(p, template_sym) != parser.NO_NODE
+	symbol      := p.symbols[template_sym]
+	source      := p.files[symbol.file_index]
+	modifies    := record_modify_block(p, template_sym) != parser.NO_NODE
+	constrained := modifies || source.ast.nodes[symbol.decl_node].d != parser.NO_NODE
+	if constrained && p.active_bc != nil && p.active_bc.ordered_operand_type != nil {
+		p.active_bc.reported_dependency_failures += 1
+		return TYPE_INVALID
+	}
+	application: Modify_Site
+	if pattern == nil && constrained {
+		application = modify_site(p, call_file, call_node, template_sym, false)
+	}
+	call, concrete := comptime_run_site(p, call_file, call_node)
+	site       := Record_Default_Site {.call, template = template_sym}
 	caller     := save_compile_bindings(p, replace = true)
 	signature  := p.signature_parameters
 	record     := p.current_record
@@ -388,8 +426,11 @@ apply_record_slots :: proc(p: ^Program, template_sym: u32, parameter_nodes, slot
 					program_error(p, call_file, call_tok, "the generic record default exceeds the maximum nesting depth", "E6106")
 					return TYPE_INVALID
 				}
+				site.parameter = parameter
+				file, ready   := record_default_syntax(p, site, value, concrete && pattern == nil)
+				if !ready do return TYPE_INVALID
 				p.poly_depth += 1
-				args[index], flags[index], values[index], ok = resolve_record_argument(p, symbol.file_index, value, type, true, modifies)
+				args[index], flags[index], values[index], ok = resolve_record_argument(p, file, p.files[file].ast.root, type, true, modifies)
 				p.poly_depth -= 1
 			}
 			if !ok do return TYPE_INVALID
@@ -399,7 +440,7 @@ apply_record_slots :: proc(p: ^Program, template_sym: u32, parameter_nodes, slot
 	}
 
 	if missing do return intern_partial_record(p, template_sym, args, flags, values)
-	return instantiate_record(p, template_sym, args, flags, values, call_file, call_tok, failure)
+	return instantiate_record(p, template_sym, args, flags, values, call_file, call_tok, failure, application)
 }
 
 intern_partial_record :: proc(p: ^Program, template: u32, arguments: []Type_Id, flags: []bool, values: []i64) -> Type_Id {
@@ -429,14 +470,14 @@ resolve_record_bake :: proc(p: ^Program, file: File_Id, node: u32, body: ^Body_C
 	if !record_bake_syntax(p, file, bake) do return TYPE_INVALID, false
 	callee := source.ast.nodes[bake.a]
 	if callee.kind == .Expr_Ident {
-		name := node_tok_text(p, file, callee.token)
-		if body != nil {
-			if body_find_local_binding(body, name) >= 0 do return TYPE_INVALID, false
-			if _, found := body_lookup_local_const(body, name); found do return TYPE_INVALID, false
-		}
-		if bound, found := lookup_poly_binding(p, name); found {
+		name      := node_tok_text(p, file, callee.token)
+		reference := local_reference(p, body, name)
+		if reference.kind != .None {
+			if !local_reference_names_type(p, reference) do return TYPE_INVALID, false
+			bound := p.poly_bindings[reference.index].type_id
 			if fixed := partial_record(p, bound); fixed != nil {
-				return resolve_poly_struct_call(p, fixed.poly_origin_sym, bake.b, file, bake.token, fixed, true), true
+				record_poly_reference(p, file, bake.a, &p.poly_bindings[reference.index])
+				return resolve_poly_struct_call(p, fixed.poly_origin_sym, bake.b, file, node, fixed, true), true
 			}
 			return TYPE_INVALID, false
 		}
@@ -454,7 +495,7 @@ resolve_record_bake :: proc(p: ^Program, file: File_Id, node: u32, body: ^Body_C
 	syntax_record_use(p, file, bake.a, template)
 	fixed := partial_record(p, type)
 	if fixed != nil do template = fixed.poly_origin_sym
-	return resolve_poly_struct_call(p, template, bake.b, file, bake.token, fixed, true), true
+	return resolve_poly_struct_call(p, template, bake.b, file, node, fixed, true), true
 }
 
 record_modify_block :: proc(p: ^Program, template: u32) -> u32 {
@@ -463,7 +504,8 @@ record_modify_block :: proc(p: ^Program, template: u32) -> u32 {
 	return parser.attribute_modify_block(nodes, nodes[symbol.decl_node].attribute_metadata)
 }
 
-normalize_record_arguments :: proc(p: ^Program, template: u32, arguments: []Type_Id, flags: []bool, values: []i64, file: File_Id, token: u32) -> ([]Type_Id, []i64, bool) {
+normalize_record_arguments :: proc(p: ^Program, template: u32, arguments: []Type_Id, flags: []bool, values: []i64,
+	file: File_Id, token: u32, site: Modify_Site = {}) -> ([]Type_Id, []i64, bool) {
 	block := record_modify_block(p, template)
 	if block == parser.NO_NODE do return arguments, values, true
 	symbol := p.symbols[template]
@@ -492,7 +534,7 @@ normalize_record_arguments :: proc(p: ^Program, template: u32, arguments: []Type
 	}
 
 	if !eval_poly_modify_clause(p, template, symbol.file_index, symbol.module_index, block, file, token,
-		names, types, flags, constants, u32(len(arguments))) do return nil, nil, false
+		names, types, flags, constants, u32(len(arguments)), site) do return nil, nil, false
 	return types, constants, true
 }
 

@@ -99,6 +99,7 @@ $seedDir = Join-Path $BootDir "seed"
 $seedFiles = @(
     (Join-Path $seedDir "os_windows.fm"),
     (Join-Path $seedDir "ast.fm"),
+    (Join-Path $seedDir "wide.fm"),
     (Join-Path $seedDir "lexer.fm"),
     (Join-Path $seedDir "parser.fm"),
     (Join-Path $seedDir "loader.fm"),
@@ -106,6 +107,7 @@ $seedFiles = @(
     (Join-Path $seedDir "checker_body.fm"),
     (Join-Path $seedDir "x64.fm"),
     (Join-Path $seedDir "codegen.fm"),
+    (Join-Path $seedDir "codegen_wide.fm"),
     (Join-Path $seedDir "codegen_expr.fm"),
     (Join-Path $seedDir "output.fm"),
     (Join-Path $seedDir "main.fm")
@@ -133,16 +135,24 @@ Say "bootstrap: stages\bootstrap.exe ($((Get-Item $bootstrapPath).Length) B)"
 if ($Test) {
     $VerifyOut = Join-Path $OutDir "verify"
     New-Item -ItemType Directory -Force -Path $VerifyOut | Out-Null
-    $posCount = 0
-    $negCount = 0
+    $protoCount = 0
 
     foreach ($t in @("hello", "fib", "hex0_proto")) {
         & $protoPath (Join-Path $BootDir "tests\$t.fm") (Join-Path $VerifyOut "$t.hex2") | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "proto.exe failed on tests\$t.fm" }
-        $posCount += 1
+        $protoCount += 1
     }
+    Say "bootstrap: proto tests ok ($protoCount)"
 
-    foreach ($name in @("seed_limits", "seed_load", "seed_constants", "seed_slice_borrow", "seed_or_forms", "seed_generic_bindings", "seed_alignment", "seed_lexer", "seed_record_default", "seed_windows_imports")) {
+    $posCount = 0
+    $negCount = 0
+    $programs = Get-Content -LiteralPath (Join-Path $BootDir "tests\seed_programs.txt")
+    if (!$programs) { throw "seed_programs.txt is empty" }
+    foreach ($line in $programs) {
+        if ($line -cnotmatch '^(seed_[a-z0-9_]+)( windows)?$') {
+            throw "seed_programs.txt: invalid entry: $line"
+        }
+        $name = $Matches[1]
         $bin = Join-Path $VerifyOut "$name.exe"
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
@@ -157,28 +167,20 @@ if ($Test) {
         $posCount += 1
     }
 
-    foreach ($refused in Get-ChildItem -Directory (Join-Path $BootDir "tests\seed_constants_refused") | Sort-Object Name) {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $null = & $seedPath --target windows build $refused.FullName -o (Join-Path $VerifyOut ("refused_{0}.exe" -f $refused.Name)) 2>&1
-        } finally {
-            $ErrorActionPreference = $prevEap
+    $refusals = Get-Content -LiteralPath (Join-Path $BootDir "tests\seed_refusals.txt")
+    if (!$refusals) { throw "seed_refusals.txt is empty" }
+    foreach ($line in $refusals) {
+        if ($line -cnotmatch '^(seed_[a-z0-9_]+(\.txt)?|seed_constants_refused/[a-z0-9_]+) (\S.*)$') {
+            throw "seed_refusals.txt: invalid entry: $line"
         }
-        if ($LASTEXITCODE -eq 0) { throw ("seed.exe accepted seed_constants_refused\{0}" -f $refused.Name) }
-        $negCount += 1
-    }
-
-    $diagnostics = @{
-        seed_split_keyword = "cannot split a keyword"
-        seed_empty_part = "expected spaces and an identifier part after backslash"
-    }
-    foreach ($name in @("seed_refuses", "seed_string_order", "seed_split_keyword", "seed_empty_part", "seed_foreign_library")) {
-        $sourcePath = Join-Path $BootDir "tests\$name"
-        $expected = $diagnostics[$name]
-        if ($expected) {
+        $sourceName = $Matches[1]
+        $expected = $Matches[3]
+        $sourcePath = Join-Path $BootDir "tests\$sourceName"
+        $name = [IO.Path]::GetFileNameWithoutExtension($sourceName)
+        if ($sourceName.Contains('/')) { $name = "refused_$name" }
+        if ($sourceName.EndsWith('.txt')) {
+            Copy-Item -LiteralPath $sourcePath -Destination (Join-Path $VerifyOut "$name.fm") -Force
             $sourcePath = Join-Path $VerifyOut "$name.fm"
-            Copy-Item -LiteralPath (Join-Path $BootDir "tests\$name.txt") -Destination $sourcePath -Force
         }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
@@ -187,8 +189,10 @@ if ($Test) {
         } finally {
             $ErrorActionPreference = $prevEap
         }
-        if ($LASTEXITCODE -eq 0) { throw "seed.exe accepted $name" }
-        if ($expected -and !($output -join "").Contains("error: $expected")) {
+        if ($LASTEXITCODE -ne 1) {
+            throw "seed.exe: $name exited with status $LASTEXITCODE, expected 1: $output"
+        }
+        if (!($output -join "`n").Contains("error: $expected")) {
             throw "seed.exe: $name expected $expected, got $output"
         }
         $negCount += 1

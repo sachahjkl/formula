@@ -1,0 +1,242 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:os"
+
+// A result with no constant value still occupies its place. It cannot turn a choice into a constant.
+@(private = "file")
+Integer_Alternative :: struct {
+	position: Integer_Width_Check,
+	value:    Constant_Int,
+}
+
+@(private = "file")
+Integer_Width_Level :: struct {
+	file:  File_Id,
+	node:  u32,
+	first: u32,
+	split: u32 = NO_INDEX_U32,
+	next:  u32 = parser.NO_NODE,
+}
+
+// The mathematical sign can differ from bit 127. Within one sign, unsigned order is exact.
+@(private = "file")
+integer_alternative_less :: proc(p: ^Program, left, right: Constant_Int) -> bool {
+	first         := constant_wide_high(p, left)
+	second        := constant_wide_high(p, right)
+	left_negative := (first >> 63 != 0) != constant_integer_extended(p, left, first)
+	right_negative := (second >> 63 != 0) != constant_integer_extended(p, right, second)
+	if left_negative != right_negative do return left_negative
+	return comptime_u128_cmp(u64(left.value), first, u64(right.value), second, false) < 0
+}
+
+// Folding preserves adjacent results of one span. Select a diagnostic only after checking every result of that span.
+@(private = "file")
+check_integer_alternatives :: proc(p: ^Program, items: []Integer_Alternative) {
+	failed: Constant_Int
+
+	for item, index in items {
+		value := item.value
+		if value.ok && value.saturation_failure == 0 && !constant_fits_int(p, value) &&
+		(!failed.ok || integer_alternative_less(p, value, failed)) do failed = value
+		if failed.ok && (index + 1 == len(items) || items[index + 1].position != item.position) {
+			check_const_fits_int_wide(p, item.position.file, item.position.node, failed, TYPE_INT)
+			failed = {}
+		}
+	}
+}
+
+// With a single variable operand, every alternative follows the same operation.
+// Two choices can depend on the same condition. Only the executed pair is then evidence.
+@(private = "file")
+fold_integer_width :: proc(p: ^Program, level: Integer_Width_Level, results: ^collections.Stack(Integer_Alternative)) {
+	file       := level.file
+	position   := Integer_Width_Check {.file, node = level.node}
+	source     := p.files[file]
+	expression := source.ast.nodes[level.node]
+	if expression.kind == .Expr_Unary {
+		for &item in results.items[level.first:results.count] {
+			if item.value.ok do item.value = eval_const_int_unary(p, file, level.node, item.value)
+			item.position = position
+		}
+
+		return
+	}
+	operator    := source.ast.tokens[expression.token].kind
+	needs_width := binary_needs_integer_width(operator)
+	errors      := p.error_count
+	if needs_width {
+		end := level.split if lexer.is_rotation(operator) else results.count
+		check_integer_alternatives(p, results.items[level.first:end])
+	}
+	left\  _count := level.split - level.first
+	right\ _count := results.count - level.split
+	if errors != p.error_count || (left_count > 1 && right_count > 1) {
+		results.items[level.first] = {.position}
+		results.count = level.first + 1
+		return
+	}
+
+	// Write each result over its consumed input. The first left value can serve all right alternatives.
+	left  := results.items[level.first].value
+	count := max(left_count, right_count)
+
+	for index in 0..<count {
+		if left_count > 1 do left = results.items[level.first + index].value
+		right := results.items[level.split + (index if right_count > 1 else 0)].value
+		value: Constant_Int
+		if left.ok && right.ok {
+			if needs_width {
+				value = eval_const_int_binary(p, file, level.node, left, right)
+				if value.ok do value.type_id = TYPE_UNTYPED_INT
+			} else {
+				// A possible zero divisor alone does not establish a constant division by zero.
+				value, _ = eval_const_untyped_binary(p, operator, left, right)
+			}
+		}
+		results.items[level.first + index] = {.position, .value}
+	}
+
+	results.count = level.first + count
+}
+
+// A subject, label or condition can have effects. Only the value arms enter the range check.
+@(private = "file")
+next_integer_arm :: proc(p: ^Program, file: File_Id, level: ^Integer_Width_Level) -> u32 {
+	nodes := p.files[file].ast.nodes
+
+	for level.next != parser.NO_NODE {
+		arm       := nodes[level.next]
+		level.next = arm.next
+		if arm.b == parser.NO_NODE || nodes[arm.b].kind < .Expr_Ident do continue
+		if !switch_expr_is_diverging_expr(p, file, arm.b) do return arm.b
+	}
+
+	return parser.NO_NODE
+}
+
+@(private = "file")
+check_integer_expression :: proc(p: ^Program, check: Integer_Width_Check, checked: ^collections.Map(Integer_Width_Check, bool)) -> bool {
+	file     := check.file
+	source   := p.files[file]
+	previous := p.integer_width.operand_file
+	p.integer_width.operand_file = source
+	defer p.integer_width.operand_file = previous
+	inline_levels: [8]Integer_Width_Level  = ---
+	inline_results: [4]Integer_Alternative = ---
+	levels  := walk_stack_make(inline_levels)
+	results := walk_stack_make(inline_results)
+	defer collections.stack_release(&levels)
+	defer collections.stack_release(&results)
+	current := check.node
+
+	for {
+		if current != parser.NO_NODE {
+			expression   := source.ast.nodes[current]
+			level        := Integer_Width_Level {.file, node = current, first = results.count}
+			value, known := eval_const_int_known(p, file, current)
+			if !known {
+				#partial switch expression.kind {
+				case .Expr_Insert:
+					if generated, child, inserted := inserted_expression(p, file, current); inserted {
+						file, current = generated, child
+						source        = p.files[file]
+						p.integer_width.operand_file = source
+						continue
+					}
+				case .Expr_Block:
+					if expression.b != parser.NO_NODE {
+						current = expression.b
+						continue
+					}
+				case .Expr_Ternary:
+					if expression.flags & parser.NODE_FLAG_WHEN == 0 {
+						level.next = expression.c
+						if !collections.stack_push(&levels, level) do return false
+						current = expression.b
+						continue
+					}
+					if selected := checked_conditional_branch(source, current); selected != parser.NO_NODE {
+						current = selected
+						continue
+					}
+				case .Expr_Switch:
+					level.next = expression.b
+					if !collections.stack_push(&levels, level) do return false
+					current = parser.NO_NODE
+					continue
+				case .Expr_Unary, .Expr_Binary:
+					if source.node_types[current] == TYPE_UNTYPED_INT {
+						p.integer_width.operator_visits += 1
+						if !collections.stack_push(&levels, level) do return false
+						current = expression.a
+						continue
+					}
+					value = eval_const_typed(p, file, current, defer_saturation = true)
+				case .Expr_Run:
+					// Only the checked value of a run is available here.
+				case:
+					value = eval_const_typed(p, file, current, defer_saturation = true)
+				}
+			}
+			if !collections.stack_push(&results, { position = { file, current }, .value }) do return false
+			current = parser.NO_NODE
+		}
+
+		if levels.count == 0 do return true
+		level := &levels.items[levels.count - 1]
+		if level.file != file {
+			file   = level.file
+			source = p.files[file]
+			p.integer_width.operand_file = source
+		}
+		parent := source.ast.nodes[level.node]
+		#partial switch parent.kind {
+		case .Expr_Ternary:
+			current, level.next = level.next, parser.NO_NODE
+			if current != parser.NO_NODE do continue
+		case .Expr_Switch:
+			current = next_integer_arm(p, file, level)
+			if current != parser.NO_NODE do continue
+			if results.count == level.first && !collections.stack_push(&results, { position = { file, level.node } }) do return false
+		case .Expr_Unary, .Expr_Binary:
+			if parent.kind == .Expr_Binary && level.split == NO_INDEX_U32 {
+				level.split = results.count
+				current     = parent.b
+				continue
+			}
+			if checked != nil && binary_needs_integer_width(source.ast.tokens[parent.token].kind) {
+				if collections.map_set(checked, Integer_Width_Check { .file, node = level.node }, true) != .None do return false
+			}
+			fold_integer_width(p, level^, &results)
+		}
+		levels.count -= 1
+	}
+}
+
+// Enclosing operations enter the queue after their operands. Visit them first to share the walk of a long chain.
+@(private)
+check_integer_widths :: proc(p: ^Program, first: u32) -> bool {
+	checks  := &p.integer_width.checks
+	checked := collections.map_make(Integer_Width_Check, bool, allocator = os.page_allocator())
+	defer collections.map_destroy(&checked)
+	errors := p.error_count
+	index  := checks.count
+
+	for index > first {
+		index  -= 1
+		check  := checks.items[index]
+		source := p.files[check.file]
+		// A later conversion can supply a width after the first inspection.
+		if source.node_types[check.node] != TYPE_UNTYPED_INT || collections.map_has(&checked, check) do continue
+		if !check_integer_expression(p, check, &checked if index > first else nil) {
+			storage_error(p, check.file, source.ast.nodes[check.node].token, "the checker cannot store integer operands", "E5004")
+			return false
+		}
+		if p.error_count != errors || p.parallel_abort || declaration_type_blocked(p) do return false
+	}
+
+	return true
+}

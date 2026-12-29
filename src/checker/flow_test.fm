@@ -1,0 +1,263 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:testing"
+
+@(test)
+test_flow_shares_pending_writes :: proc(test: ^testing.T) {
+	body: Body_Checker
+	writes: [92]Flow_Write
+	refusing  := memory.arena_make({})
+	allocator := memory.fixed_arena_allocator(&refusing)
+	body.flow = {
+		writes = {items = &writes[0], count = 38, capacity = len(writes), .allocator},
+		on     = true,
+	}
+
+	pending := u32(1)
+
+	for write := u32(2); write < 38; write += 2 {
+		left   := flow_union(&body, pending, write)
+		right  := flow_union(&body, pending, write + 1)
+		joined := flow_union(&body, left, right)
+		if !testing.expect(test, body.flow.on, "the join fits without allocating") do return
+		testing.expect_value(test, writes[left].data.parents, [2]u32 {pending, write})
+		testing.expect_value(test, writes[right].data.parents, [2]u32 {pending, write + 1})
+		testing.expect_value(test, writes[joined].data.parents, [2]u32 {left, right})
+		pending = joined
+	}
+
+	testing.expect_value(test, body.flow.writes.count, u32(len(writes)))
+	flow_mark_read(&body, pending)
+	flow_propagate(&body)
+
+	for write in writes[1:38] do testing.expect(test, write.read)
+}
+
+@(test)
+test_flow_links_each_deferred_input_once :: proc(test: ^testing.T) {
+	width :: 4096
+	body: Body_Checker
+	writes: [5 * width + 2]Flow_Write
+	inputs, outputs: [width]u32
+	refusing  := memory.arena_make({})
+	allocator := memory.fixed_arena_allocator(&refusing)
+	body.flow = {
+		writes = {items = &writes[0], count = width + 1, capacity = len(writes), .allocator},
+		on     = true,
+	}
+
+	// Target checking allocates its writes before the sources supply the actual input.
+	for index in 0..<width {
+		input := body.flow.writes.count
+		if !testing.expect(test, collections.stack_push(&body.flow.writes, Flow_Write { kind = .Input })) do return
+		inputs[index]  = input
+		outputs[index] = flow_union(&body, input, u32(index) + 1)
+		if !testing.expect(test, body.flow.on) do return
+	}
+
+	first_source := body.flow.writes.count
+	body.flow.writes.count += width
+	pending := first_source
+
+	for write in first_source + 1..<first_source + width do pending = flow_union(&body, pending, write)
+
+	if !testing.expect(test, body.flow.on) do return
+	count_before_targets := body.flow.writes.count
+
+	for input, index in inputs {
+		flow_bind_input(&body, input, pending)
+		pending = outputs[index]
+	}
+
+	testing.expect_value(test, body.flow.writes.count, count_before_targets)
+	// The outer input has a newer ID than the inner input that refers to it.
+	inner := body.flow.writes.count
+	if !testing.expect(test, collections.stack_push(&body.flow.writes, Flow_Write { kind = .Input })) do return
+	outer := body.flow.writes.count
+	if !testing.expect(test, collections.stack_push(&body.flow.writes, Flow_Write { kind = .Input })) do return
+	flow_bind_input(&body, inner, outer)
+	flow_bind_input(&body, outer, pending)
+	testing.expect_value(test, body.flow.writes.count, u32(len(writes)))
+	flow_mark_read(&body, inner)
+	flow_propagate(&body)
+
+	for write in writes[1:width + 1] do testing.expect(test, write.read)
+
+	for write in writes[first_source:first_source + width] do testing.expect(test, write.read)
+}
+
+@(test)
+test_flow_merge_uses_live_slots :: proc(test: ^testing.T) {
+	body: Body_Checker
+	bindings := [2]Scope_Binding {
+		{local_id = 10, value = 1, marks = BINDING_PENDING},
+		{local_id = 20, value = 8, marks = BINDING_PENDING},
+	}
+	entries := [7]Flow_Entry {
+		{}, {binding = 1, local_id = 20, value = 4}, {binding = 0, local_id = 9, value = 3, next = 1},
+		{binding = 0, local_id = 10, value = 2, next = 2}, {binding = 0, local_id = 11, value = 6, next = 3},
+		{binding = 1, local_id = 20, value = 5, next = 4}, {binding = 2, local_id = 30, value = 7, next = 5},
+	}
+	writes: [11]Flow_Write
+	storage: Flow_Storage = ---
+	body.spilled_bindings = &bindings[0]
+	body.scope_count      = len(bindings)
+	body.flow = {
+		entries       = {items = &entries[0], count = len(entries), capacity = len(entries)},
+		writes        = {items = &writes[0], count = 9, capacity = len(writes)},
+		merges        = collections.stack_make(storage.merges, {}),
+		merge_entries = collections.stack_make(storage.merge_entries, {}),
+		on = true,
+	}
+
+	flow_merge(&body, 6, 2, false)
+	if !testing.expect(test, body.flow.on && body.flow.writes.count == len(writes)) do return
+	testing.expect_value(test, writes[bindings[0].value].data.parents, [2]u32 {2, 1})
+	testing.expect_value(test, writes[bindings[1].value].data.parents, [2]u32 {4, 5})
+	flow_merge(&body, 3, 1, false)
+	testing.expect_value(test, bindings[0].value, u32(2))
+	testing.expect_value(test, bindings[1].value, u32(4))
+}
+
+@(test)
+test_flow_merge_keeps_one_node_per_join :: proc(test: ^testing.T) {
+	body: Body_Checker
+	width :: 4096
+	writes: [2 * width]Flow_Write
+	entries: [width + 1]Flow_Entry
+	pending_entries: [width]u32
+	merges: [1]Flow_Merge
+	refusing        := memory.arena_make({})
+	allocator       := memory.fixed_arena_allocator(&refusing)
+	body.scope_count = 1
+	body.storage.bindings[0] = {local_id = 10}
+	body.flow = {
+		writes        = {items = &writes[0], count = width + 1, capacity = len(writes), .allocator},
+		entries       = {items = &entries[0], count = len(entries), capacity = len(entries)},
+		merges        = collections.stack_make(merges, allocator),
+		merge_entries = collections.stack_make(pending_entries, allocator),
+		on = true,
+	}
+
+	// Joining older writes into the accumulated value cannot copy its writes.
+	for index in u32(1)..=width do entries[index] = { local_id = 10, value = width + 1 - index, next = index - 1 }
+
+	flow_merge(&body, width, width, false)
+	if !testing.expect(test, body.flow.on, "the join fits without allocating") do return
+	testing.expect_value(test, body.flow.writes.count, u32(len(writes)))
+	flow_mark_read(&body, body.storage.bindings[0].value)
+	flow_propagate(&body)
+
+	for write in writes[1:width + 1] do testing.expect(test, write.read)
+}
+
+@(test)
+test_flow_optional_storage_refusal :: proc(test: ^testing.T) {
+	body: Body_Checker
+	writes := [5]Flow_Write {
+		{}, {users = 1}, {users = 1}, {kind = .Join, data = {parents = {1, 2}}}, {kind = .Input},
+	}
+	bindings  := [1]Scope_Binding {{local_id = 10, value = 1, marks = BINDING_PENDING}}
+	entries   := [2]Flow_Entry {{}, {binding = 0, local_id = 10, value = 2}}
+	refusing  := memory.arena_make({})
+	allocator := memory.fixed_arena_allocator(&refusing)
+	body.spilled_bindings = &bindings[0]
+	body.scope_count      = len(bindings)
+	body.closure_journal.count = 1
+	body.flow = {
+		writes = {items = &writes[0], count = len(writes), capacity = len(writes), .allocator},
+		on     = true,
+	}
+	testing.expect_value(test, flow_union(&body, 3, 4), u32(0))
+	testing.expect(test, !body.flow.on)
+	testing.expect_value(test, body.flow.writes.count, u32(len(writes)))
+	testing.expect_value(test, writes[3].users, u32(0))
+	testing.expect_value(test, writes[4].users, u32(0))
+
+	declarations: [2]Flow_Declaration
+	body.flow.on = true
+	body.flow.declarations = {items = &declarations[0], count = len(declarations), capacity = len(declarations)}
+	flow_bind_input(&body, 4, FLOW_FRESH | 1)
+	testing.expect(test, !body.flow.on)
+	testing.expect_value(test, declarations[1].write, u32(0))
+	testing.expect_value(test, writes[4].data.parents[0], u32(0))
+
+	body.flow.entries = {items = &entries[0], count = len(entries), capacity = len(entries)}
+
+	for allow_entries in [false, true] {
+		inline_entry: [1]u32
+		body.flow.merge_entries = collections.stack_make(inline_entry[:int(allow_entries)], allocator)
+		body.flow.merges        = {.allocator}
+		body.flow.on = true
+		flow_merge(&body, 1, 1, false)
+		testing.expect(test, !body.flow.on)
+		testing.expect_value(test, body.flow.merge_entries.count, u32(0))
+		testing.expect_value(test, bindings[0].value, u32(1))
+		testing.expect_value(test, body.closure_journal.count, u32(1))
+	}
+}
+
+@(test)
+test_flow_propagates_reads_and_first_replacement :: proc(test: ^testing.T) {
+	syntax  := [3]parser.Ast_Node {{}, {token = 9}, {token = 2}}
+	file    := Source_File {ast = {nodes = syntax[:]}}
+	files   := [1]^Source_File {&file}
+	program := Program {files = files[:]}
+	body    := Body_Checker {program = &program}
+	writes: [12]Flow_Write
+	declarations: [3]Flow_Declaration
+	body.flow = {
+		writes       = {items = &writes[0], count = 7, capacity = len(writes)},
+		declarations = {items = &declarations[0], count = len(declarations), capacity = len(declarations)},
+		on = true,
+	}
+
+	inner, outer, empty, unbound := u32(3), u32(4), u32(5), u32(6)
+
+	for index in inner..=unbound do writes[index].kind = .Input
+
+	late  := flow_union(&body, inner, 1)
+	early := flow_union(&body, inner, 2)
+	writes[late].replacement  = 1
+	writes[early].replacement = 2
+	flow_mark_read(&body, 2)
+	flow_mark_read(&body, empty)
+	flow_mark_read(&body, unbound)
+	flow_bind_input(&body, empty, 0)
+	flow_bind_input(&body, inner, outer)
+	flow_bind_input(&body, outer, FLOW_FRESH | 1)
+	flow_mark_read(&body, FLOW_FRESH | 2)
+	read_fresh := body.flow.writes.count
+	_ = flow_union(&body, FLOW_FRESH | 2, 0)
+	if !testing.expect(test, body.flow.on) do return
+	flow_propagate(&body)
+	testing.expect_value(test, writes[declarations[1].write].replacement, u32(2))
+	testing.expect_value(test, writes[1].replacement, u32(1))
+	testing.expect(test, writes[2].read && writes[read_fresh].read)
+}
+
+@(test)
+test_flow_skipped_target_leaves_fresh_input_unlinked :: proc(test: ^testing.T) {
+	body  := Body_Checker {scope_count = 1}
+	fresh := FLOW_FRESH | 1
+	body.storage.bindings[0] = {value = fresh, marks = BINDING_PENDING}
+	writes := [3]Flow_Write {{}, {kind = .Input, read = true}, {}}
+	declarations: [2]Flow_Declaration
+	body.flow = {
+		writes       = {items = &writes[0], count = len(writes), capacity = len(writes)},
+		declarations = {items = &declarations[0], count = len(declarations), capacity = len(declarations)},
+		on = true,
+	}
+	inputs  := [1]Flow_Input {{input = 1, after = 2}}
+	address := Flow_Address {inputs = {items = &inputs[0], count = len(inputs), capacity = len(inputs)}}
+
+	flow_apply_list_target(&body, &address, {end = 1, first_write = 1, end_write = 3})
+	flow_propagate(&body)
+	testing.expect(test, body.flow.on && writes[2].read)
+	testing.expect_value(test, writes[1].data.parents[0], u32(0))
+	testing.expect_value(test, declarations[1], Flow_Declaration {})
+	testing.expect_value(test, body.storage.bindings[0].value, fresh)
+}

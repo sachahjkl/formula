@@ -46,6 +46,10 @@ Then run `./build/formulatool <command>`. `./build/formulatool --help` lists the
 
 The tests whose result depends on the scheduler of the machine are opt-in, in `tests/stress/`: run them with `./build/formula test tests/stress`. The tests that drive a real window are opt-in, in `tests/windows_gui/`: the Windows job of CI runs them with `build\formula.exe test tests\windows_gui`; under Wine they need a display, as `xvfb-run`.
 
+On native Windows, use an NTFS temporary folder and put LLVM on the path. Unset `FORMULA_TEST_FILTER` and `FORMULA_TEST_TRAP`.
+Set `LLDB_USE_NATIVE_PDB_READER=1`. For both debugger transcripts, set `FORMULA_NATIVE_LOGS` to a separate empty folder for each run.
+Run `build\formula.exe test tests\windows_native --cache never`.
+
 ## Language of the work
 
 - Freeze syntax and semantics during 1.0 qualification. For an exception, name a real consumer, show its failing case and explain why existing constructs cannot express it.

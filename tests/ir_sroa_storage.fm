@@ -1,0 +1,168 @@
+#module ir_sroa_storage
+
+#import "formula:ir"
+#import "std:memory"
+#import "std:testing"
+
+@(test)
+copy_before_promotion :: proc(test: ^testing.T) {
+	storage: [4096]u64
+	arena  := memory.arena_make(memory.slice_to_bytes(storage[:]))
+	source := ir.ir_function_init(&arena, 0, 0, false)
+	block, created := ir.ir_block_add(&source)
+	if !testing.expect(test, created) do return
+	list := &source.block_instructions[block]
+	address, parameter := ir.ir_emit_to_list(&source, list, block, .Parameter, .Integer_64, 0, 0, 0, 0)
+	slot, allocated    := ir.ir_emit_to_list(&source, list, block, .Slot, .Integer_64, 16, 8, 0, 0)
+	copy, emitted      := ir.ir_emit_to_list(&source, list, block, .Copy, .Void, u32(slot), u32(address), 16, 0)
+	_, returned        := ir.ir_emit_to_list(&source, list, block, .Return, .Void, u32(ir.NO_VALUE), 0, 0, 0)
+	if !testing.expect(test, parameter && allocated && emitted && returned) do return
+
+	// Only the first load fits. A partial split cannot pass as a skipped promotion.
+	partial, copied := ir.ir_function_copy(&arena, &source, false, 1)
+	if !testing.expect(test, copied) do return
+	buffer      := arena.buffer
+	arena.buffer = buffer[:arena.used]
+	_, accepted := ir.sroa_promote(&partial)
+	testing.expect_value(test, partial.value_count, source.value_count + 1)
+	testing.expect(test, !accepted)
+	arena.buffer = buffer
+
+	// Both the instruction list and the value columns must move during the split.
+	function, ready := ir.ir_function_copy(&arena, &source, false)
+	if !testing.expect(test, ready) do return
+	slots: [ir.SROA_MAX_SLOTS]ir.Value_Id
+	ids, prepared := ir.sroa_prepare_slots(&function, &slots)
+	if !testing.expect(test, prepared && len(ids) == 1 && ids[0] == slot) do return
+	arena.buffer        = buffer[:arena.used]
+	changed, completed := ir.sroa_promote_slots(&function, ids)
+	if !testing.expect(test, !completed && !changed, "Do not publish only the split copy") do return
+	testing.expect(test, function.ops[copy] == .Nop)
+	instructions := function.block_instructions[block]
+	if !testing.expect(test, instructions.count == 7) do return
+
+	for word in 0..<2 {
+		load  := instructions.items[2 + word * 2]
+		store := instructions.items[3 + word * 2]
+		testing.expect(test, function.ops[load] == .Load && function.ops[store] == .Store)
+		testing.expect_value(test, function.operand_a[load], u32(address))
+		testing.expect_value(test, function.operand_a[store], u32(slot))
+		testing.expect_value(test, function.operand_b[store], u32(load))
+		testing.expect_value(test, function.constants[load], i64(word * 8))
+		testing.expect_value(test, function.constants[store], i64(word * 8))
+	}
+
+	arena.buffer = buffer
+	// With exact columns even a local promotion must reserve more values.
+	local, cloned := ir.ir_function_copy(&arena, &function, false)
+	if !testing.expect(test, cloned) do return
+	used := arena.used
+
+	for budget := 0; budget <= 8192; budget += 4 {
+		arena.buffer        = buffer[:used + budget]
+		promoted, finished := ir.sroa_promote_slots(&local, ids, retry = true)
+		if promoted {
+			if !testing.expect(test, finished) do return
+			testing.expect_value(test, local.block_instructions[block].count, 5)
+			return
+		}
+		if !testing.expect(test, !finished, "Distinguish a short arena from a complete scan") do return
+		if !testing.expect(test, arena.used == used && local.block_instructions[block].count == 7) do return
+	}
+
+	testing.expect(test, false, "Retry the local promotion after the split")
+}
+
+@(test)
+promotion_at_join :: proc(test: ^testing.T) {
+	storage: [4096]u64
+	arena  := memory.arena_make(memory.slice_to_bytes(storage[:]))
+	source := ir.ir_function_init(&arena, 0, 0, false)
+
+	for _ in 0..<3 {
+		_, created := ir.ir_block_add(&source)
+		if !testing.expect(test, created) do return
+	}
+
+	entry := &source.block_instructions[0]
+	condition, parameter := ir.ir_emit_to_list(&source, entry, 0, .Parameter, .Unsigned_8, 0, 0, 0, 0)
+	slot, allocated      := ir.ir_emit_to_list(&source, entry, 0, .Slot, .Integer_64, 8, 8, 0, 0)
+	_, branched     := ir.ir_emit_to_list(&source, entry, 0, .Branch, .Void, u32(condition), 1, 2, 0)
+	value, constant := ir.ir_constant_new(&source, .Integer_64, 42)
+	arm := &source.block_instructions[1]
+	store, written := ir.ir_emit_to_list(&source, arm, 1, .Store, .Void, u32(slot), u32(value), u32(ir.NO_VALUE), 0)
+	_, jumped      := ir.ir_emit_to_list(&source, arm, 1, .Jump, .Void, 2, 0, 0, 0)
+	if !testing.expect(test, parameter && allocated && branched && constant && written && jumped) do return
+	if !testing.expect(test, ir.block_list_push(&arena, &source.block_predecessors[1], 0)) do return
+
+	for predecessor in 0..<2 {
+		if !testing.expect(test, ir.block_list_push(&arena, &source.block_predecessors[2], ir.Block_Id(predecessor))) do return
+	}
+
+	join        := &source.block_instructions[2]
+	load, read  := ir.ir_emit_to_list(&source, join, 2, .Load, .Integer_64, u32(slot), 0, u32(ir.NO_VALUE), 0)
+	_, returned := ir.ir_emit_to_list(&source, join, 2, .Return, .Void, u32(load), 0, 0, 0)
+	if !testing.expect(test, read && returned) do return
+
+	// Exact copies force distinct reservations for operands, columns and the join prefix.
+	buffer := arena.buffer
+	mark   := memory.arena_mark(&arena)
+	refused_before_write := false
+	rejected  := false
+	succeeded := false
+
+	for budget := 0; budget <= 8192; budget += 4 {
+		arena.buffer = buffer
+		memory.arena_reset(&arena, mark)
+		function, copied := ir.ir_function_copy(&arena, &source, false)
+		if !testing.expect(test, copied) do return
+		before      := function
+		used        := arena.used
+		arena.buffer = buffer[:used + budget]
+		changed, accepted := ir.sroa_promote(&function)
+		if function.value_count == source.value_count {
+			if !testing.expect(test, !accepted && !changed, "Report a refusal before the first definition") do return
+			if !testing.expect(test, arena.used == used && function.ops == before.ops && function.extra.items == before.extra.items) do return
+			if !testing.expect(test, function.epoch == before.epoch && function.ops[store] == .Store && function.ops[load] == .Load) do return
+			refused_before_write = true
+			continue
+		}
+		if !accepted {
+			if !testing.expect(test, function.ops[store] == .Nop && function.ops[load] == .Load) do return
+			if !testing.expect(test, function.extra.count == 3 && function.block_instructions[2].count == 2) do return
+			rejected = true
+			continue
+		}
+		if !testing.expect(test, refused_before_write && rejected && changed) do return
+		phi := ir.ir_operand(&function, load)
+		if !testing.expect(test, function.ops[phi] == .Phi && function.block_instructions[2].items[0] == phi) do return
+		start := function.operand_c[phi]
+		testing.expect_value(test, function.extra.items[start], 2)
+		zero := function.extra.items[start + 1]
+		testing.expect(test, function.ops[zero] == .Constant && function.constants[zero] == 0)
+		testing.expect_value(test, function.extra.items[start + 2], u32(value))
+		succeeded = true
+		break
+	}
+
+	if !testing.expect(test, succeeded, "Reach a complete promotion") do return
+
+	// The new phi and 32 existing phis exceed the initial work list.
+	arena.buffer = buffer
+	memory.arena_reset(&arena, mark)
+
+	for _ in 0..<32 {
+		start, reserved := ir.ir_list_add(&source, 2)
+		if !testing.expect(test, reserved) do return
+		source.extra.items[start + 1] = u32(value)
+		source.extra.items[start + 2] = u32(value)
+		phi, created := ir.ir_value_new(&source, .Phi, .Integer_64, 2)
+		if !testing.expect(test, created) do return
+		source.operand_c[phi] = start
+		if !testing.expect(test, ir.ir_insert_before(&source, 2, 0, phi)) do return
+	}
+
+	promoted, completed := ir.sroa_promote(&source)
+	if !testing.expect(test, completed && promoted && join.count == 2) do return
+	testing.expect(test, source.ops[join.items[0]] == .Phi && source.ops[join.items[1]] == .Return)
+}

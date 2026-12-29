@@ -15,7 +15,6 @@
 #import "std:collections"
 #import "std:os"
 #import "std:sort"
-#import "std:threads"
 #import "std:strings"
 #import "std:lang/parser"
 encoder :: #import "std:arch/amd64"
@@ -58,10 +57,74 @@ Proc_Emit_Task :: struct {
 }
 
 Procedure_Report :: struct {
-	refusal:      ir.Lower_Failure,
+	lowering:     ir.Lower_Failure,
 	legalization: Legalization_Refusal,
 	allocation:   Allocation_Fault,
+	layout:       Layout_Limit,
+	displacement: i64,
+	storage:      IR_Storage_Stage,
 	explanation:  Procedure_Explanation,
+}
+
+// A storage limit is a resource diagnostic. A missing target or a rejected operation has its own report.
+IR_Storage_Stage :: enum u8 { None, Lowering, Legalization, Optimization, Allocation, Verification, Selection, Printing }
+
+@(cold)
+ir_storage_problem :: proc(stage: IR_Storage_Stage) -> string {
+	switch stage {
+	case .None: return ""
+	case .Lowering: return "cannot reserve IR storage for lowering "
+	case .Legalization: return "cannot reserve IR storage for legalization of "
+	case .Optimization: return "cannot reserve IR storage for optimization of "
+	case .Allocation: return "cannot reserve IR storage for register allocation in "
+	case .Verification: return "cannot reserve IR storage for verification of register allocation in "
+	case .Selection: return "cannot reserve IR storage for instruction selection in "
+	case .Printing: return "cannot reserve IR storage for printing "
+	}
+	return ""
+}
+
+@(cold)
+ir_storage_error :: proc(program: ^checker.Program, symbol: u32, stage: IR_Storage_Stage) -> bool {
+	checker.codegen_error_message(program, checker.message_one(ir_storage_problem(stage), checker.subject_name(program.symbols[symbol].name), ""), "E7057")
+	return false
+}
+
+@(cold)
+storage_refuse :: proc(cg: ^Codegen, stage: IR_Storage_Stage) -> bool {
+	if !codegen_buffers_failed(cg) && !procedure_failed(&cg.report) do cg.report.storage = stage
+	return false
+}
+
+@(cold)
+allocation_refuse :: proc(cg: ^Codegen, limit: Layout_Limit) -> bool {
+	if limit == .None do return storage_refuse(cg, .Allocation)
+	if !codegen_buffers_failed(cg) && !procedure_failed(&cg.report) do cg.report.layout = limit
+	return false
+}
+
+@(cold)
+layout_problem :: proc(limit: Layout_Limit) -> (code, message: string) {
+	switch limit {
+	case .None: return "", ""
+	case .Stack_Frame: return "E7097", "the stack frame exceeds the signed 32-bit offset range in "
+	case .Static_Data: return "E7094", "the static slots exceed the 32-bit image layout in "
+	case .Jump_Table: return "E7094", "the jump table cannot address its target in "
+	}
+	return "E7094", "the image layout is invalid in "
+}
+
+@(cold)
+layout_error :: proc(program: ^checker.Program, symbol: u32, limit: Layout_Limit) -> bool {
+	code, message := layout_problem(limit)
+	checker.codegen_error_message(program, checker.message_one(message, checker.subject_name(program.symbols[symbol].name), ""), code)
+	return false
+}
+
+@(private = "file")
+procedure_failed :: proc(report: ^Procedure_Report) -> bool {
+	return report.storage != .None || report.layout != .None || report.displacement != 0 ||
+	report.lowering.reason != .None || report.legalization.refused || report.allocation.rule != .None
 }
 
 Codegen_Worker_State :: struct {
@@ -78,9 +141,7 @@ Codegen_Worker_State :: struct {
 }
 
 align_proc_entry :: proc(buf: ^encoder.Byte_Buffer) {
-	for (buf.length & (PROCEDURE_ALIGNMENT - 1)) != 0 {
-		encoder.emit_u8(buf, encoder.OPCODE_INT3)
-	}
+	_ = buffer_align(buf, PROCEDURE_ALIGNMENT, 0, encoder.OPCODE_INT3)
 }
 
 cg_release_ssa_arena :: proc(cg: ^Codegen) {
@@ -101,8 +162,8 @@ codegen_inline_cache :: proc(cg: ^Codegen) -> ^ir.Inline_Cache {
 	cache        := &cg.inline_cache
 	symbol_count := cg.program.symbol_count
 	if len(cache.refused) == 0 && symbol_count > 0 {
-		if raw, ok := memory.arena_allocate_bytes(cg.arena, int(symbol_count + 1), 1); ok {
-			cache.refused = raw[:symbol_count + 1]
+		if raw, ok := memory.arena_allocate_bytes(cg.arena, int(symbol_count) + 1, 1); ok {
+			cache.refused = raw
 		}
 	}
 	if raw_data(cache.arena.buffer) == nil {
@@ -129,7 +190,7 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 
 	// Sized to the fixed tables of the worker (its cache of inlining has one byte for each symbol) plus 16 MiB of code
 	// and patches. `--worker-code-bytes` gives less, so that a test reaches the retry on the main thread.
-	fixed\ _bytes := size_of(Codegen) + int(program.symbol_count + 1) + PARALLEL_WORKER_FIXED_HEADROOM
+	fixed\ _bytes := size_of(Codegen) + int(program.symbol_count) + 1 + PARALLEL_WORKER_FIXED_HEADROOM
 	code\  _bytes := PARALLEL_WORKER_CODE_HEADROOM if program.worker_code_bytes == 0 else int(program.worker_code_bytes)
 	arena_size    := memory.align_forward(fixed_bytes + code_bytes, PAGE_SIZE)
 	worker_arena  := checker.scratch_reserve(program, arena_size) or_return
@@ -203,6 +264,7 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 	if !w.init_ok || w.worker_cg == nil do return
 	wcg   := w.worker_cg
 	total := len(w.dispatch)
+	spare: ^Procedure_Report
 
 	for {
 		didx := int(w.next_index.add(1, .Relaxed))
@@ -215,55 +277,62 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 			task.retry_on_main_thread = true
 			continue
 		}
+		// A procedure can use the rest of the arena. Keep its diagnostic independent of that use.
+		if spare == nil {
+			spare = memory.arena_allocate(&w.worker_arena, Procedure_Report) or {
+				task.retry_on_main_thread = true
+				continue
+			}
+		}
 
 		align_proc_entry(&wcg.code)
-		code_start  := wcg.code.length
-		first_patch := wcg.patch_count
-		first_ro    := wcg.rodata_op_count
-		first_source_place := wcg.source_places.count
+		if wcg.code.overflowed {
+			wcg.code.overflowed       = false
+			task.retry_on_main_thread = true
+			continue
+		}
+		mark := procedure_mark(wcg)
 
 		if w.procedure_results != nil do wcg.procedure_result = &w.procedure_results[task_idx]
 		emit_procedure_traced(wcg, task.sym_id, w.worker_id)
-		if !wcg.failed && !wcg.code.overflowed &&
-		(wcg.refusal.refused || wcg.legalization.refused || wcg.allocation.rule != .None || wcg.explanation.requested || wcg.explanation.required) {
-			report, allocated := memory.arena_allocate(&w.worker_arena, Procedure_Report)
-			if allocated {
-				report^     = Procedure_Report {wcg.refusal, wcg.legalization, wcg.allocation, wcg.explanation}
-				task.report = report
-			} else {
-				wcg.failed = true
-			}
+		if wcg.code.displacement_error != 0 && !wcg.failed && !procedure_failed(&wcg.report) {
+			wcg.report.displacement = wcg.code.displacement_error
 		}
-		if wcg.failed || wcg.code.overflowed {
-			wcg.code.length         = code_start
-			wcg.code.overflowed     = false
-			wcg.patch_count         = first_patch
-			wcg.rodata_op_count     = first_ro
-			wcg.source_places.count = first_source_place
-			wcg.bounds_stub_count   = 0
+		refused := procedure_failed(&wcg.report)
+		task.retry_on_main_thread = !refused && codegen_buffers_failed(wcg)
+		if refused || (!task.retry_on_main_thread && (wcg.report.explanation.requested || wcg.report.explanation.required)) {
+			spare^      = wcg.report
+			task.report = spare
+			spare       = nil
+		}
+		if refused || task.retry_on_main_thread {
+			// A refusal owns only a report. A worker buffer failure owns nothing and asks for a serial retry.
+			discard_procedure(wcg, task.sym_id, mark)
+			wcg.code.overflowed         = false
+			wcg.code.displacement_error = 0
+			wcg.rodata.overflowed       = false
+			wcg.rodata.displacement_error = 0
+			wcg.invalid_constant = false
 			wcg.failed = false
-			task.retry_on_main_thread = true
 			continue
 		}
 
 		task.worker_index    = w.worker_id
-		task.code_start      = code_start
-		task.code_len        = wcg.code.length - code_start
-		task.first_patch     = first_patch
-		task.patch_count     = wcg.patch_count - first_patch
-		task.first_rodata_op = first_ro
-		task.rodata_op_count = wcg.rodata_op_count - first_ro
-		task.first_source_place = first_source_place
-		task.source_place_count = wcg.source_places.count - first_source_place
+		task.code_start      = mark.code
+		task.code_len        = wcg.code.length - mark.code
+		task.first_patch     = mark.patches
+		task.patch_count     = wcg.patch_count - mark.patches
+		task.first_rodata_op = mark.rodata_ops
+		task.rodata_op_count = wcg.rodata_op_count - mark.rodata_ops
+		task.first_source_place = mark.source_places
+		task.source_place_count = wcg.source_places.count - mark.source_places
 	}
 }
 
-codegen_worker_entry :: proc "contextless" (raw: rawptr) {
-	push_context () {
-		w := (^Codegen_Worker_State)(raw)
-		if codegen_worker_init(w) {
-			codegen_worker_run(w)
-		}
+codegen_worker_entry :: proc(raw: rawptr) {
+	w := (^Codegen_Worker_State)(raw)
+	if codegen_worker_init(w) {
+		codegen_worker_run(w)
 	}
 }
 
@@ -303,19 +372,16 @@ replay_rodata_op :: proc(cg: ^Codegen, op: ^Rodata_Op) -> u32 {
 	return 0
 }
 
-// Generates one procedure: an `#asm` body as it is written, any other procedure through the IR. A refusal of the IR path
-// leaves no code and records its reason in `cg.refusal`, `cg.legalization` or `cg.allocation`, which the caller reports
-// in symbol order.
+// The main thread reports each refusal in symbol order, including a procedure retried on that thread.
 emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
-	cg.refusal      = {}
-	cg.legalization = {}
-	cg.allocation   = {}
-	cg.explanation  = {}
-	p := cg.program
+	cg.report = {}
+	p        := cg.program
 	if p.progress != nil do p.progress.procedures_generated.add(1, .Relaxed)
 	sym := &p.symbols[sym_id]
 	if sym.is_asm {
+		mark := procedure_mark(cg)
 		amd64.emit_asm_procedure(cg, sym_id)
+		if procedure_failed(&cg.report) || codegen_buffers_failed(cg) do discard_procedure(cg, sym_id, mark)
 		return
 	}
 	sym.code_offset      = cg.code.length
@@ -330,9 +396,22 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 		// (src/md/infrastructure/backends.md, "Landing 3 as planned: the reach").
 		_ = arm64.reach_procedure(cg, sym_id)
 	case .wasm64p32:
-		// WASM has a backend of the AST (src/md/infrastructure/backends.md, "The stub").
-		cg.legalization = Legalization_Refusal {refused = true, value = ir.NO_VALUE}
+		// WebAssembly emits its modules outside the native worker pool.
+		cg.report.legalization = legalization_refuse(nil, cg.machine, ir.NO_VALUE)
 	}
+}
+
+// Legalization and the release passes share one measured phase on each native target.
+optimize_procedure :: proc(cg: ^Codegen, program: ^checker.Program, function: ^ir.Ir_Function) -> bool {
+	explanation_begin(cg, function)
+	if rejection := legalize(function, cg.machine); rejection.refused {
+		if rejection.storage do return storage_refuse(cg, .Legalization)
+		cg.report.legalization = rejection
+		return false
+	}
+	if cg.release && !ir.optimize_release(function, program, cg.no_simd, codegen_inline_cache(cg)) do return storage_refuse(cg, .Optimization)
+	explanation_finish(cg, function)
+	return true
 }
 
 // Emits one procedure. When `formula measure --trace` asks, it records the time span, the worker and the path:
@@ -459,7 +538,12 @@ emit_procedures_serial :: proc(
 			if cache != nil do cg.procedure_result = &result
 			emit_procedure_traced(cg, sid, 0)
 			cg.procedure_result = nil
-			if result.valid && !cg.code.overflowed && cg.patch_count - first_patch == u32(result.patch_count) {
+			if !procedure_buffers_kept(cg, sid) do return false
+			if !report_procedure(cg, sid, &cg.report) {
+				compiled = false
+				continue
+			}
+			if result.valid && cg.patch_count - first_patch == u32(result.patch_count) {
 				length := cg.code.length - start
 				if result.reused {
 					cache.reused += 1
@@ -469,8 +553,6 @@ emit_procedures_serial :: proc(
 				if buildcache.procedure_cache_plan_entry(&plan, length, u32(result.patch_count), result.reused) &&
 				collections.array_append(&entries, {result.key, start, length, first_patch, u32(result.patch_count)}) != .None do cache = nil
 			}
-			if !procedure_refusal_report(cg, sid, cg.refusal, cg.legalization, cg.allocation) do compiled = false
-			if !explanation_report(program, sid, cg.explanation) do compiled = false
 			if proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
 				proc_syms_out[proc_count_out^] = sid
 				proc_count_out^ += 1
@@ -488,7 +570,8 @@ emit_procedures_serial :: proc(
 		}
 	}
 
-	if compiled && cache != nil && !cg.code.overflowed {
+	if !compiled || !codegen_buffers_kept(cg) || !verify_stack_budgets(cg, reachable) do return false
+	if cache != nil {
 		output := buildcache.procedure_cache_begin(cache, cg.arena, plan)
 		if output.data != nil {
 			for entry, index in collections.array_to_slice(&entries) do buildcache.procedure_cache_collect(&output, entry.key, u32(index), entry.length, entry.patch_count)
@@ -503,7 +586,7 @@ emit_procedures_serial :: proc(
 			buildcache.procedure_cache_finish(cache, output)
 		}
 	}
-	return compiled && verify_stack_budgets(cg, reachable)
+	return true
 }
 
 // The record of the refusal of procedure `sym_id` by the IR path: by its lowering, which names a construct or a local,
@@ -526,7 +609,7 @@ construct_name :: proc(p: ^checker.Program, file_index: checker.File_Id, node: u
 	return text if joined == .None else ""
 }
 
-refusal_record :: proc(p: ^checker.Program, sym_id: u32, lowering: ir.Lower_Failure, legalization: Legalization_Refusal, allocation: Allocation_Fault, machine: ^Machine) -> trace.Internal_Error {
+refusal_record :: proc(p: ^checker.Program, sym_id: u32, lowering: ir.Lower_Failure, legalization: Legalization_Refusal, allocation: Allocation_Fault) -> trace.Internal_Error {
 	sym        := &p.symbols[sym_id]
 	record     := trace.Internal_Error {procedure = sym.name, path = p.files[sym.file_index].path}
 	file_index := sym.file_index
@@ -543,8 +626,8 @@ refusal_record :: proc(p: ^checker.Program, sym_id: u32, lowering: ir.Lower_Fail
 	} else if legalization.refused {
 		record.compiler_file  = legalization.compiler.file
 		record.compiler_line  = int(max(legalization.compiler.line, 0))
-		record.machine        = machine_name(machine)
-		record.machine_choice = machine.choice
+		record.machine        = legalization.machine
+		record.machine_choice = legalization.machine_choice
 		if legalization.value != ir.NO_VALUE {
 			operation      := strings.builder_make(0, memory.arena_allocator(p.arena))
 			operation_type := strings.builder_make(0, memory.arena_allocator(p.arena))
@@ -611,11 +694,23 @@ refusal_record :: proc(p: ^checker.Program, sym_id: u32, lowering: ir.Lower_Fail
 	return record
 }
 
-// Reports the refusal of procedure `sym_id`, as a record of the program (`checker.refusal_add`) that the reporter of
-// the command writes. Returns false for a refusal.
-procedure_refusal_report :: proc(cg: ^Codegen, sym_id: u32, lowering: ir.Lower_Failure, legalization: Legalization_Refusal, allocation: Allocation_Fault) -> bool {
-	if !lowering.refused && !legalization.refused && allocation.rule == .None do return true
-	checker.refusal_add(cg.program, refusal_record(cg.program, sym_id, lowering, legalization, allocation, cg.machine))
+// The last instruction can exhaust a buffer after selection already refused a patch.
+@(private = "file")
+procedure_buffers_kept :: proc(cg: ^Codegen, symbol: u32) -> bool {
+	if !codegen_buffers_failed(cg) do return true
+	if procedure_failed(&cg.report) do return report_procedure(cg, symbol, &cg.report)
+	codegen_buffers_refused(cg)
+	return false
+}
+
+// A failed procedure has no final counts. Checking its vectorization assertion can hide the original error.
+report_procedure :: proc(cg: ^Codegen, symbol: u32, report: ^Procedure_Report) -> bool {
+	if !procedure_failed(report) do return explanation_report(cg.program, symbol, report.explanation)
+	if report.displacement != 0 do return displacement_refused(cg.program, "a branch", report.displacement)
+	if report.layout != .None do return layout_error(cg.program, symbol, report.layout)
+	if report.lowering.reason == .Storage do return ir_storage_error(cg.program, symbol, .Lowering)
+	if report.storage != .None do return ir_storage_error(cg.program, symbol, report.storage)
+	checker.refusal_add(cg.program, refusal_record(cg.program, symbol, report.lowering, report.legalization, report.allocation))
 	return false
 }
 
@@ -635,7 +730,7 @@ prepare_procedure_merge :: proc(cg: ^Codegen, tasks: []Proc_Emit_Task, results: 
 		result := &results[index]
 		report := task.report
 		if !result.valid || task.retry_on_main_thread || task.patch_count != u32(result.patch_count) || task.rodata_op_count != 0 ||
-		(report != nil && (report.refusal.refused || report.legalization.refused || report.allocation.rule != .None)) {
+		(report != nil && procedure_failed(report)) {
 			result.valid = false
 			continue
 		}
@@ -648,7 +743,7 @@ prepare_procedure_merge :: proc(cg: ^Codegen, tasks: []Proc_Emit_Task, results: 
 	}
 
 	// Reservation is optional. On failure keep the current buffer for ordinary incremental growth.
-	if !cg.code.overflowed && code_capacity > int(cg.code.capacity) && code_capacity <= int(CODEGEN_INVALID_U32) / 2 {
+	if !cg.code.overflowed && code_capacity > int(cg.code.capacity) && code_capacity <= int(CODEGEN_INVALID_U32) {
 		code := cg.code
 		if encoder.buffer_reserve(&code, u32(code_capacity) - code.length, code.location) do cg.code = code
 	}
@@ -802,7 +897,7 @@ emit_all_procedures :: proc(
 	program.lines_shared = true
 	// Launch `active_workers - 1` worker threads (each initializes its own arena in parallel)
 	// and participate on the main thread as worker 0.
-	handles: [checker.MAX_COMPILER_THREADS]threads.Thread
+	worker_threads: [checker.MAX_COMPILER_THREADS]checker.Compiler_Worker
 	spawned := 0
 
 	for wi in 1..<active_workers {
@@ -814,15 +909,13 @@ emit_all_procedures :: proc(
 			next_index = &next_idx,
 			worker_id  = u32(wi),
 		}
-		th, tok := checker.profile_spawn(profile, spawned, wi, codegen_worker_entry, rawptr(&workers[wi]))
-		if tok {
-			handles[spawned] = th
-			spawned         += 1
+		if checker.compiler_worker_spawn(&worker_threads[spawned], profile, spawned, wi, codegen_worker_entry, rawptr(&workers[wi])) {
+			spawned += 1
 		}
 	}
 
 	codegen_worker_run(&workers[0])
-	checker.profile_join(profile, .Generate, handles[:spawned])
+	checker.compiler_worker_join(worker_threads[:spawned], profile, .Generate)
 
 	program.lines_shared = false
 
@@ -867,9 +960,16 @@ emit_all_procedures :: proc(
 				}
 				align_proc_entry(&cg.code)
 				emit_procedure_traced(cg, sid, 0)
-				if !procedure_refusal_report(cg, sid, cg.refusal, cg.legalization, cg.allocation) do compiled = false
-				if !explanation_report(program, sid, cg.explanation) do compiled = false
+				if !procedure_buffers_kept(cg, sid) do return false
+				if !report_procedure(cg, sid, &cg.report) {
+					compiled = false
+					continue
+				}
 			} else {
+				if task.report != nil && !report_procedure(cg, sid, task.report) {
+					compiled = false
+					continue
+				}
 				wcg := workers[task.worker_index].worker_cg
 				if sid == cg.startup_symbol do cg.data_size = wcg.data_size
 				align_proc_entry(&cg.code)
@@ -902,21 +1002,21 @@ emit_all_procedures :: proc(
 				}
 
 				for pi in u32(0)..<task.patch_count {
-					pt        := wcg.patches[task.first_patch + pi]
-					pt_off    := merged_start + (pt.code_offset - task.code_start)
-					pt_target := pt.target
-					// A worker defers its read-only data, so each of its patches is in the code.
-					if pt.target_kind == .Rodata && (pt_target & RODATA_LOCAL_BIT) != 0 {
-						local_idx := (pt_target &~ RODATA_LOCAL_BIT) - task.first_rodata_op
-						pt_target  = remap[local_idx]
+					pt     := wcg.patches[task.first_patch + pi]
+					pt_off := merged_start + (pt.code_offset - task.code_start)
+					if pt.target_kind == .Deferred_Rodata {
+						index := pt.target - task.first_rodata_op
+						if index >= task.rodata_op_count {
+							checker.codegen_error_message(program, checker.message_one("the read-only data reference ", checker.subject_value(i64(pt.target)), " is outside the procedure's worker log"), "E7094")
+							return false
+						}
+						pt.target_kind = .Rodata
+						pt.target      = remap[index]
 					}
-					add_patch(cg, pt.form, pt.target_kind, pt_off, pt_target, pt.file_offset)
+					add_patch(cg, pt.form, pt.target_kind, pt_off, pt.target, pt.file_offset)
 				}
 
-				if report := task.report; report != nil {
-					if !procedure_refusal_report(cg, sid, report.refusal, report.legalization, report.allocation) do compiled = false
-					if !explanation_report(program, sid, report.explanation) do compiled = false
-				}
+				if !codegen_buffers_kept(cg) do return false
 			}
 			if proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
 				proc_syms_out[proc_count_out^] = sid
@@ -935,8 +1035,9 @@ emit_all_procedures :: proc(
 		}
 	}
 
-	if compiled && save_procedure_cache && !cg.code.overflowed {
+	if !compiled || !codegen_buffers_kept(cg) || !verify_stack_budgets(cg, reachable) do return false
+	if save_procedure_cache {
 		procedure_cache_publish(cg.procedure_cache, &procedure_output, tasks, workers[:active_workers])
 	}
-	return compiled && verify_stack_budgets(cg, reachable)
+	return true
 }

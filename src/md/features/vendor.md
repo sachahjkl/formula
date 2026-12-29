@@ -37,14 +37,17 @@ project/
 offline template. `--template ui` adds a small interactive form built entirely from the
 [standard widgets](ui.md) and their native window host. It shares the minimal template's
 empty manifests. Both work from the compiler distribution without a package fetch.
-`--template trame` adds a pinned Trame release through the same operation as
-`formula vendor add trame github:sachahjkl/trame@<version>`. All templates write `src/main.fm`,
+`--template trame` requires `--source`. The previous default, Trame v0.412.0, passes `vendor check`
+but fails to compile because it uses `#optional_ok`. Trame v0.431.0 still uses that directive.
+Do not silently choose a dependency that fails the template's build. Refuse an absent source before staging or fetching.
+An explicit package source uses the same operation as `formula vendor add trame <source>`.
+All templates write `src/main.fm`,
 `lexicon.lex` and `pins.lex`. Stage the new project beside its destination and refuse to replace
 existing files. Adding Trame to an existing project never creates or replaces its entry point.
 
 With `--source <checkout>`, take the local Git HEAD through `vendor_add_local`. The project records
-the upstream and commit, never the machine's directory. This is also the release test for a Trame
-candidate before the public tag exists.
+the upstream and commit, never the machine's directory. Keep the vendored files if the commit is private.
+Initialization copies files without running dependency code. Only a separate build can establish compiler compatibility.
 
 The Trame release owns `templates/formula/main.fm`. Copy its bytes without evaluating a generator.
 It declares `#module main`, imports `trame:platform` and displays a pixel buffer. It needs no Nix,
@@ -64,12 +67,20 @@ Without a descriptor the input folder itself is the root. Keep the whole tree un
 pin: fetching only `src` loses both the template and the sibling `vendor` folder. This rule belongs
 to the loader, so `check`, `build`, `run` and the editor agree even without `init`.
 
-The release test starts in an empty folder. Run `formula init mon_app --template trame`, then
-`formula run mon_app/src main -- --smoke` with a virtual display and no network. Repeat with an
-existing project and `vendor add`. A successful build alone misses unresolved Linux imports:
+The read observer runs once after a successful read, before parsing. A malformed descriptor is still an input.
+An absent file contributes no bytes and produces no notification. Without capture, report the path used to open the file.
+With capture, report the resolved path of the handle that supplied the bytes. This keeps the observer and the captured input in agreement.
+
+The release test starts in an empty folder. Run `formula init mon_app --template trame --source <checkout>`.
+Verify the pin and compare two independent initializations. Test the window with `--smoke` on a virtual display without a network.
+Repeat with an existing project and `vendor add`. A successful build alone misses unresolved Linux imports:
 in 0.20.0 the static ELF reaches the trap in `emit_foreign_stub` on `getenv` in
 `platform.choose_backend`. System imports must resolve for both `build` and `run`; an unresolved
 import must fail at build time. Keep programs without system imports independent of a system linker.
+On Linux, the native linker requires a SONAME such as `libc.so.6` for each live system import.
+Select `THREADS_PTHREAD=true` for a native build or run when Trame uses both system libraries and threads.
+For Trame sources with `system:c` imports, use the system linker. `--emit obj` selects `THREADS_PTHREAD=true`.
+An object linked by the system proves only that route. Require the native `build` and `run` smoke tests before selecting a default release.
 
 ## The files
 

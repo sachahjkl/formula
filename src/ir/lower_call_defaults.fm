@@ -1,45 +1,118 @@
 #module ir
 
+#import "std:collections"
+#import "std:lang/parser"
 #import "std:memory"
 #import "../checker"
 
-Lower_Default_Argument :: struct {
-	next:  ^Lower_Default_Argument,
-	field: ^checker.Field_Info,
-	entry, resume:     Block_Id,
-	slot, placeholder: Value_Id,
-	active_defer:      u32,
-	scope_depth:       u32,
-	no_bounds_check:   bool,
-	volatile_writes:   bool,
-	source_place:      Ir_Source_Place,
+Lower_Default_Places :: struct {
+	declaration_file:  checker.File_Id,
+	declaration_owner: u32,
+	caller: checker.Source_Position,
+}
+
+lower_in_parameter_default :: proc(lower: ^Lowerer) -> bool {
+	return lower.default_places.caller.node != parser.NO_NODE && lower.file_index == lower.default_places.declaration_file
+}
+
+lower_source_position :: proc(lower: ^Lowerer, node: u32) -> checker.Source_Position {
+	return {file = lower.file_index, .node, owner = lower_source_place_context(lower).owner}
+}
+
+lower_source_place_context :: proc(lower: ^Lowerer) -> checker.Source_Place_Context {
+	if lower_in_parameter_default(lower) do return { owner = lower.default_places.declaration_owner, caller = lower.default_places.caller }
+	return {owner = lower.position_owner}
+}
+
+Lower_Default_State :: struct {
+	places: Lower_Default_Places,
+	active_defer, scope_depth:        u32,
+	no_bounds_check, volatile_writes: bool,
+	source_place: Ir_Source_Place,
+}
+
+// All options that change instructions belong to the key. Its fields have
+// no padding, so the seed can use the same map without field reflection.
+Lower_Default_Option :: enum u8 { No_Bounds_Check, Volatile_Writes, Has_Context }
+Lower_Default_Options :: bit_set[Lower_Default_Option; u32]
+
+Lower_Default_Key :: struct {
+	field:   u32,
+	caller:  checker.Source_Position,
+	options: Lower_Default_Options,
+}
+
+// A visit belongs to the code that omits an argument. It can run many times.
+Lower_Default_Visit :: struct {
+	next, pending_failure: ^Lower_Default_Visit,
+	parent: ^Lower_Default_Body,
+	state:  Lower_Default_State,
+	predecessor, resume, failure: Block_Id,
+	argument: Value_Id,
+	storage:  Value_Id,
+	offset:   u32,
+}
+
+// The entry and exits belong to the expression that supplies the argument.
+Lower_Default_Body :: struct {
+	next:        ^Lower_Default_Body,
+	field:       ^checker.Field_Info,
+	key:         Lower_Default_Key,
+	first, last: ^Lower_Default_Visit,
+	count:       u32,
+	entry, exit, failure: Block_Id,
+	destination, result:  Value_Id,
+	storage: Lower_Default_Storage,
 }
 
 Lower_Default_Arguments :: struct {
-	first, last:     ^Lower_Default_Argument,
-	expansion_depth: u32,
+	bodies: collections.Map(Lower_Default_Key, ^Lower_Default_Body),
+	first, last, enclosing: ^Lower_Default_Body,
+	failures: ^Lower_Default_Visit,
+	expansion_depth, scalar_failure: u32,
 }
 
-lower_default_argument :: proc(lower: ^Lowerer, field: ^checker.Field_Info) -> Value_Id {
-	saved_file      := lower.file_index
+lower_default_argument :: proc(lower: ^Lowerer, call_node, field_index: u32) -> Value_Id {
+	if lower.failure.reason != .None do return NO_VALUE
+	field := &lower.program.fields[field_index]
+	if lower_block_terminated(lower, lower.current_block) {
+		// Continue the enclosing expression in its dead block. There is no
+		// incoming edge for a later argument after an earlier one diverges.
+		if !type_is_register_value(lower.program, field.type_id) do return lower_argument_slot(lower, field.type_id)
+		kind := ir_type_from_checker(lower.program, field.type_id) or { return lower_fail(lower, field.default_node) }
+		return lower_zero_value(lower, kind)
+	}
+	saved_file   := lower.file_index
+	saved_places := lower.default_places
+	lower.default_places = {
+		declaration_file  = field.file_index,
+		declaration_owner = checker.parameter_position_owner(field),
+		caller = lower_source_position(lower, call_node),
+	}
 	lower.file_index = field.file_index
-	defer lower.file_index = saved_file
+	defer {
+		lower.file_index     = saved_file
+		lower.default_places = saved_places
+	}
 
 	outer := lower.default_arguments
 	// A defer can lower an expansion during a default. Process its defaults
 	// before sealing the expansion's exit block.
 	expansion_depth := lower.expand_frames.count
-	if outer != nil && outer.expansion_depth == expansion_depth do return lower_queue_default_argument(lower, field)
+	if outer != nil && outer.expansion_depth == expansion_depth do return lower_queue_default_argument(lower, field_index)
 
-	pending := Lower_Default_Arguments {.expansion_depth}
-	lower.default_arguments = &pending
+	pending := Lower_Default_Arguments {.expansion_depth, enclosing = lower.default_owner}
+	pending.bodies.allocator = memory.arena_allocator(lower.arena)
+	lower.default_arguments  = &pending
 	defer_count := lower.defers.count
 	defer {
 		lower.default_arguments = outer
 		lower.defers.count      = max(defer_count, lower.active_defer)
 	}
 	result := lower_evaluate_default_argument(lower, field, NO_VALUE)
-	if pending.first != nil && !lower.failed do lower_finish_default_arguments(lower, &pending)
+	if lower.failure.reason != .None do return NO_VALUE
+	if pending.first != nil do lower_finish_default_arguments(lower, &pending)
+	if lower.failure.reason != .None do return NO_VALUE
 	return result
 }
 
@@ -47,94 +120,334 @@ lower_evaluate_default_argument :: proc(lower: ^Lowerer, field: ^checker.Field_I
 	saved := lower.local_frame
 	defer lower.local_frame = saved
 	lower_prepare_expression_locals(lower, field.default_node)
-	if lower.failed do return NO_VALUE
+	if lower.failure.reason != .None do return NO_VALUE
 	return lower_call_argument(lower, field.default_node, field.type_id, storage = storage)
 }
 
-// Leave the caller's next instructions in a continuation block. The expression
-// that supplies the argument can use the normal lowering, including branches.
-lower_queue_default_argument :: proc(lower: ^Lowerer, field: ^checker.Field_Info) -> Value_Id {
-	entry  := lower_block_new(lower)
-	resume := lower_block_new(lower)
-	lower_emit_jump(lower, entry)
-	lower_seal_block(lower, entry)
-	lower.current_block = resume
-
-	slot, placeholder := NO_VALUE, NO_VALUE
-	register_value    := type_is_register_value(lower.program, field.type_id)
-	if register_value {
-		kind, ok := ir_type_from_checker(lower.program, field.type_id)
-		if !ok do return lower_fail(lower, field.default_node)
-		// Only the pending call uses this value. Resolve it before passing the IR on.
-		placeholder = lower_emit(lower, .Nop, kind)
-	} else {
-		slot = lower_argument_slot(lower, field.type_id)
-	}
-	argument, allocated := memory.arena_allocate(lower.arena, Lower_Default_Argument)
-	if !allocated do return lower_fail(lower, field.default_node)
-	argument^ = {
-		.field, .entry, .resume, .slot, .placeholder,
-		active_defer    = lower.active_defer,
-		scope_depth     = lower.scope_depth,
+@(private = "file")
+lower_default_state :: proc(lower: ^Lowerer) -> Lower_Default_State {
+	return {
+		places       = lower.default_places,
+		active_defer = lower.active_defer,
+		scope_depth  = lower.scope_depth,
 		no_bounds_check = lower.no_bounds_check,
 		volatile_writes = lower.volatile_writes,
 		source_place    = lower.source_place,
 	}
+}
+
+@(private = "file")
+lower_default_restore :: proc(lower: ^Lowerer, state: Lower_Default_State) {
+	lower.default_places  = state.places
+	lower.file_index      = state.places.declaration_file
+	lower.active_defer    = state.active_defer
+	lower.scope_depth     = state.scope_depth
+	lower.no_bounds_check = state.no_bounds_check
+	lower.volatile_writes = state.volatile_writes
+	lower.source_place    = state.source_place
+	lower.dead_expression_block = 0
+}
+
+lower_queue_default_argument :: proc(lower: ^Lowerer, field_index: u32) -> Value_Id {
 	pending := lower.default_arguments
-	if pending.last == nil do pending.first = argument
-	else do pending.last.next = argument
-	pending.last = argument
-	return placeholder if register_value else slot
+	field   := &lower.program.fields[field_index]
+	key     := Lower_Default_Key {field = field_index, caller = lower.default_places.caller}
+	if lower.no_bounds_check do key.options += { .No_Bounds_Check }
+	if lower.volatile_writes do key.options += { .Volatile_Writes }
+	if lower_context_in_force(lower) do key.options += { .Has_Context }
+	body, found := collections.map_get(&pending.bodies, key)
+	if !found {
+		body   = memory.arena_allocate(lower.arena, Lower_Default_Body) or { return lower_fail(lower, field.default_node, .Storage) }
+		entry := lower_block_new(lower) or { return NO_VALUE }
+		body^  = {.entry, .field, .key, failure = NO_BLOCK, destination = NO_VALUE}
+		if collections.map_set(&pending.bodies, key, body) != .None do return lower_fail(lower, field.default_node, .Storage)
+		if pending.last == nil do pending.first = body
+		else do pending.last.next = body
+		pending.last = body
+	} else {
+		lower.shared_defaults = true
+	}
+
+	visit  := memory.arena_allocate(lower.arena, Lower_Default_Visit) or { return lower_fail(lower, field.default_node, .Storage) }
+	resume := lower_block_new(lower) or { return NO_VALUE }
+	// Further visits can reach this entry. Seal it only when the graph is complete.
+	lower_emit_jump(lower, body.entry)
+	if lower.failure.reason != .None do return NO_VALUE
+	visit^ = {parent = lower.default_owner, state = lower_default_state(lower), predecessor = lower.current_block, .resume, failure = NO_BLOCK}
+	if body.last == nil do body.first = visit
+	else do body.last.next = visit
+	body.last   = visit
+	body.count += 1
+	if body.failure != NO_BLOCK {
+		visit.pending_failure = pending.failures
+		pending.failures      = visit
+	}
+
+	lower.current_block = resume
+	if type_is_register_value(lower.program, field.type_id) {
+		kind := ir_type_from_checker(lower.program, field.type_id) or { return lower_fail(lower, field.default_node) }
+		visit.argument = lower_emit(lower, .Nop, kind) or { return NO_VALUE }
+	} else {
+		argument := lower_argument_slot(lower, field.type_id)
+		if lower.failure.reason != .None do return NO_VALUE
+		visit.argument = argument
+	}
+	return visit.argument
+}
+
+// The default's return has already captured its outgoing values. Only clean up
+// scopes inside this default. Each incoming visit has a different outer scope.
+lower_default_failure :: proc(lower: ^Lowerer, scalar: Value_Id) -> bool {
+	pending := lower.default_arguments
+	if pending == nil || lower.default_owner == pending.enclosing || pending.expansion_depth != lower.expand_frames.count do return false
+	body := lower.default_owner
+	if scalar != NO_VALUE {
+		if pending.scalar_failure == 0 {
+			variable := lower_scratch_variable(lower, ir_value_type(lower.function, scalar))
+			if lower.failure.reason != .None do return true
+			pending.scalar_failure = variable + 1
+		}
+		lower_write_variable(lower, pending.scalar_failure - 1, lower.current_block, scalar)
+		if lower.failure.reason != .None do return true
+	}
+	lower_emit_defers_down_to(lower, 0, false, Defer_Error_State {mode = .Always_Error})
+	if lower.failure.reason != .None || lower_block_terminated(lower, lower.current_block) do return true
+	if body.failure == NO_BLOCK {
+		body.failure = lower_block_new(lower) or { return true }
+
+		for visit := body.first; visit != nil; visit = visit.next {
+			visit.pending_failure = pending.failures
+			pending.failures      = visit
+		}
+	}
+	lower_emit_jump(lower, body.failure)
+	return true
+}
+
+@(private = "file")
+lower_default_unwind :: proc(lower: ^Lowerer, pending: ^Lower_Default_Arguments) {
+	visit := pending.failures
+	pending.failures    = visit.pending_failure
+	lower.default_owner = visit.parent
+	lower_default_restore(lower, visit.state)
+	visit.failure       = lower_block_new(lower) or { return }
+	lower.current_block = visit.failure
+	status := NO_VALUE
+	if visit.parent == pending.enclosing && pending.scalar_failure != 0 {
+		status = lower_read_variable(lower, pending.scalar_failure - 1, lower.current_block)
+		if lower.failure.reason != .None do return
+	}
+	lower_finish_or_return(lower, status)
+}
+
+Lower_Default_Input :: enum u8 { Selector, Destination, Storage }
+
+// The predecessors of the entry are the visits, in discovery order.
+lower_default_input :: proc(lower: ^Lowerer, body: ^Lower_Default_Body, input_kind: Lower_Default_Input) -> Value_Id {
+	input := lower_phi_new(lower, .Integer_64, body.entry) or { return NO_VALUE }
+	list  := ir_list_add(lower.function, body.count) or { return lower_fail(lower, reason = .Storage) }
+	lower.function.operand_c[input] = list
+	visit := body.first
+
+	for index in u32(0)..<body.count {
+		value := NO_VALUE
+		switch input_kind {
+		case .Selector: value = lower_constant(lower, .Integer_64, i64(index))
+		case .Destination: value = visit.argument
+		case .Storage: value = visit.storage
+		}
+		if lower.failure.reason != .None do return NO_VALUE
+		lower.function.extra.items[list + 1 + index] = u32(value)
+		visit = visit.next
+	}
+
+	return input
+}
+
+// Each split halves the range of a u32 index. The leaves use the same
+// jump-table bound as a switch in the source. Consume each visit once.
+@(private = "file")
+lower_default_dispatch :: proc(lower: ^Lowerer, first: ^Lower_Default_Visit, count: u32, selector: Value_Id, failure: bool) -> ^Lower_Default_Visit {
+	block := lower.current_block
+	if lower.failure.reason != .None do return nil
+	if lower_block_terminated(lower, block) { lower_reject(lower); return nil }
+	if count == 1 {
+		lower_emit_jump(lower, first.failure if failure else first.resume)
+		if lower.failure.reason != .None do return nil
+		return first.next
+	}
+	if count - 1 > SWITCH_JTAB_MAX_SPAN {
+		left   := lower_block_new(lower) or { return nil }
+		right  := lower_block_new(lower) or { return nil }
+		half   := count / 2
+		middle := lower_constant(lower, .Integer_64, i64(half))
+		if lower.failure.reason != .None do return nil
+		before := lower_binary(lower, .Less, .Unsigned_8, selector, middle)
+		if lower.failure.reason != .None do return nil
+		lower_emit_branch(lower, before, left, right)
+		if lower.failure.reason != .None do return nil
+		lower_seal_block(lower, left)
+		if lower.failure.reason != .None do return nil
+		lower.current_block = left
+		next := lower_default_dispatch(lower, first, half, selector, failure)
+		if lower.failure.reason != .None do return nil
+		if next == nil { lower_reject(lower); return nil }
+		lower_seal_block(lower, right)
+		if lower.failure.reason != .None do return nil
+		lower.current_block = right
+		offset := lower_binary(lower, .Subtract, .Integer_64, selector, middle)
+		if lower.failure.reason != .None do return nil
+		return lower_default_dispatch(lower, next, count - half, offset, failure)
+	}
+	list  := ir_list_add(lower.function, count - 1) or { lower_reject(lower, reason = .Storage); return nil }
+	visit := first
+	last  := NO_BLOCK
+
+	for index in u32(0)..<count {
+		target := visit.failure if failure else visit.resume
+		if index + 1 == count do last = target
+		else do lower.function.extra.items[list + 1 + index] = u32(target)
+		block_list_push(lower.arena, &lower.function.block_predecessors[target], block) or { lower_reject(lower, reason = .Storage); return nil }
+		visit = visit.next
+	}
+
+	dispatch := lower_emit(lower, .Switch, .Void) or { return nil }
+	lower.function.operand_a[dispatch] = u32(selector)
+	lower.function.operand_b[dispatch] = u32(last)
+	lower.function.operand_c[dispatch] = list
+	return visit
+}
+
+// A shared body has no caller's cleanup chain. The context itself arrives
+// through the usual IR. Only the presence of a context affects the code.
+@(private = "file")
+lower_default_enter :: proc(lower: ^Lowerer, body: ^Lower_Default_Body) {
+	field := body.field
+	state := Lower_Default_State {
+		places = {declaration_file = field.file_index, declaration_owner = checker.parameter_position_owner(field), caller = body.key.caller},
+		no_bounds_check = .No_Bounds_Check in body.key.options,
+		volatile_writes = .Volatile_Writes in body.key.options,
+	}
+	if lower.function.record_source_places {
+		file := lower.program.files[field.file_index]
+		state.source_place = lower_statement_place(file, field.file_index, file.ast.nodes[field.default_node])
+	}
+	lower_default_restore(lower, state)
+}
+
+@(private = "file")
+lower_default_connect :: proc(lower: ^Lowerer, body: ^Lower_Default_Body) {
+	predecessors := lower.function.block_predecessors[body.entry]
+	if predecessors.count != body.count || body.count == 0 { lower_reject(lower); return }
+	incoming := body.first
+
+	for index in u32(0)..<body.count {
+		if incoming == nil || incoming.predecessor != predecessors.items[index] { lower_reject(lower); return }
+		incoming = incoming.next
+	}
+
+	if incoming != nil { lower_reject(lower); return }
+	lower_default_enter(lower, body)
+	lower.current_block = body.exit
+	selector := NO_VALUE
+	if body.count > 1 do selector = lower_default_input(lower, body, .Selector)
+	if lower.failure.reason != .None do return
+	if body.destination != NO_VALUE {
+		address := body.first.argument if body.count == 1 else lower_default_input(lower, body, .Destination)
+		if lower.failure.reason != .None do return
+		ir_replace_with(lower.function, body.destination, address)
+	} else if body.count == 1 {
+		ir_replace_with(lower.function, body.first.argument, body.result)
+	} else {
+		// The next visit can run before a previous caller consumes its argument.
+		kind := ir_value_type(lower.function, body.first.argument)
+		slot := lower_value_new(lower, .Slot, .Integer_64, NO_BLOCK) or { return }
+		size := ir_type_size(kind)
+		lower.function.operand_a[slot] = size
+		lower.function.operand_b[slot] = size
+		lower_store(lower, slot, body.result)
+		if lower.failure.reason != .None do return
+
+		for visit := body.first; visit != nil; visit = visit.next {
+			lower.function.ops[visit.argument]       = .Load
+			lower.function.operand_a[visit.argument] = u32(slot)
+		}
+	}
+	// A diverging expression has no success edge.
+	if !lower_block_terminated(lower, lower.current_block) {
+		remaining := lower_default_dispatch(lower, body.first, body.count, selector, false)
+		if lower.failure.reason != .None do return
+		if remaining != nil { lower_reject(lower); return }
+	}
+	if body.failure != NO_BLOCK {
+		lower.current_block = body.failure
+		remaining := lower_default_dispatch(lower, body.first, body.count, selector, true)
+		if lower.failure.reason != .None do return
+		if remaining != nil { lower_reject(lower); return }
+	}
+	lower_seal_block(lower, body.entry)
+	if lower.failure.reason != .None do return
+
+	for visit := body.first; visit != nil; visit = visit.next {
+		lower_seal_block(lower, visit.resume)
+		if lower.failure.reason != .None do return
+		if visit.failure != NO_BLOCK {
+			lower_seal_block(lower, visit.failure)
+			if lower.failure.reason != .None do return
+		}
+	}
 }
 
 lower_finish_default_arguments :: proc(lower: ^Lowerer, pending: ^Lower_Default_Arguments) {
+	if lower.failure.reason != .None do return
+	saved      := lower_default_state(lower)
 	block      := lower.current_block
 	dead_block := lower.dead_expression_block
-	file       := lower.file_index
 	node       := lower.current_node
 	diagnostic_file := lower.current_file
-	active_defer    := lower.active_defer
-	scope_depth     := lower.scope_depth
-	no_bounds_check := lower.no_bounds_check
-	volatile_writes := lower.volatile_writes
-	source_place    := lower.source_place
 	defer {
+		lower.default_owner = pending.enclosing
+		lower_default_restore(lower, saved)
 		lower.current_block         = block
 		lower.dead_expression_block = dead_block
-		lower.file_index      = file
-		lower.current_node    = node
-		lower.current_file    = diagnostic_file
-		lower.active_defer    = active_defer
-		lower.scope_depth     = scope_depth
-		lower.no_bounds_check = no_bounds_check
-		lower.volatile_writes = volatile_writes
-		lower.source_place    = source_place
+		lower.current_node = node
+		lower.current_file = diagnostic_file
 	}
 
-	argument := pending.first
+	// A cleanup can queue more defaults. Every body and every failing edge
+	// enters these work lists at most once.
+	body := pending.first
 
-	for argument != nil && !lower.failed {
-		pending.first       = nil
-		pending.last        = nil
-		lower.current_block = argument.entry
-		lower.dead_expression_block = 0
-		field := argument.field
-		lower.file_index      = field.file_index
-		lower.active_defer    = argument.active_defer
-		lower.scope_depth     = argument.scope_depth
-		lower.no_bounds_check = argument.no_bounds_check
-		lower.volatile_writes = argument.volatile_writes
-		lower.source_place    = argument.source_place
-		value := lower_evaluate_default_argument(lower, field, argument.slot)
-		if argument.placeholder != NO_VALUE do ir_replace_with(lower.function, argument.placeholder, value)
-		lower_emit_jump(lower, argument.resume)
-		lower_seal_block(lower, argument.resume)
-		// Lower this expression's omitted arguments before its next sibling.
-		if pending.first == nil {
-			argument = argument.next
-		} else {
-			pending.last.next = argument.next
-			argument = pending.first
+	for {
+		if body == nil {
+			if pending.failures == nil do break
+			last := pending.last
+			lower_default_unwind(lower, pending)
+			if lower.failure.reason != .None do return
+			body = last.next
+			continue
 		}
+		lower.default_owner = body
+		lower_default_enter(lower, body)
+		lower.current_block = body.entry
+		if !type_is_register_value(lower.program, body.field.type_id) {
+			body.destination = lower_value_new(lower, .Nop, .Integer_64, NO_BLOCK) or { return }
+		}
+		result := lower_evaluate_default_argument(lower, body.field, body.destination)
+		if lower.failure.reason != .None do return
+		body.result = result
+		body.exit   = lower.current_block
+		body        = body.next
 	}
+
+	// A continuation's scalar handoff slot is private to the function.
+	lower.default_owner = nil
+
+	for body = pending.first; body != nil; body = body.next {
+		lower_default_connect(lower, body)
+		if lower.failure.reason != .None do return
+	}
+
+	pending.last.next    = lower.default_bodies
+	lower.default_bodies = pending.first
 }

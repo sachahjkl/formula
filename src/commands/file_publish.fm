@@ -1,0 +1,129 @@
+#+build linux, windows
+#module commands
+
+#import "base:target"
+#import "std:io"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "../checker"
+
+// A lexical normalization can hide a link followed by "..".
+@(private)
+output_parent_error :: proc(name: string, allow_missing: bool = false) -> (directory, reason: string) {
+	current := output_parent(name)
+
+	for {
+		// GetFileAttributesW cannot query the root of a network share.
+		parent := output_parent(current)
+		if parent == current do return "", ""
+		info, error := os.lstat(current, Allocator {})
+		if error == .Not_Found {
+			if !allow_missing do return current, "its folder does not exist"
+		} else if error != .None {
+			return current, os.error_string(error)
+		} else if info.type == .Symlink {
+			return current, "its folder contains a symbolic link"
+		} else if info.type != .Directory {
+			return current, "a part of its folder is a file"
+		}
+		current = parent
+	}
+}
+
+@(private = "file")
+source_matches :: proc(file: os.File, expected: string) -> bool {
+	reader := os.file_to_reader(&file)
+	buffer: [32768]u8 = ---
+
+	for offset := 0; offset < len(expected); {
+		count    := min(len(buffer), len(expected) - offset)
+		_, error := io.read_exact(reader, buffer[:count])
+		if error != .None || string(buffer[:count]) != expected[offset:offset + count] do return false
+		offset += count
+	}
+
+	return true
+}
+
+// A lock follows its file across a rename. A different file can now occupy the same name.
+@(private = "file")
+output_unchanged :: proc(name: string, before: File_Stamp) -> bool {
+	info, status := os.lstat(name, Allocator {})
+	if status != .None || info.type != .Regular do return false
+	file, opened := os.open(name, {.Write, .Non_Blocking})
+	if opened != .None do return false
+	after, known := file_stamp(file)
+	return os.close(file) == .None && known && file_stamp_equal(before, after)
+}
+
+// A dump can create a file. A test rewrite must replace exactly the source the test read.
+@(private)
+publish_ir_file :: proc(arena: ^memory.Arena, destination, contents: string, expected: ^string = nil) -> string {
+	if _, problem := output_parent_error(destination); problem != "" do return problem
+	original: os.File
+	defer if os.file_is_valid(original) do _ = os.close(original)
+	before: File_Stamp
+	info, status := os.lstat(destination, Allocator {})
+	if status == .None {
+		if info.type == .Directory do return "it is a folder"
+		if info.type == .Symlink do return "it is a symbolic link"
+		if info.type != .Regular do return "it is not a regular file"
+		// Directory permissions alone can allow replacement of a read-only file.
+		flags := os.File_Flags {.Write, .Non_Blocking}
+		if expected != nil do flags += { .Read }
+		original, status = os.open(destination, flags)
+		if status != .None do return os.error_string(status)
+		if !os.try_lock_exclusive(original) do return "cannot lock the file"
+		before = file_stamp(original) or { return "cannot identify the file" }
+	} else if status != .Not_Found || expected != nil {
+		return os.error_string(status)
+	}
+
+	allocator := memory.arena_allocator(arena)
+	folder    := output_parent(destination)
+	#if target.OS == .Windows {
+		// Adding a separator to "C:" selects the drive root instead of its current directory.
+		if len(folder) == 2 && folder[1] == ':' {
+			folder, status = os.absolute_path(folder, allocator)
+			if status != .None do return os.error_string(status)
+		}
+	}
+	directory, created := os.make_directory_temp(folder, ".formula-ir-*", allocator)
+	if created != .None do return os.error_string(created)
+	defer _ = os.remove(directory)
+	staged := strings.concatenate({ directory, "/new" }, allocator) or { return "not enough memory for the file name" }
+	file: os.File
+	if os.file_is_valid(original) {
+		reason: string
+		file, reason = stage_existing_file(arena, original, staged)
+		if reason != "" do return reason
+	} else {
+		file, status = os.open(staged, {.Write, .Create, .Excl})
+		if status != .None do return os.error_string(status)
+	}
+	published := false
+	defer if !published do _ = os.remove(staged)
+	failure := checker.sys_write_and_close(arena, file, transmute([]u8) contents, true)
+	if failure != "" do return failure
+
+	if _, problem := output_parent_error(destination); problem != "" do return problem
+	if os.file_is_valid(original) {
+		if expected != nil && (before.size != i64(len(expected^)) || !source_matches(original, expected^)) do return "the source changed"
+		reservation: os.File
+		defer if os.file_is_valid(reservation) do _ = os.close(reservation)
+		#if target.OS == .Windows {
+			reservation = reserve_replacement(arena, folder, before) or { return "cannot lock the file name" }
+			closed     := os.close(original)
+			original    = {}
+			if closed != .None do return os.error_string(closed)
+		}
+		if !output_unchanged(destination, before) do return "the file changed"
+		status = os.rename(staged, destination)
+	} else {
+		status = os.rename_new(staged, destination)
+	}
+	if status != .None do return os.error_string(status)
+	published = true
+	return ""
+}

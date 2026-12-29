@@ -67,8 +67,19 @@ Keep a global active until the walk can record its completed type. An allocation
 On a wait, keep the types and pending literal checks of completed dependencies. Discard the pending literal checks of incomplete declarations.
 On a terminal error, mark the active declarations as failed. Keep the types of completed dependencies.
 An expression probe owns its saved declaration state. Its exit restores that state, including completed global types that the probe inferred.
+The module name index and its links contain source declarations registered by declaration waves.
+A lifted procedure or closure has a module for identity and emission, but has no name in that index.
+The checked syntax holds its symbol ID. A local procedure name belongs to its lexical scope.
+Probes and constraint decisions can then discard a symbol suffix without editing the module index.
+An accepted decision retains the prefix that its checked bodies use, including any lifted procedures.
+This keeps allocation constant per lift apart from table growth. Rollback visits only the discarded symbol suffix.
 A group needs the signatures of its concrete candidates before it can select an overload.
 The query only checks types. It leaves default values, procedure bodies and their compile-time effects to their own checks.
+If a `where` predicate fails to fold, probe that clause for dependencies without executing its calls.
+A missing name suspends direct calls, expansions, candidate checks and expression probes. A later addition can change their result.
+A known false predicate rejects the candidate immediately. A skipped clause creates no dependency.
+The right operand of a short-circuited logical expression still needs a type.
+On the final pass, use the ordinary constraint diagnostics.
 The ordinary global declaration pass checks the literals that type inference read.
 When a value check needs an omitted argument, that check resolves the default with its own stack.
 An active default can depend on itself through other calls. Report the first back edge once.
@@ -92,6 +103,9 @@ An incomplete instance cannot supply code to a compile-time call.
 The unit owns the initializer, including its type check and aggregate value.
 A failed fold alone cannot identify a missing name. The ordinary initializer and expression checks distinguish a wait from an invalid value.
 A read of a waiting constant propagates the wait to its users. A known array type does not imply that its elements are ready.
+A back edge in a module constant is a terminal declaration dependency, even if a private check has not published its diagnostic.
+Only the declaration checker owns the cycle diagnostic. A cyclic constraint stops overload selection without rejecting the candidate.
+An unresolved condition cannot choose an arm. When the declaration checker resumes, keep each independent diagnostic once.
 Before a retry, mark the waiting constants ready together. A forward reference can then resolve its dependency on demand.
 The delivery record keeps the pending initializer check until its turn, even if an earlier read supplies its value.
 This avoids a second list of symbols and a separate allocation during recovery.
@@ -129,6 +143,8 @@ The owner exists before the literal. This walk also covers nested literals witho
 An ordinary call needs the callee's signature. Only execution needs its body.
 A provisional error can follow an unresolved operand. Restore the error count, diagnostic count and note state together when a check waits.
 Keep earlier diagnostics and terminal storage errors. Nested constant reads propagate their wait to the enclosing check.
+If a body first encounters a missing name and then runs out of storage, keep the storage error.
+Leave its delivery state unchanged. A terminal failure cannot request another attempt or complete an earlier wait.
 A parameter default can prove a cycle before another operand causes the enclosing check to wait.
 Keep the errors of completed checks across diagnostic checkpoints. Publish a failure only after retaining its errors.
 A body reached by a run decides whether to publish its failure before it marks the body checked.
@@ -151,7 +167,11 @@ On the last pass, disable waiting. A missing name then gets its ordinary diagnos
 ## The state of layer 2 in pure Formula
 
 - **Implemented and measured in `src/checker/`** (2026-12-07). Phase 2 resolves declarations in three ordered stages across both 1 and N threads: `.Type` declarations and `finalize_deferred_type_layouts` first, then `.Proc` signatures, then `.Global` types.
-- **Cheap zero-copy join (`run_pass2_parallel_procs`, `src/checker/decls.fm`)**: when `thread_count >= 2` and at least 256 non-polymorphic procedures resolve, workers claim chunks of 64 procedures at a time and write `Field_Info` records directly into atomic 1,024-field slabs of `Program.fields`. Any uninterned `^T` or `[]T` parameter or return type pends in a per-worker list instead of taking a lock. The serial join runs in ascending `Symbol_Id` order, interns only pending `^T`/`[]T` types, writes each `Type_Info` directly without copying fields or re-hashing signatures, and replays any deferred declaration at its exact canonical slot.
+- **Publish complete signatures in symbol order.** Each worker keeps its fields and pending pointer and slice types in private storage.
+  At the join, intern the pending types and append each complete signature once. Resolve deferred declarations at their position in this order.
+  A retry must leave no gap in the field table. Reserving permanent fields on a worker made their indices depend on the schedule.
+  A result keeps its source file and token even when it has no name. These identify the field for diagnostics and distinguish it from a synthetic result.
+  Both paths must preserve the same notes, defaults and declaration scope. See [pass 2](compiler_architecture.md#the-job-system).
 - **Lock-free Pass 4 pending structural types (`src/checker/pass4.fm`, `src/checker/types.fm`)**: when `allow_parallel_type_lock` is false (`typeid_of`, `type_info`, or `#run` present), Pass 4 workers allocate pending structural types (`^T`, `[]T`, `[N]T`, `#simd`, `tuple2`, `#rel` pointer/slice) in disjoint upper-half slices of `Program.types` and `Program.fields`, plus worker-local `any` coercion records. The canonical serial join interns pending types, rewrites local and AST `node_types` only for bodies that created pending types, and interleaves deferred bodies in ascending `Symbol_Id` order.
 - **O(1) `Scope` check fast path (`Program.has_scope_type_ref`)**: `type_contains_scope` and `validate_proc_scope_rules` return in one branch when the program does not reference `Scope` or `#scope_caller`, eliminating O(N^2) DFS traversals during Pass 2 on large GUI codebases.
 - **Measures** (2026-12-07, `stage3_release`, 16 threads, best of 3):
@@ -179,6 +199,6 @@ On the last pass, disable waiting. A missing name then gets its ordinary diagnos
 ## The layers
 
 1. **Done: pending types and fields for the bodies.** A speculative body that makes a structural type or `any` coercion passes even with `typeid_of`/`type_info`; the canonical join interns its types and rewrites its facts.
-2. **Done: parallel Pass 2 procedure declarations with zero-copy cheap join.** Chunked 64-proc claims, atomic 1,024-field slabs, pending `^T`/`[]T`, and canonical ascending `Symbol_Id` join give 2.94x Pass 2 speedup on the 1M-line corpus with bit-identical output at 1 and 16 threads.
+2. **Done: parallel procedure signatures.** Compare all published fields and their metadata with the serial result, including after a retry.
 3. **Done: message rounds.** Keep the program between rounds. Retry pending work and count completed units. See [message rounds](#message-rounds).
 4. **Deferred by measurement: the checker that yields in place.** Measured Pass 4 restarts on `src/driver` are 3.35% unique / 5.26% total at 4 and 16 threads (below 10%).

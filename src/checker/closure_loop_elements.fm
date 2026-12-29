@@ -1,0 +1,459 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+
+closure_view_headers :: proc(bc: ^Body_Checker, places: ^Closure_Copy) -> ^Closure_Copy {
+	p := bc.program
+	views: ^Closure_Copy
+	missing := false
+
+	for place := places; place != nil; place = place.next {
+		stored: ^Closure_Copy
+		if info := closure_local(bc, place.local, closure_alias_span(place)); info != nil {
+			stored, _ = collections.map_get(&bc.closure_storage, place.local)
+			kind     := closure_storage_kind(&p.types[type_unwrap_distinct(p, info.type_id)])
+			if closure_aggregate_kind(kind) || closure_callable_kind(kind) do stored = closure_header_views(bc, stored, closure_alias_span(place))
+			else if !closure_alias_kind(kind) || place.offset != 0 || place.span.repeat != nil do stored = nil
+		}
+		missing |= stored == nil
+		views    = closure_copy_union(bc, views, stored)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	if missing && views != nil do views = closure_copy_add(bc, views, NO_INDEX_U32)
+	return views
+}
+
+closure_slice_operand :: proc(bc: ^Body_Checker, node: u32, indirect: bool) -> ^Closure_Copy {
+	if !indirect do return closure_indirect_storage(bc, node)
+	if value, saved := closure_snapshot(bc, node, U32_MAX); saved do return value.storage
+	return closure_read_view_address(bc, node)
+}
+
+closure_read_view_address :: proc(bc: ^Body_Checker, node: u32) -> ^Closure_Copy {
+	p         := bc.program
+	pointer   := &p.types[type_unwrap_distinct(p, p.files[bc.file_index].node_types[node])]
+	layout    := &p.types[type_unwrap_distinct(p, pointer.element_type)]
+	addresses := closure_indirect_storage(bc, node)
+	if layout.kind == .Slice && layout.is_soa {
+		return closure_read_column_descriptor(bc, layout, addresses, closure_point(0))
+	}
+	return closure_view_headers(bc, addresses)
+}
+
+closure_save_view_literal :: proc(bc: ^Body_Checker, node: u32, value: Closure_Value) {
+	p      := bc.program
+	symbol := p.files[bc.file_index].node_symbols[node]
+	if symbol < LOCAL_SYMBOL_BASE do return
+	local  := symbol - LOCAL_SYMBOL_BASE
+	array  := &p.types[closure_local(bc, local).type_id]
+	length := array.array_length
+	origin := closure_copy_insert(bc, nil, {.local, view = {.length, extent = length, exact_length = true}})
+	if array.is_soa do origin = closure_column_view(bc, array, origin, parser.NO_NODE)
+	if closure_transfer_refused(bc) do return
+	closure_write(bc, local, false, value.sources, value.storage)
+	closure_save_value(bc, node, {storage = origin})
+}
+
+closure_save_view_array :: proc(bc: ^Body_Checker, node, source: u32) {
+	local := bc.program.files[bc.file_index].node_symbols[node] - LOCAL_SYMBOL_BASE
+	value := closure_read_value(bc, source)
+	closure_write(bc, local, false, value.sources, value.storage)
+}
+
+closure_view_storage :: proc(bc: ^Body_Checker, root: u32) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	p := bc.program
+	f := p.files[bc.file_index]
+	buffer: [8]u32 = ---
+	pending       := walk_stack_make(buffer)
+	defer collections.stack_release(&pending)
+	node := root
+	views: ^Closure_Copy
+
+	walk: for {
+		expression := f.ast.nodes[node]
+		operand: u32
+		#partial switch expression.kind {
+		case .Expr_Slice:
+			base      := expression.a
+			base_type := type_unwrap_distinct(p, f.node_types[base])
+			layout    := &p.types[index_container_type(p, base_type)]
+			indirect  := p.types[base_type].kind == .Pointer
+			if layout.kind == .Array {
+				places: ^Closure_Copy
+				backing := f.node_symbols[node]
+				if indirect do places = closure_indirect_storage(bc, base)
+				else if backing >= LOCAL_SYMBOL_BASE do places = closure_copy_add(bc, nil, backing - LOCAL_SYMBOL_BASE)
+				else do places = closure_copy_place(bc, closure_write_target(bc, base))
+				length := layout.array_length
+				array  := Closure_View {.length, extent = length, exact_length = true}
+				if layout.is_soa do views = closure_column_view(bc, layout, places, node)
+				else do views = closure_narrow_views(bc, places, &array, node, p.types[layout.element_type].size)
+				break walk
+			}
+			if layout.kind != .Slice do return nil
+			if !closure_transfer_push(bc, &pending, node) do return nil
+			if indirect {
+				views = closure_slice_operand(bc, base, true)
+				break walk
+			}
+			if value, saved := closure_snapshot(bc, base); saved {
+				views = value.storage
+				break walk
+			}
+			operand = base
+		case .Expr_Selector, .Expr_Index, .Expr_Type_Assert, .Expr_Maybe_Unwrap:
+			layout := &p.types[type_unwrap_distinct(p, f.node_types[node])]
+			base, place, pointers := closure_selection(bc, node)
+			if layout.kind == .Slice && layout.is_soa {
+				if base.node == parser.NO_NODE do views = closure_read_column_descriptor(bc, layout, pointers, place)
+				else do views = closure_select_column_descriptor(bc, layout, closure_base_storage(bc, base), place)
+				break walk
+			}
+			if base.node != parser.NO_NODE {
+				views = closure_header_views(bc, closure_base_storage(bc, base, place), place)
+			} else {
+				target := Closure_Target {local = NO_INDEX_U32, .place, .pointers}
+				views   = closure_view_headers(bc, closure_copy_place(bc, target))
+			}
+			break walk
+		case .Expr_Deref:
+			layout := &p.types[type_unwrap_distinct(p, f.node_types[node])]
+			if layout.kind == .Slice && layout.is_soa do views = closure_read_view_address(bc, expression.a)
+			else do views = closure_view_headers(bc, closure_indirect_storage(bc, expression.a))
+			break walk
+		case .Expr_Ident:
+			if f.node_symbols[node] >= LOCAL_SYMBOL_BASE do views = closure_storage_read(bc, node)
+			break walk
+		case .Expr_Cast, .Expr_Call:
+			if expression.kind == .Expr_Call && !node_sym_matches_type(f.node_symbols[node], f.node_types[node]) do return nil
+			operand = expression.b
+			if operand == parser.NO_NODE ||
+			type_unwrap_distinct(p, f.node_types[operand]) != type_unwrap_distinct(p, f.node_types[node]) do return nil
+		case:
+			return nil
+		}
+		projected, value, saved := closure_projection(bc, operand)
+		if saved {
+			views = value.storage
+			break
+		}
+		if projected == parser.NO_NODE do return nil
+		node = projected
+	}
+
+	for pending.count != 0 && !closure_transfer_refused(bc) {
+		pending.count -= 1
+		node    = pending.items[pending.count]
+		layout := &p.types[type_unwrap_distinct(p, f.node_types[node])]
+		if layout.is_soa do views = closure_narrow_column_view(bc, layout, views, node)
+		else do views = closure_narrow_views(bc, views, nil, node, p.types[layout.element_type].size)
+	}
+
+	layout := &p.types[type_unwrap_distinct(p, f.node_types[root])]
+	if layout.kind == .Pointer do views = closure_column_pointer(bc, views, p.types[layout.element_type].size)
+	return views
+}
+
+closure_narrow_views :: proc(bc: ^Body_Checker, origins: ^Closure_Copy, array: ^Closure_View, node, stride: u32) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	p := bc.program
+	expression := p.files[bc.file_index].ast.nodes[node]
+	start, end: Constant_Int
+	if expression.b != parser.NO_NODE do start = loop_checked_bound(p, bc.file_index, expression.b, array_index = true)
+	if expression.c != parser.NO_NODE do end = loop_checked_bound(p, bc.file_index, expression.c, array_index = true)
+	first := array_index_position(p, start) if start.ok else 0
+	last  := array_index_position(p, end) if end.ok else ~u64(0)
+	start_unknown := expression.b != parser.NO_NODE && !start.ok
+	implicit_end  := expression.c == parser.NO_NODE
+	uncertain     := start_unknown || (!implicit_end && !end.ok)
+
+	unknown_origin := Closure_Copy {local = NO_INDEX_U32}
+	first\ _origin := &unknown_origin if origins == nil && (end.ok || array != nil) else origins
+	views: ^Closure_Copy
+
+	for origin := first_origin; origin != nil; origin = origin.next {
+		if closure_local_info(bc, origin.local) == nil {
+			maximum := u64(origin.view.length) if origin.view.bounded else u64(U32_MAX)
+			if array != nil do maximum = u64(array.length)
+			if last < first || first > maximum || (end.ok && last > maximum) do continue
+			unknown := origin^
+			unknown.view.bounded |= end.ok || array != nil
+			parent_exact         := array != nil || origin.view.exact_length
+			unknown.view.exact_length = !start_unknown && (end.ok || (implicit_end && parent_exact))
+			// A repeated slide over external storage has no local places to distinguish.
+			if unknown.view.bounded && (bc.closure_iteration == nil || array != nil || end.ok || first == 0) {
+				unknown.view.length = u32(min(last, maximum) - first)
+			} else if first != 0 {
+				unknown.view.exact_length = false
+			}
+			views = closure_copy_insert(bc, views, unknown)
+			if closure_transfer_refused(bc) do return nil
+			continue
+		}
+		parent := array^ if array != nil else origin.view
+		if last < first || first > u64(parent.length) || (end.ok && last > u64(parent.length)) do continue
+		width  := u32(min(last, u64(parent.length)))
+		length := width - u32(first)
+		copy   := origin^
+		copy.view = {.length, column = parent.column, uncertain = parent.uncertain || uncertain,
+			exact_length = !start_unknown && (end.ok || (implicit_end && parent.exact_length))}
+		if length != 0 || parent.column {
+			// A fixed upper bound requires that much of the parent to be present.
+			parent_start := parent.start_range
+			extent       := parent.extent
+			if end.ok {
+				parent_start = min(parent_start, extent - width)
+				extent       = parent_start + width
+			}
+			copy.view.extent      = extent - u32(first)
+			copy.view.start_range = copy.view.extent - 1 if !parent.column else copy.view.extent
+			if !start_unknown do copy.view.start_range = min(copy.view.start_range, parent_start)
+			copy.span   = closure_shift_span(closure_alias_span(origin), i64(first) * i64(stride))
+			copy.offset = copy.span.first
+			if copy.span.repeat == nil do copy.span = {}
+		}
+		if bc.closure_iteration != nil && array == nil && first != 0 && length != 0 && stride != 0 {
+			copy = closure_iteration_origin(bc, node, copy, stride)
+		}
+		views = closure_copy_insert(bc, views, copy)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return views
+}
+
+// Relative positions [first, first + count) project to a run in each backing place.
+closure_view_places :: proc(bc: ^Body_Checker, views: ^Closure_Copy, suffix: Closure_Span, stride: u32,
+	first, count: u64) -> ^Closure_Copy {
+	if count == 0 do return nil
+	places: ^Closure_Copy
+
+	for view := views; view != nil; view = view.next {
+		if closure_local_info(bc, view.local) == nil {
+			places = closure_copy_add(bc, places, NO_INDEX_U32)
+			continue
+		}
+		bounds := view.view
+		if first >= u64(bounds.length) do continue
+		length    := u32(min(count, u64(bounds.length) - first))
+		reachable := u32(min(u64(bounds.extent) - first, u64(bounds.start_range) + u64(length)))
+		selected  := closure_repeat_span(bc, suffix, u32(first) * stride, stride, reachable)
+		place     := closure_compose_spans(bc, closure_alias_span(view), selected)
+		places = closure_copy_insert(bc, places, {local = view.local, offset = place.first,
+				span = place if place.repeat != nil else Closure_Span {} })
+		if bounds.uncertain do places = closure_copy_add(bc, places, NO_INDEX_U32)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return places
+}
+
+closure_element_type :: proc(p: ^Program, type_id: Type_Id) -> bool {
+	kind := closure_storage_kind(&p.types[type_unwrap_distinct(p, type_id)])
+	if kind == .Pointer do return closure_carrier(p, type_id) == .Address
+	return closure_callable_kind(kind) || kind == .Any || closure_aggregate_kind(kind)
+}
+
+// A single-input collection loop reserves its iterable after the row and index.
+closure_loop_column_row :: proc(bc: ^Body_Checker, local: u32, descriptor: ^Closure_Copy = nil) -> Closure_Column_Row {
+	iterator := closure_local(bc, local + 2)
+	p        := bc.program
+	array_type := index_container_type(p, type_unwrap_distinct(p, iterator.type_id))
+	layout     := &p.types[array_type]
+	if !layout.is_soa do return {}
+	if layout.kind == .Slice do return { .array_type, count = U32_MAX, .descriptor }
+	if layout.kind != .Array || layout.array_length == 0 do return {}
+	return {.array_type, count = layout.array_length}
+}
+
+closure_prepare_column_loop :: proc(bc: ^Body_Checker, node: u32, record := false) {
+	p    := bc.program
+	f    := p.files[bc.file_index]
+	loop := f.ast.nodes[node]
+	if loop.kind == .Stmt_For_Zip do return
+	local := f.node_symbols[node] - LOCAL_SYMBOL_BASE
+	if closure_loop_column_row(bc, local).array_type == TYPE_INVALID do return
+	iterator := local + 2
+	value: Closure_Value
+	if p.types[type_unwrap_distinct(p, closure_local(bc, iterator).type_id)].kind == .Array {
+		value = closure_read_value(bc, loop.b)
+	} else if p.types[type_unwrap_distinct(p, f.node_types[loop.b])].kind == .Pointer {
+		value.storage = closure_indirect_storage(bc, loop.b)
+	} else {
+		value.storage = closure_copy_place(bc, closure_write_target(bc, loop.b))
+	}
+	if closure_transfer_refused(bc) do return
+	closure_write(bc, iterator, value.holds, value.sources, value.storage)
+	if record do closure_defer_record(bc, .Column_Loop_Input, node)
+}
+
+@(private = "file")
+Closure_Element_Binding :: struct {
+	local:     u32,
+	reference: bool,
+	value:     Closure_Value,
+}
+
+// The loop bindings are recreated at the start of each iteration. Only the
+// inputs can carry their captures from one iteration into the next.
+closure_bind_loop_elements :: proc(bc: ^Body_Checker, node: u32, limit: u64) {
+	if closure_transfer_refused(bc) do return
+	p     := bc.program
+	f     := p.files[bc.file_index]
+	loop  := f.ast.nodes[node]
+	first := f.node_symbols[node] - LOCAL_SYMBOL_BASE
+	zip   := loop.kind == .Stmt_For_Zip
+	// A slice can narrow the reachable positions without changing the loop's
+	// existing completion analysis.
+	bound := limit
+
+	for input := loop.b; zip && input != parser.NO_NODE; input = f.ast.nodes[input].next {
+		if p.types[type_unwrap_distinct(p, f.node_types[input])].kind != .Slice do continue
+		extent := u32(0)
+		views  := closure_indirect_storage(bc, input)
+		if closure_transfer_refused(bc) do return
+		if views == nil do continue
+
+		for view := views; view != nil; view = view.next {
+			if closure_local_info(bc, view.local) == nil && !view.view.bounded {
+				extent = U32_MAX
+				break
+			}
+			extent = max(extent, view.view.length)
+		}
+
+		bound = min(bound, u64(extent))
+	}
+
+	buffer: [4]Closure_Element_Binding = ---
+	bindings := walk_stack_make(buffer)
+	defer collections.stack_release(&bindings)
+	local := first
+	storage_slots, source_slots := 0, 0
+
+	for input := loop.b; input != parser.NO_NODE; input = f.ast.nodes[input].next {
+		if closure_element_type(p, closure_local(bc, local).type_id) {
+			binding := closure_loop_element(bc, input, local, bound)
+			if closure_transfer_refused(bc) || !closure_transfer_push(bc, &bindings, binding) do return
+			if binding.value.storage != nil && !collections.map_has(&bc.closure_storage, local) do storage_slots += 1
+			if binding.value.sources != nil && bc.closure_loop != nil &&
+			!collections.map_has(&bc.closure_loop.locals, local) do source_slots += 1
+		}
+		if !zip do break
+		local += 1
+	}
+
+	if !closure_reserve_bindings(bc, storage_slots, source_slots, bindings.count, loop.token) do return
+	if bc.closure_iteration != nil {
+		for binding in bindings.items[:bindings.count] {
+			previous := .Capture_Reference in closure_local(bc, binding.local).flags
+			if previous != binding.reference && !closure_iteration_save_reference(bc, binding.local, previous) do return
+		}
+	}
+
+	for binding in bindings.items[:bindings.count] {
+		value := binding.value
+		info  := closure_local(bc, binding.local)
+		closure_set(bc, binding.local, value.holds, 0, value.sources, value.storage)
+		if binding.reference do info.flags += { .Capture_Reference }
+		else do info.flags -= { .Capture_Reference }
+	}
+}
+
+@(private = "file")
+closure_loop_element :: proc(bc: ^Body_Checker, input, local: u32, limit: u64) -> Closure_Element_Binding {
+	p       := bc.program
+	type_id := closure_local(bc, local).type_id
+	f       := p.files[bc.file_index]
+	layout  := &p.types[type_unwrap_distinct(p, f.node_types[input])]
+	through_pointer := layout.kind == .Pointer
+	if through_pointer do layout = &p.types[type_unwrap_distinct(p, layout.element_type)]
+	if layout.is_soa {
+		if limit == 0 do return { .local }
+		return closure_column_loop_element(bc, input, local)
+	}
+	if layout.kind != .Array && layout.kind != .Slice do return { .local }
+	stride := p.types[type_id].size
+	if stride == 0 do return { .local }
+	reference := closure_local(bc, local).is_ref
+	kind      := p.types[type_unwrap_distinct(p, type_id)].kind
+	pointer   := kind == .Pointer
+	addresses: ^Closure_Copy
+	places: ^Closure_Copy
+	fields, sources: ^Closure_Copy
+	if limit != 0 && layout.kind == .Slice {
+		views := closure_indirect_storage(bc, input)
+		places = closure_view_places(bc, views, closure_point(0), stride, 0, limit)
+		if closure_transfer_refused(bc) do return {}
+	} else if limit != 0 && layout.array_length > 0 {
+		count := u32(min(limit, u64(layout.array_length)))
+		first := u32(0)
+		state := bc.closure_iteration
+		if state != nil && state.ordered_elements && state.file == bc.file_index &&
+		state.index_symbol == LOCAL_SYMBOL_BASE + local + 1 && state.generation == state.boundary {
+			first = u32(state.first_index - state.generation if state.reverse else state.generation)
+			count = 1
+		}
+		selected := closure_repeat_span(bc, closure_point(0), first * stride, stride, count)
+		if closure_transfer_refused(bc) do return {}
+		target := Closure_Target {local = NO_INDEX_U32, place = selected}
+		if through_pointer {
+			target.pointers = closure_indirect_storage(bc, input)
+		} else if reference {
+			target = closure_write_target(bc, input)
+			if closure_transfer_refused(bc) do return {}
+			target.place = closure_compose_spans(bc, target.place, selected)
+		}
+		places = closure_copy_place(bc, target)
+		if closure_transfer_refused(bc) do return {}
+		if places == nil && !through_pointer {
+			if pointer do return { .local, value = { storage = closure_header_views(bc, closure_storage_read(bc, input), selected) } }
+			stored := closure_storage_read(bc, input)
+			if closure_callable_kind(kind) do addresses = closure_header_views(bc, stored, selected)
+			fields = closure_select_copies(bc, nil, stored, selected, stride, 0, false)
+			if closure_transfer_refused(bc) do return {}
+			sources = closure_select_copies(bc, nil, closure_sources(bc, input), selected, stride, 0, true)
+		}
+	}
+
+	if reference && places != nil {
+		return {.local, .reference, value = {storage = places}}
+	}
+	if pointer do return { .local, value = { storage = closure_view_headers(bc, places) } }
+	aggregate := closure_aggregate_kind(kind)
+	size      := stride if aggregate else u32(1)
+	if places != nil {
+		if closure_callable_kind(kind) do addresses = closure_view_headers(bc, places)
+		fields = closure_read_places(bc, places, closure_point(0), size, 0, false)
+		if closure_transfer_refused(bc) do return {}
+		sources = closure_read_places(bc, places, closure_point(0), size, 0, true)
+	}
+	storage := fields if aggregate else nil
+	if addresses != nil do storage = closure_copy_insert(bc, nil, { header = addresses })
+	return {.local, value = {holds = !aggregate && closure_has_captures(fields), .sources, .storage}}
+}
+
+@(private = "file")
+closure_column_loop_element :: proc(bc: ^Body_Checker, input, local: u32) -> Closure_Element_Binding {
+	row := closure_loop_column_row(bc, local)
+	if row.array_type == TYPE_INVALID do return { .local }
+	iterator := local + 2
+	p        := bc.program
+	places: ^Closure_Copy
+	if p.types[row.array_type].kind == .Slice {
+		row.descriptor = closure_indirect_storage(bc, input)
+		places         = row.descriptor
+	} else if p.types[type_unwrap_distinct(p, closure_local(bc, iterator).type_id)].kind == .Array {
+		places = closure_copy_add(bc, nil, iterator)
+	} else {
+		places, _ = collections.map_get(&bc.closure_storage, iterator)
+	}
+	if closure_local(bc, local).is_ref do return { .local, reference = true, value = { storage = places } }
+	return {.local, value = {
+			storage = closure_gather_columns(bc, row, closure_point(0), nil, places, 0, false),
+			sources = closure_gather_columns(bc, row, closure_point(0), nil, places, 0, true) if bc.closure_loop != nil else nil,
+		}}
+}

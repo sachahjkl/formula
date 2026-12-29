@@ -9,6 +9,57 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
 
 ## Decisions
 
+- **Read a primitive compound assignment target after the right operand.**
+  Resolve the place once before evaluating the right operand.
+  For an SSA local, read the binding in the block where evaluation finishes.
+  This includes changes from a branch or cleanup in the right operand.
+  If evaluation leaves the procedure, that path performs no update.
+  A logical assignment reads the target first to decide whether to evaluate the right operand.
+  An overloaded indexed assignment keeps its [getter order](../features/closure_calls.md#operator-calls).
+
+- **Keep both words until an untyped rotation or saturating operation.**
+  A shift or division can bring high bits back into range, including across a switch join.
+  An inserted expression must keep both words when lowering switches to its generated file.
+  At shift count 63, narrowing `1 << count` before a right shift also changes its sign.
+  Reuse the two-word chain to evaluate operands once in source order.
+  The operation itself still uses signed `int` when no context supplies a width.
+  At that boundary, check both saturation operands and only the value of a rotation.
+  For a dynamic operand, the high word must equal the sign extension of the low word.
+  Otherwise trap at the operator in native code and in `#run`, including release builds.
+  The checker handles known values. A rotation distance needs only its low bits.
+  Sign-extend its result if an enclosing calculation needs both words.
+
+- **`enum_valid` evaluates its argument once.** A distinct type keeps the members of its underlying enum.
+  Compare each member in the storage type. For a 128-bit enum, both words must match the same member.
+  Other types have no members. Discard their value after evaluation to preserve side effects.
+
+- **An untyped integer ordering builtin selects its result before narrowing.**
+  Use the shared constant fold for `min`, `max`, `clamp` and `abs` when their operands have constant values.
+  Keep both words until an implicit range check or an explicit conversion consumes the result.
+  A concrete argument or an implicit destination can supply the operation type. In that case, check the operands against that type.
+  An explicit conversion uses the result of the operation in its own type.
+  Early type and value queries resolve the same callee as a checked call. A name can refer to an alias or to a declaration that hides a builtin.
+  A constant comparison can supply an integer type from either side.
+  If a fold finds an untyped ordering operation, fold its side again with the peer type.
+  Reuse any run value from the first fold.
+  In a predicate, a run can reveal the first concrete operand type during the fold.
+  Use that type for earlier operands too. Read the saved run value when repeating the fold.
+  If the arguments need evaluation, evaluate each argument once in source order.
+
+- **Saturation preserves both words of a 128-bit integer.** The operand type sets the bounds, including when a destination supplies that type.
+  Add and subtract with the existing carry and borrow. Compare both words for unsigned overflow; use the high word for signed overflow.
+  Multiply unsigned magnitudes. Overflow is any nonzero contribution beyond the first two words, including a carry from their sum.
+  For a signed product, compare the magnitude with the bound selected by the operand signs. The negative bound admits one more magnitude.
+  An explicit conversion does not change the sign used by the operation.
+  Without an integer context, the default `int` bounds clamp the exact untyped result. A wide untyped operand must not lose its upper bits before that clamp.
+  An early fold can learn the width from the other operand after folding a subexpression. Re-evaluate only a subexpression that used the default bounds.
+  Keep pending unary and binary operators of a wide integer chain in the lowering arena.
+  A mixed chain uses the same walk as a chain of one operator. Lower each left operand before the right operand.
+  Use the checked type of each operator. A conversion of its result preserves both words and cannot change its sign rules.
+  Restore the work stack and stop at the first lowering refusal.
+  The checker folds the same arithmetic on two words. Lowering uses existing scalar IR so native code and `#run` agree.
+  The checked operators keep their 64-bit limit on both operands. A narrow left operand must not hide a 128-bit right operand from the checker.
+
 - **Numeric conversions of 128-bit sets and packed fields use integer words.**
   Evaluate the operand once. A set is unsigned even with signed storage. A packed field takes the sign of its backing integer.
   Floating-point conversions need both words, including the sign at bit 127. Narrow integers keep the low bits.
@@ -27,10 +78,34 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
   An expansion body or procedure literal has its own return target. Expansion arguments still run in the caller.
   A `return` statement in the default itself has no enclosing procedure.
   A chain of omitted arguments can cross arbitrarily many declarations. Keep pending evaluations in the lowering arena.
-  Split the call's block at a nested default. Lower the expression with the existing argument lowering, then join the rest of the call.
-  Keep the original argument slot for a memory value. Resolve a scalar argument's value before handing the IR to the next stage.
+  Split the call's block at a nested omission. Share the instructions for a concrete field at the same written call in a default.
+  Keep the declaration owner, the caller's source position and the effective checks. A procedure type can supply different defaults from its target.
+  Use the closure's static parameter fields for both checking and lowering. Its ABI entry supplies the hidden environment separately.
+  An entry has one predecessor per visit. If an earlier argument diverges, record no visit for a remaining argument.
+  A body starts its own cleanup chain. Its source range belongs to its declaration. Each failing continuation restores its caller's chain.
+  Each visit evaluates the expression again. A continuation selects the rest of that call, in argument order.
+  Split a large set of continuations into two equal ranges until each range fits one IR jump table.
+  This bounds the depth by the width of the visit index. The size of one jump table cannot limit the number of callers.
+  This bounds the code by the checked graph. Copying an expression at each visit doubles the code at each level of a diamond.
+  Keep the graph in the enclosing IR function. A private procedure can return an address into its dead frame.
+  The graph also keeps the caller's context and return target without publishing symbols in a checked program or its image view.
+  Pass the original destination for an aggregate. Capture a scalar at its own continuation before another visit can replace it.
+  A shared exit adds paths to the control flow graph. Restore SSA for values that cross these paths before publishing the function.
+  A temporary whose address escapes must keep its own bytes at each use. Lay out those bytes in the caller, including at startup.
+  An argument copy and a private result buffer can be reused. Only observable storage grows with the number of distinct uses.
+  Lay out children before parents. Reject an incomplete graph before publishing the function.
+  At the first lowering refusal, stop all IR and default graph mutations. Keep the first reason and restore the caller's lowering state.
+  Check that each dispatch consumes all its visits before sealing any continuation.
   Retain active defers until the pending evaluations complete. A default that returns early uses the defers active at its call site.
+  Capture the outgoing results first. Run the cleanups of each enclosing default along the failing call's continuations.
+  An initializer gives a named result its first value. Copy this value on failure even when no assignment or cleanup mentions the result.
+  A bare return and a propagated failure share the same tuple writer. The failure supplies the last field separately.
+  A cleanup keeps the source positions of its registration. An inner failure cannot change the enclosing procedure or caller in a deferred statement.
   If a defer lowers an expansion, complete its defaults before sealing the expansion's exit block.
+
+- **An error enum succeeds only when its whole value is zero.** A 128-bit enum has two words in memory.
+  Use the same test for a failure action and for `defer #on_error`. Propagation keeps both words, including in a named result.
+  The interpreter and each target consume this decision in the common IR.
 
 - **An overloaded operator uses the ordinary call result convention.** Pass the destination address only for a result returned in memory. Store a register result after the call, including during startup. The backend uses the destination operand to select the result convention and place the arguments.
 
@@ -80,11 +155,20 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
   `#no_reset` still commits objects between runs. It does not keep the intern table.
 - **The instructions of a kernel are one `Intrinsic` each** (`lower_kernel_intrinsic`): `Port_In` and `Port_Out` (the width in `constants`), `Read_Model_Specific` (two `u32` at the address of the tuple, as `xgetbv`), `Write_Model_Specific`, `Set_Extended_Control`, `Read_Control`, `Write_Control`, `Read_Debug` and `Write_Debug` (the number of the register in `constants`, a constant that the checker verifies), `Interrupts_Off`, `Interrupts_On`, `User_Access_On`, `User_Access_Off`, `Invalidate_Page`, `Flush_Cache_Line`, `Load_Interrupt_Table`, `Load_Task_Register` and `Load_Through_Gs`. Each takes its operands in rax, rcx, rdx or r11, which the allocator gives up at an intrinsic, and the checker gives each argument the type of its parameter. *Refused:* one `Intrinsic` for each control or debug register — eleven operations that differ by one byte of the encoding.
 - **A call of a `base:compiler` procedure in compiled code traps** (`lower_host_builtin`): those procedures exist only in the interpreter of `#run` ([../features/metaprogramming.md](../features/metaprogramming.md)). A Formula procedure first calls the handler of the context with "a procedure of base:compiler runs only in #run", as `panic` does. *Refused:* an error of the check — one procedure can run in `#run` and also be compiled, and only the reach of the code generation knows that a compiled call runs.
-- **A shift by a 128-bit count** takes the low word as the count when the high word is zero, else the largest `u64` (`lower_shift_count`), so a count at or past the width gives zero, or the sign for a signed right shift, as each narrower count does. The AST backend shifted by the low word alone: `x << (1 << 64 | 3)` shifted by 3.
+- **A shift by a 128-bit count** uses both words, including when only the count is constant.
+  A nonzero high word puts the count past every width. The result is zero, or the sign bit repeated for a signed right shift.
+  The variable path uses the largest `u64` for this case. The constant path must test the high word before selecting instructions for the low word.
+  A rotation only uses the low word because each supported width divides `2^64`.
 - **An enumeration of 16 bytes is its backing 128-bit integer** (`type_is_int128`), as an enumeration of 1 to 8 bytes is its integer (`ir_type_from_checker`): its locals are pairs of SSA values, its members are two constants (`lower_wide_enum_member`), and `==`, `<`, `switch` and the conversions take the paths of `u128`. An index of an enumerated array over it is the difference with the least member in 128 bits (`wide_enum_least_member`); a difference with a high word is past the bounds. The AST backend compared the low words only.
 - **`min`, `max`, `clamp` and `abs` of 128-bit integers compare in the type of the call**, not in the type that the expression around them asks for: the lowering of `u128(max(x, 0))` of an `i128` x asks the call for a `u128`, and the comparison of the call is signed, then the conversion keeps the bits (`lower_i128_builtin`). Until 2026-12-11 the call compared in the type that was asked, so `u128(max(i128(-96), 0))` was 2^128 − 96 in native code and 0 in `#run` (`tests/int128_min_max_conversion.fm`; found by `formulatool fuzz`).
 - **A return list spreads the results of a call over the next fields** (`return nil, pair()`, `return pair(), 9`, also in the return of an `#expand`, `lower_return_values_into`): the call writes a tuple of its own, then each result moves to its field.
 - **The padding of a record holds no value.** A copy by leaves (`lower_copy_aggregate`) writes the fields only; a copy by bytes, a `---`, a write of a field and the bytes after the tag of a union keep what the place held. Code that reads the raw bytes of a record with padding (to hash, compare or write them) must not depend on them: `hash_any_key` and `equal_any_key` of `std:collections` work by fields ([../features/standard_library.md](../features/standard_library.md)). *Refused:* zero the padding on each copy by leaves (`lower_zero_padding`). A copy by bytes, a `---` and a write of a field still left other bytes, and the zero word that covered a narrow field made SROA keep the slot of each record with padding. *Refused:* zero the whole destination before each copy, which writes each field twice and leaves the same holes.
+
+A small aggregate can contain a long chain of named records. A chain of 24,000 wrappers still fits in one register.
+Plan a field copy in a single walk. Recounting the remaining leaves at each level made lowering quadratic.
+Bound the plan by the existing scalar copy budget. Use explicit work storage for input depth and skip empty subtrees.
+Keep the plan private until every leaf qualifies. If it does not fit, emit one byte copy before emitting any field store.
+Copy an aggregate containing relative fields as a region. A standalone relative value still needs its destination offset.
 
 ## Faults that the IR path fixes
 

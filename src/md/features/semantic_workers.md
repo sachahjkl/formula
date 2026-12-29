@@ -20,3 +20,18 @@ Check every implicit slot before using a group of consecutive locals. Unwind sco
 
 Each worker owns its counters. A retry discards the attempt's counts with its annotations.
 After the join, the coordinator adds the counters in worker order. No worker updates a shared total.
+
+## Closed copy bodies
+
+A worker can check a prepared copy body with the ordinary statement checker.
+The syntax filter permits the element name as the bare operand of the unshadowed `size_of` builtin.
+The parser keeps that operand as an identifier. The checker resolves it in the worker's private scope.
+A spelling alone does not establish a type or a branch choice.
+Only a call target can name a builtin. Other value reads must name a parameter.
+Use the ordinary path when a declaration shadows a builtin or the program defines operators.
+
+The worker owns its binding storage, local slots and temporary annotations.
+The coordinator validates the actual specialization before publishing any annotations.
+Relocate parameter references and use the current slice type. Keep the checked layout operand and branch choice.
+If preparation or publication cannot allocate storage, the body uses the ordinary check or reports its storage failure.
+Count a parallel copy body only after publication.

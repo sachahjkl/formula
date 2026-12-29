@@ -38,6 +38,13 @@ Status: **Decided on 2026-12-09 (the recommendation that the owner approved), im
 ## Other forms
 
 - **A vector literal** writes each lane into a zeroed slot and loads the vector (`lower_vector_literal`); `{}` and `---` give a broadcast of zero (`lower_vector_zero`).
+- **An implicit vector initializer uses the same broadcast.** A scalar `Constant` has no vector register or Wasm shadow slot.
+  Create the broadcast at the declaration so it dominates every use, including a loop's first Phi input.
+- **Every vector zero needs a definition**, even in unreachable code. The interpreter and Wasm inspect values before execution.
+  Both Braun walks define a missing vector at the start of the block that needs it. A Phi with only self inputs uses its own block.
+  The block under construction can be elsewhere, and the defining block can already have a terminator.
+- **A divergent arm contributes no edge to the join.** Keep any remaining expression work separate from the terminated block.
+  A placeholder broadcast must neither reopen that block nor supply an extra Phi input on a live path.
 - **A vector constant** is an aggregate constant in read-only data: one `Vector_Load` at its `Global_Address`.
 - **`transmute` of a 16-byte aggregate to a vector** goes through a slot.
 - **`[N]T = scalar`** evaluates the scalar once. Count all leaves of nested arrays.
@@ -66,6 +73,13 @@ A `#simd` type that is not 16 bytes, nor 32 bytes under `--cpu x86-64-v3` or 64 
 - **A conversion between two vectors with lanes of other types converts each lane** with the scalar conversion of the two element types (`lower_vector_convert_into`): `cast(F4)ints` gives each lane as a float, `cast(Bytes16)wide` keeps the low byte of each lane. The two vectors have the same count of lanes, and either can have no IR type. Before this, `lower_convert` gave a vector of 16 bytes back unchanged when the other vector had the same IR type: `cast(F4)V4{3, 2, 3, 4}` kept the bits of the integers (`tests/vectors.fm`, `converted_lanes`).
 - **A scalar to a vector with no IR type fills each lane** (`Wide(0)`, `cast(Wide)x`); to a vector of 16 bytes it stays a `Vector_Broadcast`.
 - **A vector to a scalar is an error of the check** (`check_vector_conversion`): it has no lane meaning, and `transmute` gives the bits. The checker accepted `int(v)`; the AST backend gave neither a lane nor the bits.
+
+## Word recurrence tests
+
+The test kernels in `tests/word_recurrences.fm` force inline their step procedures so the recurrence pass sees each operation regardless of the inlining budget.
+The observation loop must store a scalar result each round and must expose the same operations without helper calls or vector rotation.
+The value checks compute one lane at a time with independent scalar arithmetic and explicit permutation tables.
+This keeps the expected values independent of the recurrence pass, including the zero-round case.
 
 ## The first measure (2026-12-09)
 

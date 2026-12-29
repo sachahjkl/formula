@@ -47,7 +47,36 @@ Each construct is a layer over the intrinsics, never a wall:
 ## Arithmetic and bits
 
 - **`a +| b`, `a -| b`, `a *| b`**: saturating, on integers and vectors.
-- **`a +? b`, `a -? b`, `a *? b`**: give `(value, ok)`, so `x := a +? b or_return` works.
+  The operation clamps the exact result to the bounds of its operand type.
+  For scalar integers, including `i128` and `u128`, a typed operand supplies the type on either side.
+  If both operands are untyped, an integer context supplies their type. This includes a typed operand on either side of a comparison.
+  Without an integer context, both operands must fit in `int`. Only the result can exceed the type bounds before saturation.
+  Constant folding and body checking select the operand type before checking its bounds.
+  An enclosing arithmetic operator can supply that type through nested arithmetic on either side.
+  An untyped peer supplies no width, so an early range check fixes the wrong bounds for a nested saturation.
+  Ordinary untyped arithmetic still checks the exact result when it takes a concrete integer type.
+  This also lets a second check supply the integer type of a comparison, argument, or block result.
+  A probe or a compile-time consumer finishes its own pending checks before it restores annotations or uses a value.
+  The bounds check reads the bindings that type checking recorded, including in generated code.
+  Rotations and saturation share the pending width checks. A rotation only needs the left operand to fit.
+  Check both possible values of an ordinary conditional, even when a call prevents folding its condition.
+  A block contributes its result. A compile-time branch contributes only its selected value.
+  A switch contributes its value arms. Its subject, labels and diverging arms supply no values.
+  An inserted expression contributes the alternatives of its checked fragment.
+  Keep the file with the node. Two fragments can use the same node number for different declarations.
+  Apply ordinary arithmetic to each alternative before checking the conversion. An intermediate can exceed `int` while the operand fits.
+  Do not sample the alternatives. A mask can select one interior value and discard both extremes.
+  If several values fail at one source span, report the least failing value there.
+  Changing the order of the arms must not change the reported value of the same calculation.
+  If both operands have choices, their conditions can be correlated. Do not combine paths that need not occur together.
+  Check the actual conversion in the IR when a call or a combination of choices prevents a static decision.
+  Start with the enclosing operation. Its walk checks nested operations once, under the bindings of the original expression.
+  An explicit conversion keeps the bounds of the source operation.
+  Keep both words of untyped arithmetic until the scalar consumer takes the result.
+  A rotation or saturation uses its own width. Sign-extend its default `int` result before the next operation.
+  A later division or right shift can move bits from the high word into the scalar result.
+  Use the same iterative walk for scalar and two-word consumers. Evaluate each operand once, in source order.
+- **`a +? b`, `a -? b`, `a *? b`**: give `(value, ok)`, so `x := a +? b or_return` works. These checked operators take integers of at most 64 bits.
 - **`set.first`, `set.last`** on a `bit_set`: the least and the greatest element (tzcnt, lzcnt). `count_ones` and the other bit intrinsics stay for plain integers.
 - **Products of 128 bits** need nothing: the optimiser recognises `u64(u128(a) * u128(b) >> 64)` as one `mul`.
 

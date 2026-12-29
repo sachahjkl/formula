@@ -103,23 +103,42 @@ The build needs no C toolchain, window toolkit or system fonts. Try the
 [palette inspector](https://github.com/sachahjkl/formula/blob/master/examples/inspector/main.fm) or
 [shared frame viewer](https://github.com/sachahjkl/formula/tree/master/examples/frame_viewer).
 
-For a window with Trame, run:
+### Use a Trame checkout
+
+The Trame template requires a compatible source. Trame v0.412.0 and v0.431.0 use `#optional_ok`,
+which this compiler rejects with E3375. If you have no compatible checkout, use `--template ui`.
+
+If `./trame` holds a compatible Git checkout, create the project from its current commit:
 
 ```sh
-formula init my_app --template trame
-formula run my_app/src
+formula init my_app --template trame --source ./trame
+formula vendor check my_app
 ```
 
-The second command opens a window. On Linux, install the system linker driver `cc` and the
-client libraries for your display server. The window needs no Nix, Rust or image codecs.
-To test one frame on a display, run `formula run my_app/src main -- --smoke`.
+`init` copies `templates/formula/main.fm` to `src/main.fm`. It ignores uncommitted changes.
+`vendor check` verifies the files against `lexicon.lex` and `pins.lex`. It does not compile them.
+If the commit is private, keep `vendor/` with the project.
 
-The template copies `templates/formula/main.fm` from the pinned Trame package into `src/main.fm`.
-To use a local Git commit offline, append `--source /path/to/trame` to the initialization command.
+On Linux, install the client libraries for your display server. If Trame names the shared libraries
+directly, for example `libc.so.6`, run:
 
-In an existing project, run `formula vendor add trame github:sachahjkl/trame@v0.412.0` from the root.
-Use `#import "trame:platform"` in your own module. The package supplies its collection paths.
-Run `formula vendor check` to verify the local copies against `lexicon.lex` and `pins.lex`.
+```sh
+formula build my_app/src --define THREADS_PTHREAD=true -o my_app/main
+./my_app/main --smoke
+formula run my_app/src --define THREADS_PTHREAD=true -- --smoke
+```
+
+If Trame imports `system:c`, install `cc` and use the system linker.
+On Linux, `--emit obj` sets `THREADS_PTHREAD=true`.
+
+```sh
+formula build my_app/src --emit obj -o my_app/main.o
+cc -no-pie my_app/main.o -lm -ldl -lpthread -o my_app/main
+./my_app/main --smoke
+```
+
+On Windows, run `formula build my_app/src -o my_app/main.exe`. Run `my_app\main.exe --smoke` to present one frame and exit.
+On either system, omit `--smoke` to keep the window open.
 
 ## What the compiler does
 

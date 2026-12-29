@@ -14,6 +14,7 @@
 #import "std:sys/linux"
 #import "std:sys/windows"
 #import "std:lang/parser"
+#import "../backend"
 #import "../buildcache"
 #import "../checker"
 #import "../codegen"
@@ -357,6 +358,7 @@ command_code :: proc(arena: ^memory.Arena, target_path: string, settings: ^Compi
 		command_error(streams, {problem = .Operation, detail = "failed to initialize compiler tables"})
 		return 1
 	}
+	defer checker.program_destroy(&program)
 	apply_cli_options(&program, settings)
 	command := report_command(arena, settings, target_path)
 	if !checker.load_program(&program, target_path) || !checker.check_program(&program) {
@@ -481,6 +483,7 @@ command_run :: proc(arena: ^memory.Arena, root_path: string, procedure: string, 
 		command_error(streams, {problem = .Operation, detail = "failed to initialize compiler tables"})
 		return 1
 	}
+	defer checker.program_destroy(&program)
 	apply_cli_options(&program, settings)
 	command := report_command(arena, settings, root_path)
 	loaded  := checker.load_program(&program, root_path, extra_src)
@@ -554,15 +557,15 @@ Build_Plan :: struct {
 default_output_path :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings: ^Compile_Settings) -> string {
 	if len(plan.output) > 0 do return plan.output
 	root := checker.path_normalize(arena, plan.root)
-	name := path_basename(root)
-	if name == "." || name == ".." || len(name) == 0 {
-		root = sys_get_cwd(arena)
-		name = path_basename(root)
+	if root == "" do return ""
+	if root == "." || root == ".." || root == "src" || strings.has_prefix(root, "../") {
+		resolved, failure := os.absolute_path(root, memory.arena_allocator(arena))
+		if failure != .None do return ""
+		root = resolved
 	}
+	name := path_basename(root)
 	if name == "src" {
-		project := strings.trim_right(root[:len(root) - len(name)], "/\\")
-		if len(project) == 0 do project = sys_get_cwd(arena)
-		name = path_basename(project)
+		name = path_basename(checker.path_folder(root))
 	}
 	name       = strings.trim_suffix(name, ".fms") if strings.has_suffix(name, ".fms") else strings.trim_suffix(name, ".fm")
 	extension := ""
@@ -583,21 +586,26 @@ default_output_path :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings: ^
 	return strings.to_string(&builder)
 }
 
-// Writes the IR of each procedure of program into the file at path.
+// The destination can hold a previous successful dump. Open it only after every procedure succeeds.
 write_program_ir :: proc(arena: ^memory.Arena, program: ^checker.Program, path: string) -> bool {
 	builder := strings.builder_make(0, memory.arena_allocator(arena))
 	dump    := ir_dump_begin(program) or_return
+	defer ir_dump_end(&dump)
 
 	for symbol := u32(1); symbol < program.symbol_count; symbol += 1 {
 		info := program.symbols[symbol]
-		if info.kind != .Proc || !info.checked || info.is_foreign || info.is_polymorphic do continue
-		_, _ = strings.builder_write_string(&builder, info.name)
-		_, _ = strings.builder_write_string(&builder, ":\n")
-		print_procedure_ir(&dump, symbol, program.release_mode, &builder)
+		if info.kind != .Proc || !info.checked || info.is_foreign || info.is_polymorphic || info.alias_target != 0 do continue
+		if info.is_asm || info.is_expand do continue
+		_ = strings.builder_write_string(&builder, info.name) or { return backend.ir_storage_error(program, symbol, .Printing) }
+		_ = strings.builder_write_string(&builder, ":\n") or { return backend.ir_storage_error(program, symbol, .Printing) }
+		print_procedure_ir(&dump, symbol, &builder) or_return
 	}
 
-	ir_dump_end(&dump)
-	return checker.sys_write_file(arena, path, transmute([]u8) strings.to_string(&builder), false)
+	if program_failed(program) do return false
+	if reason := publish_ir_file(arena, path, strings.to_string(&builder)); reason != "" {
+		return codegen.output_file_error(arena, program, path, reason)
+	}
+	return true
 }
 
 // Writes the executable of program for the target of settings at path; on Modus, its module.
@@ -857,6 +865,8 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	ok: bool
 	program^, ok = checker.program_create(arena)
 	if !ok do return build_refused(streams, plan, .Load, started, progress, "failed to initialize compiler tables")
+	// The test and impure paths replace the program in this slot.
+	defer if observation == nil && ok do checker.program_destroy(program)
 	generation_started: i64
 	defer if observation != nil {
 		if generation_started != 0 do observe_build_phase(observation, .Generate, generation_started)
@@ -937,8 +947,12 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 		phase_end(streams, .Check, phase_started, procedures)
 	}
 
-	constant_identity, identity_ok := identity_of_program(arena, program)
-	if !identity_ok do return build_failed(streams, program, plan, .Check, started, progress)
+	constant_identity: pe.Program_Identity
+	identity_ok: bool
+	if !plan.test || plan.check_only {
+		constant_identity, identity_ok = identity_of_program(arena, program)
+		if !identity_ok do return build_failed(streams, program, plan, .Check, started, progress)
+	}
 	if plan.check_only do return build_succeeded(streams, program, plan, "", procedures, started, progress)
 	if has_load && program.entry_symbol != 0 && program.diagnostic_count == 0 && !program.explanation_written &&
 	program.load_input_failed.load(.Relaxed) == 0 && program.workspace_count == 0 &&
@@ -998,6 +1012,8 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 		if !checker.load_program(program, root_path, harness_src) || !checker.check_program(program) {
 			return build_failed(streams, program, plan, .Generate, started, progress)
 		}
+		constant_identity, identity_ok = identity_of_program(arena, program)
+		if !identity_ok do return build_failed(streams, program, plan, .Generate, started, progress)
 		entry_sym := checker.lookup_module_symbol(program, 0, "__fm_test_main")
 		if entry_sym == 0 do return build_refused(streams, plan, .Generate, started, progress, "failed to locate synthetic test entry")
 		program.entry_symbol = entry_sym

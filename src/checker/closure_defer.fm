@@ -1,0 +1,1306 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+
+Closure_Defer :: struct {
+	parent:     ^Closure_Defer,
+	owner:      ^Body_Checker,
+	depth:      u32,
+	on_error:   bool,
+	registered: bool,
+	steps:      collections.Stack(Closure_Deferred_Step),
+}
+
+Closure_Body :: struct {
+	steps:         []Closure_Deferred_Step,
+	pending_count: u32,
+	captures, normal:        bool,
+	forwards_callback_slots: bool,
+}
+
+// An inserted iterator body resumes the caller's return slots and cleanup scope.
+Closure_Return_Target :: struct {
+	depth, first_result: u32,
+	pending, peak:       u32,
+	scope, caller_scope: u32,
+}
+
+Closure_Defer_Recording :: struct {
+	invalid_entry: bool,
+	rejected:      u64,
+	procedure:     bool,
+	cleanup:       bool,
+	owner:         ^Body_Checker,
+	root:       ^Closure_Branches,
+	required:   ^Closure_Branches,
+	outer_loop: ^Closure_Loop,
+	outer_threaded_switch: bool,
+	steps: collections.Stack(Closure_Deferred_Step),
+	last_assignment: u32,
+	iterations, ordered_replay, has_call: bool,
+}
+
+Closure_Deferred_Kind :: enum u8 { Declaration, Resolve_Target, Write_Single, Write_Target, Snapshot, Environment, Call, View_Snapshot, Literal, View_Literal, View_Array, Pending, Read, Join, Switch, Alternative, Binding, Loop_Elements, If, If_Arm, Iteration, Jump, Switch_Jump, Initialize_Result, Return_Value, Return_Local, Return_End, Column_Loop_Input, Rejected, Register, Cleanup, Discard }
+
+Closure_Literal_Entry :: struct {
+	type_id, column_array: Type_Id,
+	start: u32, // A lane for column storage, a byte offset for contiguous storage.
+	count: u32,
+	first, overwrite, use_snapshot: bool,
+}
+
+closure_literal_backing :: proc(bc: ^Body_Checker, node: u32) -> Type_Id {
+	symbol := bc.program.files[bc.file_index].node_symbols[node]
+	if symbol < LOCAL_SYMBOL_BASE do return TYPE_INVALID
+	local := symbol - LOCAL_SYMBOL_BASE
+	if !closure_valid_local(bc, local) do return TYPE_INVALID
+	return closure_local(bc, local).type_id
+}
+
+closure_literal_entry_value :: proc(bc: ^Body_Checker, incoming, value: Closure_Value, entry: Closure_Literal_Entry) -> Closure_Value {
+	if entry.column_array == TYPE_INVALID {
+		return closure_repeat_value(bc, incoming, value, entry.type_id, entry.start, entry.count, entry.overwrite)
+	}
+	p      := bc.program
+	array  := &p.types[entry.column_array]
+	record := &p.types[type_unwrap_distinct(p, array.element_type)]
+	result := incoming
+
+	for index in u32(0)..<record.field_count {
+		field := &p.fields[record.first_field + index]
+		if !closure_value_type(p, field.type_id) do continue
+		column := &p.fields[array.first_field + index]
+		start  := column.offset + entry.start * p.types[field.type_id].size
+		part   := closure_project_value(bc, value, field.type_id, field.offset)
+		result  = closure_repeat_value(bc, result, part, field.type_id, start, entry.count, entry.overwrite)
+		if closure_transfer_refused(bc) do return {}
+	}
+
+	return result
+}
+
+Closure_Deferred_Step :: struct {
+	file:         File_Id,
+	node:         u32,
+	kind:         Closure_Deferred_Kind,
+	action:       ^Closure_Defer,
+	cleanup_body: bool,
+	source:       u32,
+	result:       u32, // Projection zero is the first result. NO_INDEX_U32 denotes an implicit result.
+	result_index: u32,
+	pending_slot: u32,
+	previous_read:   u32,
+	expansion_depth: u32,
+	expansion_end:   u32,
+	statement_span:  u32,
+	return_place:    u32, // The operand location when source names the return.
+	selection:       ^Closure_Deferred_Switch,
+	binding:         Pattern_Projection,
+	literal:         Closure_Literal_Entry,
+	span: u32,
+	loop_limit, loop_end_local: u32,
+	iteration: Closure_Iteration,
+	if_exit, if_fallback, unreachable_arm: bool,
+	expected_truth: Completion_Truth,
+	miss_only, restore_previous: bool,
+	unchanged: Switch_Unchanged,
+	optional:  bool,
+	repeated:  bool,
+}
+
+Closure_Deferred_Switch :: struct {
+	start, length: u32,
+	cases:         collections.Stack(Closure_Deferred_Case),
+	subject:       Switch_Subject_Plan,
+	locals:        []u32,
+	exhaustive, fallback, literal_boolean, constant_integer: bool,
+}
+
+Closure_Deferred_Case :: struct {
+	guard: u32,
+	test_first, guard_first, test_end: u32,
+	body_first, body_end:   u32,
+	first_local, end_local: u32,
+	alternatives: u32,
+	unchanged:    Switch_Unchanged,
+	misses, guard_failed, direct, is_default, normal, matches_true, matches_false, matches_integer: bool,
+}
+
+closure_defer_require :: proc(bc: ^Body_Checker, required: ^Closure_Branches) -> ^Closure_Branches {
+	recording := bc.closure_defer_recording
+	previous  := recording.required
+	recording.required = required
+	return previous
+}
+
+Closure_Operand_Arm :: struct {
+	branch, arm: u32,
+	required:    ^Closure_Branches,
+}
+
+// Only the entire operand can be skipped. Its reads see every preceding write.
+closure_begin_operand :: proc(bc: ^Body_Checker, node: u32, branches: ^Closure_Branches) -> Closure_Operand_Arm {
+	branch := closure_defer_if_begin(bc, node)
+	if branch == 0 do return {}
+	return {.branch, arm = closure_defer_if_arm_begin(bc, node), required = closure_defer_require(bc, branches)}
+}
+
+closure_end_operand :: proc(bc: ^Body_Checker, operand: Closure_Operand_Arm, normal: bool, skipped := true) {
+	if operand.branch == 0 do return
+	_      = closure_defer_require(bc, operand.required)
+	steps := &bc.closure_defer_recording.steps
+	if skipped && steps.count == operand.arm {
+		steps.count = operand.branch - 1
+		return
+	}
+	closure_defer_if_end(bc, operand.arm, normal, false)
+	closure_defer_if_end(bc, operand.branch, skipped, false)
+}
+
+closure_defer_if_begin :: proc(bc: ^Body_Checker, node: u32) -> u32 {
+	recording := bc.closure_defer_recording
+	if recording == nil || recording.owner != bc || bc.closure_dead || bc.unevaluated_operand do return 0
+	return closure_defer_append(bc, {file = bc.file_index, .node, kind = .If})
+}
+
+closure_defer_if_arm_begin :: proc(bc: ^Body_Checker, node: u32) -> u32 {
+	return closure_defer_append(bc, {file = bc.file_index, .node, kind = .If_Arm}, classify = false)
+}
+
+closure_operand_test :: proc(bc: ^Body_Checker, marker, source: u32, expected: Completion_Truth) {
+	if marker == 0 do return
+	arm       := &bc.closure_defer_recording.steps.items[marker - 1]
+	arm.source = source
+	arm.expected_truth = expected
+}
+
+closure_defer_if_end :: proc(bc: ^Body_Checker, marker: u32, exits, fallback: bool) {
+	if marker == 0 do return
+	steps       := &bc.closure_defer_recording.steps
+	step        := &steps.items[marker - 1]
+	step.span    = steps.count - marker + 1
+	step.if_exit = exits
+	step.if_fallback = fallback
+}
+
+closure_defer_step_span :: proc(step: Closure_Deferred_Step) -> u32 {
+	if step.kind == .Switch do return step.selection.length
+	if step.kind == .If || step.kind == .Iteration || (step.kind == .Call && step.span != 0) do return step.span
+	return 1
+}
+
+closure_defer_switch_begin :: proc(bc: ^Body_Checker, node: u32) -> ^Closure_Deferred_Switch {
+	recording := bc.closure_defer_recording
+	if recording == nil || recording.owner != bc || bc.closure_dead || bc.unevaluated_operand || closure_transfer_refused(bc) do return nil
+	p := bc.program
+	if !checker_stack_reserve(&recording.steps, 1) {
+		storage_error(p, bc.file_index, error_place_node(node), "the arena of the checker is exhausted", "E5004")
+		return nil
+	}
+	selection, allocated := memory.arena_allocate(p.arena, Closure_Deferred_Switch)
+	if !allocated {
+		storage_error(p, bc.file_index, error_place_node(node), "the arena of the checker is exhausted", "E5004")
+		return nil
+	}
+	selection^ = {start = recording.steps.count, cases = {allocator = memory.arena_allocator(p.arena)}}
+	if closure_defer_append(bc, { file = bc.file_index, .node, kind = .Switch, .selection }) == 0 do return nil
+	return selection
+}
+
+closure_defer_switch_position :: proc(bc: ^Body_Checker, selection: ^Closure_Deferred_Switch) -> u32 {
+	return bc.closure_defer_recording.steps.count - selection.start
+}
+
+closure_defer_switch_end :: proc(bc: ^Body_Checker, selection: ^Closure_Deferred_Switch) {
+	if selection != nil do selection.length = closure_defer_switch_position(bc, selection)
+}
+
+closure_defer_switch_case :: proc(bc: ^Body_Checker, selection: ^Closure_Deferred_Switch, item: Closure_Deferred_Case, token: u32) -> bool {
+	if closure_transfer_refused(bc) do return false
+	if collections.stack_push(&selection.cases, item) do return true
+	storage_error(bc.program, bc.file_index, token, "the checker cannot store the deferred cases of a switch", "E5004")
+	return false
+}
+
+closure_defer_switch_alternative :: proc(bc: ^Body_Checker, node: u32, projections: []Pattern_Projection, unchanged: Switch_Unchanged, matched: bool) -> bool {
+	if closure_transfer_refused(bc) do return false
+	steps := &bc.closure_defer_recording.steps
+	if len(projections) >= int(U32_MAX) || !checker_stack_reserve(steps, u32(len(projections)) + 1) {
+		storage_error(bc.program, bc.file_index, error_place_node(node), "the arena of the checker is exhausted", "E5004")
+		return false
+	}
+
+	for projection in projections do closure_defer_switch_binding(bc, node, projection.local, projection.offset)
+
+	_ = closure_defer_append(bc, {file = bc.file_index, .node, kind = .Alternative, .unchanged, miss_only = !matched})
+	return true
+}
+
+closure_defer_switch_binding :: proc(bc: ^Body_Checker, node, local, offset: u32) {
+	_ = closure_defer_append(bc, {file = bc.file_index, .node, kind = .Binding, binding = {.local, .offset}}, classify = false)
+}
+
+check_closure_defer :: proc(bc: ^Body_Checker, node, token: u32, on_error: bool) {
+	p      := bc.program
+	record := !on_error || closure_records_procedure(bc)
+	saved_targets   := isolate_jump_targets(bc)
+	saved_defer     := bc.closure_defer
+	saved_recording := bc.closure_defer_recording
+	recording       := Closure_Defer_Recording {owner = bc, iterations = true, steps = {allocator = memory.arena_allocator(p.arena)}}
+	// A cleanup shares the rejection policy of its parent, but never owns procedure results.
+	recording.cleanup = saved_recording != nil && saved_recording.owner == bc && (saved_recording.procedure || saved_recording.cleanup)
+	bc.closure_defer  = nil
+	bc.closure_defer_recording = nil if !record || saved_targets.closure_dead || bc.unevaluated_operand else &recording
+	branches: Closure_Branches = ---
+	closure_begin_branches(bc, &branches, token)
+	recording.root     = &branches
+	recording.required = &branches
+	bc.defer_depth    += 1
+	track_flow        := bc.flow.on
+	reachable         := bc.flow.reachable
+	if track_flow do flow_defer_enter(bc)
+	check_stmt(bc, node)
+	if track_flow {
+		flow_defer_exit(bc)
+		bc.flow.reachable = reachable
+	}
+	bc.defer_depth -= 1
+	if closure_defer_pending(bc, bc.scope_depth) && stmt_can_fallthrough(p, bc.file_index, node) {
+		closure_defer_apply(bc, bc.scope_depth)
+	}
+	bc.closure_defer = saved_defer
+	bc.closure_defer_recording = saved_recording
+	bc.closure_branches        = branches.parent
+	closure_merge_branches(bc, &branches, 0)
+	restore_jump_targets(bc, &saved_targets)
+
+	// Account for nested failures before the parent checks the registration.
+	if recording.cleanup do saved_recording.rejected += recording.rejected
+	// Even without a write, a rejected step can stop a path at scope exit.
+	if recording.steps.count == 0 || (recording.last_assignment == 0 && recording.rejected == 0) || closure_transfer_refused(bc) || bc.hit_polymorphic_call {
+		collections.stack_release(&recording.steps)
+		return
+	}
+	entry, allocated := memory.arena_allocate(p.arena, Closure_Defer)
+	if !allocated {
+		collections.stack_release(&recording.steps)
+		storage_error(p, bc.file_index, token, "the arena of the checker is exhausted", "E5004")
+		return
+	}
+	depth      := bc.scope_depth
+	registered := false
+	// A top-level expansion defer lives until the caller leaves its block.
+	if bc.closure_return.depth != 0 && depth == bc.closure_return.scope {
+		depth = bc.closure_return.caller_scope
+		if closure_records_procedure(bc) {
+			if closure_defer_append(bc, { file = bc.file_index, .node, kind = .Register, action = entry }, false) == 0 {
+				collections.stack_release(&recording.steps)
+				return
+			}
+			registered = true
+		}
+	}
+	entry^ = {parent = saved_defer, owner = bc, .depth, .on_error, steps = recording.steps, .registered}
+	bc.closure_defer = entry
+}
+
+closure_defer_append :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step, classify := true) -> u32 {
+	// The iteration already has its complete recording. A replay must not append to it.
+	if bc.closure_iteration != nil || closure_transfer_refused(bc) do return 0
+	recording := bc.closure_defer_recording
+	if !collections.stack_push(&recording.steps, step) {
+		storage_error(bc.program, step.file, error_place_node(step.node), "the arena of the checker is exhausted", "E5004")
+		return 0
+	}
+	// A value block can run unconditionally inside an assignment. The enclosing
+	// branch determines whether that write can be skipped.
+	stored := &recording.steps.items[recording.steps.count - 1]
+	if step.kind == .Call do recording.has_call = true
+	if classify {
+		in_loop := bc.closure_loop != nil && bc.closure_loop != recording.outer_loop
+		in_threaded_switch := bc.threaded_switch.active && !recording.outer_threaded_switch
+		stored.repeated    |= in_loop || in_threaded_switch
+		// An enclosing loop repeats the selection. It cannot skip a write
+		// inside a test or guard on the path that reaches it.
+		in_repeated_region := in_loop && recording.required == recording.root
+		stored.optional    |= in_threaded_switch || in_repeated_region || bc.closure_branches != recording.required
+	}
+	if step.kind == .Declaration || step.kind == .Write_Single || step.kind == .Write_Target || step.kind == .Call do recording.last_assignment = recording.steps.count
+	return recording.steps.count
+}
+
+closure_defer_declaration :: proc(bc: ^Body_Checker, node: u32) {
+	recording := bc.closure_defer_recording
+	if recording.owner != bc || bc.closure_dead || bc.unevaluated_operand || bc.hit_polymorphic_call do return
+	p         := bc.program
+	f         := p.files[bc.file_index]
+	statement := f.ast.nodes[node]
+	value     := statement.c
+	if value == parser.NO_NODE || f.node_types[value] == TYPE_INVALID do return
+
+	for item := statement.a; item != parser.NO_NODE; item = f.ast.nodes[item].next {
+		type_id := type_unwrap_distinct(p, f.node_types[item])
+		if p.types[type_id].kind == .Pointer do type_id = type_unwrap_distinct(p, p.types[type_id].element_type)
+		if !closure_value_type(p, type_id) && !(recording.procedure && f.node_types[item] == TYPE_BOOL) do continue
+		_ = closure_defer_append(bc, {file = bc.file_index, .node, kind = .Declaration})
+		return
+	}
+}
+
+closure_defer_record :: proc(bc: ^Body_Checker, kind: Closure_Deferred_Kind, node: u32, source := parser.NO_NODE, result_index := u32(0), result := u32(0)) {
+	recording := bc.closure_defer_recording
+	if recording == nil || recording.owner != bc || bc.closure_dead || bc.unevaluated_operand do return
+	_ = closure_defer_append(bc, {file = bc.file_index, .node, .kind, .source, .result_index, .result})
+}
+
+closure_defer_loop_elements :: proc(bc: ^Body_Checker, node: u32, limit: u64) {
+	recording := bc.closure_defer_recording
+	if recording == nil || recording.owner != bc do return
+	_ = closure_defer_append(bc, {file = bc.file_index, .node, kind = .Loop_Elements,
+			loop_limit = u32(min(limit, u64(U32_MAX))), loop_end_local = bc.program.local_count})
+}
+
+closure_defer_snapshot :: proc(bc: ^Body_Checker, source: u32, destination := parser.NO_NODE, result_index := u32(0), projection := u32(0)) {
+	node := source if destination == parser.NO_NODE else destination
+	closure_defer_record(bc, .Snapshot, node, source, result_index, result = projection)
+}
+
+closure_defer_literal :: proc(bc: ^Body_Checker, node, source: u32, entry: Closure_Literal_Entry) {
+	recording := bc.closure_defer_recording
+	if recording == nil || recording.owner != bc || bc.closure_dead || bc.unevaluated_operand do return
+	_ = closure_defer_append(bc, {file = bc.file_index, .node, .source, kind = .Literal, literal = entry})
+}
+
+// The target supplies the source's expected type. Its capture effects belong
+// after the sources, even when its type check encounters an inner assignment.
+closure_check_list_target :: proc(bc: ^Body_Checker, node: u32, recording: ^Closure_Defer_Recording) -> (Type_Id, bool) {
+	f := bc.program.files[bc.file_index]
+	if f.ast.nodes[node].kind == .Expr_Ident || bc.closure_dead || bc.unevaluated_operand {
+		return check_assignment_target(bc, node, TYPE_INVALID)
+	}
+	parent      := bc.closure_defer_recording
+	saw_capture := bc.saw_capture
+	branches: Closure_Branches = ---
+	closure_begin_branches(bc, &branches, f.ast.nodes[node].token)
+	recording.root      = &branches
+	recording.required  = &branches
+	recording.procedure = parent != nil && parent.owner == bc && parent.procedure
+	bc.closure_defer_recording = recording
+	result, valid := check_assignment_target(bc, node, TYPE_INVALID)
+	bc.closure_defer_recording = parent
+	bc.closure_branches        = branches.parent
+	closure_merge_branches(bc, &branches, 0)
+	bc.saw_capture = saw_capture
+	return result, valid
+}
+
+closure_apply_list_target :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, node, source: u32, value: Closure_Value) {
+	if closure_transfer_refused(bc) do return
+	recording  := bc.closure_defer_recording
+	registered := recording != nil && recording.owner == bc && !bc.closure_dead && !bc.unevaluated_operand
+	if registered && !closure_defer_copy_steps(bc, steps, trailing = u32(source != parser.NO_NODE), node = node) do return
+	saved: Closure_Replay_Operands = ---
+	defer if len(steps) != 0 do closure_replay_end(bc, saved)
+	if len(steps) != 0 {
+		saved = closure_replay_begin(bc)
+		closure_defer_apply_steps(bc, steps)
+		if closure_transfer_refused(bc) do return
+	}
+	if source == parser.NO_NODE do return
+	target := closure_write_target(bc, node)
+	if closure_transfer_refused(bc) do return
+	closure_write_value(bc, target, value)
+	if registered && !closure_transfer_refused(bc) do closure_defer_record(bc, .Write_Target, node, source)
+}
+
+Closure_Snapshot_Key :: struct {
+	file:       File_Id,
+	node:       u32,
+	projection: u32, // Tuple results start at one. The top two slots hold the indirect view and the callee.
+}
+
+// Keep snapshots separate from expression results. Each replay must read the source again, even for an empty value.
+closure_snapshot :: proc(bc: ^Body_Checker, node: u32, projection := u32(0)) -> (Closure_Value, bool) {
+	return collections.map_get(&bc.closure_snapshots, Closure_Snapshot_Key {bc.file_index, node, projection})
+}
+
+closure_save_operand :: proc(bc: ^Body_Checker, node: u32, projection := u32(0), destination := parser.NO_NODE) -> bool {
+	if bc.closure_dead || bc.unevaluated_operand do return true
+	index  := projection - 1 if projection != 0 else 0
+	target := node if destination == parser.NO_NODE else destination
+	if !closure_store_snapshot(bc, target, closure_read_value(bc, node, index), projection) do return false
+	closure_defer_snapshot(bc, node, target, index, projection)
+	return true
+}
+
+closure_save_view_operand :: proc(bc: ^Body_Checker, node: u32, indirect: bool) -> bool {
+	if bc.closure_dead || bc.unevaluated_operand do return true
+	if !indirect && closure_value_type(bc.program, bc.program.files[bc.file_index].node_types[node]) do return closure_save_operand(bc, node)
+	storage    := closure_read_view_address(bc, node) if indirect else closure_storage_read(bc, node)
+	projection := U32_MAX if indirect else u32(0)
+	if !closure_store_snapshot(bc, node, { .storage }, projection) do return false
+	closure_defer_record(bc, .View_Snapshot, node, result = projection)
+	return true
+}
+
+closure_save_tuple_argument :: proc(bc: ^Body_Checker, node: u32, tuple: ^Type_Info, destination := parser.NO_NODE) -> bool {
+	if bc.closure_dead || bc.unevaluated_operand do return true
+	p := bc.program
+
+	for index in 0..<tuple.field_count {
+		if closure_value_type(p, p.fields[tuple.first_field + index].type_id) &&
+		!closure_save_operand(bc, node, index + 1, destination) do return false
+	}
+
+	return true
+}
+
+closure_store_snapshot :: proc(bc: ^Body_Checker, node: u32, value: Closure_Value, projection: u32) -> bool {
+	key := Closure_Snapshot_Key {bc.file_index, node, projection}
+	if collections.map_set(&bc.closure_snapshots, key, value) != .None {
+		storage_error(bc.program, bc.file_index, error_place_node(node), "the arena of the checker is exhausted", "E5004")
+		return false
+	}
+	return true
+}
+
+// A branch can acquire a capture between registration and exit. Keep the read
+// at its original position until the parent selects its contributing operands.
+closure_result_operand :: proc(bc: ^Body_Checker, node: u32) -> Closure_Value {
+	value     := closure_read_value(bc, node)
+	recording := bc.closure_defer_recording
+	if recording == nil || recording.owner != bc || node == parser.NO_NODE ||
+	bc.closure_dead || bc.unevaluated_operand || bc.hit_polymorphic_call do return value
+	p       := bc.program
+	type_id := p.files[bc.file_index].node_types[node]
+	info    := &p.types[type_id]
+	if info.kind == .Tuple && info.field_count != 0 do type_id = p.fields[info.first_field].type_id
+	if type_id != TYPE_NIL && !closure_value_type(p, type_id) do return value
+	value.pending_read = closure_defer_append(bc, {file = bc.file_index, .node, kind = .Pending})
+	return value
+}
+
+// Each arm appends one operand. One-based indices survive growth of the recording.
+closure_join_reads :: proc(bc: ^Body_Checker, first, next: u32) -> u32 {
+	if next == 0 do return first
+	if first != 0 do bc.closure_defer_recording.steps.items[next - 1].previous_read = first
+	return next
+}
+
+closure_finish_reads :: proc(bc: ^Body_Checker, result, last: u32) {
+	steps := &bc.closure_defer_recording.steps
+	index := last
+
+	for index != 0 {
+		step       := &steps.items[index - 1]
+		step.result = result
+		step.kind   = .Read if step.previous_read == 0 else .Join
+		index       = step.previous_read
+	}
+}
+
+closure_defer_pending :: proc(bc: ^Body_Checker, depth: u32, stop: ^Closure_Defer = nil) -> bool {
+	entry := bc.closure_defer
+	return entry != stop && entry != nil && entry.owner == bc && entry.depth >= depth
+}
+
+closure_defer_pop :: proc(bc: ^Body_Checker, depth: u32) {
+	for closure_defer_pending(bc, depth) do bc.closure_defer = bc.closure_defer.parent
+}
+
+closure_defer_restore_jump :: proc(bc: ^Body_Checker, branches: ^Closure_Branches) {
+	bc.closure_branches = branches.parent
+	closure_merge_branches(bc, branches, 0)
+}
+
+// Lowering gives an unbraced arm or iteration its own cleanup scope.
+@(private)
+check_closure_defer_scope :: proc(bc: ^Body_Checker, node: u32) #expand {
+	saved := bc.closure_defer
+	outer := flow_scope_begin(bc)
+	check_stmt(bc, node)
+	flow_scope_end(bc, outer)
+	closure_defer_leave(bc, saved, node)
+}
+
+closure_defer_leave :: proc(bc: ^Body_Checker, saved: ^Closure_Defer, node: u32) {
+	if !closure_defer_pending(bc, 0, saved) do return
+	if stmt_can_fallthrough(bc.program, bc.file_index, node) do closure_defer_apply(bc, 0, saved)
+	bc.closure_defer = saved
+}
+
+closure_records_procedure :: proc(bc: ^Body_Checker) -> bool {
+	recording := bc.closure_defer_recording
+	return recording != nil && recording.owner == bc && (recording.procedure || bc.closure_return.depth != 0) &&
+	!bc.closure_dead && !bc.unevaluated_operand && !bc.hit_polymorphic_call && bc.closure_iteration == nil
+}
+
+@(private = "file")
+closure_return_success :: proc(bc: ^Body_Checker, end: u32) -> Completion_Truth {
+	if end == 0 do return .Unknown
+	last := bc.closure_defer_recording.steps.items[end - 1]
+	if last.kind != .Return_Value do return .Unknown
+	// A missing final error enum is the zero value.
+	if last.result == NO_INDEX_U32 do return .True
+	view := semantic_view(bc.program, last.file)
+	if semantic_node_kind(view, last.node) == .Expr_Nil do return .True
+	return completion_truth(view, last.node)
+}
+
+closure_record_return_end :: proc(bc: ^Body_Checker, node, token, first_pending: u32, failure := false) {
+	defer bc.closure_return.pending = first_pending
+	// Borrow the cleanup list. Applying it here changes the bindings on the next path.
+	end := bc.closure_defer_recording.steps.count
+
+	for entry := bc.closure_defer; entry != nil && entry.owner == bc && entry.depth >= bc.closure_return.scope; entry = entry.parent {
+		if !entry.on_error {
+			if !closure_record_action(bc, entry, true) do return
+			continue
+		}
+		// Lowering saves one predicate before any cleanup, across all active scopes.
+		success := Completion_Truth.False if failure else closure_return_success(bc, end)
+		if success == .Unknown {
+			branch   := closure_defer_if_begin(bc, node)
+			outcomes := [false, true]
+
+			for failed in outcomes {
+				arm := closure_defer_if_arm_begin(bc, node)
+				if !failed && arm != 0 && end != 0 {
+					last := bc.closure_defer_recording.steps.items[end - 1]
+					// Only a stable, unexposed input can supply a known status during replay.
+					if last.kind == .Return_Value && last.file == bc.file_index && last.result == 0 &&
+					bc.program.files[last.file].node_types[last.node] == TYPE_BOOL {
+						closure_operand_test(bc, arm, last.node, .True)
+					}
+				}
+				if !closure_record_cleanup(bc, entry, failed) do return
+				closure_defer_if_end(bc, arm, true, false)
+			}
+
+			closure_defer_if_end(bc, branch, false, false)
+		} else if !closure_record_cleanup(bc, entry, success == .False) do return
+		break
+	}
+
+	_ = closure_defer_append(bc, {file = bc.file_index, .node, kind = .Return_End, source = token,
+			pending_slot = first_pending, expansion_depth = bc.closure_return.depth}, false)
+}
+
+@(private = "file")
+closure_record_cleanup :: proc(bc: ^Body_Checker, first: ^Closure_Defer, failure: bool) -> bool {
+	for entry := first; entry != nil && entry.owner == bc && entry.depth >= bc.closure_return.scope; entry = entry.parent {
+		if !closure_record_action(bc, entry, !entry.on_error || failure) do return false
+	}
+
+	return true
+}
+
+// Jumps borrow the active list: the next checked path can still leave the same scope.
+closure_defer_apply :: proc(bc: ^Body_Checker, depth: u32, stop: ^Closure_Defer = nil) {
+	if bc.closure_dead || bc.unevaluated_operand || bc.hit_polymorphic_call || closure_transfer_refused(bc) do return
+	recording := bc.closure_defer_recording
+	saved     := closure_replay_begin(bc)
+	defer closure_replay_end(bc, saved)
+
+	for entry := bc.closure_defer; entry != stop && entry != nil && entry.owner == bc && entry.depth >= depth; entry = entry.parent {
+		if recording != nil && recording.owner == bc && !closure_record_action(bc, entry, !entry.on_error) do return
+		if entry.on_error do continue
+		steps := entry.steps.items[:entry.steps.count]
+		closure_defer_apply_steps(bc, steps)
+		if closure_transfer_refused(bc) do return
+	}
+}
+
+@(private = "file")
+closure_record_action :: proc(bc: ^Body_Checker, entry: ^Closure_Defer, execute: bool) -> bool {
+	if !entry.registered {
+		if !execute do return true
+		recording := bc.closure_defer_recording
+		start     := recording.steps.count
+		if !closure_defer_copy_steps(bc, entry.steps.items[:entry.steps.count]) do return false
+		if start < recording.steps.count do recording.steps.items[start].cleanup_body = true
+		return true
+	}
+	first := entry.steps.items[0]
+	return closure_defer_append(bc, {file = first.file, node = first.node, action = entry,
+			kind = .Cleanup if execute else .Discard }, false) != 0
+}
+
+@(private = "file")
+closure_defer_copy_steps :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, trailing := u32(0), node := parser.NO_NODE) -> bool {
+	if closure_transfer_refused(bc) do return false
+	recording := bc.closure_defer_recording
+	if len(steps) > int(U32_MAX - trailing) || !checker_stack_reserve(&recording.steps, u32(len(steps)) + trailing) {
+		place := error_place_node(node)
+		file  := bc.file_index
+		first_unreserved := int(recording.steps.capacity - recording.steps.count)
+		if first_unreserved < len(steps) {
+			step := steps[first_unreserved]
+			place = error_place_node(step.node)
+			file  = step.file
+		}
+		storage_error(bc.program, file, place, "the arena of the checker is exhausted", "E5004")
+		return false
+	}
+	end := 0
+
+	for step, index in steps {
+		_ = closure_defer_append(bc, step, classify = index >= end)
+		if index >= end do end = index + int(closure_defer_step_span(step))
+	}
+
+	return true
+}
+
+Closure_Replay_Operands :: struct {
+	values:     collections.Map(u64, Closure_Value),
+	snapshots:  collections.Map(Closure_Snapshot_Key, Closure_Value),
+	targets:    collections.Map(u64, Closure_Target),
+	read_paths: collections.Map(u64, u32),
+}
+
+closure_replay_begin :: proc(bc: ^Body_Checker) -> Closure_Replay_Operands {
+	// A replay must read the current bindings instead of the provisional values.
+	// These maps must release their storage even when the caller uses a bump allocator.
+	saved     := Closure_Replay_Operands {values = bc.closure_values, snapshots = bc.closure_snapshots, targets = bc.closure_targets}
+	allocator := os.page_allocator()
+	bc.closure_values    = {.allocator}
+	bc.closure_snapshots = {.allocator}
+	bc.closure_targets   = {.allocator}
+	if run := bc.closure_run; run != nil {
+		saved.read_paths = run.read_paths
+		run.read_paths   = {.allocator}
+	}
+	return saved
+}
+
+closure_replay_end :: proc(bc: ^Body_Checker, saved: Closure_Replay_Operands) {
+	collections.map_destroy(&bc.closure_values)
+	collections.map_destroy(&bc.closure_snapshots)
+	collections.map_destroy(&bc.closure_targets)
+	bc.closure_values    = saved.values
+	bc.closure_snapshots = saved.snapshots
+	bc.closure_targets   = saved.targets
+	if run := bc.closure_run; run != nil {
+		collections.map_destroy(&run.read_paths)
+		run.read_paths = saved.read_paths
+	}
+}
+
+closure_defer_apply_steps :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, repeating := false, fallback := false,
+	subject: ^Switch_Subject = nil) {
+	if bc.closure_run != nil && !fallback {
+		if closure_replay_stopped(bc) || closure_transfer_refused(bc) do return
+		plan: Closure_Conditions
+		if closure_history_needed(bc, steps, repeating, &plan) {
+			closure_history_replay(bc, steps, repeating, subject, plan)
+			return
+		}
+	}
+	closure_replay_segment(bc, steps, repeating, fallback, subject)
+}
+
+closure_replay_segment :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, repeating, fallback: bool, subject: ^Switch_Subject) {
+	// A top-level cleanup normally has no journal. Retain the preceding
+	// condition's history only when the next condition uses its entry.
+	history: Closure_Branches
+	defer if bc.closure_branches == &history {
+		bc.closure_branches      = nil
+		bc.closure_journal.count = history.start
+	}
+	previous := NO_INDEX_U32
+	index    := 0
+
+	for index < len(steps) && !closure_transfer_refused(bc) {
+		if closure_replay_stopped(bc) do return
+		step    := steps[index]
+		length  := int(closure_defer_step_span(step))
+		entry   := previous
+		previous = NO_INDEX_U32
+		if !repeating && step.repeated {
+			first := index
+
+			for index < len(steps) && steps[index].repeated {
+				index += int(closure_defer_step_span(steps[index]))
+			}
+
+			closure_defer_apply_loop(bc, steps[first:index], fallback)
+			continue
+		}
+		if step.kind == .Call && step.span != 0 {
+			if bc.closure_run != nil do closure_replay_expansion(bc, steps[index:index + length], repeating, fallback)
+		} else if step.kind == .Iteration {
+			closure_replay_iteration(bc, steps[index:index + length], fallback)
+		} else if step.kind == .Switch {
+			closure_defer_apply_switch(bc, steps[index:index + length], repeating, fallback)
+		} else if step.kind == .If {
+			next := index + length
+			if !fallback && !step.if_fallback && next < len(steps) && steps[next].kind == .If &&
+			steps[next].restore_previous && steps[next].file == step.file &&
+			bc.program.files[step.file].ast.nodes[step.node].next == steps[next].node {
+				if bc.closure_branches == nil do closure_begin_branches(bc, &history, bc.program.files[step.file].ast.nodes[step.node].token)
+				previous = bc.closure_journal.count
+			}
+			closure_defer_apply_if(bc, steps[index:index + length], repeating, fallback, subject, entry)
+		} else if step.kind == .Binding {
+			if subject != nil do switch_bind_capture(bc, step.binding.local, subject, step.binding.offset)
+		} else if step.kind != .Alternative && step.kind != .If_Arm {
+			step.optional |= fallback
+			closure_defer_apply_step(bc, step)
+		}
+		index += length
+	}
+}
+
+// A condition applies to both of its outgoing paths. Roll back only its
+// selected body before evaluating the next condition.
+@(private = "file")
+closure_defer_apply_if :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, repeating, fallback: bool, subject: ^Switch_Subject, previous: u32) {
+	head := steps[0]
+	switch_replay := bc.closure_switch != nil && bc.closure_switch.replaying
+	if fallback || (head.if_fallback && bc.closure_iteration == nil && !switch_replay && bc.closure_run == nil) {
+		closure_defer_apply_steps(bc, steps[1:], repeating, fallback = true, subject = subject)
+		return
+	}
+	token := bc.program.files[head.file].ast.nodes[head.node].token
+	optional: Closure_Branches = ---
+	if head.optional {
+		closure_begin_branches(bc, &optional, token)
+		optional.arm = 1
+	}
+	defer if head.optional {
+		bc.closure_branches = optional.parent
+		closure_merge_branches(bc, &optional, 2)
+	}
+
+	branches: Closure_Branches = ---
+	closure_begin_branches(bc, &branches, token)
+	defer {
+		bc.closure_branches = branches.parent
+		closure_merge_branches(bc, &branches, branches.arm + u32(head.if_exit))
+	}
+	run        := bc.closure_run
+	entry_path := run.path if run != nil else u32(0)
+	latest_path, normal_path    := u32(0), u32(0)
+	has_normal, different_paths := false, false
+	first, index := 1, 1
+
+	for index < len(steps) {
+		step := steps[index]
+		if step.kind != .If_Arm {
+			index += int(closure_defer_step_span(step))
+			continue
+		}
+		closure_defer_apply_steps(bc, steps[first:index], repeating, subject = subject)
+		if closure_transfer_refused(bc) do return
+		if closure_replay_stopped(bc) {
+			// A stopped condition has neither a selected arm nor a miss.
+			closure_stop_replay(bc, false)
+			head.if_exit = false
+			break
+		}
+		start := bc.closure_journal.count
+		end   := index + int(step.span)
+		truth := closure_branch_test(bc, step)
+		if step.unreachable_arm || truth == .False {
+			first, index = end, end
+			continue
+		}
+		if step.node == head.node && previous < start && start == branches.start do closure_restore_arm(bc, previous, false)
+		condition := run.path if run != nil else u32(0)
+		closure_defer_apply_steps(bc, steps[index + 1:end], repeating, subject = subject)
+		if closure_transfer_refused(bc) do return
+		normal := step.if_exit && !closure_replay_stopped(bc)
+		if run != nil {
+			if normal {
+				different_paths |= has_normal && run.path != normal_path
+				latest_path      = max(latest_path, run.path)
+				if !has_normal || run.path == entry_path do normal_path = run.path
+				has_normal = true
+			}
+			run.path = condition
+		}
+		closure_stop_replay(bc, false)
+		if normal do closure_next_arm(bc, start)
+		else if bc.closure_journal.count != start do closure_merge_branches(bc, &Closure_Branches { .start, .token }, 0)
+		if closure_transfer_refused(bc) do return
+		if truth == .True {
+			head.if_exit = false
+			break
+		}
+		first, index = end, end
+	}
+
+	if run != nil {
+		if head.if_exit {
+			different_paths |= has_normal && run.path != normal_path
+			latest_path      = max(latest_path, run.path)
+		}
+		if head.optional {
+			different_paths |= (has_normal && normal_path != entry_path) || (head.if_exit && run.path != entry_path)
+		}
+		// A shared prefix cannot decide which of these writes reaches the join.
+		// A path-specific suffix can add or remove a callback target there.
+		if different_paths && bc.closure_journal.count != branches.start {
+			run.required = latest_path
+			return
+		}
+		if head.optional do run.path = entry_path
+		else if has_normal && (!head.if_exit || run.path != entry_path) do run.path = normal_path
+	}
+	if branches.arm == 0 && !head.if_exit && !head.optional do closure_stop_replay(bc)
+}
+
+@(private = "file")
+Closure_Deferred_Entry :: struct {
+	prefix, match_first, match_end: u32,
+	direct: bool,
+}
+
+// Keep the miss prefix separate from each selected entry. A later test cannot
+// supply the bindings for a read in an earlier body.
+@(private = "file")
+closure_defer_apply_switch :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, repeating, fallback: bool) {
+	head         := steps[0]
+	selection    := head.selection
+	saved_file   := bc.file_index
+	bc.file_index = head.file
+	defer bc.file_index = saved_file
+	if fallback || selection.fallback {
+		subject := switch_capture_subject(bc, selection.subject)
+		closure_defer_apply_steps(bc, steps[1:], repeating, fallback = true, subject = &subject)
+		return
+	}
+	p     := bc.program
+	token := p.files[head.file].ast.nodes[head.node].token
+	optional: Closure_Branches = ---
+	if head.optional {
+		closure_begin_branches(bc, &optional, token)
+		optional.arm = 1
+	}
+	defer if head.optional {
+		bc.closure_branches = optional.parent
+		closure_merge_branches(bc, &optional, 2)
+	}
+	target := Closure_Switch {parent = bc.closure_switch, checker = bc, .selection, replaying = true, scratch = bc.closure_scratch}
+	bc.closure_switch = &target
+	defer closure_switch_end(bc, &target)
+	subject := switch_capture_subject(bc, selection.subject)
+	if closure_transfer_refused(bc) do return
+	subject_truth := Completion_Truth.Unknown
+	if selection.literal_boolean && bc.closure_run != nil {
+		node         := p.files[head.file].ast.nodes[head.node]
+		subject_truth = completion_truth(semantic_view(p, head.file), node.a, replay = bc)
+	}
+	known_subject := subject_truth != .Unknown || selection.constant_integer
+	branches: Closure_Branches = ---
+	closure_begin_branches(bc, &branches, token)
+	defer bc.closure_branches = branches.parent
+	buffer: [8]Closure_Deferred_Entry = ---
+	entries := walk_stack_make(buffer)
+	writes  := walk_stack_make([]Switch_Write {})
+	matches := walk_stack_make([]Switch_Write {})
+	defer {
+		collections.stack_release(&entries)
+		collections.stack_release(&writes)
+		collections.stack_release(&matches)
+	}
+
+	cases  := selection.cases.items[:selection.cases.count]
+	search := true
+
+	for item in cases {
+		test := !item.is_default
+		if known_subject && test {
+			matched := item.matches_true if subject_truth == .True else item.matches_false
+			if selection.constant_integer do matched = item.matches_integer
+			test         = search && matched
+			item.direct &= test
+			item.misses  = false
+		}
+		entry := Closure_Deferred_Entry {prefix = writes.count, match_first = matches.count}
+		if test {
+			if !closure_defer_apply_test(bc, steps, &item, &subject, token, repeating, &writes, &matches, known_subject) do break
+			if known_subject do search = item.guard_failed
+		}
+		entry.direct    = item.direct
+		entry.match_end = matches.count
+		if !collections.stack_push(&entries, entry) {
+			storage_error(p, head.file, token, "the checker cannot store the deferred entries of a switch", "E5004")
+			break
+		}
+	}
+
+	closure_merge_branches(bc, &branches, 0)
+	if entries.count != selection.cases.count || closure_transfer_refused(bc) do return
+	exhaustive := selection.exhaustive || (known_subject && !search)
+
+	applied := u32(0)
+
+	for item, index in cases {
+		if closure_transfer_refused(bc) do break
+		entry := entries.items[index]
+		if !item.is_default {
+			switch_apply_writes(bc, writes.items[applied:entry.prefix])
+			applied = entry.prefix
+		}
+		direct := entry.direct && (!known_subject || !item.is_default || search)
+		if !direct && !target.next.reached do continue
+		start := bc.closure_journal.count
+		if direct {
+			if item.is_default do switch_apply_writes(bc, writes.items[applied:writes.count])
+			switch_apply_writes(bc, matches.items[entry.match_first:entry.match_end])
+		}
+		closure_switch_case_entry(bc, &target, direct)
+		closure_defer_apply_steps(bc, steps[item.body_first:item.body_end], repeating, subject = &subject)
+		normal := item.normal && !closure_replay_stopped(bc)
+		closure_stop_replay(bc, false)
+		if normal do closure_next_arm(bc, start)
+		else if bc.closure_journal.count != start do closure_merge_branches(bc, &Closure_Branches { .start, .token }, 0)
+	}
+
+	if !exhaustive && !closure_transfer_refused(bc) do switch_apply_writes(bc, writes.items[applied:writes.count])
+	closure_join_switch(bc, &branches, exhaustive, &target)
+	if !head.optional && exhaustive && branches.arm == 0 && !target.exit.reached && !target.next.reached do closure_stop_replay(bc)
+}
+
+@(private = "file")
+closure_defer_apply_test :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, item: ^Closure_Deferred_Case, subject: ^Switch_Subject, token: u32,
+	repeating: bool, writes, matches: ^collections.Stack(Switch_Write), known_subject: bool) -> bool {
+	options: Closure_Branches = ---
+	closure_begin_branches(bc, &options, token)
+	defer bc.closure_branches = options.parent
+	first := item.test_first
+
+	for index := first; index < item.guard_first; index += 1 {
+		step := steps[index]
+		if step.kind == .Alternative {
+			test_start := bc.closure_journal.count
+			closure_defer_apply_steps(bc, steps[first:index], repeating, subject = subject)
+			switch_finish_alternative(bc, &options, test_start, step.unchanged, !step.miss_only)
+			first = index + 1
+		} else do index += closure_defer_step_span(step) - 1
+	}
+
+	closure_defer_apply_steps(bc, steps[first:item.guard_first], repeating, subject = subject)
+	// A terminal test ends the miss path. Earlier alternatives still reach the guard.
+	closure_stop_replay(bc, false)
+	start := options.start
+	limit := bc.program.local_count
+	if frame := bc.closure_frame; frame != nil do limit = closure_cell_base(bc.program) + u32(len(frame.cells))
+	prefix := writes.count
+	if item.misses && !switch_save_writes(bc, start, limit, writes, item.first_local, item.end_local) do return false
+
+	guard := Closure_Branches {parent = options.parent, .start, .token}
+	bc.closure_branches = &guard
+	closure_merge_branches(bc, &options, item.alternatives)
+	guard_start := bc.closure_journal.count
+	closure_defer_apply_steps(bc, steps[item.guard_first:item.test_end], repeating, subject = subject)
+	if item.guard != parser.NO_NODE && bc.closure_run != nil {
+		truth       := completion_truth(semantic_view(bc.program, bc.file_index), item.guard, replay = bc)
+		item.direct &= truth != .False
+		item.guard_failed &= truth != .True
+	}
+	// The guard cannot stop bodies selected by earlier cases.
+	if known_subject && closure_replay_stopped(bc) do item.direct, item.guard_failed = false, false
+	closure_stop_replay(bc, false)
+	if item.direct && !switch_save_writes(bc, start, limit, matches) do return false
+	if !switch_finish_guard(bc, guard_start, item.unchanged, matches, limit) do return false
+
+	if item.guard_failed && item.misses do closure_next_arm(bc, start)
+	if !item.guard_failed do closure_merge_branches(bc, &guard, 0)
+	if item.misses do switch_apply_writes(bc, writes.items[prefix:writes.count])
+	bc.closure_branches = options.parent
+	closure_merge_branches(bc, &guard, u32(item.guard_failed) + u32(item.misses))
+	writes.count = prefix
+	return switch_save_writes(bc, start, limit, writes, item.first_local, item.end_local)
+}
+
+@(private = "file")
+Closure_Deferred_Loop_Bindings :: struct {
+	first, end: u32,
+}
+
+// Only a back edge can feed a write into an earlier read.
+@(private = "file")
+closure_defer_apply_loop :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, fallback: bool) {
+	buffer: [4]Closure_Deferred_Loop_Bindings = ---
+	bindings := walk_stack_make(buffer)
+	defer collections.stack_release(&bindings)
+
+	for step in steps {
+		if step.kind != .Loop_Elements do continue
+		first := bc.program.files[step.file].node_symbols[step.node] - LOCAL_SYMBOL_BASE
+		if !closure_transfer_push(bc, &bindings, Closure_Deferred_Loop_Bindings { first, step.loop_end_local }) do return
+	}
+
+	branches: Closure_Branches = ---
+	closure_begin_branches(bc, &branches, bc.program.files[steps[0].file].ast.nodes[steps[0].node].token)
+
+	for !closure_transfer_refused(bc) {
+		first := bc.closure_journal.count
+		closure_defer_apply_steps(bc, steps, repeating = true, fallback = fallback)
+		if closure_transfer_refused(bc) || !closure_defer_changed(bc, first, bindings.items[:bindings.count]) do break
+	}
+
+	bc.closure_branches = branches.parent
+	closure_merge_branches(bc, &branches, 1)
+}
+
+@(private = "file")
+closure_defer_changed :: proc(bc: ^Body_Checker, first: u32, bindings: []Closure_Deferred_Loop_Bindings) -> bool {
+	for change in bc.closure_journal.items[first:bc.closure_journal.count] {
+		// Each header resets its bindings before any body read in the next pass.
+		rebound := false
+
+		for binding in bindings {
+			if change.local >= binding.first && change.local < binding.end {
+				rebound = true
+				break
+			}
+		}
+
+		if rebound do continue
+		if closure_local(bc, change.local).holds_local_closure != change.previous do return true
+		storage, _ := collections.map_get(&bc.closure_storage, change.local)
+		if !closure_copy_subset(storage, change.previous_storage) do return true
+		if frame := bc.closure_loop; frame != nil {
+			state, _ := collections.map_get(&frame.locals, change.local)
+			if !closure_copy_subset(state.sources, change.previous_sources) do return true
+		}
+	}
+
+	return false
+}
+
+@(private = "file")
+closure_defer_apply_step :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step) {
+	if step.kind == .Register || step.kind == .Discard do return
+	if step.kind == .Cleanup {
+		closure_defer_apply_steps(bc, step.action.steps.items[:step.action.steps.count])
+		return
+	}
+	if step.kind == .Rejected {
+		if bc.closure_run != nil do closure_stop_replay(bc)
+		return
+	}
+	if step.kind == .Pending do return
+	saved_file   := bc.file_index
+	bc.file_index = step.file
+	defer bc.file_index = saved_file
+	if step.kind == .Environment {
+		if bc.closure_run != nil do closure_initialize_environment(bc, step.source)
+		return
+	}
+	if step.kind == .Call {
+		if bc.closure_run != nil do closure_apply_call(bc, step)
+		return
+	}
+	if step.kind == .Initialize_Result {
+		if bc.closure_run != nil {
+			value := closure_assignment_value(bc, step.node, closure_local(bc, step.source).type_id)
+			closure_write(bc, step.source, value.holds, value.sources, value.storage)
+		}
+		return
+	}
+	if step.expansion_depth != 0 {
+		if bc.closure_run != nil do closure_expansion_return(bc, step)
+		return
+	}
+	if step.kind == .Return_End {
+		if bc.closure_run != nil do closure_call_exit(bc, step.pending_slot)
+		return
+	}
+	if step.kind == .Switch_Jump {
+		for target := bc.closure_switch; target != nil && target.replaying; target = target.parent {
+			if target.selection != step.selection do continue
+			closure_switch_capture_edge(bc, target, step.selection.locals, step.if_exit, step.source)
+			break
+		}
+
+		return
+	}
+	if step.kind == .Jump {
+		closure_iteration_jump(bc, step)
+		return
+	}
+	if step.kind == .Return_Value || step.kind == .Return_Local {
+		if bc.closure_run != nil do closure_call_return(bc, step)
+		else do closure_iteration_return(bc, step)
+		return
+	}
+	if step.kind == .Loop_Elements {
+		closure_bind_loop_elements(bc, step.node, u64(step.loop_limit))
+		return
+	}
+	if step.kind == .Column_Loop_Input {
+		closure_prepare_column_loop(bc, step.node)
+		return
+	}
+	if step.kind == .Declaration || step.kind == .Write_Single || step.kind == .Write_Target {
+		closure_defer_apply_write(bc, step)
+		return
+	}
+	if step.kind == .Resolve_Target {
+		key    := (u64(step.file) << 32) | u64(step.node)
+		target := closure_write_target(bc, step.node)
+		if closure_transfer_refused(bc) do return
+		if collections.map_set(&bc.closure_targets, key, target) != .None {
+			storage_error(bc.program, step.file, error_place_node(step.node), "the arena of the checker is exhausted", "E5004")
+		}
+		return
+	}
+	if step.kind == .Snapshot {
+		_ = closure_store_snapshot(bc, step.node, closure_read_value(bc, step.source, step.result_index), step.result)
+		return
+	}
+	if step.kind == .View_Snapshot {
+		storage := closure_read_view_address(bc, step.node) if step.result == U32_MAX else closure_storage_read(bc, step.node)
+		_        = closure_store_snapshot(bc, step.node, {.storage}, step.result)
+		return
+	}
+	if step.kind == .Literal {
+		entry := step.literal
+		f     := bc.program.files[step.file]
+		if entry.column_array != TYPE_INVALID && bc.program.types[entry.column_array].kind == .Slice {
+			entry.column_array = closure_literal_backing(bc, step.node)
+			if entry.column_array == TYPE_INVALID do return
+		}
+		previous: Closure_Value
+		if !entry.first do previous, _ = closure_saved_value(bc, step.node)
+		operand: Closure_Value
+		if entry.use_snapshot do operand, _ = closure_snapshot(bc, step.source)
+		else do operand = closure_read_value(bc, step.source)
+		value  := closure_convert_result(bc, operand, entry.type_id, f.node_types[step.source])
+		result := closure_literal_entry_value(bc, previous, value, entry)
+		closure_save_value(bc, step.node, result, keep_empty = true)
+		return
+	}
+	if step.kind == .View_Literal {
+		value, _ := closure_saved_value(bc, step.node)
+		closure_save_view_literal(bc, step.node, value)
+		return
+	}
+	if step.kind == .View_Array {
+		closure_save_view_array(bc, step.node, step.source)
+		return
+	}
+	if run := bc.closure_run; run != nil {
+		key := u64(step.file) << 32 | u64(step.result)
+		if step.kind == .Join {
+			previous, read := collections.map_get(&run.read_paths, key)
+			if read && previous != run.path {
+				run.required = max(previous, run.path)
+				return
+			}
+		}
+		if collections.map_set(&run.read_paths, key, run.path) != .None {
+			closure_call_failure(bc)
+			return
+		}
+	}
+	value := closure_read_value(bc, step.node)
+	if step.kind == .Join {
+		previous, _ := closure_saved_value(bc, step.result)
+		value        = closure_join_values(bc, previous, value, bc.program.files[step.file].node_types[step.result])
+	}
+	closure_save_value(bc, step.result, value)
+}
+
+@(private = "file")
+closure_defer_apply_write :: proc(bc: ^Body_Checker, write: Closure_Deferred_Step) {
+	p         := bc.program
+	f         := p.files[write.file]
+	statement := f.ast.nodes[write.node]
+	branches: Closure_Branches = ---
+	if write.optional {
+		closure_begin_branches(bc, &branches, statement.token)
+		branches.arm = 1
+	}
+	defer if write.optional {
+		bc.closure_branches = branches.parent
+		closure_merge_branches(bc, &branches, 2)
+	}
+	if write.kind == .Write_Single {
+		key := (u64(write.file) << 32) | u64(write.node)
+		target, saved := collections.map_get(&bc.closure_targets, key)
+		if saved {
+			_ = collections.map_remove(&bc.closure_targets, key)
+			if closure_has_target(target) {
+				value := closure_assignment_value(bc, write.source, f.node_types[write.node])
+				if !closure_transfer_refused(bc) do closure_write_value(bc, target, value)
+			}
+		}
+		return
+	}
+	if write.kind == .Write_Target {
+		source_type  := f.node_types[write.source]
+		layout       := &p.types[source_type]
+		tuple        := layout.kind == .Tuple
+		value, saved := closure_snapshot(bc, write.node if tuple else write.source)
+		if saved {
+			if tuple do source_type = p.fields[layout.first_field + write.result_index].type_id
+			value = closure_convert_result(bc, value, f.node_types[write.node], source_type)
+			if closure_transfer_refused(bc) do return
+			target := closure_write_target(bc, write.node)
+			if !closure_transfer_refused(bc) do closure_write_value(bc, target, value)
+		}
+		return
+	}
+	source := statement.c
+	multiple_values := f.ast.nodes[source].next != parser.NO_NODE
+	inline_values: [4]Closure_Write = ---
+	values := collections.stack_make(inline_values, context.temp_allocator)
+	defer collections.stack_release(&values)
+	result_index  := u32(0)
+	result_layout := &p.types[f.node_types[source]]
+	tuple         := !multiple_values && result_layout.kind == .Tuple
+	layout        := &p.types[type_unwrap_distinct(p, f.node_types[source])]
+	unpack        := !multiple_values && layout.kind == .Array && f.ast.nodes[statement.a].next != parser.NO_NODE
+	array_value: Closure_Value
+	if unpack {
+		value, saved := closure_snapshot(bc, source)
+		array_value   = value if saved else closure_read_value(bc, source)
+	}
+
+	for target_node := statement.a; target_node != parser.NO_NODE && source != parser.NO_NODE; target_node = f.ast.nodes[target_node].next {
+		target_type := f.node_types[target_node]
+		if target_type == TYPE_BOOL && !tuple && !unpack && bc.closure_frame != nil {
+			output := f.node_symbols[target_node]
+			if output >= LOCAL_SYMBOL_BASE {
+				info := closure_local(bc, output - LOCAL_SYMBOL_BASE)
+				if info != nil && info.static_symbol == 0 && !info.is_ref && .Exposed_Condition not_in info.flags {
+					// Each turn replaces the previous proof, even when the new value is unknown.
+					info.condition = closure_boolean_truth(bc, write.file, source)
+				}
+			}
+		} else if closure_value_type(p, target_type) {
+			value: Closure_Value
+			if unpack {
+				value = closure_project_value(bc, array_value, target_type, result_index * p.types[layout.element_type].size)
+			} else {
+				snapshot, saved := closure_snapshot(bc, source)
+				value        = snapshot if saved else closure_read_value(bc, source, result_index)
+				source_type := p.fields[result_layout.first_field + result_index].type_id if tuple else f.node_types[source]
+				value        = closure_convert_result(bc, value, target_type, source_type)
+			}
+			if !collections.stack_push(&values, Closure_Write { target_node, value }) {
+				storage_error(p, write.file, error_place_node(write.node), "the arena of the checker is exhausted", "E5004")
+				return
+			}
+		}
+		if multiple_values do source = f.ast.nodes[source].next
+		else if tuple || unpack do result_index += 1
+		else do break
+	}
+
+	for binding in values.items[:values.count] {
+		symbol := f.node_symbols[binding.place]
+		if symbol >= LOCAL_SYMBOL_BASE && closure_valid_local(bc, symbol - LOCAL_SYMBOL_BASE) {
+			closure_write(bc, symbol - LOCAL_SYMBOL_BASE, binding.value.holds, binding.value.sources, binding.value.storage)
+		}
+	}
+}

@@ -1,0 +1,123 @@
+#module checker
+
+#import "std:lang/parser"
+
+closure_history_condition :: proc(bc: ^Body_Checker, file: File_Id, source: u32) -> (u32, Completion_Truth) {
+	if source == parser.NO_NODE do return 0, .Unknown
+	view := semantic_view(bc.program, file)
+	node, expected := completion_boolean_test(view, source)
+	symbol         := semantic_symbol(view, node)
+	if semantic_node_kind(view, node) != .Expr_Ident || symbol < LOCAL_SYMBOL_BASE do return 0, .Unknown
+	local := symbol - LOCAL_SYMBOL_BASE
+	frame := bc.closure_frame
+	if local < frame.first || int(local - frame.first) >= len(frame.locals) do return 0, .Unknown
+	info := closure_local_info(bc, local)
+	if info.type_id != TYPE_BOOL || info.is_ref || info.is_soa_ref || info.static_symbol != 0 ||
+	.Capture_Reference in info.flags || .Exposed_Condition in info.flags do return 0, .Unknown
+	return local, expected
+}
+
+closure_history_test :: proc(bc: ^Body_Checker, arm: Closure_Deferred_Step) -> (u32, Completion_Truth) {
+	if arm.expected_truth != .Unknown {
+		local, expected := closure_history_condition(bc, arm.file, arm.source)
+		return local, completion_case_truth(arm.expected_truth, expected)
+	}
+	clause := bc.program.files[arm.file].ast.nodes[arm.node]
+	if clause.kind != .Stmt_If && clause.kind != .If_Clause do return 0, .Unknown
+	return closure_history_condition(bc, arm.file, clause.a)
+}
+
+// Positions are one-based in the enclosing recording. A registered action has its own recording.
+Closure_Conditions :: struct {
+	last:  []int,
+	start: int,
+}
+
+closure_conditions_at :: proc(plan: Closure_Conditions, offset: int) -> Closure_Conditions {
+	return {last = plan.last, start = plan.start + offset}
+}
+
+@(private = "file")
+closure_condition_use :: proc(bc: ^Body_Checker, last: []int, position: int, file: File_Id, node: u32) {
+	local, expected := closure_history_condition(bc, file, node)
+	if expected != .Unknown do last[local - bc.closure_frame.first] = position
+}
+
+@(private = "file")
+closure_condition_reads :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, last: []int, cleanup: int) {
+	p := bc.program
+
+	for step, index in steps {
+		position := cleanup if cleanup != 0 else index + 1
+		file     := p.files[step.file]
+		#partial switch step.kind {
+		case .If_Arm:
+			local, expected := closure_history_test(bc, step)
+			if expected != .Unknown do last[local - bc.closure_frame.first] = position
+		case .Cleanup:
+			body := &step.action.steps
+			closure_condition_reads(bc, body.items[:body.count], last, position)
+		case .Switch:
+			if step.selection.literal_boolean do closure_condition_use(bc, last, position, step.file, file.ast.nodes[step.node].a)
+
+			for item in step.selection.cases.items[:step.selection.cases.count] {
+				if item.guard != parser.NO_NODE do closure_condition_use(bc, last, position, step.file, item.guard)
+			}
+		case .Iteration:
+			if step.iteration.condition_loop do closure_condition_use(bc, last, position, step.file, file.ast.nodes[step.node].b)
+		case .Declaration:
+			// A copy with no reader expires at its declaration.
+			for target := file.ast.nodes[step.node].a; target != parser.NO_NODE; target = file.ast.nodes[target].next {
+				closure_condition_use(bc, last, position, step.file, target)
+			}
+
+			for source := file.ast.nodes[step.node].c; source != parser.NO_NODE; source = file.ast.nodes[source].next {
+				closure_condition_use(bc, last, position, step.file, source)
+			}
+		case .Call:
+			symbol := file.node_symbols[step.node]
+			call   := file.ast.nodes[step.node]
+			if symbol >= EXPAND_SYMBOL_BASE && symbol - EXPAND_SYMBOL_BASE < p.expand_instance_count {
+				instance := &p.expand_instances[symbol - EXPAND_SYMBOL_BASE]
+
+				for argument in p.expand_args[instance.first_arg:instance.first_arg + instance.arg_count] {
+					if !argument.is_var_elem && p.types[argument.param_type].kind == .Bool {
+						last[argument.local_id - bc.closure_frame.first] = position
+					}
+					if !argument.is_default do closure_condition_use(bc, last, position, argument.arg_file, argument.arg_node)
+				}
+			} else if call.kind == .Expr_Call {
+				for item := call.b; item != parser.NO_NODE; item = file.ast.nodes[item].next {
+					value := file.ast.nodes[item]
+					closure_condition_use(bc, last, position, step.file, value.a if value.kind == .Field_Init else item)
+				}
+			} else {
+				source, operand := expression_source(p, step.file, call.a)
+				if operand != parser.NO_NODE do closure_condition_use(bc, last, position, source, operand)
+				closure_condition_use(bc, last, position, step.file, call.b)
+				if call.kind == .Stmt_Assign && operand != parser.NO_NODE {
+					target := p.files[source].ast.nodes[operand]
+					if target.kind == .Expr_Index do closure_condition_use(bc, last, position, source, target.b)
+				}
+			}
+		}
+	}
+}
+
+closure_conditions :: proc(bc: ^Body_Checker, steps: []Closure_Deferred_Step, parent: Closure_Conditions = {}) -> Closure_Conditions {
+	last := closure_call_slice(bc, int, len(bc.closure_frame.locals))
+	if closure_transfer_refused(bc) do return {}
+	closure_condition_reads(bc, steps, last, 0)
+
+	for &position, index in last {
+		if len(parent.last) != 0 && parent.last[index] > parent.start + 1 {
+			// A later statement outside the cleanup still reads this binding.
+			position = len(steps) + 1
+		} else if bc.closure_frame.locals[index].condition != .Unknown {
+			// A nested replay borrows the caller's known inputs.
+			position = 0
+		}
+	}
+
+	return {.last}
+}

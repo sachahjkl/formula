@@ -1,0 +1,181 @@
+#module checker
+
+#import "std:memory"
+#import "std:lang/parser"
+
+is_type_descriptor_global :: proc(program: ^Program, symbol: u32) -> bool {
+	info := &program.symbols[symbol]
+	return info.kind == .Global && info.module_index == program.prelude_module && info.name == "type_descriptors"
+}
+
+@(private = "file")
+Descriptor_Types :: struct {
+	program: ^Program,
+	marked:  []bool,
+	work:    []Type_Id,
+	count:   u32,
+	counts_by_kind: [Type_Kind]u32,
+}
+
+@(private = "file")
+mark_descriptor_type :: proc(types: ^Descriptor_Types, id: Type_Id) {
+	if id == TYPE_INVALID || u32(id) >= u32(len(types.marked)) || types.marked[id] do return
+	kind := types.program.types[id].kind
+	#partial switch kind {
+	case .Invalid, .Void, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Nil:
+		return
+	}
+	types.marked[id]        = true
+	types.work[types.count] = id
+	types.count += 1
+	types.counts_by_kind[kind] += 1
+}
+
+@(private = "file")
+mark_descriptor_identity :: proc(types: ^Descriptor_Types, value: i64) {
+	if value > 0 && u64(value) < u64(len(types.marked)) do mark_descriptor_type(types, Type_Id(value))
+}
+
+@(private = "file")
+mark_descriptor_notes :: proc(types: ^Descriptor_Types, notes: Member_Notes) {
+	for index in u32(0)..<notes.note_count {
+		mark_descriptor_type(types, types.program.comptime_notes[notes.first_note + index].type_id)
+	}
+}
+
+@(private = "file")
+mark_descriptor_fields :: proc(types: ^Descriptor_Types, first, count: u32) {
+	for index in u32(0)..<count {
+		field := &types.program.fields[first + index]
+		mark_descriptor_type(types, field.type_id)
+		if field.metadata != nil do mark_descriptor_notes(types, field.metadata.notes)
+	}
+}
+
+@(private = "file")
+mark_descriptor_file :: proc(types: ^Descriptor_Types, file_id: File_Id) {
+	file       := types.program.files[file_id]
+	node_count := file.ast.node_count
+	if node_count <= 1 do return
+
+	for type_id, offset in file.node_types[1:node_count] {
+		// An unchecked operand can retain a trial binding from a generic constraint.
+		if type_id != TYPE_TYPEID do continue
+		node   := u32(offset) + 1
+		symbol := file.node_symbols[node]
+		switch symbol {
+		case BUILTIN_SYMBOL_BASE + BUILTIN_TYPEID_OF, BUILTIN_SYMBOL_BASE + BUILTIN_TYPE_ELEM_TYPE, BUILTIN_SYMBOL_BASE + BUILTIN_TYPE_PROC_PARAM_TYPE:
+			call := &file.ast.nodes[node]
+			if call.kind == .Expr_Call && call.b != parser.NO_NODE && call.b < node_count {
+				// The checker stores the returned type ID in the first argument's type slot.
+				mark_descriptor_type(types, file.node_types[call.b])
+			}
+		case:
+			if node_sym_is_type(symbol) do mark_descriptor_type(types, node_sym_type_id(symbol))
+		}
+	}
+}
+
+@(private = "file")
+collect_descriptor_types :: proc(types: ^Descriptor_Types, roots: []Type_Id) {
+	program := types.program
+
+	for root in roots do mark_descriptor_type(types, root)
+
+	for id in u32(1)..<program.type_count {
+		if program.types[id].used_in_any do mark_descriptor_type(types, Type_Id(id))
+	}
+
+	for index in u32(0)..<program.file_count do mark_descriptor_file(types, File_Id(index))
+
+	for id in u32(1)..<program.symbol_count {
+		symbol := &program.symbols[id]
+		if symbol.kind == .Const && symbol.const_evaluated && symbol.type_id == TYPE_TYPEID {
+			mark_descriptor_identity(types, symbol.kind_data.constant.value)
+		}
+	}
+
+	for id in u32(1)..<program.comptime_value_count {
+		value := &program.comptime_values[id]
+		if value.kind == .Int && value.type_id == TYPE_TYPEID do mark_descriptor_identity(types, value.int_val)
+	}
+
+	for index in u32(0)..<program.constant_typeid_count {
+		mark_descriptor_type(types, program.constant_typeids[index])
+	}
+
+	for cursor := u32(0); cursor < types.count; cursor += 1 {
+		layout := &program.types[types.work[cursor]]
+		mark_descriptor_type(types, layout.element_type)
+		#partial switch layout.kind {
+		case .Enum:
+			if layout.element_type == TYPE_INVALID do mark_descriptor_type(types, TYPE_INT)
+
+			for index in u32(0)..<layout.field_count {
+				member := &program.enum_values[layout.first_field + index]
+				mark_descriptor_notes(types, member.notes)
+			}
+		case .Struct, .Bit_Field, .Tuple, .Any, .Proc, .Closure, .Union:
+			mark_descriptor_fields(types, layout.first_field, layout.field_count)
+			if layout.kind == .Proc || layout.kind == .Closure {
+				results := layout.kind_data.procedure_returns
+				mark_descriptor_fields(types, results.first_field, results.count)
+			}
+		case .Bit_Set:
+			mark_descriptor_type(types, layout.kind_data.bit_set_layout.backing)
+		}
+	}
+}
+
+// An empty table already has its final representation in the zeroed global.
+image_type_descriptor_table :: proc(view: ^Program, scratch: ^memory.Arena, table_type: Type_Id, roots: []Type_Id) -> (value: Comptime_Value, ok: bool) {
+	marked := memory.arena_allocate_slice(scratch, bool, int(view.type_count)) or_return
+	work   := memory.arena_allocate_slice_uninitialized(scratch, Type_Id, len(marked)) or_return
+	types  := Descriptor_Types {program = view, .marked, .work}
+	collect_descriptor_types(&types, roots)
+	if types.count == 0 do return {}, true
+
+	if !type_id_valid(view, table_type) do return {}, false
+	table := &view.types[table_type]
+	if !table.layout_done || table.kind != .Struct || table.field_count != 2 do return {}, false
+	columns      := view.fields[table.first_field:table.first_field + 2]
+	object       := constant_object_new(view, table.size, table.align) or_return
+	records      := descriptor_slice(view, object, 0, &columns[0], types.count) or_return
+	index        := descriptor_slice(view, object, 0, &columns[1], types.count) or_return
+	record_type  := view.types[columns[0].type_id].element_type
+	record_size  := view.types[record_type].size
+	index_layout := &view.types[view.types[columns[1].type_id].element_type]
+	if index_layout.kind != .Struct || index_layout.field_count != 2 do return {}, false
+	index_fields := view.fields[index_layout.first_field:index_layout.first_field + 2]
+
+	// Prefix sums assign positions by kind. The index and each group use type ID order.
+	positions: [Type_Kind]u32
+	start := u32(0)
+
+	for count, kind in types.counts_by_kind {
+		positions[kind] = start
+		start += count
+	}
+
+	index_offset := u32(0)
+
+	for used, id in marked {
+		if !used do continue
+		kind     := view.types[id].kind
+		position := positions[kind]
+		positions[kind] += 1
+		descriptor_scalar(view, index, index_offset, &index_fields[0], u64(id))
+		descriptor_scalar(view, index, index_offset, &index_fields[1], u64(position))
+		index_offset  += index_layout.size
+		work[position] = Type_Id(id)
+	}
+
+	// Append relocations in storage order to avoid inserting into the record array.
+	for id, position in work[:types.count] {
+		descriptor := type_descriptor_object(view, record_type, id) or_return
+		record     := Comptime_Value {kind = .Object, type_id = record_type, object_id = descriptor}
+		if !constant_object_write_value(view, records, u32(position) * record_size, record_type, record) do return {}, false
+	}
+
+	return {kind = .Object, type_id = table_type, object_id = object}, true
+}

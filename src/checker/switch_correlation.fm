@@ -1,0 +1,436 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+
+// Only prove the absence of writes. A skipped write must preserve even an
+// unknown incoming environment, including its loop sources and projections.
+Switch_Unchanged :: enum u8 { Neither, Match, Miss, Both }
+
+Closure_Sequence :: struct {
+	declarations, previous, start: u32,
+	owner: ^Body_Checker,
+	file:  File_Id,
+	initializer, selection: u32,
+}
+
+// Only a root operand can read the subject before any sibling has run.
+@(private = "file")
+sequence_switch :: proc(f: ^Source_File, node: u32) -> u32 {
+	statement := f.ast.nodes[node]
+	operand: u32
+	#partial switch statement.kind {
+	case .Stmt_Switch: return node
+	case .Stmt_Return: operand = statement.a
+	case .Stmt_Var_Decl:
+		if f.ast.nodes[statement.a].next != parser.NO_NODE || statement.flags & (parser.NODE_FLAG_STATIC | parser.NODE_FLAG_THREAD_LOCAL) != 0 do return parser.NO_NODE
+		operand = statement.c
+	}
+	if operand == parser.NO_NODE || f.ast.nodes[operand].kind != .Expr_Switch || f.ast.nodes[operand].next != parser.NO_NODE do return parser.NO_NODE
+	return operand
+}
+
+// Keep only the adjacent statements. A call, an assignment or a scope change
+// between a declaration and a test can invalidate every saved relation.
+check_sequence_statement :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence) #expand {
+	start     := bc.closure_journal.count
+	failures  := body_failure_count(bc)
+	recording := bc.closure_defer_recording
+	before    := recording.steps.count if recording != nil else 0
+	f         := bc.program.files[bc.file_index]
+	saved     := bc.closure_sequence
+	if sequence.initializer != parser.NO_NODE {
+		sequence.selection  = sequence_switch(f, node)
+		bc.closure_sequence = sequence
+	}
+	check_stmt(bc, node, sequence)
+	bc.closure_sequence = saved
+	statement        := f.ast.nodes[node]
+	sequence.previous = parser.NO_NODE
+	sequence.initializer = parser.NO_NODE
+	if failures == body_failure_count(bc) && !bc.hit_polymorphic_call && !bc.program.parallel_abort {
+		// A store that leaves the current binding unchanged can change it at replay.
+		if statement.kind == .Stmt_If && (bc.closure_journal.count != start ||
+			(recording != nil && recording.owner == bc && recording.last_assignment > before)) {
+			sequence.previous = node
+			sequence.start    = start
+		}
+		if statement.kind == .Stmt_Var_Decl && statement.c != parser.NO_NODE && f.ast.nodes[statement.a].next == parser.NO_NODE &&
+		f.ast.nodes[statement.c].next == parser.NO_NODE && statement.flags & (parser.NODE_FLAG_STATIC | parser.NODE_FLAG_THREAD_LOCAL) == 0 {
+			source  := f.ast.nodes[statement.c]
+			type_id := f.node_types[statement.a]
+			if recording != nil && recording.owner == bc && type_id != TYPE_INVALID && bc.program.types[type_id].kind == .Union {
+				sequence.owner       = bc
+				sequence.file        = bc.file_index
+				sequence.initializer = node
+			}
+			copy    := type_id == TYPE_BOOL && source.kind == .Expr_Ident && test_symbol(bc, statement.c) != 0
+			address := type_id != TYPE_INVALID && bc.program.types[type_id].kind == .Pointer &&
+			bc.program.types[type_id].element_type == TYPE_BOOL && source.kind == .Expr_Unary &&
+			f.ast.tokens[source.token].kind == .Ampersand && f.ast.nodes[source.a].kind == .Expr_Ident && test_symbol(bc, source.a) != 0
+			if copy || address {
+				if sequence.declarations == parser.NO_NODE do sequence.declarations = node
+				return
+			}
+		}
+	}
+	sequence.declarations = parser.NO_NODE
+}
+
+switch_finish_alternative :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, start: u32, unchanged: Switch_Unchanged, matched: bool) {
+	if unchanged == .Both do closure_restore_arm(bc, start, false)
+	if !matched do return
+	branches.arm += 1
+	if unchanged == .Miss {
+		closure_restore_arm(bc, start, false)
+	} else if unchanged == .Match {
+		// The journal interval starts after the successful edge.
+		for &change in bc.closure_journal.items[start:bc.closure_journal.count] do change.arm = branches.arm
+	}
+}
+
+switch_finish_guard :: proc(bc: ^Body_Checker, start: u32, unchanged: Switch_Unchanged,
+	matches: ^collections.Stack(Switch_Write), limit: u32) -> bool {
+	if unchanged == .Miss do closure_restore_arm(bc, start, false)
+	if unchanged != .Match && unchanged != .Both do return !closure_transfer_refused(bc)
+
+	// Override the saved match in reverse order. The miss keeps the checked bindings.
+	for index := bc.closure_journal.count; index > start; {
+		index  -= 1
+		change := bc.closure_journal.items[index]
+		if change.local >= limit do continue
+		value := Closure_Switch_Value {holds = change.previous, depth = change.previous_depth,
+			sources = change.previous_sources, storage = change.previous_storage}
+		if !collections.stack_push(matches, Switch_Write { change.local, value }) {
+			storage_error(bc.program, bc.file_index, bc.closure_branches.token, "the checker cannot store the bindings of a switch guard", "E5004")
+			return false
+		}
+	}
+
+	if unchanged == .Both do closure_restore_arm(bc, start, false)
+	return !closure_transfer_refused(bc)
+}
+
+@(private = "file")
+Test_Constant :: struct {
+	value: u64,
+	known: bool,
+	origin, target: u32,
+	inverted:       bool,
+}
+
+@(private = "file")
+Test_Fact :: struct {
+	symbol, previous: u32,
+	constant:         Test_Constant,
+	assumption:       bool,
+}
+
+@(private = "file")
+Test_Path :: struct {
+	live:   bool,
+	facts:  u32,
+	result: Test_Constant,
+}
+
+// Slot zero has executed no closure assignment. Slot one has executed at least one.
+@(private = "file")
+Test_Paths :: [2]Test_Path
+
+@(private = "file")
+Test_Action :: enum u8 { Visit, Sequence, Store, Split, Alternative, Join, Negate }
+
+@(private = "file")
+Test_Work :: struct {
+	action: Test_Action,
+	node:   u32,
+	saved:  Test_Paths,
+}
+
+@(private = "file")
+Test_Proof :: struct {
+	checker:   ^Body_Checker,
+	paths:     Test_Paths,
+	facts:     collections.Stack(Test_Fact),
+	work:      collections.Stack(Test_Work),
+	subject:   u32,
+	stop:      u32,
+	saw_write: bool,
+}
+
+@(private = "file")
+test_join_path :: proc(left, right: Test_Path) -> Test_Path {
+	if !left.live do return right
+	if !right.live do return left
+	joined := Test_Path {live = true}
+	if left.facts == right.facts do joined.facts = left.facts
+	if left.result.known && right.result.known && left.result.value == right.result.value do joined.result = left.result
+	return joined
+}
+
+@(private = "file")
+test_constant :: proc(proof: ^Test_Proof, path: Test_Path, symbol: u32, assumption := false) -> Test_Constant {
+	for index := path.facts; index != 0; {
+		fact := proof.facts.items[index - 1]
+		if fact.symbol == symbol && fact.assumption == assumption do return fact.constant
+		index = fact.previous
+	}
+
+	if assumption do return {}
+	return {origin = symbol}
+}
+
+@(private = "file")
+test_bind :: proc(proof: ^Test_Proof, path: ^Test_Path, symbol: u32, constant: Test_Constant, assumption := false) -> bool {
+	if !path.live do return true
+	if !collections.stack_push(&proof.facts, Test_Fact { .symbol, previous = path.facts, .constant, .assumption }) do return false
+	path.facts = proof.facts.count
+	return true
+}
+
+@(private = "file")
+test_symbol :: proc(bc: ^Body_Checker, node: u32) -> u32 {
+	f      := bc.program.files[bc.file_index]
+	symbol := f.node_symbols[node]
+	if symbol < LOCAL_SYMBOL_BASE || symbol - LOCAL_SYMBOL_BASE >= bc.program.local_count do return 0
+	local := &bc.program.locals[symbol - LOCAL_SYMBOL_BASE]
+	if local.is_ref || local.is_soa_ref || local.static_symbol != 0 || .Capture_Reference in local.flags do return 0
+	return symbol
+}
+
+@(private = "file")
+test_split :: proc(proof: ^Test_Proof, node: parser.Ast_Node) -> bool {
+	bc        := proof.checker
+	f         := bc.program.files[bc.file_index]
+	condition := f.ast.nodes[node.a]
+	first, second := node.b, node.c
+	positive      := true
+	if node.kind == .Expr_Binary {
+		positive = f.ast.tokens[node.token].kind == .Logical_And
+		second   = parser.NO_NODE
+	}
+	other := proof.paths
+
+	for &path, index in proof.paths {
+		if !path.live do continue
+		alternate := &other[index]
+		if path.result.known {
+			path.live      = (path.result.value != 0) == positive
+			alternate.live = !path.live
+		}
+		// Copies denote the original value even after the source slot changes.
+		origin     := path.result.origin
+		asserted   := positive != path.result.inverted
+		path.result = {value = u64(positive), known = true}
+		alternate.result = {value = u64(!positive), known = true}
+		if origin != 0 {
+			if !test_bind(proof, &path, origin, { value = u64(asserted), known = true }, true) ||
+			!test_bind(proof, alternate, origin, {value = u64(!asserted), known = true}, true) do return false
+		} else if condition.kind == .Expr_Binary && f.ast.tokens[condition.token].kind == .Equal_Equal {
+			// Visit accepts equality only between an int local and a literal.
+			value, valid := lexer.parse_integer_literal(node_tok_text(bc.program, bc.file_index, f.ast.nodes[condition.b].token))
+			equal        := &path if positive else alternate
+			if !valid || !test_bind(proof, equal, test_symbol(bc, condition.a), { .value, known = true }) do return false
+		}
+	}
+
+	return collections.stack_push(&proof.work, Test_Work {.Alternative, second, other}) &&
+	collections.stack_push(&proof.work, Test_Work {action = .Visit, node = first})
+}
+
+@(private = "file")
+test_visit :: proc(proof: ^Test_Proof, index: u32, node: parser.Ast_Node) -> bool {
+	bc   := proof.checker
+	p    := bc.program
+	f    := p.files[bc.file_index]
+	work := &proof.work
+	#partial switch node.kind {
+	case .Stmt_Block:
+		return collections.stack_push(work, Test_Work {action = .Sequence, node = node.a})
+	case .Stmt_Return, .Stmt_Break, .Stmt_Continue:
+		// The checker has already sent the bindings to the exit.
+		proof.paths = {}
+	case .Expr_Block:
+		return collections.stack_push(work, Test_Work {action = .Visit, node = node.b}) &&
+		collections.stack_push(work, Test_Work {action = .Visit, node = node.a})
+	case .Stmt_Var_Decl, .Stmt_Assign:
+		source := node.c
+		if node.kind == .Stmt_Assign {
+			if f.ast.tokens[node.token].kind != .Assign ||
+			(f.ast.nodes[node.a].kind != .Expr_Ident && f.ast.nodes[node.a].kind != .Expr_Deref) do return false
+			// A pointer reassignment in the right operand can change a pending destination.
+			if p.types[f.node_types[node.a]].kind == .Pointer do return false
+			source = node.b
+		} else if node.flags & (parser.NODE_FLAG_STATIC | parser.NODE_FLAG_THREAD_LOCAL) != 0 do return false
+		if source == parser.NO_NODE || f.ast.nodes[source].next != parser.NO_NODE || f.ast.nodes[node.a].next != parser.NO_NODE do return false
+		return collections.stack_push(work, Test_Work {action = .Store, node = node.a}) &&
+		collections.stack_push(work, Test_Work {action = .Visit, node = source})
+	case .Stmt_If, .Expr_Ternary, .Expr_Binary:
+		if node.kind == .Stmt_If && node.d != parser.NO_NODE do return false
+		if node.kind == .Expr_Ternary && node.flags & parser.NODE_FLAG_WHEN != 0 do return false
+		if node.kind == .Expr_Binary {
+			if f.node_symbols[index] != 0 do return false
+			operator := f.ast.tokens[node.token].kind
+			if operator == .Equal_Equal {
+				if f.ast.nodes[node.a].kind != .Expr_Ident || f.node_types[node.a] != TYPE_INT ||
+				test_symbol(bc, node.a) == 0 || f.ast.nodes[node.b].kind != .Expr_Int do return false
+
+				for &path in proof.paths do path.result = {}
+
+				return true
+			}
+			if operator != .Logical_And && operator != .Logical_Or do return false
+		}
+		return collections.stack_push(work, Test_Work {action = .Split, node = index}) &&
+		collections.stack_push(work, Test_Work {action = .Visit, node = node.a})
+	case .Expr_Unary:
+		if f.ast.tokens[node.token].kind == .Ampersand {
+			if f.ast.nodes[node.a].kind != .Expr_Ident || f.node_types[node.a] != TYPE_BOOL || f.node_symbols[index] != 0 do return false
+			target := test_symbol(bc, node.a)
+			if target == 0 do return false
+
+			for &path in proof.paths do path.result = { .target }
+
+			return true
+		}
+		if f.node_symbols[index] != 0 || f.ast.tokens[node.token].kind != .Bang do return false
+		return collections.stack_push(work, Test_Work {action = .Negate, node = index}) &&
+		collections.stack_push(work, Test_Work {action = .Visit, node = node.a})
+	case .Expr_Ident, .Expr_Deref:
+		for &path in proof.paths {
+			if !path.live do continue
+			symbol := test_place(proof, path, index)
+			if symbol == 0 do return false
+			path.result = test_constant(proof, path, symbol)
+			if path.result.origin != 0 {
+				truth := test_constant(proof, path, path.result.origin, true)
+				if truth.known do path.result = { known = true, value = truth.value ~ u64(path.result.inverted) }
+			}
+		}
+	case .Expr_Int:
+		value, valid := lexer.parse_integer_literal(node_tok_text(p, bc.file_index, node.token))
+		if !valid do return false
+
+		for &path in proof.paths do path.result = { .value, known = true }
+	case .Expr_Bool:
+		for &path in proof.paths do path.result = { value = u64(f.ast.tokens[node.token].kind == .Keyword_True), known = true }
+	case .Expr_Proc_Lit:
+		for &path in proof.paths do path.result = {}
+	case:
+		// A call or an unknown mutation invalidates the proof.
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+test_place :: proc(proof: ^Test_Proof, path: Test_Path, node: u32) -> u32 {
+	bc := proof.checker
+	f  := bc.program.files[bc.file_index]
+	if f.ast.nodes[node].kind != .Expr_Deref do return test_symbol(bc, node)
+	operand := f.ast.nodes[node].a
+	if f.ast.nodes[operand].kind != .Expr_Ident || f.node_types[node] != TYPE_BOOL do return 0
+	pointer := test_symbol(bc, operand)
+	if pointer == 0 do return 0
+	return test_constant(proof, path, pointer).target
+}
+
+@(private = "file")
+test_step :: proc(proof: ^Test_Proof, item: Test_Work) -> bool {
+	bc   := proof.checker
+	p    := bc.program
+	f    := p.files[bc.file_index]
+	work := &proof.work
+	switch item.action {
+	case .Visit:
+		if item.node != parser.NO_NODE do return test_visit(proof, item.node, f.ast.nodes[item.node])
+	case .Sequence:
+		if item.node == parser.NO_NODE || item.node == proof.stop do return true
+		return collections.stack_push(work, Test_Work {action = .Sequence, node = f.ast.nodes[item.node].next}) &&
+		collections.stack_push(work, Test_Work {action = .Visit, node = item.node})
+	case .Store:
+		if f.ast.nodes[item.node].kind == .Expr_Deref {
+			for &path in proof.paths {
+				if !path.live do continue
+				target := test_place(proof, path, item.node)
+				if target == 0 || !test_bind(proof, &path, target, path.result) do return false
+			}
+
+			return true
+		}
+		symbol := test_symbol(bc, item.node)
+		if symbol == 0 || symbol == proof.subject do return false
+		type_id := p.locals[symbol - LOCAL_SYMBOL_BASE].type_id
+		if p.types[type_id].kind == .Closure {
+			proof.saw_write = true
+			proof.paths[1]  = test_join_path(proof.paths[0], proof.paths[1])
+			proof.paths[0]  = {}
+		} else {
+			pointer := p.types[type_id].kind == .Pointer && p.types[type_id].element_type == TYPE_BOOL
+			if !pointer && type_id != TYPE_BOOL && type_id != TYPE_INT do return false
+
+			for &path in proof.paths {
+				if path.live && pointer && path.result.target == 0 do return false
+				if !test_bind(proof, &path, symbol, path.result) do return false
+			}
+		}
+	case .Split:
+		return test_split(proof, f.ast.nodes[item.node])
+	case .Alternative:
+		if !collections.stack_push(work, Test_Work { action = .Join, saved = proof.paths }) do return false
+		proof.paths = item.saved
+		return collections.stack_push(work, Test_Work {action = .Visit, node = item.node})
+	case .Join:
+		for &path, index in proof.paths do path = test_join_path(path, item.saved[index])
+	case .Negate:
+		for &path in proof.paths {
+			path.result.value    = u64(path.result.value == 0)
+			path.result.inverted = !path.result.inverted
+		}
+	}
+	return true
+}
+
+switch_unchanged :: proc(bc: ^Body_Checker, node: u32, subject := parser.NO_NODE, preceding := parser.NO_NODE,
+	stop := parser.NO_NODE, boolean := parser.NO_NODE, literal := parser.NO_NODE) -> Switch_Unchanged {
+	p := bc.program
+	f := p.files[bc.file_index]
+	if p.parallel_abort || p.table_full || bc.hit_polymorphic_call do return .Neither
+	proof := Test_Proof {checker = bc, work = walk_stack_make([]Test_Work {}), facts = walk_stack_make([]Test_Fact {})}
+	defer collections.stack_release(&proof.work)
+	defer collections.stack_release(&proof.facts)
+	if subject != parser.NO_NODE {
+		if f.ast.nodes[subject].kind != .Expr_Ident || f.node_types[subject] != TYPE_INT do return .Neither
+		proof.subject = test_symbol(bc, subject)
+		if proof.subject == 0 do return .Neither
+	}
+	proof.paths[0].live = true
+	if boolean != parser.NO_NODE && literal != parser.NO_NODE && f.ast.nodes[boolean].kind == .Expr_Ident &&
+	f.node_types[boolean] == TYPE_BOOL && f.ast.nodes[literal].kind == .Expr_Bool && f.ast.nodes[literal].next == parser.NO_NODE {
+		symbol := test_symbol(bc, boolean)
+		value  := u64(f.ast.tokens[f.ast.nodes[literal].token].kind == .Keyword_True)
+		if symbol != 0 && !test_bind(&proof, &proof.paths[0], symbol, { .value, known = true }) do return .Neither
+	}
+	if !collections.stack_push(&proof.work, Test_Work { action = .Visit, .node }) do return .Neither
+	if preceding != parser.NO_NODE {
+		proof.stop = stop
+		action    := Test_Action.Visit if stop == parser.NO_NODE else .Sequence
+		if !collections.stack_push(&proof.work, Test_Work { .action, node = preceding }) do return .Neither
+	}
+
+	for proof.work.count != 0 {
+		proof.work.count -= 1
+		item := proof.work.items[proof.work.count]
+		if !test_step(&proof, item) do return .Neither
+	}
+
+	written := proof.paths[1]
+	if !proof.saw_write do return .Neither
+	if !written.live do return .Both
+	if !written.result.known do return .Neither
+	expected := Test_Constant {value = 1, known = true}
+	if proof.subject != 0 do expected = test_constant(&proof, written, proof.subject)
+	if !expected.known do return .Neither
+	return .Miss if written.result.value == expected.value else .Match
+}

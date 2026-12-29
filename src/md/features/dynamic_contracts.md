@@ -42,7 +42,22 @@ A static closure adapter checks before forwarding to a contextless procedure tha
 Reject conversions that add or remove a procedure's implicit context without an adapter.
 The check also compares callable types in corresponding parameters and results.
 A converted outer procedure does not adapt the callback values that pass through it.
-Forwarding multiple results preserves their types. Destructure the results to adapt a callback separately.
+An explicit conversion between callable types cannot promise `-> !` for a procedure that can return.
+Check the callback actually passed to the callee and the callback returned to the caller.
+These directions are opposite. A procedure that accepts a terminating callback cannot take an arbitrary callback through a cast.
+Compare each ordered pair of underlying callable types once per conversion. Two fields can name the same pair.
+Check the field wrappers before unwrapping them. An earlier visit to the reverse pair proves nothing about this direction.
+Depth alone cannot establish a change of convention. Keep the work list outside the host stack.
+Use the same walk to prove the invariant shape required by assignment. In this mode, each nested callable
+must keep its representation and flags. Compare its signature once instead of running two recursive assignments.
+Keep the work list and the visited pairs local to one proof. A leaf assignment can complete a record layout
+and check a default expression that starts another proof.
+If the work list or the map of visited pairs cannot grow, stop the conversion.
+A probe rolls back its changes and preserves the storage diagnostic. A worker discards its partial check.
+If the coordinator cannot complete the check because storage runs out, it reports E5004.
+Forgetting the promise is safe. A cast between plain procedures does not prove that the argument and result
+layouts match. A closure conversion must prove its shape, and a cast to a plain procedure cannot keep the environment.
+A forwarded tuple cannot adapt a procedure to a closure. Destructure the results to adapt a callback separately.
 Use a contextless slot when every caller needs only that interface, as for the checker's timing clock.
 These checks use the declared types on both sides of a conversion.
 Opaque values from foreign dispatch, raw pointers and untyped storage carry no proof about the target's convention or effects.

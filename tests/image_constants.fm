@@ -1,0 +1,437 @@
+#module image_constants_test
+
+#import "base:target"
+#import "std:bytes"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+#import "formula:backend"
+#import "formula:backend/amd64"
+#import "formula:backend/wasm"
+#import "formula:checker"
+#import "formula:codegen"
+#import "formula:ir"
+
+SOURCE :: `#module app
+Pair :: struct { label: string, result: typeid }
+NAMES :: [2]string {"alpha", "beta"}
+IDENTITIES :: [1]typeid {Pair}
+item := Pair { label = "static initializer", result = Pair }
+saved := #run Pair { label = "checked object", result = Pair }
+#add_context pair: Pair = Pair { label = "context initializer", result = Pair }
+resource := #load("payload.txt")
+
+@(init) include_api :: proc() { _ = api() }
+
+@(export) api :: proc() -> int {
+    info := type_info(item.result)
+    return len(info.fields) + len(NAMES[0]) + int(IDENTITIES[0] == item.result) +
+        len(context_default().pair.label) + len(resource) + len(saved.label)
+}
+`
+
+@(private)
+check_source :: proc(program: ^checker.Program, table: ^checker.Source_Table, machine: ^backend.Machine) -> bool {
+	program.machine       = machine
+	program.target_os     = "Linux"
+	program.thread_count  = 1
+	program.demand_driven = true
+	return checker.source_table_bind(program, table) && checker.load_program(program, "app") && checker.check_program(program)
+}
+
+@(test)
+static_view_leaves_body_to_owner :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(64 << 20)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	source :: `#module app
+Callback :: proc [..]() -> int
+cleanup :: proc(callback: Callback) -> Callback {
+    defer { defer { callback() } }
+    return callback
+}
+`
+	files := checker.Source_Override.[{path = "app/main.fm", .source}]
+	table := checker.Source_Table {files = files[:]}
+	program.thread_count = 1
+	if !testing.expect(test, checker.source_table_bind(&program, &table) && checker.load_program(&program, "app") && checker.prepare_analysis(&program)) do return
+	checker.register_declarations(&program)
+	checker.prepare_declarations(&program)
+	checker.resolve_declarations(&program, 1)
+	symbol := checker.lookup_module_symbol(&program, 0, "cleanup")
+	if !testing.expect(test, symbol != 0 && program.error_count == 0) do return
+	entry := &program.symbols[symbol]
+	if !testing.expect(test, !entry.checked && entry.kind_data.procedure.closure_body == nil) do return
+
+	locals := program.local_count
+	buffer: [128]u8
+	header := os.heap_allocator()
+
+	for refuse in [false, true] {
+		image := memory.arena_make(buffer[:])
+		view  := checker.image_program_view(&program, &image, header)
+		if !testing.expect(test, view != nil) do return
+		defer checker.image_program_view_destroy(view, header)
+		if refuse {
+			_, stored := checker.constant_object_new(view, 129, 1)
+			if !testing.expect(test, !stored && view.static_storage_refusal != "") do return
+		}
+		before := view.static_storage_refusal
+		checker.check_single_proc_body(view, symbol)
+		testing.expect_value(test, view.static_storage_refusal, before)
+		testing.expect_value(test, view.local_count, locals)
+		testing.expect(test, !entry.checked && entry.kind_data.procedure.closure_body == nil)
+	}
+
+	checker.check_single_proc_body(&program, symbol)
+	testing.expect(test, program.local_count > locals && program.error_count == 0)
+	testing.expect(test, entry.checked && !entry.body_check_failed && entry.kind_data.procedure.closure_body != nil)
+}
+
+@(test)
+image_keeps_the_probe_free_list_private :: proc(t: ^testing.T) {
+	arena, reserved := os.arena_reserve(64 << 20)
+	if !testing.expect(t, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(t, created) do return
+	defer checker.program_destroy(&program)
+	// Released probe values can precede a permanent value in the borrowed table.
+	first := checker.comptime_value_add(&program, 3)
+	if !testing.expect(t, first != 0) do return
+	program.free_probe_value = first
+	program.comptime_values[first].int_val = i64(first + 1)
+	program.comptime_values[first + 2]     = {kind = .Int, type_id = checker.TYPE_INT, int_val = 42}
+	owner_change: checker.Probe_Change
+	program.probe_change_free = &owner_change
+	header := os.heap_allocator()
+	view   := checker.image_program_view(&program, &arena, header)
+	if !testing.expect(t, view != nil) do return
+	defer checker.image_program_view_destroy(view, header)
+	committed := checker.comptime_commit_value(view, {kind = .Int, type_id = checker.TYPE_INT, int_val = 7})
+	testing.expect_value(t, committed, first + 3)
+	testing.expect(t, view.probe_change_free == nil && program.probe_change_free == &owner_change)
+	if !testing.expect_value(t, program.comptime_values[first].int_val, i64(first + 1)) do return
+	testing.expect_value(t, program.comptime_values[first + 2].int_val, i64(42))
+	testing.expect_value(t, checker.comptime_value_add(&program), first)
+	testing.expect_value(t, checker.comptime_value_add(&program), first + 1)
+}
+
+@(test)
+test_reused_checked_constants :: proc(t: ^testing.T) {
+	previous         := checker.run_on_ir
+	checker.run_on_ir = ir.interpret_run
+	defer checker.run_on_ir = previous
+	checked, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(t, reserved) do return
+	defer os.arena_release(checked)
+	images, image_reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(t, image_reserved) do return
+	defer os.arena_release(images)
+
+	for purpose in codegen.Image_Purpose.[.Executable, .Workspace, .Object, .Module] {
+		program, created := checker.program_create(&checked)
+		if !testing.expect(t, created) do return
+		defer checker.program_destroy(&program)
+		machine := amd64.machine_make(.X86_64)
+		files := checker.Source_Override.[
+			{path = "app/main.fm", source = SOURCE},
+			{path = "app/payload.txt", source = "resource payload"},
+		]
+		table := checker.Source_Table {files = files[:]}
+		ready := check_source(&program, &table, &machine)
+		if !testing.expect(t, ready, checker.program_error_text(&program, false)) do return
+		objects        := program.constant_objects
+		object_count   := program.constant_object_count
+		typeids        := program.constant_typeids
+		typeid\ _count := program.constant_typeid_count
+		value\  _count := program.comptime_value_count
+		initial        := memory.arena_mark(&images)
+		defer memory.arena_reset(&images, initial)
+		reference: []u8
+		checked_used := 0
+
+		for attempt in 0..<12 {
+			program.thread_count = 1 if attempt % 2 == 0 else 16
+			mark   := memory.arena_mark(&images)
+			result := codegen.compile_image(&images, &program, !target.DEBUG, false, purpose)
+			if !testing.expect(t, result.ok, checker.program_error_text(&program, false)) do return
+			if attempt == 0 {
+				reference = result.image
+
+				for text in string.["alpha", "static initializer", "resource payload", "checked object", "Pair"] {
+					testing.expect(t, bytes.index(reference, transmute([]u8) text) >= 0, text)
+				}
+
+				if purpose == .Module {
+					testing.expect(t, bytes.index(reference, transmute([]u8) "context initializer") >= 0)
+				}
+			} else {
+				testing.expect(t, memory.bytes_equal(reference, result.image), "repeated images must match")
+				memory.arena_reset(&images, mark)
+			}
+			if !testing.expect_value(t, program.constant_object_count, object_count) do return
+			if !testing.expect_value(t, program.constant_typeid_count, typeid_count) do return
+			testing.expect_value(t, program.comptime_value_count, value_count)
+			testing.expect(t, raw_data(program.constant_objects) == raw_data(objects))
+			testing.expect(t, raw_data(program.constant_typeids) == raw_data(typeids))
+			// A lowering pass can prepare line tables on its first use.
+			if attempt == 0 do checked_used = checked.used
+			else do testing.expect_value(t, checked.used, checked_used)
+		}
+	}
+}
+
+@(test)
+test_image_constant_storage_refusals :: proc(t: ^testing.T) {
+	checked, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(t, reserved) do return
+	defer os.arena_release(checked)
+	program, created := checker.program_create(&checked)
+	if !testing.expect(t, created) do return
+	defer checker.program_destroy(&program)
+	machine := amd64.machine_make(.X86_64)
+	source :: `#module app
+Pair :: struct { value: int }
+NAMES :: [2]string {"alpha", "beta"}
+IDENTITIES :: [1]typeid {Pair}
+main :: proc() -> int { return len(NAMES[0]) + int(type_info(IDENTITIES[0]) != nil) }
+`
+	files := checker.Source_Override.[{path = "app/main.fm", .source}]
+	table := checker.Source_Table {files = files[:]}
+	ready := check_source(&program, &table, &machine)
+	if !testing.expect(t, ready, checker.program_error_text(&program, false)) do return
+	borrowed, stored := checker.constant_object_from_bytes(&program, transmute([]u8) "checked", 1)
+	if !testing.expect(t, stored) do return
+	object_count := program.constant_object_count
+	typeid_count := program.constant_typeid_count
+	names        := checker.lookup_module_symbol(&program, 0, "NAMES")
+	identities   := checker.lookup_module_symbol(&program, 0, "IDENTITIES")
+	descriptors  := checker.lookup_module_symbol(&program, program.prelude_module, "type_descriptors")
+	if !testing.expect(t, names != 0 && identities != 0 && descriptors != 0) do return
+	descriptor_type  := program.types[program.fields[program.types[program.symbols[descriptors].type_id].first_field].type_id].element_type
+	array\    _type  := program.symbols[names].type_id
+	header_allocator := os.heap_allocator()
+	absent: memory.Arena
+	denied := memory.arena_allocator(&absent)
+	byte_buffer: [1024]u64
+	buffer      := memory.slice_to_bytes(byte_buffer[:])
+	image_bytes := memory.arena_make(buffer)
+	declined    := checker.image_program_view(&program, &image_bytes, denied)
+	checker.image_program_view_destroy(declined, denied)
+	if !testing.expect(t, declined == nil, "refuse the image view before it borrows any tables") do return
+
+	Refusal :: enum { Bytes, String_Bytes, Objects, Typeids, Descriptor_Name }
+
+	for shortage in Refusal {
+		image_bytes = memory.arena_make(buffer)
+		if shortage == .Bytes do image_bytes = memory.arena_make(buffer[:4])
+		if shortage == .String_Bytes do image_bytes = memory.arena_make(buffer[:program.types[array_type].size])
+		if shortage == .Descriptor_Name {
+			layout     := program.types[descriptor_type]
+			image_bytes = memory.arena_make(buffer[:layout.size])
+		}
+		constants := checker.image_program_view(&program, &image_bytes, header_allocator)
+		if !testing.expect(t, constants != nil) do return
+		defer checker.image_program_view_destroy(constants, header_allocator)
+		backend_storage: [4096]u8
+		scratch   := memory.arena_make(backend_storage[:])
+		generator := backend.Codegen {program = &program, arena = &scratch, constant_view = constants}
+		before    := program.diagnostic_count
+		message   := "the checker cannot store the constant object"
+		if shortage == .Objects || shortage == .Typeids do constants.auxiliary_arena = memory.growing_arena_make(denied)
+		if shortage == .Typeids {
+			// Leave room for the aggregate object but no room for its type ID.
+			entries: [64]checker.Constant_Object
+			if !testing.expect(t, int(object_count) < len(entries)) do return
+			_ = copy(entries[:], constants.constant_objects)
+			constants.constant_objects = entries[:]
+			testing.expect(t, !backend.emit_constant_array_rodata(&generator, identities))
+			message = "the checker cannot store the types of constant objects"
+		} else if shortage == .Descriptor_Name {
+			_, emitted := checker.type_descriptor_object(constants, descriptor_type, array_type)
+			testing.expect(t, !emitted && !backend.image_constants_kept(&generator))
+			message = "the image cannot store the type descriptor name"
+		} else {
+			testing.expect(t, !backend.emit_constant_array_rodata(&generator, names))
+			if shortage == .String_Bytes do message = "the checker cannot store the constant string"
+		}
+		if testing.expect_value(t, program.diagnostic_count, before + 1) {
+			testing.expect_value(t, program.diagnostics[before].rule_id, "E5004")
+			testing.expect_value(t, program.diagnostics[before].message, message)
+		}
+		testing.expect_value(t, program.constant_object_count, object_count)
+		testing.expect_value(t, program.constant_typeid_count, typeid_count)
+		testing.expect(t, memory.bytes_equal(program.constant_objects[borrowed].bytes, transmute([]u8) "checked"))
+	}
+
+	typeids    := program.constant_typeids
+	objects    := program.constant_objects
+	values     := program.comptime_value_count
+	table_type := program.symbols[descriptors].type_id
+	roots      := checker.Type_Id.[checker.TYPE_INT]
+	scratch_storage: [4096]u8
+	saved_mode := program.codegen_mode
+	defer program.codegen_mode = saved_mode
+	Descriptor_Storage :: enum { Scratch, Private, Complete }
+
+	for mode in checker.Codegen_Mode.[.None, .Image] {
+		program.codegen_mode = mode
+
+		for stage in Descriptor_Storage {
+			image_bytes := memory.arena_make(buffer[:4] if stage == .Private else buffer)
+			scratch     := memory.arena_make(scratch_storage[:64] if stage == .Scratch else scratch_storage[:])
+			constants   := checker.image_program_view(&program, &image_bytes, header_allocator)
+			if !testing.expect(t, constants != nil) do return
+			defer checker.image_program_view_destroy(constants, header_allocator)
+			errors, diagnostics := program.error_count, program.diagnostic_count
+			value, built        := backend.image_type_descriptor_table(&program, constants, &scratch, table_type, roots[:])
+			testing.expect_value(t, program.codegen_mode, mode)
+			testing.expect_value(t, constants.codegen_mode, checker.Codegen_Mode.Static_Data)
+			testing.expect(t, len(program.static_storage_refusal) == 0)
+			testing.expect_value(t, len(constants.static_storage_refusal) != 0, stage == .Private)
+			if stage == .Complete {
+				testing.expect(t, built && value.kind == .Object && value.object_id >= object_count)
+				testing.expect_value(t, program.error_count, errors)
+				testing.expect_value(t, program.diagnostic_count, diagnostics)
+			} else {
+				testing.expect(t, !built && value.kind == .Invalid)
+				testing.expect_value(t, program.error_count, errors + 1)
+				if testing.expect_value(t, program.diagnostic_count, diagnostics + 1) {
+					rule    := "E5004" if stage == .Private else "E7048"
+					message := "the checker cannot store the constant object" if stage == .Private else "cannot emit the runtime type descriptors"
+					testing.expect_value(t, program.diagnostics[diagnostics].rule_id, rule)
+					testing.expect_value(t, program.diagnostics[diagnostics].message, message)
+				}
+			}
+			testing.expect_value(t, program.constant_object_count, object_count)
+			testing.expect_value(t, program.constant_typeid_count, typeid_count)
+			testing.expect_value(t, program.comptime_value_count, values)
+			testing.expect(t, raw_data(program.constant_objects) == raw_data(objects))
+			testing.expect(t, raw_data(program.constant_typeids) == raw_data(typeids))
+			testing.expect(t, memory.bytes_equal(program.constant_objects[borrowed].bytes, transmute([]u8) "checked"))
+		}
+	}
+}
+
+@(test)
+test_wasm_descriptor_diagnostics :: proc(t: ^testing.T) {
+	checked, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(t, reserved) do return
+	defer os.arena_release(checked)
+	program, created := checker.program_create(&checked)
+	if !testing.expect(t, created) do return
+	defer checker.program_destroy(&program)
+	machine := wasm.machine_make()
+	source :: `#module app
+Pair :: struct { value: int }
+@(export) inspect :: proc() -> int { return len(type_info(Pair).fields) }
+`
+	files := checker.Source_Override.[{path = "app/main.fm", .source}]
+	table := checker.Source_Table {files = files[:]}
+	if !testing.expect(t, check_source(&program, &table, &machine), checker.program_error_text(&program, false)) do return
+	descriptor := checker.lookup_module_symbol(&program, program.prelude_module, "type_descriptors")
+	if !testing.expect(t, descriptor != 0) do return
+	count := int(program.symbol_count)
+	reachable, marked  := memory.arena_allocate_slice(&checked, bool, count)
+	storage, allocated := memory.arena_allocate_bytes(&checked, 1 << 20, 16)
+	if !testing.expect(t, marked && allocated) do return
+	reachable[descriptor] = true
+	borrowed, stored     := checker.constant_object_from_bytes(&program, transmute([]u8) "checked", 1)
+	if !testing.expect(t, stored) do return
+	objects, typeids := program.constant_object_count, program.constant_typeid_count
+	object_table, typeid_table := raw_data(program.constant_objects), raw_data(program.constant_typeids)
+	values := program.comptime_value_count
+	mode   := program.codegen_mode
+
+	work := memory.arena_make(storage)
+	errors, diagnostics := program.error_count, program.diagnostic_count
+	output, compiled    := wasm.compile_bytes(&work, &program, reachable, !target.DEBUG)
+	if !testing.expect(t, compiled && len(output) > 8, checker.program_error_text(&program, false)) do return
+	output_length := len(output)
+	testing.expect_value(t, program.codegen_mode, mode)
+	testing.expect_value(t, program.error_count, errors)
+	testing.expect_value(t, program.diagnostic_count, diagnostics)
+
+	// Each retry cuts off the last successful arena allocation.
+	capacity := work.used - 1
+	saw_scratch, saw_addresses := false, false
+
+	for _ in 0..<256 {
+		if capacity < 0 || (saw_scratch && saw_addresses) do break
+		work = memory.arena_make(storage[:capacity])
+		output, compiled := wasm.compile_bytes(&work, &program, reachable, !target.DEBUG)
+		testing.expect(t, !compiled && len(output) == 0)
+		testing.expect_value(t, program.codegen_mode, mode)
+		testing.expect_value(t, program.error_count, errors + 1)
+		if testing.expect_value(t, program.diagnostic_count, diagnostics + 1) {
+			diagnostic := program.diagnostics[diagnostics]
+			if diagnostic.rule_id == "E7048" {
+				text := checker.program_error_text(&program, false)
+				testing.expect(t, bytes.index(transmute([]u8) text, transmute([]u8) "error[E7048]: cannot emit the runtime type descriptors") >= 0, text)
+				saw_scratch = true
+			}
+			addresses :: "bytes to the WASM constant object addresses"
+			if diagnostic.rule_id == "E7006" && bytes.index(transmute([]u8) diagnostic.message, transmute([]u8) addresses) >= 0 {
+				text := checker.program_error_text(&program, false)
+				testing.expect(t, bytes.index(transmute([]u8) text, transmute([]u8) "error[E7006]:") >= 0, text)
+				testing.expect(t, bytes.index(transmute([]u8) text, transmute([]u8) addresses) >= 0, text)
+				saw_addresses = true
+			}
+		}
+		testing.expect_value(t, program.constant_object_count, objects)
+		testing.expect_value(t, program.constant_typeid_count, typeids)
+		testing.expect_value(t, program.comptime_value_count, values)
+		testing.expect(t, raw_data(program.constant_objects) == object_table && raw_data(program.constant_typeids) == typeid_table)
+		testing.expect(t, memory.bytes_equal(program.constant_objects[borrowed].bytes, transmute([]u8) "checked"))
+		program.error_count, program.diagnostic_count = errors, diagnostics
+		capacity = work.used - 1
+	}
+
+	testing.expect(t, saw_scratch, "find the descriptor scratch refusal")
+	testing.expect(t, saw_addresses, "find the constant object address refusal")
+
+	work = memory.arena_make(storage)
+	output, compiled = wasm.compile_bytes(&work, &program, reachable, !target.DEBUG)
+	testing.expect(t, compiled, checker.program_error_text(&program, false))
+	testing.expect_value(t, len(output), output_length)
+	testing.expect_value(t, program.codegen_mode, mode)
+	testing.expect_value(t, program.error_count, errors)
+	testing.expect_value(t, program.diagnostic_count, diagnostics)
+	testing.expect_value(t, program.constant_object_count, objects)
+	testing.expect_value(t, program.constant_typeid_count, typeids)
+	testing.expect_value(t, program.comptime_value_count, values)
+	testing.expect(t, raw_data(program.constant_objects) == object_table && raw_data(program.constant_typeids) == typeid_table)
+	testing.expect(t, memory.bytes_equal(program.constant_objects[borrowed].bytes, transmute([]u8) "checked"))
+}
+
+@(test)
+test_initializer_that_needs_execution :: proc(t: ^testing.T) {
+	checked, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(t, reserved) do return
+	defer os.arena_release(checked)
+	images, image_reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(t, image_reserved) do return
+	defer os.arena_release(images)
+	program, created := checker.program_create(&checked)
+	if !testing.expect(t, created) do return
+	defer checker.program_destroy(&program)
+	machine := amd64.machine_make(.X86_64)
+	source :: `#module app
+compute :: proc() -> int { return 7 }
+value := compute()
+@(export) api :: proc() -> int { return value }
+`
+	files := checker.Source_Override.[{path = "app/main.fm", .source}]
+	table := checker.Source_Table {files = files[:]}
+	ready := check_source(&program, &table, &machine)
+	if !testing.expect(t, ready, checker.program_error_text(&program, false)) do return
+	output := codegen.compile_image(&images, &program, false, false, .Object)
+	testing.expect(t, !output.ok && len(output.image) == 0)
+	if testing.expect_value(t, program.diagnostic_count, u32(1)) {
+		testing.expect_value(t, program.diagnostics[0].rule_id, "E7096")
+	}
+}

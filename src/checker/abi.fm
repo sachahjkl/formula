@@ -5,6 +5,7 @@
 // rules, `#c_vararg`) and x86-64 code generation.
 
 #import "std:lang/parser"
+#import "std:slice"
 #import "std:sys/abi"
 
 MAX_ARGUMENT_REGISTERS :: abi.MAX_ARGUMENT_REGISTERS
@@ -356,11 +357,63 @@ abi_has_context :: proc(p: ^Program, abi_id: Abi_Id) -> bool {
 	return u32(abi_id) < p.abi_descriptor_count && p.abi_descriptors[abi_id].context_mode == .Implicit_Register
 }
 
+@(private = "file")
+abi_read_register_list :: proc(p: ^Program, file: File_Id, token: u32, convention, field: string, value: Comptime_Value, registers: []Abi_Register, architecture: Architecture, floating: bool) -> (count: u8, ok: bool) {
+	length, readable := constant_object_length(p, value)
+	if !readable {
+		program_error_named_two(p, file, token, "the convention ", convention, " field ", field, " must be a register slice or array", "E6163")
+		return 0, false
+	}
+	if length > u64(len(registers)) {
+		error_id := "E6164" if len(registers) == MAX_ARGUMENT_REGISTERS else "E6168"
+		program_error_named_two(p, file, token, "the convention ", convention, " field ", field, " exceeds the maximum register count", error_id)
+		return 0, false
+	}
+
+	for index in u64(0)..<length {
+		element, found := constant_object_index(p, value, index)
+		number         := element.int_val
+		valid := abi_float_register_valid(number) if floating else abi_general_register_valid(architecture, number)
+		if !found || element.kind != .Int || element.int_hi != 0 || !valid {
+			description := " must contain valid floating-point registers" if floating else " must contain valid general-purpose registers"
+			error_id    := "E6166" if floating else "E6165"
+			program_error_named_two(p, file, token, "the convention ", convention, " field ", field, description, error_id)
+			return 0, false
+		}
+		register := Abi_Register(number)
+		if slice.contains(registers[:index], register) {
+			program_error_named_two(p, file, token, "the convention ", convention, " field ", field, " contains a duplicate register", "E6188")
+			return 0, false
+		}
+		registers[index] = register
+	}
+
+	return u8(length), true
+}
+
+@(private = "file")
+abi_descriptor_context_conflict :: proc(descriptor: ^Abi_Descriptor) -> string {
+	if descriptor.architecture != .X86_64 || descriptor.context_mode != .Implicit_Register do return ""
+	if slice.contains(descriptor.integer_arguments[:descriptor.integer_argument_count], Abi_Register.R15) do return "integer_arguments"
+	if slice.contains(descriptor.integer_returns[:descriptor.integer_return_count], Abi_Register.R15) do return "integer_returns"
+	if descriptor.indirect_return_mode == .Dedicated_Register && descriptor.indirect_return_register == .R15 do return "indirect_return_register"
+	return ""
+}
+
+@(private)
+ABI_VARIADIC_VECTOR_COUNT :: Variadic_Arguments_Rule.SysV_Al_Xmm_Count
+
+@(private)
+abi_variadic_count_overlaps_arguments :: proc(descriptor: ^Abi_Descriptor) -> bool {
+	return slice.contains(descriptor.integer_arguments[:descriptor.integer_argument_count], Abi_Register.Rax)
+}
+
 // Evaluates a compile-time `#abi(expr)` expression into a validated canonical `Abi_Descriptor`.
 eval_abi_descriptor_expr :: proc(p: ^Program, file_index: File_Id, expr_node: u32) -> (desc: Abi_Descriptor, ok: bool) {
-	f     := p.files[file_index]
-	tok   := f.ast.nodes[expr_node].token
-	saved := save_compile_bindings(p)
+	f   := p.files[file_index]
+	tok := f.ast.nodes[expr_node].token
+	convention := node_tok_text(p, file_index, tok) if f.ast.nodes[expr_node].kind == .Expr_Ident else "#abi(...)"
+	saved      := save_compile_bindings(p)
 	defer restore_compile_bindings(p, &saved)
 
 	ev := Comptime_Eval {
@@ -397,8 +450,20 @@ eval_abi_descriptor_expr :: proc(p: ^Program, file_index: File_Id, expr_node: u3
 		return Abi_Descriptor {}, false
 	}
 
+	architecture_field, found := lookup_struct_field(p, st_id, "architecture")
+	if !found {
+		program_error_named_two(p, file_index, tok, "the convention ", convention, " needs the field ", "architecture", "", "E6178")
+		return Abi_Descriptor {}, false
+	}
+	architecture_value, readable := constant_object_field(p, val, architecture_field - st.first_field)
+	if !readable || architecture_value.kind != .Int || architecture_value.int_hi != 0 ||
+	(architecture_value.int_val != i64(Architecture.X86_64) && architecture_value.int_val != i64(Architecture.Aarch64)) {
+		program_error_named_two(p, file_index, tok, "the convention ", convention, " field ", "architecture", " names an unknown architecture", "E6162")
+		return Abi_Descriptor {}, false
+	}
+
 	out := Abi_Descriptor {
-		architecture         = .X86_64,
+		architecture         = Architecture(architecture_value.int_val),
 		slot_pairing         = .Independent,
 		stack_alignment      = ABI_DEFAULT_STACK_ALIGN,
 		aggregate_rule       = .Stack_Block,
@@ -410,61 +475,23 @@ eval_abi_descriptor_expr :: proc(p: ^Program, file_index: File_Id, expr_node: u3
 		return_kind = .Return,
 	}
 
-	saw_architecture := false
-	saw_return_kind  := false
+	saw_return_kind := false
 
-	for fi in u32(0)..<st.field_count {
-		fld   := p.fields[st.first_field + fi]
-		fv, _ := constant_object_field(p, val, fi)
-		if fld.name == "architecture" {
-			saw_architecture = true
-			if fv.int_val != i64(Architecture.X86_64) && fv.int_val != i64(Architecture.Aarch64) {
-				program_error(p, file_index, tok, "#abi(...) names an architecture that formula does not know", "E6162")
-				return Abi_Descriptor {}, false
-			}
-			out.architecture = Architecture(fv.int_val)
-		} else if fld.name == "integer_arguments" {
-			rcount, rok := constant_object_length(p, fv)
-			if !rok {
-				program_error(p, file_index, tok, "#abi(...) integer_arguments must be a register slice or array", "E6163")
-				return Abi_Descriptor {}, false
-			}
-			if int(rcount) > MAX_ARGUMENT_REGISTERS {
-				program_error(p, file_index, tok, "#abi(...) integer_arguments exceeds maximum register count", "E6164")
-				return Abi_Descriptor {}, false
-			}
-			out.integer_argument_count = u8(rcount)
+	for field_index in u32(0)..<st.field_count {
+		if st.first_field + field_index == architecture_field do continue
+		fld := p.fields[st.first_field + field_index]
+		fv, field_ok := constant_object_field(p, val, field_index)
+		if !field_ok {
+			program_error_named_two(p, file_index, tok, "the convention ", convention, " field ", fld.name, " cannot be read", "E6178")
+			return Abi_Descriptor {}, false
+		}
 
-			for i in u64(0)..<rcount {
-				el, _ := constant_object_index(p, fv, i)
-				r     := el.int_val
-				if !abi_general_register_valid(out.architecture, r) {
-					program_error(p, file_index, tok, "#abi(...) integer_arguments must contain valid general-purpose registers", "E6165")
-					return Abi_Descriptor {}, false
-				}
-				out.integer_arguments[i] = Abi_Register(r)
-			}
+		if fld.name == "integer_arguments" {
+			count := abi_read_register_list(p, file_index, tok, convention, fld.name, fv, out.integer_arguments, out.architecture, false) or_return
+			out.integer_argument_count = count
 		} else if fld.name == "float_arguments" {
-			rcount, rok := constant_object_length(p, fv)
-			if !rok {
-				program_error(p, file_index, tok, "#abi(...) float_arguments must be a register slice or array", "E6163")
-				return Abi_Descriptor {}, false
-			}
-			if int(rcount) > MAX_ARGUMENT_REGISTERS {
-				program_error(p, file_index, tok, "#abi(...) float_arguments exceeds maximum register count", "E6164")
-				return Abi_Descriptor {}, false
-			}
-			out.float_argument_count = u8(rcount)
-
-			for i in u64(0)..<rcount {
-				el, _ := constant_object_index(p, fv, i)
-				r     := el.int_val
-				if !abi_float_register_valid(r) {
-					program_error(p, file_index, tok, "#abi(...) float_arguments must contain valid XMM registers", "E6166")
-					return Abi_Descriptor {}, false
-				}
-				out.float_arguments[i] = Abi_Register(r)
-			}
+			count := abi_read_register_list(p, file_index, tok, convention, fld.name, fv, out.float_arguments, out.architecture, true) or_return
+			out.float_argument_count = count
 		} else if fld.name == "slot_pairing" {
 			if fv.int_val < 0 || fv.int_val > i64(Slot_Pairing.Shared) {
 				program_error(p, file_index, tok, "#abi(...) invalid slot_pairing value", "E6167")
@@ -472,47 +499,11 @@ eval_abi_descriptor_expr :: proc(p: ^Program, file_index: File_Id, expr_node: u3
 			}
 			out.slot_pairing = Slot_Pairing(fv.int_val)
 		} else if fld.name == "integer_returns" {
-			rcount, rok := constant_object_length(p, fv)
-			if !rok {
-				program_error(p, file_index, tok, "#abi(...) integer_returns must be a register slice or array", "E6163")
-				return Abi_Descriptor {}, false
-			}
-			if int(rcount) > MAX_RETURN_REGISTERS {
-				program_error(p, file_index, tok, "#abi(...) integer_returns exceeds maximum register count", "E6168")
-				return Abi_Descriptor {}, false
-			}
-			out.integer_return_count = u8(rcount)
-
-			for i in u64(0)..<rcount {
-				el, _ := constant_object_index(p, fv, i)
-				r     := el.int_val
-				if !abi_general_register_valid(out.architecture, r) {
-					program_error(p, file_index, tok, "#abi(...) integer_returns must contain valid general-purpose registers", "E6165")
-					return Abi_Descriptor {}, false
-				}
-				out.integer_returns[i] = Abi_Register(r)
-			}
+			count := abi_read_register_list(p, file_index, tok, convention, fld.name, fv, out.integer_returns, out.architecture, false) or_return
+			out.integer_return_count = count
 		} else if fld.name == "float_returns" {
-			rcount, rok := constant_object_length(p, fv)
-			if !rok {
-				program_error(p, file_index, tok, "#abi(...) float_returns must be a register slice or array", "E6163")
-				return Abi_Descriptor {}, false
-			}
-			if int(rcount) > MAX_RETURN_REGISTERS {
-				program_error(p, file_index, tok, "#abi(...) float_returns exceeds maximum register count", "E6168")
-				return Abi_Descriptor {}, false
-			}
-			out.float_return_count = u8(rcount)
-
-			for i in u64(0)..<rcount {
-				el, _ := constant_object_index(p, fv, i)
-				r     := el.int_val
-				if !abi_float_register_valid(r) {
-					program_error(p, file_index, tok, "#abi(...) float_returns must contain valid XMM registers", "E6166")
-					return Abi_Descriptor {}, false
-				}
-				out.float_returns[i] = Abi_Register(r)
-			}
+			count := abi_read_register_list(p, file_index, tok, convention, fld.name, fv, out.float_returns, out.architecture, true) or_return
+			out.float_return_count = count
 		} else if fld.name == "preserved_registers" {
 			out.preserved_registers = transmute(Abi_Register_Set) u64(fv.int_val)
 		} else if fld.name == "shadow_space" {
@@ -578,8 +569,12 @@ eval_abi_descriptor_expr :: proc(p: ^Program, file_index: File_Id, expr_node: u3
 		}
 	}
 
-	if !saw_architecture || !saw_return_kind {
-		program_error(p, file_index, tok, "#abi(...) expression must be an ABI descriptor struct", "E6178")
+	if !saw_return_kind {
+		program_error_named_two(p, file_index, tok, "the convention ", convention, " needs the field ", "return_kind", "", "E6178")
+		return Abi_Descriptor {}, false
+	}
+	if field := abi_descriptor_context_conflict(&out); len(field) != 0 {
+		program_error_named_two(p, file_index, tok, "the convention ", convention, " field ", field, " uses `r15` for an operand and for the implicit context", "E6189")
 		return Abi_Descriptor {}, false
 	}
 	out = abi_descriptor_canonicalize(out)

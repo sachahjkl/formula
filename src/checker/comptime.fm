@@ -394,8 +394,9 @@ comptime_coerce :: proc(ev: ^Comptime_Eval, v: Comptime_Value, dst_type: Type_Id
 		}
 		box := comptime_zero_value(ev, dst_type, file_index, tok)
 		if box.kind == .Invalid || concrete == TYPE_NIL do return box
-		if !constant_object_write_any(p, box.object_id, 0, concrete, v) do return comptime_object_failure(ev, file_index, tok)
-		constant_typeid_record(p, concrete)
+		identity := canonical_proc_type(p, concrete, create = p.codegen_mode == .None)
+		if identity == TYPE_INVALID || !constant_object_write_any(p, box.object_id, 0, concrete, identity, v) do return comptime_object_failure(ev, file_index, tok)
+		constant_typeid_record(p, identity)
 		return box
 	}
 	if dt.kind == .Rel_Pointer {
@@ -633,11 +634,6 @@ eval_constant_or_run :: proc(ev: ^Comptime_Eval, file_index: File_Id, expr_node:
 	}
 	if run_on_ir != nil {
 		run_bc := bc if (bc != nil && bc.file_index == file_index) else nil
-		if comptime_has_polymorphic_call(p, file_index, target_node, false) && !comptime_check_polymorphic_calls(p, file_index, target_node, run_bc) {
-			ev.had_error      = true
-			ev.error_reported = true
-			return {}, false
-		}
 		if !check_run_operand(p, file_index, target_node, expected, run_bc, &ev.run_locals) {
 			ev.had_error      = true
 			ev.error_reported = true
@@ -653,8 +649,8 @@ eval_constant_or_run :: proc(ev: ^Comptime_Eval, file_index: File_Id, expr_node:
 // invoke `callee` directly; any other expression lowers via `ir.lower_run_expression`.
 comptime_run_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, whole := false, explicit_run := true) -> (value: Comptime_Value, outcome: Run_On_Ir_Outcome) {
 	p := ev.program
-	if p.codegen_mode == .Static_Data || p.no_project_execution || p.probing_declaration_condition || p.checking_probe ||
-	constant_dependency_blocked(p) do return {}, .Blocked
+	if p.codegen_mode == .Static_Data || p.no_project_execution || p.probing_declaration_condition || constraint_needs_run(p) ||
+	constant_dependency_blocked(p) || (p.waiting_mode && p.waiting_hit) do return {}, .Blocked
 	if p.failed_runs.count != 0 {
 		if key, concrete := comptime_run_site(p, file_index, node); concrete {
 			if _, failed := collections.map_get(&p.failed_runs, key); failed {
@@ -705,7 +701,7 @@ comptime_run_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, w
 	// A view must read the same storage as a procedure that returns it.
 	if result_kind != .Slice && result_kind != .String && !comptime_expression_calls(p, file_index, node) {
 		if folded, ok := constant_value_fold(ev, file_index, node, result_type); ok do return folded, .Done
-		if ev.had_error do return {}, .Failed
+		if ev.had_error || p.error_count != errors do return {}, .Failed
 		if constant_dependency_blocked(p) || p.cycle_count != cycles do return {}, .Blocked
 	}
 	ev.ir_whole_run = whole
@@ -713,6 +709,13 @@ comptime_run_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, w
 	value, outcome  = run_on_ir(ev, file_index, node, 0, nil, result_type)
 	ev.ir_whole_run = false
 	return value, outcome
+}
+
+// The caller supplies the resolved procedure symbol.
+is_prelude_type_info :: proc(p: ^Program, symbol: u32) -> bool {
+	if p.prelude_module == 0 || symbol == 0 || symbol >= p.symbol_count do return false
+	procedure := &p.symbols[symbol]
+	return procedure.module_index == p.prelude_module && procedure.kind == .Proc && procedure.name == "type_info"
 }
 
 // Call directly with folded arguments. Once an argument reports a failure, the wrapper must not retry it.
@@ -724,30 +727,25 @@ comptime_run_call_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 	callee_node := f.ast.nodes[n.a]
 	// Operator arguments can occupy reversed parameter slots. Let the usual lowering apply the permutation.
 	if explicit_operator(&callee_node) do return {}, .Gave_Up, false
-	callee := u32(0)
-	if int(node) < len(f.node_symbols) {
-		ns := f.node_symbols[node]
-		if ns > 0 && ns < p.symbol_count && p.symbols[ns].kind == .Proc && !p.symbols[ns].is_polymorphic && !p.symbols[ns].is_expand && p.symbols[ns].alias_target == 0 {
-			callee = ns
-		}
-	}
-	if callee == 0 {
-		if callee_node.kind == .Expr_Ident {
-			callee = lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, callee_node.token))
-		} else if callee_node.kind == .Expr_Selector && callee_node.a != parser.NO_NODE && f.ast.nodes[callee_node.a].kind == .Expr_Ident {
-			module, is_import := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[callee_node.a].token))
-			if !is_import || p.modules[module].path == "base:compiler" || p.modules[module].is_intrinsics do return {}, .Gave_Up, false
-			callee = lookup_module_symbol(p, module, node_tok_text(p, file_index, callee_node.token))
-		}
-	}
+	if int(node) >= len(f.node_symbols) do return {}, .Gave_Up, false
+	callee := f.node_symbols[node]
 	if callee == 0 || callee >= p.symbol_count do return {}, .Gave_Up, false
 	symbol := &p.symbols[callee]
 	if symbol.kind != .Proc || symbol.is_polymorphic || symbol.is_expand || symbol.alias_target != 0 do return {}, .Gave_Up, false
-	if p.modules[symbol.module_index].path == "base:compiler" do return {}, .Gave_Up, false
+	// A procedure value can supply a different checked signature from the procedure it holds.
+	if f.node_types[n.a] != symbol.type_id do return {}, .Gave_Up, false
+	// The interpreter supplies the descriptor at the call instruction.
+	if p.modules[symbol.module_index].path == "base:compiler" || is_prelude_type_info(p, callee) do return {}, .Gave_Up, false
 	procedure_type := &p.types[symbol.type_id]
 	if procedure_type.kind != .Proc do return {}, .Gave_Up, false
-	mask  := call_comptime_mask(p, f, n.a, callee)
-	count := procedure_type.field_count
+	parameters := call_comptime_parameters(p, f, n.a, callee)
+	count      := procedure_type.field_count
+
+	// Lower defaults with the call. Select this path before folding any explicit argument.
+	for index in 0..<count {
+		if .Has_Default in p.fields[procedure_type.first_field + index].flags do return {}, .Gave_Up, false
+	}
+
 	arguments, ready := memory.arena_allocate_slice(p.arena, Comptime_Value, int(count))
 	if !ready do return {}, .Gave_Up, false
 	given, marked := memory.arena_allocate_slice(p.arena, bool, int(count))
@@ -762,8 +760,11 @@ comptime_run_call_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 		argument_node := f.ast.nodes[argument]
 		index         := position
 		value_node    := argument
+		skip         := call_argument_is_comptime(p, file_index, argument_node, raw_position, parameters)
+		raw_position += 1
 		if argument_node.kind == .Field_Init {
 			named = true
+			if skip do continue
 			name := node_tok_text(p, file_index, argument_node.token)
 			index = count
 
@@ -775,12 +776,9 @@ comptime_run_call_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 			}
 
 			value_node = argument_node.a
-			if index == count && len(mask) != 0 do continue
 		} else {
 			if named || (argument_node.flags & parser.NODE_FLAG_VARIADIC) != 0 do return {}, .Gave_Up, false
-			arg_pos      := raw_position
-			raw_position += 1
-			if parameter_marked(mask, arg_pos) do continue
+			if skip do continue
 			position += 1
 		}
 		if index >= count || given[index] do return {}, .Gave_Up, false
@@ -797,18 +795,7 @@ comptime_run_call_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 		if scratch.had_error do return {}, .Gave_Up, false
 	}
 
-	for index in 0..<count {
-		if given[index] do continue
-		parameter := &p.fields[procedure_type.first_field + index]
-		if .Has_Default not_in parameter.flags || .Variadic in parameter.flags || .C_Vararg in parameter.flags || .Caller_Location in parameter.flags do return {}, .Gave_Up, false
-		kind := p.types[type_unwrap_distinct(p, parameter.type_id)].kind
-		if kind == .Slice || kind == .String do return {}, .Gave_Up, false
-		val_arg, folded := constant_value_fold(&scratch, parameter.file_index, parameter.default_node, parameter.type_id)
-		if scratch.error_reported do return {}, .Blocked, true
-		if !folded || scratch.had_error || p.cycle_count != cycles do return {}, .Gave_Up, false
-		arguments[index] = comptime_coerce(&scratch, val_arg, parameter.type_id, parameter.file_index, p.files[parameter.file_index].ast.nodes[parameter.default_node].token)
-		if scratch.had_error do return {}, .Gave_Up, false
-	}
+	for supplied in given do if !supplied do return {}, .Gave_Up, false
 
 	ev.steps        = scratch.steps
 	ev.ir_whole_run = whole
@@ -817,42 +804,134 @@ comptime_run_call_on_ir :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 	return value, outcome, true
 }
 
+Jump_Targets :: struct {
+	loop\ _depth:     u32,
+	switch_depth:     u32,
+	threaded_switch:  Threaded_Switch_Context,
+	case_jump_target: Case_Jump_Target,
+	closure_switch:   ^Closure_Switch,
+	closure_dead:     bool,
+	labels:       collections.Stack(Jump_Label),
+	closure_loop: ^Closure_Loop,
+	flow_targets: collections.Stack(Flow_Target),
+	flow_cleanup: Flow_Cleanup,
+	flow_nesting: u32,
+}
+
+isolate_jump_targets :: proc(bc: ^Body_Checker) -> Jump_Targets {
+	saved := Jump_Targets {
+		loop_depth       = bc.loop_depth,
+		switch_depth     = bc.switch_depth,
+		threaded_switch  = bc.threaded_switch,
+		case_jump_target = bc.case_jump_target,
+		closure_switch   = bc.closure_switch,
+		closure_dead     = bc.closure_dead,
+		labels       = bc.labels,
+		closure_loop = bc.closure_loop,
+		flow_targets = bc.flow.targets,
+		flow_cleanup = bc.flow.cleanup,
+		flow_nesting = bc.flow.nesting,
+	}
+	bc.loop_depth       = 0
+	bc.switch_depth     = 0
+	bc.threaded_switch  = {}
+	bc.case_jump_target = {}
+	bc.closure_switch   = nil
+	bc.closure_dead     = false
+	bc.closure_loop     = nil
+	// A nested label must never overwrite a live label in the caller's stack.
+	bc.labels = {allocator = saved.labels.allocator}
+	// A cleanup's target cutoff belongs to the stack in which it was registered.
+	bc.flow.targets = {allocator = saved.flow_targets.allocator}
+	bc.flow.cleanup = {}
+	return saved
+}
+
+restore_jump_targets :: proc(bc: ^Body_Checker, saved: ^Jump_Targets) {
+	collections.stack_release(&bc.labels)
+	collections.stack_release(&bc.flow.targets)
+	bc.loop_depth       = saved.loop_depth
+	bc.switch_depth     = saved.switch_depth
+	bc.threaded_switch  = saved.threaded_switch
+	bc.case_jump_target = saved.case_jump_target
+	bc.closure_switch   = saved.closure_switch
+	bc.closure_dead     = saved.closure_dead
+	bc.labels       = saved.labels
+	bc.closure_loop = saved.closure_loop
+	bc.flow.targets = saved.flow_targets
+	bc.flow.cleanup = saved.flow_cleanup
+	bc.flow.nesting = saved.flow_nesting
+}
+
+// Only reads that supply the result matter. A type query or a fixed length
+// can discard its operand's reads by restoring the enclosing frame.
+@(private)
+Constant_Reads :: struct {
+	errors:       u32,
+	projection:   u32 = parser.NO_NODE,
+	active:       bool,
+	required_key: bool,
+	classifying_receiver: bool,
+	interpreted_branch:   bool,
+	deferred:     bool,
+	deferred_run: bool,
+	runtime:      bool,
+}
+
+@(private)
+constant_read_deferred :: proc(bc: ^Body_Checker) -> bool #expand {
+	return (bc.unevaluated_operand || bc.computed_locals != nil || bc.probe_constant_input) &&
+	bc.frame_input.reads.deferred && !bc.frame_input.reads.runtime
+}
+
+// A consumer can ask for assignability or for a type without selecting a member.
+Computed_Use :: struct {
+	operand:     u32 = parser.NO_NODE,
+	destination: Type_Id,
+	needs_destination: ^bool,
+	// A run in this result path does not own the destination check.
+	join_arm:  bool,
+	join_peer: Type_Id,
+	join_node: u32 = parser.NO_NODE,
+	join_else: bool,
+}
+
 // A run or a static initializer has no caller frame. Locals introduced inside
 // the operand belong to that evaluation.
 Frame_Input :: struct {
-	first_local: u32,
-	file:        File_Id,
-	token:       u32,
-	local:       u32,
+	reads: Constant_Reads,
+	inactive_value_reads: bool,
+	computed_run:         bool,
+	computed_evaluation:  bool,
+	deferred_nested_run:  bool,
+	computed_use:         Computed_Use,
+	signature_trial:      bool,
+	pending_signature:    bool,
+	bindings: Local_Bounds,
+	file:     File_Id,
+	token:    u32,
+	local:    u32,
 	static_initializer: bool,
 	nonconstant:        bool,
+	failed_dependency:  bool,
 }
 
 frame_input_reference :: proc(bc: ^Body_Checker, local, token: u32) {
 	input := &bc.frame_input
-	if local >= input.first_local || bc.unevaluated_operand || input.file != NO_FILE do return
+	if bc.unevaluated_operand || input.file != NO_FILE do return
+	if !borrowed_local(input.bindings, local) do return
 	if bc.program.locals[local].static_symbol != 0 do return
 	input.file  = bc.file_index
 	input.token = token
 	input.local = local
 }
 
-check_run_input :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, locals: ^Run_Locals = nil) -> Type_Id {
-	return check_frame_input(bc, node, expected, false, locals)
+check_run_input :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, locals: ^Run_Locals = nil, operand_hint := Operand_Hint.None,
+	use: Computed_Use = {}) -> Type_Id {
+	return check_frame_input(bc, node, expected, false, locals, operand_hint = operand_hint, use = use)
 }
 
 check_static_input :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
-	// No control-flow target outside the initializer exists at startup.
-	loops, switches := bc.loop_depth, bc.switch_depth
-	labels         := bc.labels
-	bc.loop_depth   = 0
-	bc.switch_depth = 0
-	bc.labels       = {allocator = labels.allocator}
-	defer {
-		bc.loop_depth   = loops
-		bc.switch_depth = switches
-		bc.labels       = labels
-	}
 	return check_frame_input(bc, node, expected, true)
 }
 
@@ -863,34 +942,69 @@ report_static_jump :: proc(bc: ^Body_Checker, token: u32) -> bool {
 }
 
 @(private = "file")
-check_frame_input :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, static_initializer: bool, locals: ^Run_Locals = nil, condition: ^Frame_Input = nil) -> Type_Id {
+check_frame_input :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, static_initializer: bool, locals: ^Run_Locals = nil,
+	condition: ^Frame_Input = nil, operand_hint := Operand_Hint.None, use: Computed_Use = {}) -> Type_Id {
 	p        := bc.program
 	previous := bc.frame_input
 	saved_type := bc.proc_type
 	saved_default_returns := bc.default_returns
 	saved_constant_check  := bc.constant_check
-	saved_threaded_switch := bc.threaded_switch
-	bc.frame_input         = {first_local = p.local_count, file = NO_FILE, .static_initializer}
+	// An expansion body owns its bindings. Only the caller's run can see the modifier inputs.
+	use_inputs     := bc.modify_inputs != nil && bc.expand_depth == 0 && !static_initializer
+	poly\   _count := p.poly_binding_count
+	constant_count := p.local_const_count
+	defer if use_inputs {
+		p.poly_binding_count = poly_count
+		p.local_const_count  = constant_count
+	}
+	if use_inputs && !bind_modify_inputs(bc, p.files[bc.file_index].ast.nodes[node].token) do return TYPE_INVALID
+	saved_targets := isolate_jump_targets(bc)
+	computed_run  := !static_initializer && computed_operand(bc)
+	// Preflight keeps signatures provisional. The reached operand owns the concrete branch decisions.
+	computed_evaluation := !static_initializer && !computed_run &&
+	(previous.computed_evaluation || (has_expression_flag(p.files[bc.file_index], node, .Pending_Computed_Signature) &&
+			computed_element_scope(p, bc.file_index, node) != nil))
+	bc.frame_input = {bindings = local_bounds(p), file = NO_FILE, .static_initializer, .computed_run,
+		.computed_evaluation, signature_trial = previous.signature_trial}
+	if (computed_run || computed_evaluation) && use.operand != parser.NO_NODE {
+		bc.frame_input.computed_use         = use
+		bc.frame_input.computed_use.operand = node
+	}
+	if computed_evaluation && use.operand == parser.NO_NODE {
+		bc.frame_input.computed_use = {operand = node, destination = expected}
+	}
 	bc.proc_type       = TYPE_INVALID
 	bc.default_returns = {}
-	// Each evaluation has its own threaded switch targets.
-	bc.threaded_switch = {}
-	if saved_constant_check == .Initializer do bc.constant_check = .None
+	// Directive preparation checks the types of inactive branches before the folder reads the value.
+	if condition != nil && saved_constant_check != .Skipped_Operand {
+		bc.constant_check = .Directive_Condition
+	} else if saved_constant_check == .Initializer || saved_constant_check == .Directive_Condition {
+		bc.constant_check = .None
+	}
 	defer {
 		bc.frame_input     = previous
 		bc.proc_type       = saved_type
 		bc.default_returns = saved_default_returns
 		bc.constant_check  = saved_constant_check
-		bc.threaded_switch = saved_threaded_switch
+		restore_jump_targets(bc, &saved_targets)
 	}
-	errors := p.error_count
-	result := check_expr(bc, node, expected)
-	input  := bc.frame_input
+	errors       := p.error_count
+	dependencies := bc.reported_dependency_failures
+	result       := check_operand_with_hint(bc, node, expected, hint = operand_hint) if inspecting_run_argument(bc) else check_immediate_operand(bc, node, expected, operand_hint)
+	input        := bc.frame_input
+	if (input.pending_signature || input.deferred_nested_run) && p.error_count == errors {
+		if !record_expression_flag(p, bc.file_index, node, .Pending_Computed_Signature) do return TYPE_INVALID
+		// The partial result before selection cannot supply the operand's type.
+		if input.pending_signature && type_is_untyped(p, result) && expected != TYPE_INVALID do result = expected
+		// A checked type cannot stand in for selection or the result of a nested run.
+		if int(node) < len(p.files[bc.file_index].node_types) do p.files[bc.file_index].node_types[node] = TYPE_INVALID
+	}
 	if condition != nil {
 		condition^ = input
+		condition.failed_dependency = bc.reported_dependency_failures != dependencies
 		return result
 	}
-	if locals != nil && p.local_count > input.first_local do locals^ = { input.first_local, p.local_count - input.first_local }
+	if locals != nil && p.local_count > input.bindings.prefix do locals^ = { input.bindings.prefix, p.local_count - input.bindings.prefix }
 	if input.file != NO_FILE && p.error_count == errors {
 		name := p.locals[input.local].name
 		if static_initializer {
@@ -903,8 +1017,23 @@ check_frame_input :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, stati
 	return result
 }
 
-check_run_operand :: proc(p: ^Program, file_index: File_Id, node: u32, expected: Type_Id, body: ^Body_Checker, locals: ^Run_Locals = nil, condition: ^Frame_Input = nil) -> bool {
-	if constant_dependency_blocked(p) do return false
+// The inline scope tables must stay off the recursive path through an existing body.
+@(private = "file")
+check_run_in_new_body :: proc(p: ^Program, file_index: File_Id, node: u32, expected: Type_Id, locals: ^Run_Locals, condition: ^Frame_Input, operand_hint: Operand_Hint) -> (dependency_failed: bool) {
+	checker: Body_Checker = ---
+	body_checker_init(&checker, p, file_index, p.files[file_index].module_index)
+	body_ensure_root_scope(&checker)
+	if expected == TYPE_VOID do checker.statement_call = node
+	previous   := p.active_bc
+	p.active_bc = &checker
+	defer p.active_bc = previous
+	wanted := expected if expected != TYPE_VOID else TYPE_INVALID
+	_       = check_frame_input(&checker, node, wanted, false, locals, condition, operand_hint)
+	return checker.reported_dependency_failures != 0
+}
+
+check_run_operand :: proc(p: ^Program, file_index: File_Id, node: u32, expected: Type_Id, body: ^Body_Checker, locals: ^Run_Locals = nil, condition: ^Frame_Input = nil, operand_hint := Operand_Hint.None) -> bool {
+	if constant_dependency_blocked(p) || (p.waiting_mode && p.waiting_hit) do return false
 	if p.parallel_mode do return true
 	f := p.files[file_index]
 	if condition == nil && p.poly_binding_count == 0 && int(node) < len(f.node_types) && f.node_types[node] != TYPE_INVALID do return true
@@ -913,26 +1042,14 @@ check_run_operand :: proc(p: ^Program, file_index: File_Id, node: u32, expected:
 	defer p.constant_operand_failure = outer_failure
 	errors := p.error_count
 	cycles := p.cycle_count
-	wanted := expected if expected != TYPE_VOID else TYPE_INVALID
 	dependency_failed := false
 	if body != nil && body.file_index == file_index {
+		wanted       := expected if expected != TYPE_VOID else TYPE_INVALID
 		dependencies := body.reported_dependency_failures
-		if check_frame_input(body, node, wanted, false, locals, condition) == TYPE_INVALID do return false
+		if check_frame_input(body, node, wanted, false, locals, condition, operand_hint) == TYPE_INVALID do return false
 		dependency_failed = body.reported_dependency_failures != dependencies
 	} else {
-		checker: Body_Checker = ---
-		body_checker_init(&checker, p, file_index, f.module_index)
-		body_ensure_root_scope(&checker)
-		if expected == TYPE_VOID do checker.statement_call = node
-		checker.proc_symbol    = 0
-		checker.proc_type      = TYPE_INVALID
-		checker.in_pure_proc   = false
-		checker.parallel_depth = 0
-		previous   := p.active_bc
-		p.active_bc = &checker
-		_ = check_frame_input(&checker, node, wanted, false, locals, condition)
-		p.active_bc       = previous
-		dependency_failed = checker.reported_dependency_failures != 0
+		dependency_failed = check_run_in_new_body(p, file_index, node, expected, locals, condition, operand_hint)
 	}
 	if dependency_failed || constant_dependency_blocked(p) || (p.waiting_mode && p.waiting_hit) {
 		// A partial type cannot prove that all names in the operand are bound.
@@ -940,6 +1057,33 @@ check_run_operand :: proc(p: ^Program, file_index: File_Id, node: u32, expected:
 		return false
 	}
 	return p.error_count == errors && p.cycle_count == cycles
+}
+
+// A cached operand type does not establish that the initializer has a conversion.
+check_run_initializer :: proc(p: ^Program, file: File_Id, node: u32, expected: Type_Id, locals: ^Run_Locals) -> bool {
+	if expected == TYPE_ANY && !comptime_can_publish(p) do return false
+	errors := p.error_count
+	cycles := p.cycle_count
+	if !check_run_operand(p, file, node, expected, nil, locals) do return false
+	if expected != TYPE_ANY do return true
+
+	source := p.files[file]
+	bc: Body_Checker = ---
+	body_checker_init(&bc, p, file, source.module_index)
+	return finish_initializer_conversion(&bc, node, expected, source.node_types[node], errors, cycles, "initializer")
+}
+
+// Both declaration checks and on-demand checks publish only a completed conversion.
+finish_initializer_conversion :: proc(bc: ^Body_Checker, node: u32, expected, actual: Type_Id, errors, cycles: u32, subject: string) -> bool {
+	p := bc.program
+	if actual == TYPE_INVALID || p.error_count != errors || p.cycle_count != cycles ||
+	bc.reported_dependency_failures != 0 || p.table_full || p.parallel_abort || !comptime_can_publish(p) do return false
+	if !types_assignable(p, expected, actual) {
+		program_error_type(p, bc.file_index, error_place_node(node), subject, actual, expected)
+		return false
+	}
+	checker_record_any_coercion(bc, node, expected, actual)
+	return !p.table_full && !p.parallel_abort
 }
 
 // Check the source type before the interpreter converts the value to its destination.
@@ -955,20 +1099,25 @@ module_bracket_literal_type :: proc(p: ^Program, file_index: File_Id, node: u32)
 	return check_module_operand(p, file_index, node, unevaluated = false, constant_initializer = true)
 }
 
+// A checked run operand can need interpretation without being an invalid constant initializer.
+@(private)
+try_fold_run_operand :: proc(body: ^Body_Checker, operand: u32) -> (u32, bool) {
+	p     := body.program
+	saved := suppress_begin(p, keep_syntax = true)
+	defer _ = suppress_end(p, saved)
+	value, _, folded := eval_comptime_run(p, body.file_index, operand, TYPE_INVALID, body, constant_value = true)
+	return value, folded
+}
+
 // Public entry point: evaluates a compile-time constant (`constant_value = true`) via `constant_value_fold`, or a
 // `#run` expression via the IR interpreter (`run_on_ir`), and commits its result into `p.comptime_values`.
-eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expected: Type_Id, body: ^Body_Checker = nil, constant_value := false, run_locals := Run_Locals {}) -> (comptime_id: u32, result_type: Type_Id, ok: bool) {
-	if p.codegen_mode == .Static_Data || constant_dependency_blocked(p) || (p.checking_probe && !constant_value) do return 0, TYPE_INVALID, false
+eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expected: Type_Id, body: ^Body_Checker = nil, constant_value := false, run_locals := Run_Locals {}, literal: ^Literal_Storage = nil) -> (comptime_id: u32, result_type: Type_Id, ok: bool) {
+	if p.codegen_mode == .Static_Data || constant_dependency_blocked(p) || (!constant_value && constraint_needs_run(p)) do return 0, TYPE_INVALID, false
 	saved := save_compile_bindings(p)
 	defer restore_compile_bindings(p, &saved)
 	previous_failure := p.constant_operand_failure
 	if !constant_value || body != nil do p.constant_operand_failure = nil
 	defer p.constant_operand_failure = previous_failure
-	// An expansion has already resolved its enclosing calls. A second check would lose the caller's scope.
-	has_locals := run_locals.count != 0 && !constant_value
-	if !has_locals && !p.no_project_execution && !constant_value && comptime_has_polymorphic_call(p, file_index, expr_node, false) && !comptime_check_polymorphic_calls(p, file_index, expr_node, body) {
-		return 0, TYPE_INVALID, false
-	}
 	ev := Comptime_Eval {
 		program = p,
 		.constant_value,
@@ -976,6 +1125,13 @@ eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expe
 		run_file   = file_index,
 		run_token  = p.files[file_index].ast.nodes[expr_node].token,
 		.run_locals,
+	}
+	if !constant_value && !p.no_project_execution {
+		if run_on_ir != nil && p.files[file_index].node_types[expr_node] == TYPE_INVALID {
+			// A projection can request an initializer before the declaration pass checks its run.
+			// Bind just the operand to keep its dependency on the selected field.
+			if !check_run_operand(p, file_index, expr_node, expected, body, &ev.run_locals) do return 0, TYPE_INVALID, false
+		}
 	}
 	val: Comptime_Value
 	done := false
@@ -988,7 +1144,7 @@ eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expe
 		if constant_value && p.constant_operand_failure == nil && !p.checking_probe {
 			p.constant_operand_failure = &failure
 		}
-		val, done = constant_value_fold(&ev, file_index, expr_node, expected)
+		val, done = constant_value_fold(&ev, file_index, expr_node, expected, literal = literal)
 		if constant_dependency_blocked(p) do return 0, TYPE_INVALID, false
 		if !done {
 			if pending := p.constant_operand_failure; pending != nil && !ev.had_error &&
@@ -1013,7 +1169,8 @@ eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expe
 		return 0, TYPE_INVALID, false
 	}
 	if !done do return 0, TYPE_INVALID, false
-	defer if ok && !ev.had_error && !p.table_full && comptime_can_publish(p) {
+	if ev.retained_objects != nil && deciding_constraint(p) && !remember_group_objects(p, file_index, ev.run_token, ev.retained_objects) do return 0, TYPE_INVALID, false
+	defer if ok && !ev.had_error && !p.table_full && comptime_can_retain(p) {
 		for item := ev.retained_objects; item != nil; item = item.next {
 			p.constant_objects[item.object] = p.constant_objects[item.replacement]
 		}
@@ -1066,7 +1223,7 @@ comptime_expression_calls :: proc(p: ^Program, file_index: File_Id, node: u32) -
 		if n.kind == .Expr_Call {
 			callee     := f.node_symbols[current]
 			conversion := node_sym_is_type(callee) || node_sym_is_comptime(callee)
-			builtin    := callee >= BUILTIN_SYMBOL_BASE && callee < LOCAL_SYMBOL_BASE && !is_host_builtin(callee - BUILTIN_SYMBOL_BASE)
+			builtin    := node_sym_is_builtin(callee) && !is_host_builtin(callee - BUILTIN_SYMBOL_BASE)
 			if !conversion && !builtin do return true
 		}
 		if comptime_skips_children(p, file_index, n^) do continue
@@ -1092,120 +1249,4 @@ comptime_expression_calls :: proc(p: ^Program, file_index: File_Id, node: u32) -
 	}
 
 	return false
-}
-
-comptime_has_polymorphic_call :: proc(p: ^Program, file_index: File_Id, node: u32, follow_next: bool) -> bool {
-	f   := p.files[file_index]
-	cur := node
-
-	for cur != parser.NO_NODE {
-		n := f.ast.nodes[cur]
-		if n.kind == .Expr_Call && f.node_symbols[cur] == BUILTIN_SYMBOL_BASE + BUILTIN_TYPEID_OF {
-			if !follow_next do break
-			cur = n.next
-			continue
-		}
-		if n.kind == .Expr_Call && comptime_call_needs_instance(p, file_index, cur) do return true
-		if !comptime_skips_children(p, file_index, n) {
-			mask := parser.node_child_mask(n.kind)
-			if (mask & parser.AST_CHILD_A) != 0 && comptime_has_polymorphic_call(p, file_index, n.a, true) do return true
-			if (mask & parser.AST_CHILD_B) != 0 && comptime_has_polymorphic_call(p, file_index, n.b, true) do return true
-			if (mask & parser.AST_CHILD_C) != 0 && comptime_has_polymorphic_call(p, file_index, n.c, true) do return true
-			if (mask & parser.AST_CHILD_D) != 0 && comptime_has_polymorphic_call(p, file_index, n.d, true) do return true
-		}
-		if !follow_next do break
-		cur = n.next
-	}
-
-	return false
-}
-
-comptime_call_needs_instance :: proc(p: ^Program, file_index: File_Id, call: u32) -> bool {
-	f := p.files[file_index]
-	n := f.ast.nodes[call]
-	if comptime_names_polymorphic_procedure(p, file_index, n.a) do return true
-	argument := n.b
-
-	for argument != parser.NO_NODE {
-		value := f.ast.nodes[argument].a if f.ast.nodes[argument].kind == .Field_Init else argument
-		if comptime_names_polymorphic_procedure(p, file_index, value) do return true
-		argument = f.ast.nodes[argument].next
-	}
-
-	return false
-}
-
-comptime_names_polymorphic_procedure :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
-	if node == parser.NO_NODE do return false
-	f      := p.files[file_index]
-	name   := f.ast.nodes[node]
-	symbol := u32(0)
-	if name.kind == .Expr_Ident {
-		symbol = lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, name.token))
-	} else if name.kind == .Expr_Selector && name.a != parser.NO_NODE && f.ast.nodes[name.a].kind == .Expr_Ident {
-		imported_module, imported := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[name.a].token))
-		if !imported || p.modules[imported_module].is_intrinsics do return false
-		symbol = lookup_module_symbol(p, imported_module, node_tok_text(p, file_index, name.token))
-	}
-	if symbol == 0 || symbol >= p.symbol_count do return false
-	info := &p.symbols[symbol]
-	if info.kind == .Proc do return info.is_polymorphic && !info.is_expand
-	if info.kind == .Proc_Group {
-		for member in u32(0)..<info.kind_data.group.member_count {
-			if p.symbols[p.group_members[info.kind_data.group.first_member + member]].is_polymorphic do return true
-		}
-	}
-	return false
-}
-
-comptime_check_polymorphic_calls :: proc(p: ^Program, file_index: File_Id, expr_node: u32, body: ^Body_Checker) -> bool {
-	checker: Body_Checker = ---
-	if body != nil {
-		checker = body^
-		checker.argument_calls        = nil
-		checker.default_field_request = nil
-	} else {
-		body_checker_init(&checker, p, file_index, p.files[file_index].module_index)
-		body_ensure_root_scope(&checker)
-	}
-	checker.proc_symbol     = 0
-	checker.proc_type       = TYPE_INVALID
-	checker.default_returns = {}
-	checker.in_pure_proc    = false
-	checker.parallel_depth  = 0
-	previous_body := p.active_bc
-	p.active_bc    = &checker
-	checked       := comptime_check_calls_in(&checker, file_index, expr_node, false)
-	p.active_bc    = previous_body
-	return checked
-}
-
-comptime_check_calls_in :: proc(checker: ^Body_Checker, file_index: File_Id, node: u32, follow_next: bool) -> bool {
-	p   := checker.program
-	f   := p.files[file_index]
-	cur := node
-
-	for cur != parser.NO_NODE {
-		n := f.ast.nodes[cur]
-		if n.kind == .Expr_Call && f.node_symbols[cur] == BUILTIN_SYMBOL_BASE + BUILTIN_TYPEID_OF {
-			if !follow_next do break
-			cur = n.next
-			continue
-		}
-		if n.kind == .Expr_Call && comptime_call_needs_instance(p, file_index, cur) {
-			errors := p.error_count
-			_       = check_expr(checker, cur, TYPE_INVALID)
-			if p.error_count > errors do return false
-		} else if !comptime_skips_children(p, file_index, n) {
-			mask := parser.node_child_mask(n.kind)
-			if (mask & parser.AST_CHILD_A) != 0 && !comptime_check_calls_in(checker, file_index, n.a, true) do return false
-			if (mask & parser.AST_CHILD_B) != 0 && !comptime_check_calls_in(checker, file_index, n.b, true) do return false
-			if (mask & parser.AST_CHILD_C) != 0 && !comptime_check_calls_in(checker, file_index, n.c, true) do return false
-			if (mask & parser.AST_CHILD_D) != 0 && !comptime_check_calls_in(checker, file_index, n.d, true) do return false
-		}
-		if !follow_next do break
-		cur = n.next
-	}
-
-	return true
 }

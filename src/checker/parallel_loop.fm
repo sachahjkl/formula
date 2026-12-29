@@ -1,0 +1,245 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+
+Parallel_Write :: struct {
+	file: File_Id,
+	token, index_symbol: u32,
+}
+
+@(private = "file")
+Parallel_Reference :: struct {
+	symbol, iterable: u32,
+}
+
+// Serial reference loops can identify storage even before the first parallel loop.
+Parallel_Loop :: struct {
+	parent, root: ^Parallel_Loop,
+	probe:        ^Probe_Checker,
+	file:         File_Id,
+	bounds:       Local_Bounds,
+	parallel:     bool,
+	index_symbol: u32,
+	references:   collections.Stack(Parallel_Reference),
+	writes:       collections.Stack(Parallel_Write),
+}
+
+parallel_loop_begin :: proc(bc: ^Body_Checker, loop: ^Parallel_Loop, flags: u64, binds_references := false) {
+	loop.parent   = bc.parallel_loop
+	loop.parallel = (flags & parser.NODE_FLAG_PARALLEL) != 0
+	if !loop.parallel && !binds_references do return
+	loop.file   = bc.file_index
+	loop.bounds = local_bounds(bc.program)
+	loop.probe  = bc.program.expression_probe
+	if loop.parent != nil do loop.root = loop.parent.root
+	if loop.root == nil && loop.parallel do loop.root = loop
+	loop.references.allocator = context.temp_allocator
+	loop.writes.allocator     = context.temp_allocator
+	bc.parallel_loop = loop
+}
+
+parallel_loop_end :: proc(bc: ^Body_Checker, loop: ^Parallel_Loop) {
+	if loop.root == loop do parallel_finish_writes(bc, &loop.writes)
+	collections.stack_release(&loop.references)
+	bc.parallel_loop = loop.parent
+}
+
+parallel_loop_active :: proc(bc: ^Body_Checker) -> bool {
+	return bc.parallel_loop != nil && bc.parallel_loop.root != nil
+}
+
+parallel_index :: proc(bc: ^Body_Checker, loop: ^Parallel_Loop, local: u32) {
+	if !loop.parallel do return
+	loop.index_symbol = LOCAL_SYMBOL_BASE + local
+	bc.program.locals[local].flags += {.Stable_Range_Index}
+}
+
+parallel_reference :: proc(bc: ^Body_Checker, loop: ^Parallel_Loop, local, iterable: u32) {
+	if bc.parallel_loop != loop || !bc.program.locals[local].is_ref do return
+	if !collections.stack_push(&loop.references, { LOCAL_SYMBOL_BASE + local, iterable }) {
+		p := bc.program
+		storage_error(p, bc.file_index, p.files[bc.file_index].ast.nodes[iterable].token, "the checker cannot save a parallel loop reference", "E5004")
+	}
+}
+
+@(private = "file")
+parallel_index_stable :: proc(bc: ^Body_Checker, symbol: u32) -> bool {
+	info := closure_local_info(bc, symbol - LOCAL_SYMBOL_BASE)
+	return info != nil && .Stable_Range_Index in info.flags
+}
+
+@(private = "file")
+parallel_write_error :: proc(p: ^Program, file: File_Id, token: u32) {
+	program_error(p, file, token, "for #parallel cannot mutate outer variable", "E5005")
+}
+
+// A later mutation can reach an earlier write on a serial back edge.
+parallel_finish_writes :: proc(bc: ^Body_Checker, writes: ^collections.Stack(Parallel_Write)) {
+	defer collections.stack_release(writes)
+	p := bc.program
+	if p.table_full || p.parallel_abort || bc.hit_polymorphic_call do return
+	last_file  := NO_FILE
+	last_token := NO_INDEX_U32
+
+	for write in writes.items[:writes.count] {
+		if (write.file == last_file && write.token == last_token) || parallel_index_stable(bc, write.index_symbol) do continue
+		parallel_write_error(p, write.file, write.token)
+		last_file, last_token = write.file, write.token
+	}
+}
+
+check_parallel_lhs_write :: proc(bc: ^Body_Checker, target: u32, elements := false) {
+	if !parallel_loop_active(bc) do return
+	p    := bc.program
+	file := p.files[bc.file_index]
+	if file.node_types[target] == TYPE_INVALID do return
+	token := file.ast.nodes[target].token
+	probe := p.expression_probe
+	root  := bc.parallel_loop.root
+	// A probe can borrow a loop but must not publish its write obligations.
+	writes := &probe.parallel_writes if probe != nil && probe != root.probe else &root.writes
+	first  := writes.count
+
+	for loop := bc.parallel_loop; loop != nil; loop = loop.parent {
+		if !loop.parallel do continue
+		separation := parallel_write_separation(bc, loop, target, elements)
+		if separation == .Unproven {
+			writes.count = first
+			parallel_write_error(p, bc.file_index, token)
+			return
+		}
+		if separation == .Indexed && (!bc.unevaluated_operand || probe != nil) &&
+		!collections.stack_push(writes, {bc.file_index, token, loop.index_symbol}) {
+			storage_error(p, bc.file_index, token, "the checker cannot save a parallel write proof", "E5004")
+			return
+		}
+	}
+}
+
+@(private = "file")
+parallel_view :: proc(kind: Type_Kind) -> bool {
+	return kind == .Slice || kind == .Rel_Slice || kind == .Column
+}
+
+@(private = "file")
+parallel_pointer :: proc(kind: Type_Kind) -> bool {
+	return kind == .Pointer || kind == .Rel_Pointer
+}
+
+@(private = "file")
+Parallel_Separation :: enum { Unproven, Owned, Indexed }
+
+// Walk from the write to its storage. A stored slice descriptor requires a
+// common origin for an index to select a separate element.
+@(private = "file")
+parallel_write_separation :: proc(bc: ^Body_Checker, loop: ^Parallel_Loop, target: u32, elements: bool) -> Parallel_Separation {
+	p := bc.program
+	file, node  := bc.file_index, target
+	separate    := false
+	own_element := false
+	view        := elements && parallel_view(p.types[type_unwrap_distinct(p, p.files[file].node_types[node])].kind)
+	reference_scope := bc.parallel_loop
+
+	for node != parser.NO_NODE {
+		file, node = expression_source(p, file, node)
+		if node == parser.NO_NODE do return .Unproven
+		f         := p.files[file]
+		part      := f.ast.nodes[node]
+		symbol    := f.node_symbols[node]
+		qualified := part.kind == .Expr_Selector && part.a != parser.NO_NODE && f.node_types[part.a] == TYPE_INVALID
+		if part.kind == .Expr_Ident || qualified {
+			if part.kind == .Expr_Ident && node_sym_is_using_field(symbol) {
+				field := node_sym_using_field(symbol)
+				if view || part.a == 0 || field >= p.field_count || len(field_derefs(&p.fields[field])) != 0 do return .Unproven
+				local := closure_local_info(bc, part.a - 1)
+				if local == nil || parallel_pointer(p.types[type_unwrap_distinct(p, local.type_id)].kind) do return .Unproven
+				symbol = LOCAL_SYMBOL_BASE + part.a - 1
+			}
+			if symbol < LOCAL_SYMBOL_BASE {
+				if symbol == 0 && part.kind == .Expr_Ident && node_tok_text(p, file, part.token) == "_" do return .Owned
+				return .Unproven
+			}
+			local := symbol - LOCAL_SYMBOL_BASE
+			info  := closure_local_info(bc, local)
+			if info == nil || info.static_symbol != 0 do return .Unproven
+			outer   := borrowed_local(loop.bounds, local)
+			indexed := Parallel_Separation.Indexed if separate else .Unproven
+			if view && info.is_ref do return .Unproven
+			if !info.is_ref {
+				if own_element || (!outer && !view) do return .Owned
+				return indexed if outer else .Unproven
+			}
+			// The reference supplies separation for its own loop. Its iterable
+			// still has to identify the storage, including across serial loops.
+			owner    := reference_scope
+			iterable := parser.NO_NODE
+
+			for owner != nil && iterable == parser.NO_NODE {
+				for reference in owner.references.items[:owner.references.count] {
+					if reference.symbol == symbol {
+						iterable = reference.iterable
+						break
+					}
+				}
+
+				if iterable != parser.NO_NODE do break
+				owner = owner.parent
+			}
+
+			if iterable == parser.NO_NODE do return .Unproven
+			if owner == loop do own_element = true
+			if !outer do separate = false
+			file, node      = owner.file, iterable
+			reference_scope = owner.parent
+			kind := p.types[type_unwrap_distinct(p, p.files[file].node_types[node])].kind
+			if parallel_pointer(kind) do return .Unproven
+			if kind == .Array && !expr_is_lvalue(p, file, node) {
+				return .Owned if own_element || !outer else indexed
+			}
+			view = parallel_view(kind)
+			continue
+		}
+		#partial switch part.kind {
+		case .Expr_Index, .Expr_Selector, .Expr_Slice, .Expr_Type_Assert, .Expr_Maybe_Unwrap:
+		case .Expr_Ternary:
+			if selected := checked_conditional_branch(f, node); selected != parser.NO_NODE {
+				node = selected
+				continue
+			}
+			return .Unproven
+		case:
+			return .Unproven
+		}
+		if part.a == parser.NO_NODE || f.node_types[part.a] == TYPE_INVALID do return .Unproven
+		base := p.types[type_unwrap_distinct(p, f.node_types[part.a])].kind
+		if parallel_pointer(base) do return .Unproven
+		#partial switch part.kind {
+		case .Expr_Index:
+			if view || (base != .Array && !parallel_view(base)) do return .Unproven
+			if !separate && loop.index_symbol != 0 {
+				source, index := expression_source(p, file, part.b)
+				if index != parser.NO_NODE && p.files[source].ast.nodes[index].kind == .Expr_Ident &&
+				p.files[source].node_symbols[index] == loop.index_symbol && parallel_index_stable(bc, loop.index_symbol) {
+					separate = true
+				}
+			}
+			view = parallel_view(base)
+		case .Expr_Slice:
+			if base != .Array && !parallel_view(base) do return .Unproven
+			if separate && !own_element && part.b != parser.NO_NODE {
+				source, start := expression_source(p, file, part.b)
+				lower         := loop_checked_bound(p, source, start) if start != parser.NO_NODE else Constant_Int {}
+				separate       = lower.ok && lower.value == 0
+			}
+			view = parallel_view(base)
+		case .Expr_Selector:
+			if view || (symbol < p.field_count && len(field_derefs(&p.fields[symbol])) != 0) do return .Unproven
+		case .Expr_Type_Assert, .Expr_Maybe_Unwrap:
+			if view do return .Unproven
+		}
+		node = part.a
+	}
+
+	return .Unproven
+}

@@ -524,30 +524,135 @@ modus_v9_validate_and_run :: proc(arena: ^memory.Growing_Arena, data: []u8, run_
 	}
 }
 
+Driver_Build :: struct {
+	threads: string,
+	release: bool,
+}
+
 // Source locations in the fixed point must use the same spelling as measure --self-build.
-selfhost_run_driver_build :: proc(arena: ^memory.Growing_Arena, compiler_bin: string, repo_root: string, out_bin: string, single_thread: bool, release_mode: bool) -> (res: os.Process_Output, ok: bool) {
+selfhost_run_driver_build :: proc(arena: ^memory.Growing_Arena, compiler_bin: string, repo_root: string, out_bin: string, options: Driver_Build) -> (res: os.Process_Output, ok: bool) {
 	output := os.absolute_path(out_bin, memory.growing_arena_allocator(arena)) or err {
 		format.eprintln("formulatool: cannot resolve {}: {}", out_bin, err)
 		return os.Process_Output {}, false
 	}
-	args := collections.array_make(string, 0, memory.growing_arena_allocator(arena))
-	if single_thread {
-		if collections.append(&args, "--threads") != .None || collections.append(&args, "1") != .None do return os.Process_Output {}, out_of_memory()
-	}
-	if collections.append(&args, "build") != .None ||
-	collections.append(&args, "src/driver") != .None ||
-	collections.append(&args, "-o") != .None ||
-	collections.append(&args, output) != .None {
-		return os.Process_Output {}, out_of_memory()
-	}
-	// Always bypass the build cache during fixed-point verification so every stage genuinely compiles.
-	if collections.append(&args, "--cache") != .None || collections.append(&args, "never") != .None do return os.Process_Output {}, out_of_memory()
-	if release_mode {
-		if collections.append(&args, "--release") != .None do return os.Process_Output {}, out_of_memory()
-	}
 	// An external compiler must use the target repository's library.
-	if collections.append(&args, "--collection") != .None || collections.append(&args, "std=library") != .None do return os.Process_Output {}, out_of_memory()
-	return run_capture(arena, compiler_bin, collections.to_slice(&args), working_dir = repo_root)
+	arguments := ["--threads", options.threads, "build", "src/driver", "-o", output,
+		"--cache", "never", "--collection", "std=library", "--release"]
+	first := 2 if options.threads == "" else 0
+	end   := len(arguments) if options.release else len(arguments) - 1
+	return run_capture(arena, compiler_bin, arguments[first:end], working_dir = repo_root)
+}
+
+// A cached answer cannot exercise the worker callbacks in a seed-built compiler.
+@(private = "file")
+verify_bootstrap_workers :: proc(arena: ^memory.Growing_Arena, root, compiler, reference: string) -> bool {
+	memory.growing_arena_scope(arena)
+	allocator := memory.growing_arena_allocator(arena)
+	expected  := read_file_bytes(arena, reference) or { return false }
+	build     := join_repo_path(arena, root, "build") or { return false }
+	folder := os.make_directory_temp(build, "bootstrap-workers-*", allocator) or error {
+		format.eprintln("formulatool: cannot create the bootstrap test folder: {}", error)
+		return false
+	}
+	passed := check_bootstrap_outputs(arena, root, compiler, folder, expected)
+	if error := os.remove_all(folder); error != .None {
+		format.eprintln("formulatool: cannot remove the bootstrap test folder {}: {}", folder, error)
+		return false
+	}
+	return passed
+}
+
+@(private = "file")
+check_bootstrap_outputs :: proc(arena: ^memory.Growing_Arena, root, compiler, folder: string, expected: []u8) -> bool {
+	allocator := memory.growing_arena_allocator(arena)
+	absolute  := os.absolute_path(folder, allocator) or { return false }
+
+	// debug-1 already provides the uncached serial result. Never reuse a previous build's output.
+	for threads in ["4", "16"] {
+		memory.growing_arena_scope(arena)
+		name   := strings.concatenate({ "driver-", threads, ".exe" }, allocator) or { return out_of_memory() }
+		output := join_path(arena, absolute, name) or { return false }
+		result, built := selfhost_run_driver_build(arena, compiler, root, output, {.threads})
+		if !built || result.exit_code != 0 {
+			format.eprintln("formulatool: bootstrap failed to build src/driver with --threads {}", threads)
+			write_stderr(transmute(string) result.stdout_bytes)
+			write_stderr(transmute(string) result.stderr_bytes)
+			return false
+		}
+		actual := read_file_bytes(arena, output) or { return false }
+		if !memory.bytes_equal(expected, actual) {
+			format.eprintln("formulatool: bootstrap output differs from debug-1 with --threads {}", threads)
+			return false
+		}
+	}
+
+	// Bootstrap has no progress report. A warm hit preserves the manifest verbatim.
+	cache_folder := join_path(arena, absolute, "cache") or { return false }
+	assignment   := strings.concatenate({ "FORMULA_CACHE_DIR=", cache_folder }, allocator) or { return out_of_memory() }
+	environment  := [assignment]
+	object, manifest: string
+	original, canonical, shortened: []u8
+	marker := transmute([]u8) "cached object"
+
+	for step in ["cold", "warm", "invalid manifest", "invalid object", "verify"] {
+		verify  := step == "invalid object" || step == "verify"
+		mode    := "verify" if verify else "always"
+		threads := "1" if step == "cold" else "16" if verify else "4"
+		if step == "warm" {
+			if !write_file_bytes(object, marker) || !write_file_bytes(manifest, shortened) do return false
+		}
+		if step == "invalid manifest" && !write_file_bytes(manifest, marker) do return false
+		if step == "verify" && !write_file_bytes(object, original) do return false
+		hello := join_path(arena, absolute, step) or { return false }
+		arguments := ["--threads", threads, "build", "examples/hello/src/hello.fm",
+			"--collection", "std=library", "--cache", mode, "-o", hello]
+		result, ran := run_capture(arena, compiler, arguments, working_dir = root, environment = environment)
+		if step == "invalid object" {
+			if ran && result.exit_code == 1 && strings.contains(transmute(string) result.stderr_bytes, "differs from the cache") do continue
+		} else if ran && result.exit_code == 0 {
+			actual := read_file_bytes(arena, hello) or { return false }
+			if step == "cold" {
+				original = actual
+				entries := list_dir_entries(arena, cache_folder) or { return false }
+
+				for entry in entries {
+					if strings.has_suffix(entry.name, ".manifest") do manifest = join_path(arena, cache_folder, entry.name) or { return false }
+					if strings.has_prefix(entry.name, "obj_") do object = join_path(arena, cache_folder, entry.name) or { return false }
+				}
+
+				if manifest == "" || object == "" {
+					format.eprintln("formulatool: bootstrap did not cache the hello manifest and object")
+					return false
+				}
+				canonical = read_file_bytes(arena, manifest) or { return false }
+				stored   := read_file_bytes(arena, object) or { return false }
+				// The final newline is optional on read. A rewrite restores it.
+				if len(canonical) > 1 && canonical[len(canonical) - 1] == '\n' && memory.bytes_equal(original, stored) {
+					shortened = canonical[:len(canonical) - 1]
+					continue
+				}
+			} else {
+				saved := read_file_bytes(arena, manifest) or { return false }
+				if memory.bytes_equal(saved, shortened if step == "warm" else canonical) &&
+				memory.bytes_equal(actual, original if verify else marker) do continue
+			}
+		}
+		format.eprintln("formulatool: bootstrap cache check failed: {}", step)
+		write_stderr(transmute(string) result.stdout_bytes)
+		write_stderr(transmute(string) result.stderr_bytes)
+		return false
+	}
+
+	return true
+}
+
+@(private = "file")
+Fixed_Point_Check :: struct {
+	release:        bool,
+	rebuild:        bool = true,
+	verify_workers: bool,
+	check_elf_symbols: bool,
+	compute_sha:       bool,
 }
 
 @(private = "file")
@@ -558,7 +663,7 @@ Selfhost_Fixed_Point :: struct {
 	stage2_ms:  f64,
 }
 
-// Builds (when `rebuild` is true) and verifies one fixed-point pair (`seed_compiler` ->
+// Builds (when `check.rebuild` is true) and verifies one fixed-point pair (`seed_compiler` ->
 // `stage1_path` -> `stage2_path`, asserting `stage1 == stage2`), optionally checking
 // ELF64 `.symtab` symbols, installing `stage1_path` to `install_path`, and computing
 // its SHA-256 hex digest.
@@ -572,20 +677,17 @@ selfhost_verify_fixed_point_pair :: proc(
 	stage1_path: string,
 	stage2_path: string,
 	install_path: string,
-	single_thread_stage1: bool,
-	release_mode: bool,
-	rebuild: bool,
-	check_elf_symbols: bool,
-	compute_sha: bool,
+	check: Fixed_Point_Check,
 	display: ^Build_Display = nil,
 ) -> (result: Selfhost_Fixed_Point, ok: bool) {
-	if rebuild {
+	if check.rebuild {
 		build_stage_begin(display, stage1_name)
 		t1 := os.monotonic_nanoseconds()
 		{
 			m := memory.growing_arena_mark(arena)
 			defer memory.growing_arena_reset(arena, m)
-			s1_res, s1_ok := selfhost_run_driver_build(arena, seed_compiler, repo_root, stage1_path, single_thread_stage1, release_mode)
+			options       := Driver_Build { threads = "" if check.release else "1", release = check.release }
+			s1_res, s1_ok := selfhost_run_driver_build(arena, seed_compiler, repo_root, stage1_path, options)
 			if !s1_ok || s1_res.exit_code != 0 {
 				build_stage_end(display, stage1_name, false)
 				format.eprintln("formulatool: {} build failed", stage1_name)
@@ -595,6 +697,10 @@ selfhost_verify_fixed_point_pair :: proc(
 			}
 		}
 		result.stage1_ms = f64(os.monotonic_nanoseconds() - t1) / 1_000_000.0
+		if check.verify_workers && !verify_bootstrap_workers(arena, repo_root, seed_compiler, stage1_path) {
+			build_stage_end(display, stage1_name, false)
+			return {}, false
+		}
 		build_stage_end(display, stage1_name, true, stage1_path, arena = arena)
 
 		build_stage_begin(display, stage2_name)
@@ -602,7 +708,7 @@ selfhost_verify_fixed_point_pair :: proc(
 		{
 			m := memory.growing_arena_mark(arena)
 			defer memory.growing_arena_reset(arena, m)
-			s2_res, s2_ok := selfhost_run_driver_build(arena, stage1_path, repo_root, stage2_path, false, release_mode)
+			s2_res, s2_ok := selfhost_run_driver_build(arena, stage1_path, repo_root, stage2_path, {release = check.release})
 			if !s2_ok || s2_res.exit_code != 0 {
 				build_stage_end(display, stage2_name, false)
 				format.eprintln("formulatool: {} -> {} failed", stage1_name, stage2_name)
@@ -632,7 +738,7 @@ selfhost_verify_fixed_point_pair :: proc(
 			build_stage_end(display, stage2_name, false)
 			return {}, false
 		}
-		if check_elf_symbols && !selfhost_elf_symbols_check(b1) {
+		if check.check_elf_symbols && !selfhost_elf_symbols_check(b1) {
 			memory.growing_arena_reset(arena, cmp_mark)
 			build_stage_end(display, stage2_name, false)
 			return {}, false
@@ -641,7 +747,7 @@ selfhost_verify_fixed_point_pair :: proc(
 		memory.growing_arena_reset(arena, cmp_mark)
 	}
 
-	if compute_sha {
+	if check.compute_sha {
 		hex_digest, _, hex_ok := sha256_hex_file(arena, stage1_path)
 		if !hex_ok {
 			build_stage_end(display, stage2_name, false)
@@ -650,13 +756,13 @@ selfhost_verify_fixed_point_pair :: proc(
 		result.sha256_hex = hex_digest
 	}
 
-	if rebuild && len(install_path) > 0 {
+	if check.rebuild && len(install_path) > 0 {
 		if !copy_file_mode(stage1_path, install_path, true) {
 			build_stage_end(display, stage2_name, false)
 			return {}, false
 		}
 	}
-	if rebuild {
+	if check.rebuild {
 		build_stage_end(display, stage2_name, true, stage2_path, "fixed point", arena = arena)
 	}
 	return result, true
@@ -704,10 +810,10 @@ ensure_selfhost_release :: proc(
 	release_2, r2_ok := join_path(arena, stages_dir, selfhost_stage_binary_name("release-2"))
 	if !d1_ok || !d2_ok || !r1_ok || !r2_ok do return "", false
 
-	if _, dbg_ok := selfhost_verify_fixed_point_pair(arena, repo_root, bootstrap_bin, "debug-1", "debug-2", debug_1, debug_2, dbg_path, true, false, true, false, false, display); !dbg_ok {
+	if _, dbg_ok := selfhost_verify_fixed_point_pair(arena, repo_root, bootstrap_bin, "debug-1", "debug-2", debug_1, debug_2, dbg_path, { verify_workers = run_seed_tests }, display); !dbg_ok {
 		return "", false
 	}
-	if _, rel_ok := selfhost_verify_fixed_point_pair(arena, repo_root, debug_1, "release-1", "release-2", release_1, release_2, rel_path, false, true, true, false, false, display); !rel_ok {
+	if _, rel_ok := selfhost_verify_fixed_point_pair(arena, repo_root, debug_1, "release-1", "release-2", release_1, release_2, rel_path, { release = true }, display); !rel_ok {
 		return "", false
 	}
 	if !selfhost_record_write(arena, repo_root, record) do return "", false
@@ -1213,10 +1319,10 @@ selfhost_test_impl :: proc(arena: ^memory.Growing_Arena, repo_root: string, run_
 				return 1
 			}
 		}
-		if _, dbg_ok := selfhost_verify_fixed_point_pair(arena, repo_root, s1_path, "debug-1.exe", "debug-2.exe", stage2_bin, stage3_bin, dbg_out, true, false, true, false, false); !dbg_ok {
+		if _, dbg_ok := selfhost_verify_fixed_point_pair(arena, repo_root, s1_path, "debug-1.exe", "debug-2.exe", stage2_bin, stage3_bin, dbg_out, { verify_workers = true }); !dbg_ok {
 			return 1
 		}
-		rel_fp := selfhost_verify_fixed_point_pair(arena, repo_root, stage2_bin, "release-1.exe", "release-2.exe", stage3_rel_bin, stage4_rel_bin, rel_out, false, true, true, false, true) or { return 1 }
+		rel_fp := selfhost_verify_fixed_point_pair(arena, repo_root, stage2_bin, "release-1.exe", "release-2.exe", stage3_rel_bin, stage4_rel_bin, rel_out, { release = true, compute_sha = true }) or { return 1 }
 		if rebuild_seed && !selfhost_record_write(arena, repo_root, record) do return 1
 		format.println("selfhost: Windows FIXED POINT VERIFIED (zero-C seed, debug-1.exe == debug-2.exe, release-1.exe == release-2.exe, {} bytes, sha256={})", rel_fp.size_bytes, rel_fp.sha256_hex)
 		_ = run_full_tests
@@ -1244,7 +1350,8 @@ selfhost_test_impl :: proc(arena: ^memory.Growing_Arena, repo_root: string, run_
 		}
 
 		// 2-4. Debug fixed point (`bootstrap -> debug-1 == debug-2`) + ELF64 `.symtab` check.
-		dbg_fp := selfhost_verify_fixed_point_pair(arena, repo_root, stage1_bin, "debug-1", "debug-2", stage2_bin, stage3_bin, dbg_out, true, false, rebuild_seed, true, true) or { return 1 }
+		dbg_fp := selfhost_verify_fixed_point_pair(arena, repo_root, stage1_bin, "debug-1", "debug-2", stage2_bin, stage3_bin, dbg_out,
+			{ rebuild = rebuild_seed, verify_workers = true, check_elf_symbols = true, compute_sha = true }) or { return 1 }
 
 		// 5-7. Positive/negative compiler batteries, `--no-simd`, and PE32+ verification.
 		bench_debug_ms, bench_release_ms, pos_ok := selfhost_verify_positive_battery(arena, repo_root, stage2_bin, tests_out)
@@ -1260,7 +1367,8 @@ selfhost_test_impl :: proc(arena: ^memory.Growing_Arena, repo_root: string, run_
 		if !fm_dbg_ok do return 1
 
 		// 9. Native `--release` fixed point (`debug-1 -> release-1 == release-2`) + ELF64 `.symtab` check.
-		rel_fp := selfhost_verify_fixed_point_pair(arena, repo_root, stage2_bin, "release-1", "release-2", stage3_rel_bin, stage4_rel_bin, rel_out, false, true, rebuild_seed, true, true) or { return 1 }
+		rel_fp := selfhost_verify_fixed_point_pair(arena, repo_root, stage2_bin, "release-1", "release-2", stage3_rel_bin, stage4_rel_bin, rel_out,
+			{ release = true, rebuild = rebuild_seed, check_elf_symbols = true, compute_sha = true }) or { return 1 }
 		if rebuild_seed && !selfhost_record_write(arena, repo_root, record) do return 1
 
 		// 9b. Compile and run `tools/formulatool/src/main.fm` with `release-1 --release`.

@@ -37,22 +37,35 @@ named_constant_type :: proc(p: ^Program, declared: Type_Id, expected: Type_Id, i
 check_module_constant_reference :: proc(bc: ^Body_Checker, node: u32, symbol: u32, expected: Type_Id, default_boolean: bool) -> Type_Id {
 	p := bc.program
 	f := p.files[bc.file_index]
-	if bc.infer_call_result && bc.constant_check == .Initializer {
+	initializer  := bc.infer_call_result && bc.constant_check == .Initializer
+	query        := operand_type_probe(bc)
+	numeric_peer := query != nil && query.numeric_context
+	if initializer || bc.skipped_choice != nil || numeric_peer {
 		target := resolve_symbol_alias(p, symbol)
-		f.node_symbols[node] = target
-		type := infer_constant_reference_type(p, target)
-		return nil_initializer_type(p, expected) if type == TYPE_NIL else type
+		if initializer || !p.symbols[target].const_evaluated {
+			f.node_symbols[node] = target
+			type := infer_constant_reference_type(p, target)
+			if numeric_peer && type != TYPE_NIL {
+				result, _ := named_constant_type(p, type, expected, p.symbols[target].const_is_load, default_boolean)
+				return result
+			}
+			return nil_initializer_type(p, expected) if type == TYPE_NIL else type
+		}
 	}
 	target   := evaluated_constant_target(p, symbol)
 	constant := &p.symbols[target]
 	f.node_symbols[node] = target
+	// A computed array can supply its type before its elements. Only the probe's folder can read them.
+	if bc.frame_input.reads.active && p.checking_probe && (!constant.const_evaluated || constant.const_is_array && !constant.const_settled) {
+		bc.frame_input.reads.deferred = true
+	}
 	// A probe cannot settle every constant. Its enclosing expression can still have a result type.
 	if constant.const_reference_cycle || (constant.type_id == TYPE_INVALID && (constant.const_evaluated || p.checking_probe)) {
 		bc.reported_dependency_failures += 1
-		if p.checking_probe && constant.const_evaluated do bc.probe_failed_binding = true
+		if p.checking_probe && constant.const_evaluated do p.probe_failed_binding = true
 		return TYPE_INVALID
 	}
-	if constant.const_evaluated && constant.type_id == TYPE_VOID && u32(constant.kind_data.constant.value) >= BUILTIN_SYMBOL_BASE {
+	if constant.const_evaluated && constant.type_id == TYPE_VOID && node_sym_is_builtin(u32(constant.kind_data.constant.value)) {
 		f.node_symbols[node] = u32(constant.kind_data.constant.value)
 		return TYPE_VOID
 	}
@@ -83,14 +96,20 @@ expression_is_nil_value :: proc(p: ^Program, f: ^Source_File, node: u32) -> bool
 	return constant.kind == .Const && constant.const_evaluated && constant.type_id == TYPE_NIL
 }
 
-check_local_constant_reference :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, index: int, caller_scope: bool) -> (Type_Id, bool) {
-	p        := bc.program
-	f        := p.files[bc.file_index]
-	constant := bc.local_consts[index]
+check_local_constant_reference :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, constant: ^Local_Const, caller_scope: bool) -> (Type_Id, bool) {
+	p := bc.program
+	f := p.files[bc.file_index]
+	request_ordered_local_value(bc, constant)
+	if constant.deferred_run != parser.NO_NODE {
+		explicit_probe := explicit_local_probe(bc)
+		if bc.frame_input.reads.active && (bc.skipped_choice != nil || explicit_probe) do bc.frame_input.reads.deferred = true
+		if explicit_probe && !bc.unevaluated_operand && !bc.probe_constant_input do p.probe_failed_binding = true
+	}
 	if caller_scope do rewrite_scope_reference(&f.ast.nodes[node])
 	syntax_record_local_binding(p, bc.file_index, node, constant.name)
 	// A template can have a symbol before a call or an expected procedure type selects its signature.
 	if constant.proc_sym != 0 {
+		activate_inquiry_procedure(bc, constant.proc_sym)
 		// This token names the local alias, even when its value is a module procedure of the same name.
 		syntax_record_use(p, bc.file_index, node, SYNTAX_AMBIGUOUS_NODE)
 		f.node_symbols[node] = constant.proc_sym
@@ -101,11 +120,15 @@ check_local_constant_reference :: proc(bc: ^Body_Checker, node: u32, expected: T
 		return constant.type_id, true
 	}
 	if constant.type_id == TYPE_INVALID {
-		bc.reported_dependency_failures += 1
-		if p.checking_probe do bc.probe_failed_binding = true
+		body_read_failed_binding(bc)
 		return TYPE_INVALID, true
 	}
 
+	// A saved procedure value can reach a retained signature through another local body.
+	if !bc.unevaluated_operand && !p.checking_probe && constant.comptime_id != 0 &&
+	constant.comptime_id < p.comptime_value_count && p.types[type_unwrap_distinct(p, constant.type_id)].kind == .Proc {
+		if target := value_procedure(p, p.comptime_values[constant.comptime_id]); target != 0 do activate_inquiry_procedure(bc, target)
+	}
 	f.node_symbols[node]        = COMPTIME_SYMBOL_BASE + constant.comptime_id
 	constant_type, check_range := named_constant_type(p, constant.type_id, expected, constant.is_load, true)
 	if !caller_scope && check_range && constant.comptime_id < p.comptime_value_count && p.comptime_values[constant.comptime_id].kind == .Int {
@@ -114,6 +137,16 @@ check_local_constant_reference :: proc(bc: ^Body_Checker, node: u32, expected: T
 	}
 	if constant_type != constant.type_id && type_is_float(p, constant_type) do check_float_argument(p, bc.file_index, node, constant.type_id, constant_type)
 	return constant_type, true
+}
+
+@(private)
+activate_inquiry_procedure :: proc(bc: ^Body_Checker, symbol: u32) {
+	p    := bc.program
+	info := &p.symbols[symbol]
+	// An inquiry template serves as a cache key. Only its concrete instances enter the body pass.
+	if info.procedure_inquiry != .None && (!info.is_polymorphic || info.is_expand) && !bc.unevaluated_operand && !p.checking_probe {
+		info.removed = false
+	}
 }
 
 // A type query can yield to its declaration walk. A running initializer needs the signature before it continues.
@@ -137,6 +170,7 @@ check_module_reference :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, 
 	f     := p.files[bc.file_index]
 	token := f.ast.nodes[node].token
 	syntax_record_use(p, bc.file_index, node, symbol)
+	if bc.frame_input.reads.active && p.symbols[symbol].kind == .Global do bc.frame_input.reads.runtime = true
 	if !bc.unevaluated_operand && p.symbols[symbol].kind == .Global do bc.frame_input.nonconstant = true
 	// A bare global is mutable even when its type needs a later evaluation.
 	if node == bc.constant_probe_operand && p.symbols[symbol].kind == .Global {
@@ -187,13 +221,34 @@ check_module_reference :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, 
 	return result, true
 }
 
+// Probes allocate local slots in reverse order. A block can allocate other slots between nested arrays.
+@(private)
+Computed_Locals :: struct {
+	outer: ^Computed_Locals,
+	element, index: u32,
+}
+
+@(private = "file")
+constant_local_read :: proc(bc: ^Body_Checker, symbol: u32) {
+	for scope := bc.computed_locals; scope != nil; scope = scope.outer {
+		if symbol == scope.element || symbol == scope.index {
+			bc.frame_input.reads.deferred = true
+			return
+		}
+	}
+
+	bc.frame_input.reads.runtime = true
+}
+
 bind_local_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, local: u32) #expand {
-	if #unlikely(local < bc.frame_input.first_local) do frame_input_reference(bc, local, f.ast.nodes[node].token)
+	if bc.frame_input.reads.active do constant_local_read(bc, LOCAL_SYMBOL_BASE + local)
+	enclosing := borrowed_local(bc.frame_input.bindings, local)
+	if #unlikely(enclosing) do frame_input_reference(bc, local, f.ast.nodes[node].token)
 	p := bc.program
 	if p.syntax_probe != nil do syntax_record_local_binding(p, bc.file_index, node, p.locals[local].name)
 	if p.locals[local].type_id == TYPE_INVALID {
-		bc.reported_dependency_failures += 1
-		if p.checking_probe do bc.probe_failed_binding = true
+		request_ordered_local_type(bc, local)
+		body_read_failed_binding(bc)
 	}
 	static_symbol := p.locals[local].static_symbol
 	if static_symbol != 0 && !bc.unevaluated_operand do bc.frame_input.nonconstant = true
@@ -202,7 +257,7 @@ bind_local_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, loca
 	}
 	f.node_symbols[node] = LOCAL_SYMBOL_BASE + local
 	// Startup has no local slot for a static, even when the initializer declares it.
-	if static_symbol != 0 && (local < bc.frame_input.first_local || bc.frame_input.static_initializer) {
+	if static_symbol != 0 && (enclosing || bc.frame_input.static_initializer) {
 		f.node_symbols[node] = static_symbol
 	}
 }
@@ -213,7 +268,7 @@ check_builtin_reference :: proc(bc: ^Body_Checker, node: u32, name: string, buil
 	return TYPE_VOID, true
 }
 
-body_using_field :: proc(bc: ^Body_Checker, name: string) -> (u32, u32, Type_Id, bool) {
+body_using_field :: proc(bc: ^Body_Checker, name: string, type_only := false) -> (u32, u32, Type_Id, bool) {
 	p := bc.program
 
 	for index := int(bc.using_count) - 1; index >= 0; index -= 1 {
@@ -224,7 +279,7 @@ body_using_field :: proc(bc: ^Body_Checker, name: string) -> (u32, u32, Type_Id,
 		if p.types[type].kind == .Pointer do type = p.types[type].element_type
 		if p.types[type].kind == .Struct {
 			field: u32
-			field_type, _, found := lookup_using_path(p, type, name, true, reference = &field)
+			field_type, _, found := lookup_using_path(p, type, name, true, reference = nil if type_only else &field)
 			if p.table_full || p.parallel_abort do break
 			if found do return local, field, field_type, true
 		}
@@ -241,26 +296,24 @@ check_ident_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, exp
 	name  := lexer.token_value(f.ast.source, token, f.ast.names)
 	if name == "_" {
 		// `_` names no variable: it only takes the value that an assignment discards.
-		if !bc.assignment_target {
+		if !body_is_assignment_target(bc, node) {
 			program_error(p, bc.file_index, n.token, "`_` gives no value: it only takes the value that an assignment discards", "E4079")
 			return TYPE_INVALID, false
 		}
 		return expected, true
 	}
 
-	// A second search on a local miss cost 3% of `check` on 2026-12-10.
-	binding_index := body_find_local_binding(bc, name)
-	if n.b != 0 && binding_index < 0 {
+	reference := local_reference(p, bc, name)
+	if n.b != 0 && reference.kind != .Variable {
 		program_error(p, bc.file_index, n.b, "numeric it selector requires an implicit zip loop", "E4080")
 		return TYPE_INVALID, false
 	}
-	if binding_index >= 0 {
-		binding := &body_bindings(bc)[binding_index]
+	if reference.kind == .Variable {
+		binding := &body_bindings(bc)[reference.index]
 		if binding.is_scope_param {
 			program_error(p, bc.file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters", "E5008")
 			return TYPE_INVALID, false
 		}
-		if binding.marks != 0 do body_binding_use(bc, binding)
 		local     := binding.local_id
 		zip_count := p.locals[local].zip_count
 		if n.b != 0 || zip_count != 0 {
@@ -279,6 +332,7 @@ check_ident_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, exp
 			}
 			local += u32(selector)
 		}
+		body_binding_use(bc, u32(reference.index), assignment = body_is_assignment_target(bc, node))
 		bind_local_reference(bc, f, node, local)
 		bc.untyped_answer_node = node
 		bc.untyped_answer_file = bc.file_index
@@ -289,36 +343,40 @@ check_ident_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, exp
 	local, field, field_type, promoted := body_using_field(bc, name)
 	if p.table_full || p.parallel_abort do return TYPE_INVALID, false
 	if promoted {
+		if bc.frame_input.reads.active do bc.frame_input.reads.runtime = true
 		frame_input_reference(bc, local, n.token)
 		f.ast.nodes[node].a  = local + 1
 		f.node_symbols[node] = node_sym_encode_using_field(field)
 		return field_type, true
 	}
 
-	if index, found := body_lookup_local_const(bc, name); found {
-		return check_local_constant_reference(bc, node, expected, index, false)
+	if reference.kind == .Constant {
+		return check_local_constant_reference(bc, node, expected, reference.constant, false)
 	}
 
-	symbol := lexical_symbol(p, bc.file_index, n.token, name)
-	if symbol != 0 do return check_module_reference(bc, node, expected, symbol, false)
-
-	if builtin := builtin_lookup(name); builtin != 0 do return check_builtin_reference(bc, node, name, builtin)
-
-	// A polymorphic value parameter can also be used as an expression.
-	if value_type, value, found := lookup_poly_val_binding(p, name); found {
-		if p.parallel_mode {
-			p.parallel_abort = true
-			return TYPE_INVALID, false
+	type := TYPE_INVALID
+	if reference.kind == .Poly {
+		binding := &p.poly_bindings[reference.index]
+		record_poly_reference(p, bc.file_index, node, binding)
+		type = binding.type_id
+		if binding.is_value {
+			if p.parallel_mode {
+				p.parallel_abort = true
+				return TYPE_INVALID, false
+			}
+			bound := bind_comptime_value(p, &f.node_symbols[node], poly_value_constant(p, type, binding.const_val))
+			return bound, bound != TYPE_INVALID
 		}
-		bound := bind_comptime_value(p, &f.node_symbols[node], poly_value_constant(p, value_type, value))
-		return bound, bound != TYPE_INVALID
-	}
-
-	type := primitive_type_lookup(name)
-	if type == TYPE_INVALID do type = prelude_type_lookup(p, name, bc.file_index, node)
-	if type == TYPE_INVALID && p.poly_binding_count > 0 {
-		bound_type, found := lookup_poly_binding(p, name, bc.file_index, node)
-		if found do type = bound_type
+		if type == TYPE_INVALID {
+			f.node_symbols[node] = 0
+			return TYPE_INVALID, true
+		}
+	} else {
+		symbol := lexical_symbol(p, bc.file_index, n.token, name)
+		if symbol != 0 do return check_module_reference(bc, node, expected, symbol, false)
+		if builtin := builtin_lookup(name); builtin != 0 do return check_builtin_reference(bc, node, name, builtin)
+		type = primitive_type_lookup(name)
+		if type == TYPE_INVALID do type = prelude_type_lookup(p, name, bc.file_index, node)
 	}
 	if type != TYPE_INVALID {
 		type = require_complete_record(p, bc.file_index, n.token, type)
@@ -329,6 +387,13 @@ check_ident_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, exp
 	if p.waiting_mode {
 		p.waiting_hit = true
 		return TYPE_INVALID, false
+	}
+	// A prelude name can need a new type after the lexical lookup.
+	if query := operand_type_probe(bc); query != nil && query.operator_path != nil &&
+	!p.table_full && !p.parallel_abort && !p.waiting_hit && !declaration_type_blocked(p) {
+		path := query.operator_path
+		root := f.ast.nodes[path.result]
+		if node == path.result || (root.kind == .Expr_Call && node == root.a) do path.outcome = .Missing
 	}
 	program_error_named(p, bc.file_index, n.token, "", name, " is not declared", "E6008")
 	suggest_name(bc, name)
@@ -357,11 +422,11 @@ check_scope_reference :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, t
 		rewrite_scope_reference(n)
 		bind_local_reference(bc, f, node, local)
 		result := p.locals[local].type_id
-		if binding := &body_bindings(bc)[index]; binding.marks != 0 do body_binding_use(bc, binding)
+		body_binding_use(bc, u32(index), assignment = body_is_assignment_target(bc, node))
 		return result, true
 	}
-	if index, found := body_lookup_local_const_in_scope(bc, target_scope, member, local_only); found {
-		return check_local_constant_reference(bc, node, expected, index, true)
+	if constant := body_lookup_local_const_in_scope(bc, target_scope, member, local_only); constant != nil {
+		return check_local_constant_reference(bc, node, expected, constant, true)
 	}
 	if local_only {
 		program_error_named(p, bc.file_index, n.token, "", member, " is not declared directly in this scope", "E4087")
@@ -426,6 +491,10 @@ check_selector_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, 
 	if n.a == parser.NO_NODE {
 		enum_type, found := implicit_enum_member(p, expected, member)
 		if enum_type == TYPE_INVALID {
+			if inspecting_run_argument(bc) && expected == TYPE_INVALID {
+				bc.run_argument.needs_type = true
+				return TYPE_INVALID, false
+			}
 			program_error(p, bc.file_index, n.token, "cannot infer enum type for dot shorthand", "E4085")
 			return TYPE_INVALID, false
 		}
@@ -449,12 +518,15 @@ check_selector_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, 
 			}
 		}
 
-		local_base_index = body_find_local_binding(bc, base_name)
-		if local_base_index >= 0 {
-			binding := &body_bindings(bc)[local_base_index]
+		reference := local_reference(p, bc, base_name)
+		if reference.kind == .Variable {
+			local_base_index = reference.index
+			binding         := &body_bindings(bc)[local_base_index]
 			if binding.is_scope_param do return check_scope_reference(bc, node, expected, binding.bound_scope_id, member)
-		} else if target_module, found := lookup_import(p, bc.file_index, base_name); found {
-			return check_import_reference(bc, node, expected, target_module, base_name, member)
+		} else if reference.kind == .None {
+			if target_module, found := lookup_import(p, bc.file_index, base_name); found {
+				return check_import_reference(bc, node, expected, target_module, base_name, member)
+			}
 		}
 	}
 	if (n.flags & parser.NODE_FLAG_LOCAL_SCOPE) != 0 {
@@ -466,7 +538,7 @@ check_selector_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, 
 	bt: Type_Id
 	if local_base_index >= 0 {
 		binding := &body_bindings(bc)[local_base_index]
-		if binding.marks != 0 do body_binding_use(bc, binding)
+		body_binding_use(bc, u32(local_base_index))
 		local := binding.local_id
 		bind_local_reference(bc, f, n.a, local)
 		bt = p.locals[local].type_id
@@ -613,11 +685,20 @@ check_selector_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, 
 			f.node_symbols[node] = syn_fid
 			result = elem_t
 		} else if p.types[bt].kind != .Struct && p.types[bt].kind != .Any {
-			program_error(p, bc.file_index, n.token, "field selector requires a struct or pointer to struct", "E4096")
+			base := qualifier if qualifier != TYPE_INVALID else bt
+			program_error_lacks(p, bc.file_index, n.token, base, "field", member, "E4096")
 			return TYPE_INVALID, false
 		} else {
 			fid, found := lookup_struct_field(p, bt, member)
 			if found {
+				// Deferred module literals need the checked field value when the static writer reads them.
+				if bt == p.place_type && base_node.kind == .Expr_Directive && bc.proc_symbol == 0 &&
+				bc.constant_check == .Initializer && comptime_can_publish(p) {
+					if value, known := constant_place_field(p, bc.file_index, n.a, fid); known {
+						result = bind_comptime_value(p, &f.node_symbols[node], value)
+						return result, result != TYPE_INVALID
+					}
+				}
 				base_cid := u32(0)
 				bsym     := f.node_symbols[n.a]
 				// The symbol of a selector base is a field, unless the base is `module.NAME`.
@@ -637,7 +718,7 @@ check_selector_reference :: proc(bc: ^Body_Checker, f: ^Source_File, node: u32, 
 					if fv, fok := constant_object_field(p, p.comptime_values[base_cid], rel); fok {
 						fcid := comptime_commit_value(p, fv)
 						if fcid == 0 do return TYPE_INVALID, false
-						run_value_record(p, bc.proc_symbol, p.fields[fid].type_id, fcid)
+						run_value_record(p, bc, p.fields[fid].type_id, fcid)
 						f.node_symbols[node] = COMPTIME_SYMBOL_BASE + fcid
 					} else {
 						f.node_symbols[node] = fid

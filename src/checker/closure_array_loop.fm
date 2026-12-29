@@ -1,0 +1,504 @@
+#module checker
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+
+Closure_Loop_Binding :: struct {
+	local:   u32,
+	sources: ^Closure_Copy,
+	headers: ^Closure_Copy,
+}
+
+Closure_Array_Loop :: struct {
+	bindings: collections.Stack(Closure_Loop_Binding),
+	slots:    collections.Map(u32, u32),
+}
+
+Closure_Loop_Query :: struct {
+	graph:   ^Closure_Array_Loop,
+	sources: ^Closure_Copy,
+	rounds:  u64,
+	exact:   bool,
+}
+
+Closure_Loop_Input :: struct {
+	replay: bool,
+	single, generated: bool,
+	local:  u32,
+	fields: ^Closure_Copy,
+}
+
+closure_has_source_projection :: proc(sources: ^Closure_Copy) -> bool {
+	for item := sources; item != nil; item = item.next {
+		if item.projection != nil do return true
+	}
+
+	return false
+}
+
+// The graph moves captures. Invariant headers keep the backing places from the join.
+@(private = "file")
+closure_loop_fields :: proc(bc: ^Body_Checker, fields: ^Closure_Copy, headers: bool) -> ^Closure_Copy {
+	if !closure_has_headers(fields) do return nil if headers else fields
+	if !closure_has_captures(fields) do return fields if headers else nil
+	result: ^Closure_Copy
+
+	for field := fields; field != nil; field = field.next {
+		if (field.header != nil) == headers do result = closure_copy_insert(bc, result, field^)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return result
+}
+
+@(private = "file")
+closure_capture_fields :: proc(bc: ^Body_Checker, local: u32) -> ^Closure_Copy {
+	info := closure_local(bc, local)
+	if !closure_value_type(bc.program, info.type_id) ||
+	closure_alias_kind(bc.program.types[type_unwrap_distinct(bc.program, info.type_id)].kind) do return nil
+	fields, _ := collections.map_get(&bc.closure_storage, local)
+	captures  := closure_loop_fields(bc, fields, false)
+	if info.holds_local_closure && captures == nil do return closure_copy_add(bc, nil, 0)
+	return captures
+}
+
+closure_evaluate_loop_sources :: proc(bc: ^Body_Checker, graph: ^Closure_Array_Loop, state: []^Closure_Copy,
+	sources: ^Closure_Copy, input: Closure_Loop_Input) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	result: ^Closure_Copy
+
+	for source := sources; source != nil; source = source.next {
+		fields: ^Closure_Copy
+		if source.local == CLOSURE_GENERATED {
+			if input.generated do fields = closure_copy_add(bc, nil, 0)
+		} else if slot, written := collections.map_get(&graph.slots, source.local); written {
+			fields = state[slot]
+		} else if input.replay {
+			// A scalar callback carries its environment and a separate capture marker.
+			value := closure_iteration_value(bc, source.local)
+			fields = value.storage
+			if value.holds do fields = closure_copy_add(bc, fields, 0)
+			if source.projection == nil {
+				result = closure_copy_fields(bc, result, fields, source.offset, 1, source.destination)
+				continue
+			}
+		} else if !input.single {
+			fields = closure_capture_fields(bc, source.local)
+		} else if source.local == input.local {
+			fields = input.fields
+		}
+		result = closure_apply_source(bc, result, source, fields)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return result
+}
+
+@(private = "file")
+closure_loop_fields_equal :: proc(left, right: []^Closure_Copy) -> bool {
+	for index in 0..<len(left) {
+		if !closure_copies_equal(left[index], right[index]) do return false
+	}
+
+	return true
+}
+
+closure_transfer_refused :: proc(bc: ^Body_Checker) -> bool {
+	p := bc.program
+	return p.parallel_abort || p.table_full || p.static_storage_refusal != "" ||
+	(bc.closure_run != nil && (bc.closure_run.required != 0 ||
+			(bc.closure_run.solver != nil && (bc.closure_run.solver.request.pending != 0 || bc.closure_run.solver.request.failed))))
+}
+
+closure_transfer_allocate :: proc(bc: ^Body_Checker, $Value: typeid) -> (^Value, bool) {
+	if bc.closure_scratch != nil do return memory.growing_arena_allocate(bc.closure_scratch, Value)
+	return memory.arena_allocate(bc.program.arena, Value)
+}
+
+// A work list follows input size and gives its pages back at the end of the walk.
+closure_transfer_push :: proc(bc: ^Body_Checker, stack: ^collections.Stack($Value), value: Value) -> bool {
+	if collections.stack_push(stack, value) do return true
+	storage_error(bc.program, bc.file_index, 0, "the checker cannot store the loop transfer work list", "E5004")
+	return false
+}
+
+// Repeat axes can belong to a retiring generation. Copy them without recursion.
+closure_retain_span :: proc(bc: ^Body_Checker, span: Closure_Span) -> Closure_Span {
+	result := span
+	tail   := &result.repeat
+
+	for axis := span.repeat; axis != nil; axis = axis.pattern.repeat {
+		repeat, ready := closure_transfer_allocate(bc, Closure_Repeat)
+		if !ready {
+			storage_error(bc.program, bc.file_index, 0, "the checker cannot retain the loop capture pattern", "E5004")
+			return {}
+		}
+		repeat^ = axis^
+		tail^   = repeat
+		tail    = &repeat.pattern.repeat
+	}
+
+	return result
+}
+
+// Graph evaluation borrows its immutable projections. Replay can create new projections and headers.
+@(private)
+closure_retain_copy :: proc(bc: ^Body_Checker, item: ^Closure_Copy, replay: bool) -> ^Closure_Copy {
+	copy, allocated := closure_transfer_allocate(bc, Closure_Copy)
+	if !allocated {
+		storage_error(bc.program, bc.file_index, 0, "the checker cannot retain the closure transfers", "E5004")
+		return nil
+	}
+	copy^     = item^
+	copy.span = closure_retain_span(bc, item.span)
+	if replay {
+		copy.projection = closure_retain_projection(bc, item.projection)
+		copy.header     = closure_retain_captures(bc, item.header, replay = true)
+	}
+	if closure_transfer_refused(bc) do return nil
+	copy.next = nil
+	return copy
+}
+
+closure_retain_captures :: proc(bc: ^Body_Checker, fields: ^Closure_Copy, replay := false, retained: ^Closure_Copy = nil) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	result: ^Closure_Copy
+	tail := &result
+
+	for item := fields; item != nil; item = item.next {
+		if closure_copy_present(retained, item) do continue
+		copy := closure_retain_copy(bc, item, replay)
+		if copy == nil do return nil
+		tail^ = copy
+		tail  = &copy.next
+	}
+
+	// Published exits are immutable. Reuse their entire suffix.
+	tail^ = retained
+	return result
+}
+
+// The state slice belongs to the enclosing evaluation, not to the loop frame.
+@(private = "file")
+closure_evaluate_loop_bindings :: proc(bc: ^Body_Checker, graph: ^Closure_Array_Loop, state: []^Closure_Copy,
+	rounds: u64, exact: bool, input: Closure_Loop_Input) {
+	if closure_transfer_refused(bc) || len(state) == 0 do return
+
+	for binding, index in graph.bindings.items[:graph.bindings.count] {
+		if !input.single do state[index] = closure_capture_fields(bc, binding.local)
+		else if input.local == binding.local do state[index] = input.fields
+		if closure_transfer_refused(bc) do return
+	}
+
+	if rounds == 0 do return
+	output := bc.closure_scratch
+	mark   := memory.growing_arena_mark(output)
+	if closure_evaluate_loop_shifts(bc, graph, state, rounds, exact, input) || closure_transfer_refused(bc) do return
+	memory.growing_arena_reset(output, mark)
+
+	work       := memory.growing_arena_make(os.page_allocator())
+	first      := memory.growing_arena_make(os.page_allocator())
+	second     := memory.growing_arena_make(os.page_allocator())
+	checkpoint := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&work)
+	defer memory.growing_arena_destroy(&first)
+	defer memory.growing_arena_destroy(&second)
+	defer memory.growing_arena_destroy(&checkpoint)
+	defer bc.closure_scratch = output
+	next, ready := memory.growing_arena_allocate_slice(&work, ^Closure_Copy, len(state))
+	if !ready {
+		storage_error(bc.program, bc.file_index, 0, "the checker cannot store the loop captures", "E5004")
+		return
+	}
+	witness: []^Closure_Copy
+	if exact {
+		witness, ready = memory.growing_arena_allocate_slice(&work, ^Closure_Copy, len(state))
+		if !ready {
+			storage_error(bc.program, bc.file_index, 0, "the checker cannot store the loop witness", "E5004")
+			return
+		}
+
+		for fields, index in state do witness[index] = fields
+	}
+	work_mark := memory.growing_arena_mark(&work)
+	current   := state
+	current_storage, next_storage := &first, &second
+	interval, distance := u64(1), u64(0)
+	detect_cycle       := exact
+	last := rounds
+
+	for generation := u64(0); generation < last; {
+		bc.closure_scratch = &work
+
+		for binding, index in graph.bindings.items[:graph.bindings.count] {
+			fields     := closure_evaluate_loop_sources(bc, graph, current, binding.sources, input)
+			next[index] = fields if exact else closure_copy_union(bc, current[index], fields)
+			if closure_transfer_refused(bc) do return
+		}
+
+		if !exact && closure_loop_fields_equal(current, next) do break
+		generation += 1
+		if detect_cycle {
+			distance += 1
+			if closure_loop_fields_equal(witness, next) {
+				// The witness and the new state are one positive period apart.
+				// The reduced bound lies between generation and the original bound.
+				last         = generation + (last - generation) % distance
+				detect_cycle = false
+			} else if distance == interval {
+				bc.closure_scratch = &checkpoint
+				memory.growing_arena_clear(&checkpoint)
+
+				for fields, index in next {
+					witness[index] = closure_retain_captures(bc, fields)
+					if closure_transfer_refused(bc) do return
+				}
+
+				distance  = 0
+				interval += min(interval, ~u64(0) - interval)
+			}
+		}
+
+		bc.closure_scratch = next_storage
+		memory.growing_arena_clear(next_storage)
+
+		// Copy before resetting either arena: the next state can borrow current spans.
+		for fields, index in next {
+			current[index] = closure_retain_captures(bc, fields)
+			if closure_transfer_refused(bc) do return
+		}
+
+		current_storage, next_storage = next_storage, current_storage
+		memory.growing_arena_reset(&work, work_mark)
+	}
+
+	bc.closure_scratch = output
+
+	for fields, index in current {
+		state[index] = closure_retain_captures(bc, fields)
+		if closure_transfer_refused(bc) do return
+	}
+}
+
+closure_evaluate_loop_query :: proc(bc: ^Body_Checker, query: ^Closure_Loop_Query, input: Closure_Loop_Input) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	scratch := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	output := bc.closure_scratch
+	bc.closure_scratch = &scratch
+	defer bc.closure_scratch = output
+	state, ready := memory.growing_arena_allocate_slice(&scratch, ^Closure_Copy, int(query.graph.bindings.count))
+	if !ready {
+		storage_error(bc.program, bc.file_index, 0, "the checker cannot store the loop query captures", "E5004")
+		return nil
+	}
+	closure_evaluate_loop_bindings(bc, query.graph, state, query.rounds, query.exact, input)
+	fields := closure_evaluate_loop_sources(bc, query.graph, state, query.sources, input)
+	bc.closure_scratch = output
+	return closure_retain_captures(bc, fields)
+}
+
+closure_array_loop_prepare :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, joined: ^collections.Map(u32, Closure_Join),
+	exits: u32, limit: u64) {
+	if closure_transfer_refused(bc) do return
+	patterns := false
+
+	for entry in frame.locals.entries {
+		if entry.state == .Occupied && (closure_has_source_projection(entry.value.sources) ||
+			closure_has_source_projection(entry.value.break_sources)) {
+			patterns = true
+			break
+		}
+	}
+
+	for site in frame.exits.items[:frame.exits.count] do patterns |= closure_has_source_projection(site.sources)
+
+	if !patterns do return
+
+	// Published graph data must outlive the transfer scratch arena.
+	saved_scratch     := bc.closure_scratch
+	bc.closure_scratch = nil
+	defer bc.closure_scratch = saved_scratch
+	mark      := memory.arena_mark(bc.program.arena)
+	published := false
+	defer if !published do memory.arena_reset(bc.program.arena, mark)
+	graph, allocated := memory.arena_allocate(bc.program.arena, Closure_Array_Loop)
+	if !allocated {
+		storage_error(bc.program, bc.file_index, 0, "the checker cannot store the loop projection", "E5004")
+		return
+	}
+	allocator   := memory.arena_allocator(bc.program.arena)
+	graph^       = {bindings = {.allocator}, slots = {.allocator}}
+	alias_write := false
+
+	for entry in joined.entries {
+		if entry.state != .Occupied || entry.key >= frame.local_limit do continue
+		kind := bc.program.types[type_unwrap_distinct(bc.program, closure_local(bc, entry.key).type_id)].kind
+		if closure_alias_kind(kind) {
+			alias_write = true
+			continue
+		}
+		state, _ := collections.map_get(&frame.locals, entry.key)
+		sources  := state.sources
+		headers  := closure_loop_fields(bc, entry.value.storage, true)
+		if sources == nil {
+			fields := entry.value.storage
+			if entry.value.holds && !closure_has_captures(fields) do fields = closure_copy_add(bc, nil, 0)
+
+			for item := fields; item != nil; item = item.next {
+				if item.header != nil do continue
+				sources = closure_add_span(bc, sources, {local = CLOSURE_GENERATED}, closure_span(item, false), true)
+				if closure_transfer_refused(bc) do return
+			}
+		}
+		if closure_transfer_refused(bc) do return
+		slot := graph.bindings.count
+		if !collections.stack_push(&graph.bindings, Closure_Loop_Binding { local = entry.key, .sources, .headers }) ||
+		collections.map_set(&graph.slots, entry.key, slot) != .None {
+			storage_error(bc.program, bc.file_index, 0, "the checker cannot store a loop transfer", "E5004")
+			return
+		}
+	}
+
+	count := graph.bindings.count
+	exact := exits == 1 && frame.fixed_count && !frame.has_break && !alias_write
+	if count == 0 {
+		// A site can project an invariant input without any written capture slots.
+		frame.array_loop   = graph
+		frame.array_exact  = exact
+		frame.array_prefix = nil
+		published = true
+		return
+	}
+	scratch := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	fields, ready := memory.growing_arena_allocate_slice(&scratch, ^Closure_Copy, int(count))
+	if !ready {
+		storage_error(bc.program, bc.file_index, 0, "the checker cannot store loop entry captures", "E5004")
+		return
+	}
+	results, results_ready := memory.growing_arena_allocate_slice(&scratch, ^Closure_Copy, int(count))
+	if !results_ready {
+		storage_error(bc.program, bc.file_index, 0, "the checker cannot store loop result captures", "E5004")
+		return
+	}
+	rounds := ~u64(0) if frame.full_count && limit > 1 else limit - 1
+	prefix: []^Closure_Copy
+	input := Closure_Loop_Input {generated = true}
+	if !exact || frame.exits.count != 0 {
+		prefix_mark       := memory.growing_arena_mark(&scratch)
+		bc.closure_scratch = &scratch
+		closure_evaluate_loop_bindings(bc, graph, fields, rounds, false, input)
+		if closure_transfer_refused(bc) do return
+		bc.closure_scratch = nil
+		prefix, ready      = memory.arena_allocate_slice(bc.program.arena, ^Closure_Copy, int(count))
+		if !ready {
+			storage_error(bc.program, bc.file_index, 0, "the checker cannot store the loop prefix", "E5004")
+			return
+		}
+
+		for captures, index in fields {
+			prefix[index] = closure_retain_captures(bc, captures)
+			if closure_transfer_refused(bc) do return
+			fields[index] = prefix[index]
+		}
+
+		memory.growing_arena_reset(&scratch, prefix_mark)
+	}
+	bc.closure_scratch = &scratch
+	if exact do closure_evaluate_loop_bindings(bc, graph, fields, rounds, true, input)
+	if closure_transfer_refused(bc) do return
+
+	for binding, index in graph.bindings.items[:count] {
+		captures := closure_evaluate_loop_sources(bc, graph, fields, binding.sources, input)
+		if closure_transfer_refused(bc) do return
+		kind := bc.program.types[type_unwrap_distinct(bc.program, closure_local(bc, binding.local).type_id)].kind
+		if closure_aggregate_kind(kind) {
+			bc.closure_scratch = nil
+			results[index]     = closure_retain_captures(bc, captures)
+			results[index]     = closure_copy_union(bc, results[index], binding.headers)
+			if closure_transfer_refused(bc) do return
+			bc.closure_scratch = &scratch
+		} else {
+			results[index] = captures
+		}
+	}
+
+	// Update existing join entries in binding order. Publication does not allocate.
+	index := u32(0)
+
+	for &entry in joined.entries {
+		if entry.state != .Occupied || entry.key >= frame.local_limit do continue
+		kind := bc.program.types[type_unwrap_distinct(bc.program, closure_local(bc, entry.key).type_id)].kind
+		if closure_alias_kind(kind) do continue
+		captures         := results[index]
+		entry.value.holds = captures != nil && !closure_aggregate_kind(kind)
+		entry.value.storage = captures if closure_aggregate_kind(kind) else nil
+		index += 1
+	}
+
+	frame.array_loop   = graph
+	frame.array_exact  = exact
+	frame.array_prefix = prefix
+	published = true
+}
+
+closure_array_outer_sources :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, sources: ^Closure_Copy,
+	limit: u64, exact: bool) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	mark      := memory.arena_mark(bc.program.arena)
+	published := false
+	defer if !published do memory.arena_reset(bc.program.arena, mark)
+	graph := frame.array_loop
+	query, allocated := memory.arena_allocate(bc.program.arena, Closure_Loop_Query)
+	if !allocated {
+		storage_error(bc.program, bc.file_index, 0, "the checker cannot store the loop query", "E5004")
+		return nil
+	}
+	query^ = { .graph, .sources, rounds = ~u64(0) if frame.full_count && limit > 1 else limit - 1, .exact }
+	result: ^Closure_Copy
+	scratch := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	output := bc.closure_scratch
+	bc.closure_scratch = &scratch
+	fields := closure_evaluate_loop_query(bc, query, {single = true, local = CLOSURE_GENERATED, generated = true})
+	bc.closure_scratch = output
+	if closure_transfer_refused(bc) do return nil
+
+	for item := fields; item != nil; item = item.next {
+		span := closure_retain_span(bc, closure_span(item, false))
+		if closure_transfer_refused(bc) do return nil
+		result = closure_add_span(bc, result, {local = CLOSURE_GENERATED}, span, true)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	locals := collections.Map(u32, bool) {allocator = os.page_allocator()}
+	defer collections.map_destroy(&locals)
+
+	// Every input of the query is an entry binding of this loop.
+	for index in u32(0)..=graph.bindings.count {
+		bindings := sources
+		if index < graph.bindings.count do bindings = graph.bindings.items[index].sources
+
+		for item := bindings; item != nil; item = item.next {
+			local := item.local
+			if local == CLOSURE_GENERATED do continue
+			if _, seen := collections.map_get(&locals, local); seen do continue
+			if collections.map_set(&locals, local, true) != .None {
+				storage_error(bc.program, bc.file_index, 0, "the checker cannot store the loop input bindings", "E5004")
+				return nil
+			}
+			inputs := closure_local_sources(bc, local)
+			if closure_transfer_refused(bc) do return nil
+
+			for input := inputs; input != nil; input = input.next {
+				result = closure_source_with_projection(bc, result, input, {kind = .Loop, loop_query = query, input_local = local})
+				if closure_transfer_refused(bc) do return nil
+			}
+		}
+	}
+
+	published = true
+	return result
+}

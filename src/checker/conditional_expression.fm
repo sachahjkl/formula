@@ -5,11 +5,82 @@
 @(private)
 CONDITIONAL_BRANCH_FLAGS :: Expression_Flags {.Conditional_Then, .Conditional_Else}
 
+@(private)
+conditional_join_type :: proc(p: ^Program, then_type, else_type, destination: Type_Id) -> Type_Id {
+	if then_type == else_type do return then_type
+	if types_assignable(p, then_type, else_type) {
+		if destination != TYPE_INVALID && !types_assignable(p, destination, then_type) &&
+		types_assignable(p, destination, else_type) && types_assignable(p, else_type, then_type) do return else_type
+		return then_type
+	}
+	if types_assignable(p, else_type, then_type) do return else_type
+	return TYPE_INVALID
+}
+
+@(private)
+report_conditional_join :: proc(p: ^Program, file: File_Id, node: u32, then_type, else_type: Type_Id) {
+	program_error_typed_two(p, file, error_place_node(node), "the branches of `if` have different types ", then_type, " and ", else_type, ": convert one of them", "E4108")
+}
+
+// Check the selected signature before running the arm. The inactive arm supplies only its type.
+@(private)
+check_computed_run_join :: proc(body: ^Body_Checker, use: Computed_Use, actual: Type_Id) -> bool {
+	p    := body.program
+	peer := use.join_peer
+	if actual == TYPE_INVALID || peer == TYPE_INVALID || type_is_untyped(p, actual) || type_is_untyped(p, peer) do return true
+	destination := use.destination
+	kind        := p.types[destination].kind
+	if kind == .Any || (kind == .Union && types_assignable(p, destination, actual) && types_assignable(p, destination, peer)) do return true
+	then_type, else_type := actual, peer
+	if use.join_else do then_type, else_type = peer, actual
+	if conditional_join_type(p, then_type, else_type, destination) != TYPE_INVALID do return true
+	report_conditional_join(p, body.file_index, use.join_node, then_type, else_type)
+	return false
+}
+
+// Inspect the peer in the conditional's scope, before a run arm adds its bindings.
+// A peer that needs a value or a procedure decision supplies no evidence here.
+@(private)
+inspect_computed_join_peer :: proc(body: ^Body_Checker, run_arm, peer: u32) -> Type_Id {
+	p      := body.program
+	source := p.files[body.file_index]
+	node   := run_arm
+	run    := false
+
+	for _ in 0..<parser.EXPRESSION_NEST_LIMIT {
+		if node == parser.NO_NODE do return TYPE_INVALID
+		expression := source.ast.nodes[node]
+		#partial switch expression.kind {
+		case .Expr_Block:
+			node = expression.b
+		case .Expr_Run:
+			run  = true
+			node = expression.a
+		case .Expr_Call:
+			if !run do return TYPE_INVALID
+			query    := Operand_Type_Query {hint = .Operator}
+			_, ready := probe_expression(p, body.file_index, body, peer, source.ast.nodes[peer].token, {kind = .Operand_Type, query = &query})
+			if ready && !ordered_operand_pending(query.input) do return query.result
+			return TYPE_INVALID
+		case: return TYPE_INVALID
+		}
+	}
+
+	return TYPE_INVALID
+}
+
 // A conversion names its target type. Only a type value passes that binding to the conditional.
 @(private)
-check_selected_value :: proc(body: ^Body_Checker, node, taken: u32, expected: Type_Id) -> (Type_Id, bool) {
-	source  := body.program.files[body.file_index]
-	result  := check_expr(body, taken, expected)
+check_selected_value :: proc(body: ^Body_Checker, node, taken: u32, expected: Type_Id, operand_hint := Operand_Hint.None) -> (Type_Id, bool) {
+	source := body.program.files[body.file_index]
+	path   := body.numeric_path
+	forward_numeric_path(body, node, taken)
+	operand := forward_computed_destination(body, node, taken)
+	result  := check_operand_with_hint(body, taken, expected, hint = operand_hint)
+	body.frame_input.computed_use.operand = operand
+	body.numeric_path = path
+	if computed_operand(body) && has_expression_flag(source, taken, .Pending_Computed_Signature) &&
+	!record_expression_flag(body.program, body.file_index, node, .Pending_Computed_Signature) do return TYPE_INVALID, false
 	binding := source.node_symbols[taken]
 	if node_sym_is_comptime(binding) || node_sym_denotes_type_value(binding, source.ast.nodes[taken].kind, result) {
 		source.node_symbols[node] = binding
@@ -19,24 +90,73 @@ check_selected_value :: proc(body: ^Body_Checker, node, taken: u32, expected: Ty
 
 @(private)
 check_conditional_branch :: proc(p: ^Program, file: File_Id, node: u32) -> u32 {
+	body        := p.active_bc
+	initializer := initializer_operator_query(body)
+	if initializer != nil && initializer.forbidden_operator_token != NO_INDEX_U32 do return parser.NO_NODE
+	query := ordered_operand_request(body, node)
+	if query != nil && query.file == file && query.replay != nil && query.replay.condition == node &&
+	!ordered_operand_pending(query.input) {
+		request_ordered_condition(query, node)
+		saved := begin_ordered_execution(body)
+		defer end_ordered_execution(body, saved)
+		_ = constant_conditional_branch(p, file, node)
+		query.completed = checked_conditional_branch(p.files[file], node) != parser.NO_NODE
+		return parser.NO_NODE
+	}
 	errors := p.error_count
-	branch := constant_conditional_branch(p, file, node)
-	if branch == parser.NO_NODE && p.error_count == errors && !p.parallel_abort && !(p.waiting_mode && p.waiting_hit) {
+	cycles := p.cycle_count
+	branch: u32
+	if body != nil && body.file_index == file && body.skipped_choice != nil {
+		// A condition can itself short-circuit before it reaches a run.
+		choice := body.skipped_choice
+		before := body.deferred_reads
+		branch  = constant_conditional_branch(p, file, node)
+		if branch == parser.NO_NODE && body.deferred_reads != before {
+			choice.unknown_type = true
+			if !projection_interrupted(p, errors, cycles) && !p.parallel_abort {
+				condition := p.files[file].ast.nodes[node].a
+				outer     := body.frame_input.reads
+				body.frame_input.reads = {.errors, active = true}
+				defer body.frame_input.reads = outer
+				condition_check(body, "#if", condition, check_expr(body, condition, TYPE_INVALID))
+				if !body.frame_input.reads.runtime do return parser.NO_NODE
+			}
+		}
+	} else if query != nil && query.file == file {
+		read := query.reading_input
+		query.reading_input = true
+		branch = constant_conditional_branch(p, file, node)
+		query.reading_input = read
+	} else {
+		branch = constant_conditional_branch(p, file, node)
+	}
+	if branch == parser.NO_NODE && !projection_interrupted(p, errors, cycles) && !p.parallel_abort {
+		if initializer != nil && body.file_index == file && p.checking_probe {
+			initializer.needs_input = true
+			return parser.NO_NODE
+		}
+		if query != nil && query.file == file && query.initializer == nil {
+			inspect_ordered_input(query, p.files[file].ast.nodes[node].a)
+			request_ordered_condition(query, node)
+			return branch
+		}
 		program_error(p, file, error_place_node(node), "#if condition must be a compile-time constant", "E4107")
 	}
 	return branch
 }
 
 @(private)
-constant_conditional_branch :: proc(p: ^Program, file: File_Id, node: u32) -> u32 {
+constant_conditional_branch :: proc(p: ^Program, file: File_Id, node: u32, places: ^Source_Place_Context = nil) -> u32 {
 	source := p.files[file]
 	if branch := checked_conditional_branch(source, node); branch != parser.NO_NODE do return branch
 	expression   := &source.ast.nodes[node]
 	compile_time := (expression.flags & parser.NODE_FLAG_WHEN) != 0
 	if (compile_time && p.codegen_mode != .None) || (p.waiting_mode && p.waiting_hit) do return parser.NO_NODE
-	errors       := p.error_count
-	value, known := const_condition_eval(p, file, .If, expression.a)
-	if !known || p.error_count != errors || p.parallel_abort || (p.waiting_mode && p.waiting_hit) do return parser.NO_NODE
+	errors := p.error_count
+	cycles := p.cycle_count
+	if compile_time && places == nil && !prepare_constant_projection_operand(p, file, expression.a) do return parser.NO_NODE
+	value, known := const_condition_eval(p, file, .If, expression.a, places)
+	if !known || projection_interrupted(p, errors, cycles) || p.parallel_abort do return parser.NO_NODE
 	if compile_time && !p.suppress_errors do return record_conditional_branch(p, file, node, value != 0)
 	return expression.b if value != 0 else expression.c
 }
@@ -46,17 +166,19 @@ record_conditional_branch :: proc(p: ^Program, file: File_Id, node: u32, conditi
 	source := p.files[file]
 	if branch := checked_conditional_branch(source, node); branch != parser.NO_NODE do return branch
 	flag := Expression_Flag.Conditional_Then if condition else Expression_Flag.Conditional_Else
-	if !record_expression_flag(p, file, node, flag, CONDITIONAL_BRANCH_FLAGS) do return parser.NO_NODE
-	if !p.checking_probe {
-		if binding := computed_element_scope(p, file, node); binding != nil {
-			if !save_computed_branch(p, binding, node) {
-				source.expression_flags[node] -= CONDITIONAL_BRANCH_FLAGS
-				return parser.NO_NODE
-			}
-		}
-	}
+	if !record_constant_choice(p, file, node, flag, CONDITIONAL_BRANCH_FLAGS) do return parser.NO_NODE
 	expression := &source.ast.nodes[node]
 	return expression.b if condition else expression.c
+}
+
+@(private)
+record_constant_choice :: proc(p: ^Program, file: File_Id, node: u32, flag: Expression_Flag, replace: Expression_Flags = {}) -> bool {
+	if !p.checking_probe {
+		if binding := computed_element_scope(p, file, node); binding != nil {
+			if !save_computed_node(p, binding, node) do return false
+		}
+	}
+	return record_expression_flag(p, file, node, flag, replace)
 }
 
 checked_conditional_branch :: proc(file: ^Source_File, node: u32) -> u32 {

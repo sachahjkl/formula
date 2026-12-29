@@ -1,0 +1,182 @@
+#module closure_body
+
+#import "formula:checker"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+@(test)
+procedure_transfers :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	allocator       := memory.arena_allocator(&arena)
+	folder, failure := os.make_directory_temp(".", ".formula-closure-body-*", allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	source := strings.builder_make(0, allocator)
+	_, _ = strings.builder_write_string(&source, `#module sample
+Callback :: proc [..]() -> int
+Target :: struct { slot: ^Callback }
+Values :: struct { values: [2]Callback, pointer: ^int }
+consume :: proc(values: Values) { _ = values }
+recursive :: proc(record: Record) { _ = record }
+indirect :: proc(target: Target, value: Callback) { target.slot^ = value }
+direct :: proc(target: ^Target, value: Callback) { target.slot^ = value }
+Record :: struct { next: ^Record, values: [2]Callback }
+Plain :: struct { next: ^Plain, callback: proc() -> int, data: rawptr }
+relay :: proc(value: Callback) -> Callback { return value }
+store :: proc(target: ^Callback, value: Callback) { target^ = value }
+generic :: proc(target: []$T, value: T) { target[0] = value }
+use_generic :: proc(target: []Callback, value: Callback) { generic(target, value) }
+capture :: proc(value: int, borrowed: Callback) -> Callback {
+	local := proc [value]() -> int { return value }
+	_ = local()
+	return borrowed
+}
+records :: proc(value: ^Record) -> ^Record { return value }
+plain :: proc(value: ^Plain) -> ^Plain { return value }
+erased :: proc(value: any) -> any { return value }
+`)
+
+	// Cross the worker threshold even with few transfer bodies.
+	for index in 0..<64 {
+		_, _ = format.writeln_builder(&source, "helper_{} :: proc() -> int {{ return {} }}", index, index)
+	}
+
+	file := path.join(folder, "sample.fm", allocator = allocator)
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) strings.to_string(&source)), os.Error.None) do return
+
+	for threads in [1, 16] {
+		scratch, allocated := os.arena_reserve(checker.WS_ARENA_SIZE)
+		if !testing.expect(test, allocated) do return
+		defer os.arena_release(scratch)
+		program, created := checker.program_create(&scratch)
+		if !testing.expect(test, created) do return
+		defer checker.program_destroy(&program)
+		program.target_os     = "Linux"
+		program.thread_count  = u32(threads)
+		program.demand_driven = false
+		if !testing.expect(test, checker.load_program(&program, folder)) do return
+		if !testing.expect(test, checker.check_program(&program), checker.program_error_text(&program, false)) do return
+		found := 0
+
+		for &symbol, index in program.symbols[:program.symbol_count] {
+			if symbol.kind != .Proc || symbol.is_polymorphic do continue
+			body := symbol.kind_data.procedure.closure_body
+			switch symbol.name {
+			case "relay", "store", "capture", "records", "erased":
+				found += 1
+				if !testing.expect(test, body != nil, symbol.name) do return
+				testing.expect_value(test, body.normal, symbol.name == "store")
+				testing.expect_value(test, body.captures, symbol.name == "capture")
+				if symbol.name == "store" {
+					check_store(test, body)
+					checker.procedure_retire(&program, u32(index))
+					testing.expect(test, symbol.kind_data.procedure.closure_body == nil)
+				}
+			case "direct", "indirect", "recursive", "consume":
+				found += 1
+				testing.expect(test, body != nil)
+			case "plain":
+				found += 1
+				testing.expect(test, body == nil)
+			}
+		}
+
+		testing.expect_value(test, found, 10)
+		instances := 0
+
+		for instance in program.poly_instances[:program.poly_instance_count] {
+			if !instance.is_proc || program.symbols[instance.template_sym].name != "generic" do continue
+			instances += 1
+			body      := program.symbols[instance.result_id].kind_data.procedure.closure_body
+			if !testing.expect(test, body != nil && body.normal && !body.captures) do return
+			check_store(test, body)
+		}
+
+		testing.expect_value(test, instances, 1)
+	}
+}
+
+check_store :: proc(test: ^testing.T, body: ^checker.Closure_Body) {
+	writes := 0
+
+	for step in body.steps do if step.kind == .Write_Single do writes += 1
+
+	testing.expect_value(test, writes, 1)
+}
+
+@(test)
+recursive_carriers :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(64 << 20)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	signature, first, allocated := checker.type_fields_add(&program, 3, 4)
+	if !testing.expect(test, allocated) do return
+	choice   := checker.Type_Id(u32(signature) + 1)
+	wrapped  := checker.Type_Id(u32(signature) + 2)
+	callback := checker.Type_Id(u32(signature) + 3)
+	program.types[signature]      = {kind = .Proc, kind_data = {procedure_returns = {first_field = first, count = 1}}}
+	program.types[choice]         = {kind = .Union, first_field = first + 1, field_count = 2, layout_done = true}
+	program.types[wrapped]        = {kind = .Distinct, element_type = choice, layout_done = true}
+	program.types[callback]       = {kind = .Closure, layout_done = true}
+	program.fields[first].type_id = wrapped
+	program.fields[first + 1].type_id = checker.type_pointer(&program, choice, false)
+	deep := callback
+
+	for _ in 0..<512 do deep = checker.type_pointer(&program, deep, false)
+
+	program.fields[first + 2].type_id = deep
+	program.parallel_mode = true
+	testing.expect(test, checker.closure_signature(&program, signature))
+	testing.expect_value(test, program.types[wrapped].closure_state, .Unknown)
+	program.parallel_mode  = false
+	program.checking_probe = true
+	testing.expect(test, checker.closure_signature(&program, signature))
+	testing.expect_value(test, program.types[wrapped].closure_state, .Unknown)
+	program.checking_probe = false
+	program.types[signature].note_check = .Provisional
+	testing.expect(test, checker.closure_signature(&program, signature))
+	testing.expect_value(test, program.types[wrapped].closure_state, .Unknown)
+	program.types[signature].note_check = .Pending
+	program.types[choice].layout_check  = .Active
+	testing.expect(test, checker.closure_signature(&program, signature))
+	testing.expect_value(test, program.types[wrapped].closure_state, .Unknown)
+	program.types[choice].layout_check = .Idle
+	testing.expect(test, checker.closure_signature(&program, signature))
+	testing.expect_value(test, program.types[wrapped].closure_state, .Address)
+
+	for deep != callback {
+		if !testing.expect_value(test, program.types[deep].closure_state, .Address) do return
+		program.fields[first].type_id = deep
+		if !testing.expect(test, checker.closure_signature(&program, signature)) do return
+		deep = program.types[deep].element_type
+	}
+
+	program.fields[first].type_id = wrapped
+	// An invalid slot can later receive a complete layout.
+	program.types[wrapped] = {kind = .Distinct, element_type = choice, layout_done = true}
+	program.types[choice]  = {kind = .Invalid}
+	testing.expect(test, !checker.closure_signature(&program, signature))
+	testing.expect_value(test, program.types[wrapped].closure_state, .Unknown)
+	program.types[choice] = {kind = .Array, element_type = callback, layout_done = true}
+	testing.expect(test, checker.closure_signature(&program, signature))
+	testing.expect_value(test, program.types[wrapped].closure_state, .Value)
+}
+
+@(test)
+retire_other_kind :: proc(test: ^testing.T) {
+	symbols: [2]checker.Symbol_Info
+	program        := checker.Program {symbols = symbols[:], symbol_count = 2}
+	symbols[1].kind = .Const
+	symbols[1].kind_data.constant.extra.text = "preserved"
+	checker.procedure_retire(&program, 1)
+	testing.expect_value(test, symbols[1].kind_data.constant.extra.text, "preserved")
+}

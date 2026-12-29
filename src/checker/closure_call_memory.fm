@@ -1,0 +1,288 @@
+#module checker
+
+#import "std:collections"
+#import "std:memory"
+
+Closure_Variadic :: struct {
+	slot, length: u32,
+	storage:      ^Closure_Copy,
+}
+
+// Each actual local has one representative, even when two parameters point
+// at different fields or when an argument contains an alias of another one.
+Closure_Arguments :: struct {
+	cells:      collections.Stack(u32),
+	cell_count: u32, // The callee sees combined cells and the private argument, if any.
+	links:      []Closure_Cell_Link,
+	fields:     []Closure_Field_Order,
+	variadic:   Closure_Variadic,
+	receiver:   Type_Id, // An indexed mutation takes the address of the getter result.
+	indices:    collections.Map(u32, u32),
+	ports:      collections.Stack(Closure_Port),
+	origins:    collections.Stack(Closure_Origin),
+}
+
+@(private = "file")
+closure_call_cell :: proc(bc: ^Body_Checker, arguments: ^Closure_Arguments, local: u32) -> u32 {
+	first := closure_cell_base(bc.program)
+	if !closure_valid_local(bc, local) do return NO_INDEX_U32
+	if index, found := collections.map_get(&arguments.indices, local); found do return first + index
+	index := arguments.cells.count
+	if index >= NO_INDEX_U32 - first ||
+	collections.map_set(&arguments.indices, local, index) != .None ||
+	!collections.stack_push(&arguments.cells, local) {
+		closure_call_failure(bc)
+		return NO_INDEX_U32
+	}
+	return first + index
+}
+
+@(private = "file")
+closure_call_aliases :: proc(bc: ^Body_Checker, arguments: ^Closure_Arguments, list: ^Closure_Copy, returning: bool, keep_filtered := false) -> ^Closure_Copy {
+	result: ^Closure_Copy
+
+	for item := list; item != nil; item = item.next {
+		alias := item^
+		if returning {
+			// A temporary owned by the callee has no backing in this frame.
+			first      := closure_cell_base(bc.program)
+			alias.local = NO_INDEX_U32
+			if item.local >= first && item.local - first < arguments.cell_count {
+				index       := item.local - first
+				alias.offset = closure_field_offset(arguments, index, item.offset, true)
+				if len(arguments.links) != 0 do index = arguments.links[index].first
+				if index < arguments.cells.count {
+					for {
+						alias.local = arguments.cells.items[index]
+						if len(arguments.links) == 0 || arguments.links[index].next == NO_INDEX_U32 do break
+						result = closure_copy_insert(bc, result, alias)
+						if closure_transfer_refused(bc) do return nil
+						index = arguments.links[index].next
+					}
+				}
+			}
+		} else if item.entry != 0 && !closure_transfer_body(bc.program, &bc.program.symbols[item.entry]) {
+			// A scalar callback cannot transfer a different origin. It still
+			// prevents a definite call to another target at the same position.
+			if list.next == nil && !keep_filtered do return nil
+			alias = {local = NO_INDEX_U32}
+		} else {
+			alias.local = closure_call_cell(bc, arguments, item.local)
+		}
+		if closure_transfer_refused(bc) do return nil
+		result = closure_copy_insert(bc, result, alias)
+	}
+
+	return result
+}
+
+// A by-value record keeps its own field positions. Only a shared cell
+// can use a different order for the caller's slots.
+@(private = "file")
+closure_call_fields :: proc(bc: ^Body_Checker, arguments: ^Closure_Arguments, list: ^Closure_Copy, returning: bool, cell := NO_INDEX_U32) -> ^Closure_Copy {
+	reordered := int(cell) < len(arguments.fields) && arguments.fields[cell].changed
+	if returning && !reordered && !closure_has_headers(list) do return list
+	result: ^Closure_Copy
+
+	for item := list; item != nil; item = item.next {
+		if item.header == nil && !returning do continue
+		field := item^
+		if reordered do field.local = closure_field_offset(arguments, cell, item.local, true)
+		if field.header != nil {
+			// A join can store a second target in a separate header at this position.
+			field.header = closure_call_aliases(bc, arguments, item.header, returning, keep_filtered = list.next != nil)
+			if field.header == nil do continue
+		}
+		// Returning can collapse distinct expired addresses into one unknown address.
+		if returning {
+			result = closure_copy_insert(bc, result, field)
+			if closure_transfer_refused(bc) do return nil
+			continue
+		}
+		// Incoming translation preserves distinct positions and caller aliases.
+		entry := closure_copy_insert(bc, nil, field)
+		if entry == nil do return nil
+		entry.next = result
+		result     = entry
+	}
+
+	return result
+}
+
+@(private = "file")
+closure_call_origins :: proc(bc: ^Body_Checker, arguments: ^Closure_Arguments, position: u32, storage: ^Closure_Copy) -> bool {
+	for item := storage; item != nil; item = item.next {
+		if item.header != nil do continue
+		origin := Closure_Origin {.position, span = closure_span(item, false)}
+		if !closure_transfer_push(bc, &arguments.origins, origin) do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+closure_call_input :: proc(bc: ^Body_Checker, arguments: ^Closure_Arguments, position: u32, type_id: Type_Id,
+	value: Closure_Value, shared: bool) -> bool {
+	p    := bc.program
+	kind := closure_storage_kind(&p.types[type_unwrap_distinct(p, type_id)])
+	aliases: ^Closure_Copy
+	if closure_alias_kind(kind) {
+		aliases = closure_call_aliases(bc, arguments, value.storage, false)
+	} else if closure_aggregate_kind(kind) {
+		aliases = closure_call_fields(bc, arguments, value.storage, false)
+		if !closure_call_origins(bc, arguments, position, value.storage) do return false
+		if value.holds && !closure_has_captures(value.storage) {
+			if !closure_transfer_push(bc, &arguments.origins, Closure_Origin { .position, span = closure_point(0) }) do return false
+		}
+	} else {
+		if closure_callable_kind(kind) do aliases = closure_call_fields(bc, arguments, value.storage, false)
+		if value.holds && !closure_transfer_push(bc, &arguments.origins, Closure_Origin { .position }) do return false
+	}
+	if closure_transfer_refused(bc) do return false
+	if shared || aliases != nil || value.condition != .Unknown {
+		if !closure_transfer_push(bc, &arguments.ports, Closure_Port { .position, .type_id, .aliases, condition = value.condition }) do return false
+	}
+	return true
+}
+
+closure_call_inputs :: proc(bc: ^Body_Checker, arguments: ^Closure_Arguments, signature: ^Type_Info, values: []Closure_Value,
+	environment: ^Closure_Copy, forwards_callback_slots: bool) -> bool {
+	layout := Closure_Arguments {variadic = arguments.variadic, receiver = arguments.receiver}
+	if !closure_build_inputs(bc, &layout, signature, values, environment) do return false
+	if !closure_combine_cells(bc, &layout, signature.field_count) do return false
+	if forwards_callback_slots && !closure_number_fields(bc, &layout, signature.field_count) do return false
+	arguments^ = layout
+	return true
+}
+
+@(private = "file")
+closure_build_inputs :: proc(bc: ^Body_Checker, arguments: ^Closure_Arguments, signature: ^Type_Info, values: []Closure_Value, environment: ^Closure_Copy) -> bool {
+	allocator := memory.growing_arena_allocator(bc.closure_scratch)
+	arguments.indices.allocator = allocator
+	arguments.cells.allocator   = allocator
+	arguments.ports.allocator   = allocator
+	arguments.origins.allocator = allocator
+	p := bc.program
+	if environment != nil {
+		address := closure_call_aliases(bc, arguments, environment, false)
+		if address == nil || !closure_transfer_push(bc, &arguments.ports, Closure_Port { position = 1, type_id = TYPE_RAWPTR, aliases = address }) do return false
+	}
+
+	for value, index in values {
+		if index == 0 && arguments.receiver != TYPE_INVALID do continue
+		if !closure_has_value(value) && value.condition == .Unknown do continue
+		type_id := p.fields[signature.first_field + u32(index)].type_id
+		if !closure_call_input(bc, arguments, u32(index) + 1, type_id, value, false) do return false
+	}
+
+	variadic := &arguments.variadic
+	storage  := values[0].storage if arguments.receiver != TYPE_INVALID else variadic.storage
+	headers  := closure_call_fields(bc, arguments, storage, false)
+	if closure_transfer_refused(bc) do return false
+	// All cell ports form a suffix. The private parameter needs its final cell number only after the walk.
+	private_parameter := arguments.ports.count
+	if variadic.length != 0 || arguments.receiver != TYPE_INVALID {
+		if !closure_transfer_push(bc, &arguments.ports, Closure_Port {}) do return false
+	}
+
+	// Follow the backing graph iteratively. Interning the local before reading
+	// its contents also handles a cycle of pointers.
+	for index := u32(0); index < arguments.cells.count; index += 1 {
+		if index >= U32_MAX - signature.field_count {
+			closure_call_failure(bc)
+			return false
+		}
+		local := arguments.cells.items[index]
+		info  := closure_local(bc, local)
+		value := closure_iteration_value(bc, local)
+		if !closure_call_input(bc, arguments, signature.field_count + index + 1, info.type_id, value, true) do return false
+	}
+
+	arguments.cell_count = arguments.cells.count
+	if variadic.length != 0 || arguments.receiver != TYPE_INVALID {
+		parameter := p.fields[signature.first_field + variadic.slot].type_id
+		backing   := arguments.receiver
+		if variadic.length != 0 {
+			element := p.types[type_unwrap_distinct(p, parameter)].element_type
+			backing  = type_array(p, element, variadic.length, read_only = true)
+		}
+		base := closure_cell_base(p)
+		if backing == TYPE_INVALID || arguments.cell_count >= NO_INDEX_U32 - base ||
+		arguments.cell_count >= U32_MAX - signature.field_count {
+			closure_call_failure(bc)
+			return false
+		}
+		local := base + arguments.cell_count
+		arguments.cell_count += 1
+		position := signature.field_count + arguments.cell_count
+		address  := Closure_Copy {.local}
+		if variadic.length != 0 do address.view = { length = variadic.length, extent = variadic.length, exact_length = true }
+		view := closure_copy_insert(bc, nil, address)
+		if closure_transfer_refused(bc) do return false
+		arguments.ports.items[private_parameter] = {position = variadic.slot + 1, type_id = parameter, aliases = view}
+		if !closure_transfer_push(bc, &arguments.ports, Closure_Port { .position, type_id = backing, aliases = headers }) do return false
+		if !closure_call_origins(bc, arguments, position, storage) do return false
+	}
+	if arguments.origins.count == 0 do return closure_transfer_push(bc, &arguments.origins, Closure_Origin {})
+	return true
+}
+
+closure_call_output :: proc(bc: ^Body_Checker, arguments: ^Closure_Arguments, type_id: Type_Id, value: Closure_Value, cell := NO_INDEX_U32) -> Closure_Value {
+	p      := bc.program
+	kind   := closure_storage_kind(&p.types[type_unwrap_distinct(p, type_id)])
+	result := value
+	if closure_alias_kind(kind) {
+		result.storage = closure_call_aliases(bc, arguments, value.storage, true)
+	} else if closure_aggregate_kind(kind) || closure_callable_kind(kind) {
+		result.storage = closure_call_fields(bc, arguments, value.storage, true, cell)
+	}
+	return result
+}
+
+@(private = "file")
+closure_port_local :: proc(bc: ^Body_Checker, position: u32) -> u32 {
+	p := bc.program
+	parameters := p.types[bc.proc_type].field_count
+	if position > parameters do return closure_cell_base(p) + (position - parameters - 1)
+	return bc.closure_frame.first + (position - 1)
+}
+
+closure_install_inputs :: proc(bc: ^Body_Checker, frame: ^Closure_Frame) -> bool {
+	p         := bc.program
+	demand    := bc.closure_run.demand
+	procedure := &p.symbols[demand.symbol].kind_data.procedure
+	cells     := closure_call_slice(bc, Local_Info, int(demand.cells))
+	if closure_transfer_refused(bc) do return false
+	allocator := memory.growing_arena_allocator(bc.closure_scratch)
+	if !closure_frame_init(bc, frame, procedure.first_local, procedure.local_count, cells, allocator) {
+		if !closure_transfer_refused(bc) do closure_call_failure(bc)
+		return false
+	}
+	base := closure_cell_base(p)
+
+	for port in demand.ports {
+		local := closure_port_local(bc, port.position)
+		if local >= base do cells[local - base].type_id = port.type_id
+		if port.condition != .Unknown do closure_local(bc, local).condition = port.condition
+		if port.aliases != nil do closure_write(bc, local, false, nil, port.aliases)
+		if closure_transfer_refused(bc) do return false
+	}
+
+	origin := demand.origin
+	if !demand.owner && procedure.closure_info_id != 0 {
+		closure_bind_environment(bc, &p.closures[procedure.closure_info_id - 1])
+		if closure_transfer_refused(bc) do return false
+	}
+	if origin.position != 0 {
+		local := closure_port_local(bc, origin.position)
+		kind  := p.types[type_unwrap_distinct(p, closure_local(bc, local).type_id)].kind
+		if closure_aggregate_kind(kind) {
+			stored, _ := collections.map_get(&bc.closure_storage, local)
+			fields    := closure_add_span(bc, stored, {}, origin.span, false)
+			closure_write(bc, local, kind == .Union, nil, fields)
+		} else {
+			closure_write(bc, local, true, nil, closure_iteration_value(bc, local).storage)
+		}
+	}
+	return !closure_transfer_refused(bc)
+}

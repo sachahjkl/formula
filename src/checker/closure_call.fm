@@ -1,0 +1,218 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+
+// A call can replace a captured value through an alias. Only replay sees that write.
+closure_waits_for_call :: proc(bc: ^Body_Checker) -> bool {
+	recording := bc.closure_defer_recording
+	// A literal probe borrows bindings for type selection, possibly after a later operand.
+	return bc.literal_probe || bc.closure_return.depth != 0 ||
+	(recording != nil && recording.owner == bc && recording.procedure && recording.has_call)
+}
+
+closure_recording_call :: proc(bc: ^Body_Checker) -> bool {
+	recording := bc.closure_defer_recording
+	// A borrowed probe has a different owner. A private instance owns its recording.
+	if recording == nil || recording.owner != bc || bc.closure_dead || bc.unevaluated_operand ||
+	bc.infer_call_result || bc.literal_probe || bc.hit_polymorphic_call do return false
+	scope := bc.argument_calls
+	return scope == nil || scope.file != bc.program.files[bc.file_index] || !scope.inspection
+}
+
+// A checked argument can visit this point during inference and again when its inputs run.
+closure_record_call :: proc(bc: ^Body_Checker, node, target: u32) {
+	if !closure_recording_call(bc) do return
+	p := bc.program
+	if procedure_body_waiting(p, bc.default_field_request) do return
+	symbol := target if target != 0 && target < p.symbol_count && p.symbols[target].kind == .Proc else u32(0)
+	closure_record_variadic_type(p, {bc.file_index, node}, symbol)
+	closure_defer_record(bc, .Call, node, symbol)
+}
+
+// Workers can renumber pending types. Replay looks up the published array by shape.
+@(private = "file")
+closure_record_variadic_type :: proc(p: ^Program, place: Effect_Place, symbol: u32) {
+	file := p.files[place.file]
+	call := file.ast.nodes[place.node]
+	if call.kind != .Expr_Call || call.a == parser.NO_NODE do return
+	instance := file.node_symbols[place.node]
+	if instance >= EXPAND_SYMBOL_BASE && instance - EXPAND_SYMBOL_BASE < p.expand_instance_count do return
+	signature   := type_unwrap_distinct(p, file.node_types[call.a])
+	slot, found := proc_variadic_index(p, signature)
+	if !found do return
+	field  := &p.fields[p.types[signature].first_field + slot]
+	layout := &p.types[type_unwrap_distinct(p, field.type_id)]
+	if layout.kind != .Slice || !closure_element_type(p, layout.element_type) do return
+	cursor, ready := callback_arguments_begin(p, place, symbol, replay = true)
+	if !ready do return
+	length := u32(0)
+
+	for {
+		item := callback_argument_next(p, &cursor, nil) or_break
+		if item.variadic_element do length += 1
+	}
+
+	if length != 0 do _ = type_array(p, layout.element_type, length)
+}
+
+@(private)
+closure_boolean_truth :: proc(bc: ^Body_Checker, file: File_Id, node: u32) -> Completion_Truth {
+	view  := semantic_view(bc.program, file)
+	truth := completion_literal_truth(view, node)
+	if truth == .Unknown do truth = completion_truth(view, node, replay = bc)
+	if truth == .Unknown do truth = closure_range_truth(bc, file, node)
+	return truth
+}
+
+// Each snapshot belongs to the caller, even when the selected procedure has different parameter names.
+@(private)
+closure_bound_argument :: proc(bc: ^Body_Checker, binding: Callback_Argument_Binding, target: Type_Id) -> (Closure_Value, bool) {
+	p    := bc.program
+	node := binding.place.node
+	if p.types[target].kind == .Bool {
+		// An explicit argument masks a default even when it has no known value.
+		if binding.result_index != NO_INDEX_U32 do return {}, true
+		return {condition = closure_boolean_truth(bc, binding.place.file, node)}, true
+	}
+	actual     := p.files[binding.place.file].node_types[node]
+	projection := u32(0)
+	if binding.result_index != NO_INDEX_U32 {
+		actual     = p.fields[p.types[actual].first_field + binding.result_index].type_id
+		projection = binding.result_index + 1
+	}
+	if !closure_value_type(p, actual) do return {}, true
+	value, saved := closure_snapshot(bc, node, projection)
+	if !saved do return {}, false
+	return closure_convert_result(bc, value, target, actual), !closure_transfer_refused(bc)
+}
+
+// Each placement allocates fresh copies at disjoint offsets. No earlier element can duplicate them.
+@(private = "file")
+closure_prepend_element :: proc(element, previous: ^Closure_Copy) -> ^Closure_Copy {
+	if element == nil do return previous
+	tail := element
+
+	for tail.next != nil do tail = tail.next
+
+	tail.next = previous
+	return element
+}
+
+closure_bind_arguments :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step, callee: u32, inputs: []Closure_Value,
+	variadic: ^Closure_Variadic, conditions_only := false) -> bool {
+	p    := bc.program
+	file := p.files[step.file]
+	call := file.ast.nodes[step.node]
+	saved_file   := bc.file_index
+	bc.file_index = step.file
+	defer bc.file_index = saved_file
+	symbol := file.node_symbols[step.node]
+
+	for index in 0..<len(inputs) do inputs[index] = {}
+
+	defer {
+		if closure_transfer_refused(bc) {
+			for index in 0..<len(inputs) do inputs[index] = {}
+
+			variadic^ = {}
+		}
+	}
+	if implicit_operator(p, file, step.node) || (call.kind == .Expr_Call && explicit_operator(&file.ast.nodes[call.a])) {
+		return closure_bind_operator(bc, step.node, callee, inputs, conditions_only)
+	}
+	if symbol >= EXPAND_SYMBOL_BASE && symbol - EXPAND_SYMBOL_BASE < p.expand_instance_count {
+		instance := &p.expand_instances[symbol - EXPAND_SYMBOL_BASE]
+		if len(inputs) != int(p.types[instance.proc_type].field_count) do return false
+		backing: Closure_Value
+
+		for argument in p.expand_args[instance.first_arg:instance.first_arg + instance.arg_count] {
+			slot := argument.parameter_slot
+			if argument.is_var_slice {
+				// The expansion owns a real array in the caller's frame.
+				length := argument.var_count
+				origin := closure_copy_insert(bc, nil, {local = argument.var_slot, view = {.length, extent = length, exact_length = true}})
+				if closure_transfer_refused(bc) do return false
+				closure_write(bc, argument.var_slot, false, backing.sources, backing.storage)
+				inputs[slot] = {storage = origin}
+				continue
+			}
+			if argument.arg_node == parser.NO_NODE do continue
+			if argument.is_default {
+				if p.types[argument.param_type].kind == .Bool {
+					inputs[slot].condition = completion_literal_truth(semantic_view(p, argument.arg_file), argument.arg_node)
+				}
+				continue
+			}
+			binding := Callback_Argument_Binding {{argument.arg_file, argument.arg_node}, NO_INDEX_U32}
+			value   := closure_bound_argument(bc, binding, argument.param_type) or_return
+			if argument.is_var_elem {
+				size   := p.types[type_unwrap_distinct(p, argument.param_type)].size
+				placed := closure_repeat_value(bc, {}, value, argument.param_type, argument.var_slot * size, 1)
+				if closure_transfer_refused(bc) do return false
+				backing.storage = closure_prepend_element(placed.storage, backing.storage)
+				backing.sources = closure_prepend_element(placed.sources, backing.sources)
+			} else {
+				inputs[slot] = value
+			}
+		}
+
+		return !closure_transfer_refused(bc)
+	}
+	if call.kind != .Expr_Call || call.a == parser.NO_NODE do return false
+	cursor    := callback_arguments_begin(p, {step.file, step.node}, callee, replay = true) or_return
+	signature := cursor.signature
+	if len(inputs) != int(signature.field_count) do return false
+	// The call signature owns each default, even for an indirect call.
+	if signature.kind_data.procedure_returns.metadata & PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS != 0 {
+		for slot in 0..<signature.field_count {
+			field := &p.fields[signature.first_field + slot]
+			if .Has_Default in field.flags && p.types[field.type_id].kind == .Bool {
+				inputs[slot].condition = completion_literal_truth(semantic_view(p, field.file_index), field.default_node)
+			}
+		}
+	}
+	names := collections.Map(string, u32) {allocator = context.temp_allocator}
+	defer collections.map_destroy(&names)
+
+	for {
+		item  := callback_argument_next(p, &cursor, nil) or_break
+		first := item.slot
+		if first == NO_INDEX_U32 {
+			if names.count == 0 {
+				for slot in 0..<signature.field_count {
+					name := p.fields[signature.first_field + slot].name
+					if collections.map_set(&names, name, slot) != .None {
+						storage_error(p, step.file, call.token, "the checker cannot store the call parameter names", "E5004")
+						return false
+					}
+				}
+			}
+			first = collections.map_get(&names, item.name) or_continue
+		}
+		count := max(item.projections, 1)
+		if count > signature.field_count - first do return false
+
+		for offset in 0..<count {
+			slot    := first + offset
+			target  := p.fields[signature.first_field + slot].type_id
+			binding := callback_argument_projection(item, offset)
+			if p.types[target].kind != .Bool && (conditions_only || !closure_value_type(p, target)) do continue
+			if item.variadic_element {
+				layout := &p.types[type_unwrap_distinct(p, target)]
+				if layout.kind != .Slice do continue
+				element := layout.element_type
+				value   := closure_bound_argument(bc, binding, element) or_return
+				placed  := closure_repeat_value(bc, {}, value, element, variadic.length * p.types[element].size, 1)
+				if closure_transfer_refused(bc) do return false
+				variadic.storage = closure_prepend_element(placed.storage, variadic.storage)
+				variadic.slot    = slot
+				variadic.length += 1
+				continue
+			}
+			inputs[slot] = closure_bound_argument(bc, binding, target) or_return
+		}
+	}
+
+	return true
+}

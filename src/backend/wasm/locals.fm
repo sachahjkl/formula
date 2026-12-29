@@ -1,0 +1,162 @@
+#module wasm
+
+#import "std:memory"
+#import "../../backend"
+#import "../../checker"
+#import "../../ir"
+
+WASM_LOCAL_LIMIT :: u32(50000)
+
+wasm_temporary :: proc(ctx: ^Wasm_Ir_Ctx, kind: u8, slot: int) -> u32 {
+	// Store the index plus one so that zero means unused.
+	entry := &ctx.temporaries[WASM_VAL_I32 - kind][slot]
+	if entry^ == 0 do entry^ = wasm_alloc_local(ctx, kind) + 1
+	return entry^ - 1
+}
+
+wasm_local_failure :: proc(ctx: ^Wasm_Ir_Ctx) -> bool {
+	if !ctx.mod.failed {
+		ctx.mod.failed = true
+		checker.codegen_error_message(ctx.mod.program, checker.message_one("cannot reserve WASM local intervals for ", checker.subject_name(ctx.name), ""), "E7057")
+	}
+	return false
+}
+
+wasm_assign_locals :: proc(ctx: ^Wasm_Ir_Ctx) -> bool {
+	module := ctx.mod
+	arena  := module.arena
+	// A diagnostic in the program arena can follow the interval tables.
+	mark := memory.arena_mark(arena)
+	defer if !module.failed || module.program.arena != arena do memory.arena_reset(arena, mark)
+	fn     := ctx.fn
+	blocks := fn.block_count
+	values := fn.value_count
+	if blocks > backend.RA_USE_AT_END do return wasm_local_failure(ctx)
+	order       := wasm_allocate_slice(module, ir.Block_Id, int(blocks), " bytes to the WASM block order") or_return
+	starts      := wasm_allocate_slice(module, u32, int(blocks), " bytes to the WASM block starts") or_return
+	ends        := wasm_allocate_slice(module, u32, int(blocks), " bytes to the WASM block ends") or_return
+	definitions := wasm_allocate_slice(module, ir.Block_Id, int(values), " bytes to the WASM definition blocks") or_return
+	intervals   := wasm_allocate_slice(module, backend.Ra_Interval, int(values), " bytes to the WASM local intervals") or_return
+	indices     := wasm_allocate_slice(module, u32, int(values), " bytes to the WASM interval indices") or_return
+
+	// Zero marks values without a scalar interval. Each block has separate entry and exit positions.
+	position := u64(1)
+
+	for block in u32(0)..<blocks {
+		list := fn.block_instructions[block]
+		if position + u64(list.count) + 1 > 0xffff_ffff do return wasm_local_failure(ctx)
+		order[block]  = ir.Block_Id(block)
+		starts[block] = u32(position)
+		ends[block]   = u32(position + u64(list.count) + 1)
+		position      = u64(ends[block]) + 1
+
+		for index in u32(0)..<list.count {
+			value := list.items[index]
+			if u32(value) >= values do return wasm_local_failure(ctx)
+			op := fn.ops[value]
+			#partial switch op {
+			case .Nop, .Constant, .Slot, .Rodata_Address, .Global_Address, .Procedure_Address, .Parameter:
+				continue
+			}
+			if ir.ir_type_is_vector(fn.types[value]) || wasm_ir_valtype(fn.types[value]) == WASM_VAL_VOID do continue
+			start := starts[block]
+			if op != .Phi do start += index + 1
+			definitions[value] = ir.Block_Id(block)
+			intervals[value]   = {.value, .start, end = start}
+		}
+	}
+
+	// Keep the original phi input index even when an earlier input has no value.
+	operands := wasm_allocate_slice(module, ir.Value_Id, int(fn.longest_list) + 3, " bytes to the WASM operands") or_return
+	use_blocks, use_indices: ir.U32_List
+
+	for block in u32(0)..<blocks {
+		list := fn.block_instructions[block]
+
+		for index in u32(0)..<list.count {
+			value  := list.items[index]
+			phi    := fn.ops[value] == .Phi
+			count  := u32(0)
+			offset := fn.operand_c[value]
+			if phi {
+				if offset == ir.IR_NO_INDEX do continue
+				if offset >= fn.extra.count do return wasm_local_failure(ctx)
+				count = fn.extra.items[offset]
+				if count > fn.extra.count - offset - 1 || count > fn.block_predecessors[block].count do return wasm_local_failure(ctx)
+			} else {
+				count = ir.ir_value_operands(fn, value, raw_data(operands))
+			}
+
+			for input in u32(0)..<count {
+				argument: ir.Value_Id
+				use := block
+				if phi {
+					argument     = ir.ir_operand(fn, ir.Value_Id(fn.extra.items[offset + 1 + input]))
+					predecessor := fn.block_predecessors[block].items[input]
+					if u32(predecessor) >= blocks do return wasm_local_failure(ctx)
+					use = u32(predecessor) | backend.RA_USE_AT_END
+				} else {
+					argument = operands[input]
+				}
+				if u32(argument) >= values || intervals[argument].start == 0 do continue
+				if !phi {
+					intervals[argument].end = max(intervals[argument].end, starts[block] + index + 1)
+					if definitions[argument] == ir.Block_Id(block) do continue
+				}
+				if !ir.u32_list_push(arena, &use_blocks, use) || !ir.u32_list_push(arena, &use_indices, u32(argument)) do return wasm_local_failure(ctx)
+			}
+		}
+	}
+
+	if use_blocks.count > 0 {
+		for index in u32(0)..<values do indices[index] = index
+
+		if !backend.ra_sparse_liveness(fn, arena, order, blocks, raw_data(intervals), raw_data(indices), values,
+			raw_data(definitions), raw_data(starts), raw_data(ends), &use_blocks, &use_indices) do return wasm_local_failure(ctx)
+	}
+
+	// A value moves from a start list to an end list, then to the free list of its type.
+	// Links use the value index plus one. Closed intervals keep inputs live through the instruction.
+	begin  := wasm_allocate_slice(module, u32, int(position), " bytes to the WASM interval starts") or_return
+	finish := wasm_allocate_slice(module, u32, int(position), " bytes to the WASM interval ends") or_return
+	next   := indices
+
+	for index in u32(0)..<values {
+		start := intervals[index].start
+		if start == 0 do continue
+		next[index]  = begin[start]
+		begin[start] = index + 1
+	}
+
+	available: [4]u32
+
+	for point in 1..<int(position) {
+		for begin[point] != 0 {
+			index       := begin[point] - 1
+			begin[point] = next[index]
+			kind        := wasm_ir_valtype(fn.types[index])
+			head        := &available[WASM_VAL_I32 - kind]
+			if head^ == 0 {
+				ctx.val_local[index] = wasm_alloc_local(ctx, kind)
+				if wasm_stopped(ctx) do return false
+			} else {
+				ctx.val_local[index] = ctx.val_local[head^ - 1]
+				head^ = next[head^ - 1]
+			}
+			end        := intervals[index].end
+			next[index] = finish[end]
+			finish[end] = index + 1
+		}
+
+		for finish[point] != 0 {
+			index        := finish[point] - 1
+			finish[point] = next[index]
+			kind         := wasm_ir_valtype(fn.types[index])
+			head         := &available[WASM_VAL_I32 - kind]
+			next[index]   = head^
+			head^         = index + 1
+		}
+	}
+
+	return true
+}

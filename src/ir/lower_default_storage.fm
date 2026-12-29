@@ -1,0 +1,166 @@
+#module ir
+
+#import "std:memory"
+
+// Only a temporary observable beyond the expression needs one place per
+// evaluation. A private argument copy or a result buffer stays reusable.
+Lower_Default_Storage :: struct {
+	slots: Value_List,
+	size, alignment: u32,
+	flags:    u8,
+	base:     Value_Id,
+	children: u32,
+	next:     ^Lower_Default_Body,
+}
+
+@(private = "file")
+lower_default_reserve :: proc(lower: ^Lowerer, storage: ^Lower_Default_Storage, size, alignment: u32, flags: u8) -> u32 {
+	start := memory.align_forward(int(storage.size), int(max(1, alignment)))
+	end   := u64(start) + u64(max(1, size))
+	if end > U32_MAX_U64 {
+		lower_reject(lower, reason = .Storage)
+		return 0
+	}
+	storage.size      = u32(end)
+	storage.alignment = max(storage.alignment, alignment)
+	storage.flags    |= flags & FLAG_SLOT_STATIC
+	return u32(start)
+}
+
+// Lay out children before their callers. A diamond shares its instructions,
+// but both sides can keep an address from the same expression.
+@(private = "file")
+lower_default_layout :: proc(lower: ^Lowerer, aliases: ^Opt_Alias_Info) -> ^Lower_Default_Body {
+	function  := lower.function
+	remaining := u32(0)
+
+	for body := lower.default_bodies; body != nil; body = body.next {
+		remaining += 1
+		slots     := &body.storage.slots
+		kept      := u32(0)
+
+		for index in u32(0)..<slots.count {
+			slot := slots.items[index]
+			if function.ops[slot] != .Slot || aliases.slot_escaped[slot] == 0 || (function.flags[slot] & FLAG_SLOT_ARGUMENT) != 0 do continue
+			_ = lower_default_reserve(lower, &body.storage, function.operand_a[slot], function.operand_b[slot], function.flags[slot])
+			if lower.failure.reason != .None do return nil
+			slots.items[kept] = slot
+			kept += 1
+		}
+
+		slots.count = kept
+
+		for visit := body.first; visit != nil; visit = visit.next {
+			if visit.parent != nil do visit.parent.storage.children += 1
+		}
+	}
+
+	ready, ordered: ^Lower_Default_Body
+
+	for body := lower.default_bodies; body != nil; body = body.next {
+		if body.storage.children != 0 do continue
+		body.storage.next = ready
+		ready = body
+	}
+
+	for ready != nil {
+		body := ready
+		if remaining == 0 { lower_reject(lower); return nil }
+		remaining -= 1
+		ready      = body.storage.next
+		body.storage.next = ordered
+		ordered = body
+
+		for visit := body.first; visit != nil; visit = visit.next {
+			if visit.parent == nil do continue
+			parent := &visit.parent.storage
+			if body.storage.size != 0 {
+				offset := lower_default_reserve(lower, parent, body.storage.size, body.storage.alignment, body.storage.flags)
+				if lower.failure.reason != .None do return nil
+				visit.offset = offset
+			}
+			parent.children -= 1
+			if parent.children == 0 {
+				parent.next = ready
+				ready       = visit.parent
+			}
+		}
+	}
+
+	if remaining != 0 { lower_reject(lower); return nil }
+	return ordered
+}
+
+@(private = "file")
+lower_default_address :: proc(lower: ^Lowerer, base: Value_Id, offset: u32, block: Block_Id, at_entry: bool) -> Value_Id {
+	if offset == 0 do return base
+	function := lower.function
+	address: Value_Id
+	if at_entry {
+		address = lower_after_phis(lower, .Add, .Integer_64, block) or { return NO_VALUE }
+	} else {
+		address   = lower_value_new(lower, .Add, .Integer_64, block) or { return NO_VALUE }
+		position := function.block_instructions[block].count - 1
+		ir_insert_before(function, block, position, address) or { return lower_fail(lower, reason = .Storage) }
+	}
+	displacement := lower_constant(lower, .Integer_64, i64(offset))
+	if lower.failure.reason != .None do return NO_VALUE
+	function.operand_a[address] = u32(base)
+	function.operand_b[address] = u32(displacement)
+	return address
+}
+
+@(private = "file")
+lower_default_place :: proc(lower: ^Lowerer, body: ^Lower_Default_Body) {
+	function := lower.function
+	storage  := &body.storage
+
+	for visit := body.first; visit != nil; visit = visit.next {
+		if visit.parent == nil {
+			slot := lower_value_new(lower, .Slot, .Integer_64, NO_BLOCK) or { return }
+			function.operand_a[slot] = storage.size
+			function.operand_b[slot] = storage.alignment
+			function.flags[slot]     = storage.flags
+			visit.storage = slot
+		} else {
+			address := lower_default_address(lower, visit.parent.storage.base, visit.offset, visit.predecessor, false)
+			if lower.failure.reason != .None do return
+			visit.storage = address
+		}
+	}
+
+	base := body.first.storage if body.count == 1 else lower_default_input(lower, body, .Storage)
+	if lower.failure.reason != .None do return
+	storage.base = base
+	offset      := u32(0)
+
+	for index in u32(0)..<storage.slots.count {
+		slot    := storage.slots.items[index]
+		offset   = u32(memory.align_forward(int(offset), int(max(1, function.operand_b[slot]))))
+		address := lower_default_address(lower, storage.base, offset, body.entry, true)
+		if lower.failure.reason != .None do return
+		offset += max(1, function.operand_a[slot])
+		ir_replace_with(function, slot, address)
+	}
+}
+
+lower_default_storage :: proc(lower: ^Lowerer, cfg: ^Ir_Cfg) {
+	if lower.failure.reason != .None do return
+	function := lower.function
+	aliases  := opt_alias_analyze(function, cfg, lower.arena, result_buffer_escapes = false) or { lower_reject(lower, reason = .Storage); return }
+	if !aliases.has_slots do return
+	ordered := lower_default_layout(lower, &aliases)
+	if lower.failure.reason != .None do return
+
+	for body := ordered; body != nil; body = body.storage.next {
+		if body.storage.size > 0 do lower_default_place(lower, body)
+		if lower.failure.reason != .None do return
+	}
+
+	// A local lifetime cannot end the whole area that also holds other visits.
+	for value in u32(0)..<aliases.value_count {
+		if function.ops[value] != .Slot_End do continue
+		slot := function.operand_a[value]
+		if slot < aliases.value_count && function.ops[slot] == .Nop do ir_nop(function, Value_Id(value))
+	}
+}

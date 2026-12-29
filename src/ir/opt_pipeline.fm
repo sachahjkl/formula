@@ -2,7 +2,6 @@
 
 // The fusion of the operations that the machine has, and the top-level `--release` optimizer pipeline.
 
-#import "std:memory"
 #import "../checker"
 #import "../backend"
 
@@ -15,27 +14,8 @@ opt_operations_fuse :: proc(function: ^Ir_Function, operations: backend.Operatio
 	fuse_and_not      := .And_Not in operations
 	vcount := function.value_count
 	if vcount == 0 do return false
-	raw_uses := memory.arena_allocate_bytes(function.arena, int(vcount + 1) * 4, 4) or_return
-	uses     := ([^]u32)(raw_data(raw_uses))
-
-	ops_buf: [IR_MAX_OPERANDS]Value_Id = ---
-	operands := ir_operand_buffer(function, &ops_buf)
-	defer ir_operand_buffer_end(function)
-
-	for blk in u32(0)..<function.block_count {
-		list := &function.block_instructions[blk]
-
-		for k in u32(0)..<list.count {
-			v := list.items[k]
-			if function.ops[v] == .Nop do continue
-			operand_count := ir_value_operands(function, v, operands)
-
-			for oi in u32(0)..<operand_count {
-				u := operands[oi]
-				if u32(u) < vcount do uses[u] += 1
-			}
-		}
-	}
+	uses := opt_count_uses_up_to_two(function)
+	if len(uses) == 0 do return false
 
 	changed := false
 
@@ -180,14 +160,17 @@ opt_operations_fuse :: proc(function: ^Ir_Function, operations: backend.Operatio
 // ============================================================================
 
 Optimize_Observer :: struct {
-	data:  rawptr,
-	phase: proc(data: rawptr, function: ^Ir_Function, label: string),
+	data:    rawptr,
+	phase:   proc(data: rawptr, function: ^Ir_Function, label: string) -> bool,
+	stopped: bool,
 	inline_decision: proc(data: rawptr, call: Value_Id, callee: u32, decision: Inline_Decision),
 }
 
-@(private = "file")
-optimize_trace :: proc(observer: ^Optimize_Observer, function: ^Ir_Function, phase: string) #force_inline {
-	if observer != nil && observer.phase != nil do observer.phase(observer.data, function, phase)
+optimize_trace :: proc(observer: ^Optimize_Observer, function: ^Ir_Function, phase: string) -> bool #force_inline {
+	if observer == nil || observer.phase == nil do return true
+	if observer.stopped do return false
+	observer.stopped = !observer.phase(observer.data, function, phase)
+	return !observer.stopped
 }
 
 // The first pass of release: each check that only debug keeps (an `Ir_Op.Trap` with `FLAG_TRAP_DEBUG`) goes, so the lowering
@@ -233,33 +216,34 @@ opt_debug_checks_remove :: proc(function: ^Ir_Function) -> bool #no_bounds_check
 }
 
 // `function` is legalized for `program.machine` (`backend.legalize`), and each pass keeps it so.
-optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_simd: bool, inline_cache: ^Inline_Cache = nil, observer: ^Optimize_Observer = nil) {
+@(require_results)
+optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_simd: bool, inline_cache: ^Inline_Cache = nil, observer: ^Optimize_Observer = nil) -> bool {
 	machine := program.machine
 	_        = opt_debug_checks_remove(function)
 	// Phase A: Pre-inlining SROA, scalar folding, and indirect-call devirtualization.
-	_ = sroa_promote(function)
-	_ = opt_fold_and_cfg(function, false, merge_chains = true)
+	_ = sroa_promote(function) or_return
+	_ = opt_fold_and_cfg(function, false, merge_chains = true) or_return
 	_ = opt_devirtualize_calls(function, program)
-	optimize_trace(observer, function, "phase A: SROA, folding, devirtualization")
+	optimize_trace(observer, function, "phase A: SROA, folding, devirtualization") or_return
 
 	// Phase B: SSA inlining of small callees, then SROA + devirtualization + re-inlining + tail recursion + if-conversion.
 	inlined_any := false
 
 	for _ in 0..<3 {
-		if !opt_inline_calls(function, program, inline_cache, observer = observer) do break
+		if !opt_inline_calls(function, program, inline_cache, observer = observer) or_return do break
 		inlined_any = true
 		if !opt_devirtualize_calls(function, program) do break
 	}
 
-	if !inlined_any do opt_convert_folded_branches(function)
-	if opt_tail_recursion(function) {
-		_ = opt_fold_and_cfg(function, true)
+	if !inlined_any do opt_convert_folded_branches(function) or_return
+	if opt_tail_recursion(function) or_return {
+		_ = opt_fold_and_cfg(function, true) or_return
 	}
-	if opt_inline_self_calls(function, program, observer) do inlined_any = true
-	if opt_field_writes(function) {
-		_ = opt_dead_remove(function)
+	if opt_inline_self_calls(function, program, observer) or_return do inlined_any = true
+	if opt_field_writes(function) or_return {
+		_ = opt_dead_remove(function) or_return
 	}
-	optimize_trace(observer, function, "phase B: inlining, if-conversion, tail recursion, field writes")
+	optimize_trace(observer, function, "phase B: inlining, if-conversion, tail recursion, field writes") or_return
 
 	// Phase C: Shared CFG passes (preheaders -> load fwd -> GVN -> [loop LICM/BCE/IVSR] -> rot -> addr fold -> [load fwd]).
 	has_loops := false
@@ -268,13 +252,9 @@ optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_s
 	cfg, cfg_current   := ir_cfg_compute(function, function.arena)
 	if cfg_current {
 		has_loops = cfg.loop_count > 0
-		if has_loops && opt_insert_loop_preheaders(function, &cfg) {
-			if cfg_new, ok_new := ir_cfg_compute(function, function.arena); ok_new {
-				cfg       = cfg_new
-				has_loops = cfg.loop_count > 0
-			} else {
-				cfg_current = false
-			}
+		if has_loops && opt_insert_loop_preheaders(function, &cfg) or_return {
+			cfg       = ir_cfg_compute(function, function.arena) or_return
+			has_loops = cfg.loop_count > 0
 		}
 		has_multiple_loops = cfg.loop_count > 1
 		// The facts hold until a pass makes values: the strength reduction makes pointers, so the readers after it
@@ -286,7 +266,7 @@ optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_s
 		else if phase_c_changed do ir_resolve_operands(function)
 		loop_changed := false
 		if has_loops {
-			if opt_invariants_hoist(function, program, &cfg, opt_alias_current(function, &cfg, &alias_facts)) {
+			if opt_invariants_hoist(function, program, &cfg, opt_alias_current(function, &cfg, &alias_facts)) or_return {
 				loop_changed    = true
 				phase_c_changed = true
 				_ = opt_values_number(function, &cfg)
@@ -296,56 +276,56 @@ optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_s
 			phase_c_changed = true
 		}
 		if has_loops {
-			if opt_affine_loop_pairs(function, &cfg) {
+			if opt_affine_loop_pairs(function, &cfg) or_return {
 				phase_c_changed = true
 			}
-			if opt_ivs_strength_reduce(function, &cfg) {
+			if opt_ivs_strength_reduce(function, &cfg) or_return {
 				loop_changed    = true
 				phase_c_changed = true
-				_ = opt_dead_remove(function)
+				_ = opt_dead_remove(function) or_return
 				// IVSR only adds instructions/phis to existing blocks; `cfg` remains valid.
 				_ = opt_values_number(function, &cfg)
-				_ = opt_invariants_hoist(function, program, &cfg, opt_alias_current(function, &cfg, &alias_facts))
+				_ = opt_invariants_hoist(function, program, &cfg, opt_alias_current(function, &cfg, &alias_facts)) or_return
 			}
 		}
 		if opt_rotations_fold(function) do phase_c_changed = true
-		addr_changed := opt_addresses_fold(function)
+		addr_changed := opt_addresses_fold(function) or_return
 		if addr_changed do phase_c_changed = true
 		if gvn_changed || loop_changed || addr_changed {
 			if opt_loads_forward(function, program, &cfg, &alias_facts) {
 				phase_c_changed = true
-				_ = opt_dead_remove(function)
+				_ = opt_dead_remove(function) or_return
 			}
 		}
-		if has_loops do opt_loop_exit_compares(function, &cfg)
-		if phase_c_changed && opt_thread_known_branches(function, &cfg) {
+		if has_loops do opt_loop_exit_compares(function, &cfg) or_return
+		if phase_c_changed && opt_thread_known_branches(function, &cfg) or_return {
 			cfg_current = false
-			_ = opt_cfg_cleanup(function)
+			_ = opt_cfg_cleanup(function) or_return
 			ir_resolve_operands(function)
 		}
 	} else {
 		if opt_rotations_fold(function) do phase_c_changed = true
-		if opt_addresses_fold(function) do phase_c_changed = true
+		if opt_addresses_fold(function) or_return do phase_c_changed = true
 	}
 
 	needs_sweep := false
 	if phase_c_changed {
-		if opt_fold_and_cfg(function, true, known_cfg = &cfg if cfg_current else nil) != .Unchanged {
+		if opt_fold_and_cfg(function, true, known_cfg = &cfg if cfg_current else nil) or_return != .Unchanged {
 			if opt_rotations_fold(function) do needs_sweep = true
-			if opt_addresses_fold(function) do needs_sweep = true
+			if opt_addresses_fold(function) or_return do needs_sweep = true
 			if has_loops {
 				if cfg_d, ok_d := ir_cfg_compute(function, function.arena); ok_d {
-					if opt_insert_loop_preheaders(function, &cfg_d) do needs_sweep = true
+					if opt_insert_loop_preheaders(function, &cfg_d) or_return do needs_sweep = true
 				}
 			}
 		}
 	}
 
-	optimize_trace(observer, function, "phase C: preheaders, load forwarding, GVN, LICM, bounds, IVSR, folding")
+	optimize_trace(observer, function, "phase C: preheaders, load forwarding, GVN, LICM, bounds, IVSR, folding") or_return
 
-	if has_loops && opt_append_loops_fuse(function) {
-		_ = opt_cfg_cleanup(function)
-		_ = opt_dead_remove(function)
+	if has_loops && opt_append_loops_fuse(function) or_return {
+		_ = opt_cfg_cleanup(function) or_return
+		_ = opt_dead_remove(function) or_return
 		ir_resolve_operands(function)
 	}
 
@@ -353,10 +333,10 @@ optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_s
 	if !no_simd {
 		before_vectors := function.epoch
 		if has_loops {
-			loops_vectorize(function, machine)
-			opt_pattern_counts(function, machine)
+			loops_vectorize(function, machine) or_return
+			opt_pattern_counts(function, machine) or_return
 		}
-		if function.has_byte_masks && opt_byte_mask_counts(function) do needs_sweep = true
+		if function.has_byte_masks && opt_byte_mask_counts(function) or_return do needs_sweep = true
 		has_f64 := false
 
 		for v in u32(0)..<function.value_count {
@@ -366,40 +346,40 @@ optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_s
 			}
 		}
 
-		if has_f64 do values_pair(function, machine)
+		if has_f64 do values_pair(function, machine) or_return
 		if function.epoch != before_vectors do needs_sweep = true
 	}
 
-	optimize_trace(observer, function, "phase D: vectorization and pairing")
+	optimize_trace(observer, function, "phase D: vectorization and pairing") or_return
 
 	first_clone := function.value_count
 	// Pair the short bodies first so the expanded region does not keep a whole nest of scalar values live.
-	if has_multiple_loops && .Fused_Multiply_Add not_in machine.operations && opt_nested_loop_trace(function) {
+	if has_multiple_loops && .Fused_Multiply_Add not_in machine.operations && opt_nested_loop_trace(function) or_return {
 		needs_sweep = true
-		_ = opt_cfg_cleanup(function)
-		_ = opt_fold_instructions(function)
+		_ = opt_cfg_cleanup(function) or_return
+		_ = opt_fold_instructions(function) or_return
 		ir_resolve_operands(function)
-		_ = opt_addresses_fold(function)
+		_ = opt_addresses_fold(function) or_return
 	}
-	unrolled := has_loops && opt_loops_unroll(function)
-	periodic := has_loops && opt_periodic_loops(function)
+	unrolled := has_loops && opt_loops_unroll(function) or_return
+	periodic := has_loops && opt_periodic_loops(function) or_return
 	if unrolled || periodic {
 		needs_sweep = true
-		_ = opt_fold_instructions(function)
-		_ = opt_cfg_cleanup(function)
+		_ = opt_fold_instructions(function) or_return
+		_ = opt_cfg_cleanup(function) or_return
 		ir_resolve_operands(function)
 		opt_fold_cloned_vector_indices(function, first_clone)
-		_ = opt_addresses_fold(function)
+		_ = opt_addresses_fold(function) or_return
 		if cfg2, ok2 := ir_cfg_compute(function, function.arena); ok2 {
 			if opt_loads_forward(function, program, &cfg2) do ir_resolve_operands(function)
 		}
-		if opt_fold_instructions(function) {
-			_ = opt_cfg_cleanup(function)
+		if opt_fold_instructions(function) or_return {
+			_ = opt_cfg_cleanup(function) or_return
 		}
-		if !no_simd && ordered_sum_pair(function, first_clone, machine) {
-			_ = opt_fold_instructions(function)
+		if !no_simd && ordered_sum_pair(function, first_clone, machine) or_return {
+			_ = opt_fold_instructions(function) or_return
 			if cfg_pair, ok := ir_cfg_compute(function, function.arena); ok {
-				_ = opt_invariants_hoist(function, program, &cfg_pair)
+				_ = opt_invariants_hoist(function, program, &cfg_pair) or_return
 				_ = opt_values_number(function, &cfg_pair)
 			}
 		}
@@ -411,25 +391,25 @@ optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_s
 		if program.symbols[function.symbol_id].simd_bytes != 0 do operations -= backend.Operations { .Fused_Multiply_Add }
 		if opt_operations_fuse(function, operations) do needs_sweep = true
 	}
-	if has_loops && !no_simd && opt_word_recurrences(function, machine) {
+	if has_loops && !no_simd && opt_word_recurrences(function, machine) or_return {
 		needs_sweep = true
 		if cfg_words, ok := ir_cfg_compute(function, function.arena); ok {
-			_ = opt_invariants_hoist(function, program, &cfg_words)
+			_ = opt_invariants_hoist(function, program, &cfg_words) or_return
 		}
 	}
 
-	optimize_trace(observer, function, "phase D: unrolling and fusion")
+	optimize_trace(observer, function, "phase D: unrolling and fusion") or_return
 
 	// Phase E: Final DCE, operand resolution, and dense IR compaction before register allocation, then each
 	// comparison next to the select or the branch that reads it.
-	if has_loops && opt_guarded_load_choices(function) do needs_sweep = true
-	if has_loops && opt_select_add_edges(function) do needs_sweep = true
+	if has_loops && opt_guarded_load_choices(function) or_return do needs_sweep = true
+	if has_loops && opt_select_add_edges(function) or_return do needs_sweep = true
 	if needs_sweep {
-		_ = opt_dead_remove(function)
+		_ = opt_dead_remove(function) or_return
 	}
 	// Only inlining puts the reader of an argument on another path than its stores, where the move saves work.
-	if inlined_any do _ = opt_slot_stores_sink(function)
+	if inlined_any do _ = opt_slot_stores_sink(function) or_return
 	ir_compact(function)
 	opt_compares_sink(function)
-	optimize_trace(observer, function, "phase E: dead code, compaction, compare placement")
+	return optimize_trace(observer, function, "phase E: dead code, compaction, compare placement")
 }

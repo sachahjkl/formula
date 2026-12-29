@@ -1,8 +1,8 @@
 #module backend
 
 #import "std:collections"
+endian :: #import "std:bytes"
 #import "std:memory"
-#import "std:lang/parser"
 encoder :: #import "std:arch/amd64"
 #import "amd64"
 #import "../buildcache"
@@ -24,6 +24,7 @@ Patch_Form :: enum u8 {
 Patch_Target :: enum u8 {
 	Procedure, // `target` is the symbol of a procedure
 	Rodata, // `target` is a place in the read-only data
+	Deferred_Rodata, // `target` is an index in the worker's read-only data log
 	Data, // `target` is a place in the data
 	Thread_Local, // `target` is the symbol of a thread-local variable
 	None, // `Thread_Index_Relative_32`: the format names the index
@@ -39,15 +40,12 @@ Patch :: struct {
 	file_offset: u32,
 }
 
-// Fail fast if a patch references a procedure with a body that Pass 4 or DCE failed to emit, rather than silently targeting `.text + 0`.
-checked_proc_code_offset :: proc(program: ^checker.Program, sid: u32) -> u32 {
-	s       := &program.symbols[sid]
-	emitted := s.checked && (s.code_size > 0 || s.is_asm)
-	if #unlikely(s.kind != .Proc || !(s.is_foreign || emitted)) {
-		has_body := s.decl_node != parser.NO_NODE && u32(s.file_index) < program.file_count && program.files[s.file_index].ast.nodes[s.decl_node].c != parser.NO_NODE
-		assert(s.kind == .Proc && !has_body, "unemitted procedure target in codegen patch")
-	}
-	return s.code_offset
+// Only this image's emission proves that a procedure has a place. Its offset can be zero.
+@(require_results)
+checked_proc_code_offset :: proc(program: ^checker.Program, emitted_procedures: []bool, sid: u32) -> (u32, bool) {
+	if sid == 0 || sid >= program.symbol_count || int(sid) >= len(program.symbols) || int(sid) >= len(emitted_procedures) do return 0, false
+	if !emitted_procedures[sid] || program.symbols[sid].kind != .Proc do return 0, false
+	return program.symbols[sid].code_offset, true
 }
 
 CODEGEN_INIT_PATCH_GROW\ _CAP :: 4096
@@ -66,7 +64,10 @@ Rodata_String :: struct {
 	length: u32,
 }
 
-RODATA_LOCAL_BIT :: u32(0x80000000)
+// Constant arrays already have an offset. Only data requested during selection can refer to the worker log.
+rodata_patch_target :: proc(cg: ^Codegen) -> Patch_Target {
+	return .Deferred_Rodata if cg.defer_rodata else .Rodata
+}
 
 Rodata_Op_Kind :: enum u8 {
 	String         = 0,
@@ -106,16 +107,17 @@ Rodata_Check_Place :: struct {
 }
 
 Codegen :: struct {
-	arena:       ^memory.Arena,
-	ssa_arena:   memory.Arena, // reserved on first use (os.arena_reserve); empty until then
-	program:     ^checker.Program,
-	target:      Target_OS,
-	fixed_image: bool, // The executable writer can fix up pointers in read-only data before loading.
-	release:     bool,
-	no_simd:     bool,
-	machine:     ^Machine, // the machine of the program: the baseline under `--no-simd`
-	code:        encoder.Byte_Buffer,
-	rodata:      encoder.Byte_Buffer,
+	arena:         ^memory.Arena,
+	ssa_arena:     memory.Arena, // reserved on first use (os.arena_reserve); empty until then
+	program:       ^checker.Program,
+	constant_view: ^checker.Program,
+	target:        Target_OS,
+	fixed_image:   bool, // The executable writer can fix up pointers in read-only data before loading.
+	release:       bool,
+	no_simd:       bool,
+	machine:       ^Machine, // the machine of the program: the baseline under `--no-simd`
+	code:   encoder.Byte_Buffer,
+	rodata: encoder.Byte_Buffer,
 	rodata_strings:        []Rodata_String,
 	rodata_string_count:   u32,
 	loaded_file_offsets:   []u32, // data offsets plus one, indexed by loaded file
@@ -136,15 +138,9 @@ Codegen :: struct {
 	reachable:        []bool,
 	has_ctx_runtime:  bool,
 	ctx_def_data_off: u32,
-	rtti_root_tids:   []u32,
-	rtti_root_count:  u32,
-	// Why the IR path refused the last procedure: its lowering, its legalization, or the verifier of its allocation;
-	// `refused` is false in each, and the rule of `allocation` is `.None`, when it compiled.
-	refusal:      ir.Lower_Failure,
-	legalization: Legalization_Refusal,
-	// The fault that the verifier of an allocation found (`allocation_verify`); its rule is `.None` when it found none.
-	allocation:  Allocation_Fault,
-	explanation: Procedure_Explanation,
+	descriptor_roots: collections.Array(checker.Type_Id),
+	// A worker can discard its scratch IR before the main thread reports this result.
+	report: Procedure_Report,
 	// The phases of the last procedure, measured only for `formula measure` (`Procedure_Span`).
 	phase_lower\       _ns: i64,
 	phase_optimize\    _ns: i64,
@@ -174,39 +170,58 @@ Codegen :: struct {
 	// A native debug profile installs the allocator before selection. Workers use offsets in their own code buffer.
 	source_places: collections.Array(checker.Workspace_Source_Place),
 	failed:        bool,
+	invalid_constant: bool,
 }
 
-@(cold)
-grow_patches :: proc(cg: ^Codegen) -> bool #no_bounds_check {
-	new_cap := CODEGEN_INIT_PATCH_GROW_CAP if len(cg.patches) == 0 else len(cg.patches) * 2
-	raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(Patch), align_of(Patch))
-	if !ok {
-		cg.failed = true
-		return false
+// A worker can discard a single procedure without losing its completed prefix.
+Procedure_Mark :: struct {
+	code:       u32,
+	patches:    u32,
+	rodata_ops: u32,
+	source_places: int,
+}
+
+procedure_mark :: proc(cg: ^Codegen) -> Procedure_Mark {
+	return {cg.code.length, cg.patch_count, cg.rodata_op_count, cg.source_places.count}
+}
+
+// Keep the refusal flags and the report until the caller decides whether it can retry.
+discard_procedure :: proc(cg: ^Codegen, symbol: u32, mark: Procedure_Mark) {
+	cg.code.length         = mark.code
+	cg.patch_count         = mark.patches
+	cg.rodata_op_count     = mark.rodata_ops
+	cg.source_places.count = mark.source_places
+	cg.bounds_stub_count   = 0
+	cg.program.symbols[symbol].code_offset = 0
+	cg.program.symbols[symbol].code_size   = 0
+	if cg.procedure_result != nil do cg.procedure_result^ = {}
+	if cg.stack_frames != nil do cg.stack_frames[symbol] = {}
+}
+
+// The worker and the ordered merge share 32-bit indices. Neither can publish a wrapped count.
+@(private = "file", cold)
+grow_log :: proc(cg: ^Codegen, entries: [] $Entry, count, extra, initial: u32) -> (next: []Entry, ok: bool) {
+	defer if !ok do cg.failed = true
+	if int(count) > len(entries) || len(entries) > int(max(u32)) do return nil, false
+	capacity := ir.ir_next_capacity(u32(len(entries)), initial if len(entries) == 0 else 0, u64(count) + u64(extra)) or_return
+	next      = memory.arena_allocate_slice_uninitialized(cg.arena, Entry, int(capacity)) or_return
+	copy(next, entries[:count])
+	return next, true
+}
+
+@(require_results)
+reserve_patches :: proc(cg: ^Codegen, extra: u32) -> bool {
+	if cg.failed do return false
+	if #unlikely(u64(cg.patch_count) + u64(extra) > u64(len(cg.patches))) {
+		cg.patches = grow_log(cg, cg.patches, cg.patch_count, extra, CODEGEN_INIT_PATCH_GROW_CAP) or_return
 	}
-	next := ([^]Patch)(raw_data(raw))[:new_cap]
-	if cg.patch_count > 0 {
-		_ = memory.bytes_copy(raw[:int(cg.patch_count) * size_of(Patch)], ([^]u8)(raw_data(cg.patches))[:int(cg.patch_count) * size_of(Patch)])
-	}
-	cg.patches = next
 	return true
 }
 
-// Adds a patch of the field at `code_offset` in the code.
-add_patch :: proc(cg: ^Codegen, form: Patch_Form, target_kind: Patch_Target, code_offset: u32, target: u32, file_offset: u32 = 0) #no_bounds_check {
-	if #unlikely(int(cg.patch_count) >= len(cg.patches)) {
-		if !grow_patches(cg) do return
-	}
-	cg.patches[cg.patch_count] = Patch {.form, .target_kind, .code_offset, .target, .file_offset}
-	cg.patch_count += 1
-}
-
-// Adds a patch of the field at `rodata_offset` in the read-only data.
-add_rodata_patch :: proc(cg: ^Codegen, form: Patch_Form, target_kind: Patch_Target, rodata_offset: u32, target: u32, file_offset: u32 = 0) #no_bounds_check {
-	if #unlikely(int(cg.patch_count) >= len(cg.patches)) {
-		if !grow_patches(cg) do return
-	}
-	cg.patches[cg.patch_count] = Patch {.form, .target_kind, in_rodata = true, code_offset = rodata_offset, .target, .file_offset}
+// Adds a patch of the field at `code_offset` in the code or in the read-only data.
+add_patch :: proc(cg: ^Codegen, form: Patch_Form, target_kind: Patch_Target, code_offset: u32, target: u32, file_offset: u32 = 0, in_rodata := false) #no_bounds_check {
+	if !reserve_patches(cg, 1) do return
+	cg.patches[cg.patch_count] = Patch {.form, .target_kind, .in_rodata, .code_offset, .target, .file_offset}
 	cg.patch_count += 1
 }
 
@@ -264,6 +279,11 @@ grow_data_relocs :: proc(list: ^Data_Reloc_List) -> bool {
 }
 
 data_reloc_push :: proc(list: ^Data_Reloc_List, rel: Data_Reloc) {
+	if list.lost do return
+	if list.count == max(u32) {
+		list.lost = true
+		return
+	}
 	if #unlikely(int(list.count) >= len(list.items)) {
 		if !grow_data_relocs(list) {
 			list.lost = true
@@ -274,59 +294,162 @@ data_reloc_push :: proc(list: ^Data_Reloc_List, rel: Data_Reloc) {
 	list.count += 1
 }
 
-static_patch_scalar :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, base_off: u32, size: u32, v: u64, v_hi: u64 = 0) {
+@(private = "file", cold)
+constant_layout_error :: proc(cg: ^Codegen) {
+	cg.invalid_constant = true
+	cg.failed = true
+}
+
+@(private = "file")
+static_destination_fits :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, offset, size: u32) -> bool {
 	if relocs != nil {
-		if int(base_off + size) > len(dst) do return
-		checker.constant_object_put_scalar(dst, base_off, size, v, v_hi)
+		if !checker.constant_object_span(len(dst), offset, size) do constant_layout_error(cg)
+		return !cg.failed && !relocs.lost
+	}
+	if !checker.constant_object_span(int(cg.rodata.length), offset, size) {
+		cg.invalid_constant  = true
+		cg.rodata.overflowed = true
+	}
+	return !cg.failed && !cg.rodata.overflowed
+}
+
+static_patch_scalar :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, base_off: u32, size: u32, v: u64, v_hi: u64 = 0) {
+	if !static_destination_fits(cg, dst, relocs, base_off, size) do return
+	if size != 1 && size != 2 && size != 4 && size != 8 && size != 16 {
+		constant_layout_error(cg)
 		return
 	}
-	if size == 16 {
-		encoder.patch_u64(&cg.rodata, base_off, v)
-		encoder.patch_u64(&cg.rodata, base_off + 8, v_hi)
+	bytes := dst if relocs != nil else cg.rodata.data[:cg.rodata.length]
+	checker.constant_object_put_scalar(bytes, base_off, size, v, v_hi)
+}
+
+@(private = "file")
+static_address :: proc(cg: ^Codegen, relocs: ^Data_Reloc_List, place: u32, kind: Patch_Target, base, addend: u32) {
+	if addend > max(u32) - base {
+		constant_layout_error(cg)
 		return
 	}
-	rodata_patch_scalar(cg, base_off, size, v)
+	static_emit_ptr_reloc(cg, relocs, place, kind, base + addend)
 }
 
 @(private = "file")
 static_emit_symbol_address :: proc(cg: ^Codegen, relocs: ^Data_Reloc_List, offset, target, addend: u32) {
-	if target == 0 || target >= cg.program.symbol_count do return
+	if target == 0 || target >= cg.program.symbol_count {
+		constant_layout_error(cg)
+		return
+	}
 	symbol := &cg.program.symbols[target]
 	if symbol.kind == .Global {
-		static_emit_ptr_reloc(cg, relocs, offset, .Data, symbol.global_offset + addend)
+		static_address(cg, relocs, offset, .Data, symbol.global_offset, addend)
 	} else if symbol.kind == .Const && symbol.const_is_array {
-		static_emit_ptr_reloc(cg, relocs, offset, .Rodata, symbol.rodata_offset + addend)
+		static_address(cg, relocs, offset, .Rodata, symbol.rodata_offset, addend)
+	} else {
+		constant_layout_error(cg)
 	}
 }
 
 static_emit_ptr_reloc :: proc(cg: ^Codegen, relocs: ^Data_Reloc_List, base_off: u32, kind: Patch_Target, target: u32, file_offset: u32 = 0) {
+	if cg.failed || cg.rodata.overflowed do return
+	if base_off > max(u32) - 8 {
+		constant_layout_error(cg)
+		return
+	}
 	if relocs != nil {
 		data_reloc_push(relocs, Data_Reloc {offset = base_off, .target, target_kind = kind, .file_offset})
 		return
 	}
+	if !static_destination_fits(cg, nil, nil, base_off, 8) do return
 	if kind == .Rodata || kind == .Procedure || kind == .Data || kind == .Loaded_File {
-		add_rodata_patch(cg, .Absolute_64, kind, base_off, target, file_offset)
+		add_patch(cg, .Absolute_64, kind, base_off, target, file_offset, in_rodata = true)
 	}
 }
 
 static_copy_bytes :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, base_off: u32, src: []u8) {
-	n := len(src)
-	if n == 0 do return
-	if relocs != nil {
-		if int(base_off) + n > len(dst) do n = len(dst) - int(base_off)
-		if n > 0 do _ = memory.bytes_copy(dst[int(base_off):int(base_off) + n], src[:n])
+	if len(src) > int(max(u32)) {
+		constant_layout_error(cg)
 		return
 	}
-	if int(base_off) + n <= int(cg.rodata.length) {
-		_ = memory.bytes_copy(cg.rodata.data[base_off:base_off + u32(n)], src[:n])
+	if !static_destination_fits(cg, dst, relocs, base_off, u32(len(src))) do return
+	if len(src) == 0 do return
+	bytes := dst if relocs != nil else cg.rodata.data[:cg.rodata.length]
+	_      = memory.bytes_copy(bytes[int(base_off):int(base_off) + len(src)], src)
+}
+
+// Reserve the payload with its padding before changing either the length or the bytes.
+buffer_align :: proc(buffer: ^encoder.Byte_Buffer, alignment: u32, payload: u64, fill: u8 = 0) -> bool {
+	if buffer.overflowed do return false
+	width     := max(alignment, 1)
+	remainder := buffer.length % width
+	padding   := width - remainder if remainder != 0 else u32(0)
+	start     := u64(buffer.length) + u64(padding)
+	if buffer.length > buffer.capacity || start > u64(max(u32)) || payload > u64(max(u32)) - start {
+		buffer.overflowed = true
+		return false
 	}
+	if !encoder.buffer_reserve(buffer, padding + u32(payload), buffer.location) do return false
+	if padding != 0 {
+		memory.bytes_fill(buffer.data[buffer.length:u32(start)], fill)
+		buffer.length = u32(start)
+	}
+	return true
+}
+
+rodata_alloc_zero :: proc(cg: ^Codegen, size: u64, alignment: u32) -> u32 {
+	if !buffer_align(&cg.rodata, alignment, size) do return 0
+	start := cg.rodata.length
+	cg.rodata.length += u32(size)
+	if size != 0 do memory.bytes_zero(cg.rodata.data[start:cg.rodata.length])
+	return start
+}
+
+// Return the object that the caller must reserve. The graph walk uses a queue to handle cycles.
+@(private = "file")
+static_emit_relocation :: proc(cg: ^Codegen, relocs: ^Data_Reloc_List, place: u32, link: checker.Constant_Reloc) -> u32 {
+	p := cg.program
+	switch link.kind {
+	case .Global:
+		static_emit_symbol_address(cg, relocs, place, link.target, link.addend)
+	case .Procedure:
+		if link.target == 0 || link.target >= p.symbol_count || link.addend != 0 {
+			constant_layout_error(cg)
+			return 0
+		}
+		symbol := checker.resolve_symbol_alias(p, link.target)
+		if p.symbols[symbol].kind != .Proc {
+			constant_layout_error(cg)
+			return 0
+		}
+		static_emit_ptr_reloc(cg, relocs, place, .Procedure, symbol)
+	case .Object:
+		constants := image_constants(cg)
+		if link.target == 0 || link.target >= constants.constant_object_count {
+			constant_layout_error(cg)
+			return 0
+		}
+		target := &constants.constant_objects[link.target]
+		if int(link.addend) > len(target.bytes) {
+			constant_layout_error(cg)
+			return 0
+		}
+		if int(link.target) < len(cg.constant_object_data_offsets) && cg.constant_object_data_offsets[link.target] != 0 {
+			static_address(cg, relocs, place, .Data, cg.constant_object_data_offsets[link.target] - 1, link.addend)
+		} else if target.loaded_file != 0 {
+			static_emit_ptr_reloc(cg, relocs, place, .Loaded_File, target.loaded_file, link.addend)
+		} else {
+			return link.target
+		}
+	}
+	return 0
 }
 
 // Ensures `Program.constant_objects[obj_id]` (and every transitively referenced object) is emitted in `cg.rodata`
 // iteratively (zero recursion; deduplicates shared DAG nodes and terminates on cycles).
 rodata_ensure_constant_object :: proc(cg: ^Codegen, obj_id: u32) -> u32 {
-	p := cg.program
-	if obj_id == 0 || obj_id >= p.constant_object_count do return 0
+	p := image_constants(cg)
+	if obj_id == 0 || obj_id >= p.constant_object_count {
+		constant_layout_error(cg)
+		return 0
+	}
 	if len(cg.constant_object_ro_off) < int(p.constant_object_count) {
 		grown, ok := memory.arena_allocate_slice_uninitialized(cg.arena, u32, len(p.constant_objects))
 		if !ok {
@@ -348,15 +471,18 @@ rodata_ensure_constant_object :: proc(cg: ^Codegen, obj_id: u32) -> u32 {
 
 	reserve_one :: proc(cg: ^Codegen, id: u32, queue: ^[]u32, q_tail: ^int) -> u32 {
 		if cg.constant_object_ro_off[id] != 0xFFFFFFFF do return cg.constant_object_ro_off[id]
-		obj := &cg.program.constant_objects[id]
+		obj := &image_constants(cg).constant_objects[id]
+		if len(obj.bytes) > int(max(u32)) || (obj.string_storage && len(obj.bytes) == 0) ||
+		!checker.constant_object_relocations_fit(obj, 0, u32(len(obj.bytes)), 8) {
+			constant_layout_error(cg)
+			return 0
+		}
 		if obj.string_storage && obj.reloc_count == 0 {
 			offset := rodata_add_string(cg, transmute(string) checker.constant_object_text_bytes(obj))
 			cg.constant_object_ro_off[id] = offset
 			return offset
 		}
-		al := obj.align if obj.align >= 1 else u32(1)
-
-		for (cg.rodata.length % al) != 0 do encoder.emit_u8(&cg.rodata, 0)
+		if !buffer_align(&cg.rodata, obj.align, u64(len(obj.bytes))) do return 0
 
 		off := cg.rodata.length
 		encoder.buffer_append_bytes(&cg.rodata, obj.bytes)
@@ -390,29 +516,13 @@ rodata_ensure_constant_object :: proc(cg: ^Codegen, obj_id: u32) -> u32 {
 		obj     := &p.constant_objects[cur_id]
 
 		for ri in u32(0)..<obj.reloc_count {
-			rel := obj.relocs[ri]
-			switch rel.kind {
-			case .Object:
-				if rel.target > 0 && rel.target < p.constant_object_count {
-					if int(rel.target) < len(cg.constant_object_data_offsets) && cg.constant_object_data_offsets[rel.target] != 0 {
-						add_rodata_patch(cg, .Absolute_64, .Data, cur_off + rel.offset, cg.constant_object_data_offsets[rel.target] - 1 + rel.addend)
-					} else if identifier := p.constant_objects[rel.target].loaded_file; identifier != 0 {
-						add_rodata_patch(cg, .Absolute_64, .Loaded_File, cur_off + rel.offset, identifier, rel.addend)
-					} else {
-						t_off := reserve_one(cg, rel.target, &queue, &q_tail)
-						add_rodata_patch(cg, .Absolute_64, .Rodata, cur_off + rel.offset, t_off + rel.addend)
-					}
-				}
-			case .Procedure:
-				if rel.target > 0 && rel.target < p.symbol_count {
-					psym := checker.resolve_symbol_alias(p, rel.target)
-					if p.symbols[psym].kind == .Proc {
-						add_rodata_patch(cg, .Absolute_64, .Procedure, cur_off + rel.offset, psym)
-					}
-				}
-			case .Global:
-				static_emit_symbol_address(cg, nil, cur_off + rel.offset, rel.target, rel.addend)
+			rel   := obj.relocs[ri]
+			place := cur_off + rel.offset
+			if target := static_emit_relocation(cg, nil, place, rel); target != 0 {
+				base := reserve_one(cg, target, &queue, &q_tail)
+				static_address(cg, nil, place, .Rodata, base, rel.addend)
 			}
+			if cg.failed || cg.rodata.overflowed do return 0
 		}
 	}
 
@@ -420,40 +530,32 @@ rodata_ensure_constant_object :: proc(cg: ^Codegen, obj_id: u32) -> u32 {
 }
 
 write_constant_object_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, object, source_offset, size, base_off: u32) {
-	p       := cg.program
-	obj     := &p.constant_objects[object]
-	src_end := min(source_offset + size, u32(len(obj.bytes)))
-	if src_end > source_offset {
-		static_copy_bytes(cg, dst, relocs, base_off, obj.bytes[source_offset:src_end])
+	p := image_constants(cg)
+	if object == 0 || object >= p.constant_object_count {
+		constant_layout_error(cg)
+		return
 	}
+	obj := &p.constant_objects[object]
+	if !static_destination_fits(cg, dst, relocs, base_off, size) do return
+	if !checker.constant_object_relocations_fit(obj, source_offset, size, 8) {
+		constant_layout_error(cg)
+		return
+	}
+	src_end := source_offset + size
 
 	for ri in u32(0)..<obj.reloc_count {
 		rel := obj.relocs[ri]
 		if rel.offset < source_offset || rel.offset >= src_end do continue
 		place := base_off + (rel.offset - source_offset)
-		switch rel.kind {
-		case .Object:
-			if rel.target > 0 && rel.target < p.constant_object_count {
-				if int(rel.target) < len(cg.constant_object_data_offsets) && cg.constant_object_data_offsets[rel.target] != 0 {
-					static_emit_ptr_reloc(cg, relocs, place, .Data, cg.constant_object_data_offsets[rel.target] - 1 + rel.addend)
-				} else if identifier := p.constant_objects[rel.target].loaded_file; identifier != 0 {
-					static_emit_ptr_reloc(cg, relocs, place, .Loaded_File, identifier, rel.addend)
-				} else {
-					t_off := rodata_ensure_constant_object(cg, rel.target)
-					static_emit_ptr_reloc(cg, relocs, place, .Rodata, t_off + rel.addend)
-				}
-			}
-		case .Procedure:
-			if rel.target > 0 && rel.target < p.symbol_count {
-				psym := checker.resolve_symbol_alias(p, rel.target)
-				if p.symbols[psym].kind == .Proc {
-					static_emit_ptr_reloc(cg, relocs, place, .Procedure, psym)
-				}
-			}
-		case .Global:
-			static_emit_symbol_address(cg, relocs, place, rel.target, rel.addend)
+		if target := static_emit_relocation(cg, relocs, place, rel); target != 0 {
+			base := rodata_ensure_constant_object(cg, target)
+			static_address(cg, relocs, place, .Rodata, base, rel.addend)
 		}
+		if cg.failed || cg.rodata.overflowed || (relocs != nil && relocs.lost) do return
 	}
+
+	// Emitting a target can move the read-only buffer. Acquire the destination after the last allocation.
+	static_copy_bytes(cg, dst, relocs, base_off, obj.bytes[source_offset:src_end])
 }
 
 // Writes a compile-time `Comptime_Value` into pre-allocated `.rodata` (when `relocs == nil`) or `.data` (`dst`) at `base_off`.
@@ -462,7 +564,8 @@ write_comptime_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_L
 	p   := cg.program
 	cur := checker.type_unwrap_distinct(p, checker.type_default_concrete(p, tid))
 	t   := p.types[cur]
-	if cv.kind == .Object && cv.object_id > 0 && cv.object_id < p.constant_object_count {
+	if !static_destination_fits(cg, dst, relocs, base_off, t.size) do return
+	if cv.kind == .Object {
 		write_constant_object_into(cg, dst, relocs, cv.object_id, cv.byte_offset, t.size, base_off)
 		return
 	}
@@ -512,7 +615,7 @@ write_comptime_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_L
 	}
 	if (t.kind == .Array || t.kind == .Simd) && (cv.kind == .Bytes || cv.kind == .String) && len(cv.str_val) > 0 {
 		n := len(cv.str_val)
-		if u32(n) > t.size do n = int(t.size)
+		if n > int(t.size) do n = int(t.size)
 		static_copy_bytes(cg, dst, relocs, base_off, (transmute([]u8) cv.str_val)[:n])
 		return
 	}
@@ -528,28 +631,16 @@ rodata_emit_comptime_value :: proc(cg: ^Codegen, tid: checker.Type_Id, cv: check
 	p        := cg.program
 	ctid     := checker.type_default_concrete(p, tid)
 	t        := p.types[checker.type_unwrap_distinct(p, ctid)]
-	base_off := cg.rodata.length
-	encoder.buffer_append_zeros(&cg.rodata, t.size)
+	base_off := rodata_alloc_zero(cg, u64(t.size), 1)
+	if cg.rodata.overflowed do return
 	rodata_write_comptime_value_at(cg, ctid, cv, base_off)
 }
 
-@(cold)
-grow_rodata_ops :: proc(cg: ^Codegen) -> bool {
-	new_cap := CODEGEN_INIT_RODATA_OP_CAP if len(cg.rodata_ops) == 0 else len(cg.rodata_ops) * 2
-	raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(Rodata_Op), align_of(Rodata_Op))
-	if !ok {
-		cg.failed = true
-		return false
-	}
-	next := ([^]Rodata_Op)(raw_data(raw))[:new_cap]
-	if cg.rodata_op_count > 0 {
-		_ = memory.bytes_copy(raw[:int(cg.rodata_op_count) * size_of(Rodata_Op)], ([^]u8)(raw_data(cg.rodata_ops))[:int(cg.rodata_op_count) * size_of(Rodata_Op)])
-	}
-	cg.rodata_ops = next
-	return true
-}
-
 add_rodata_op :: proc(cg: ^Codegen, op: Rodata_Op) -> u32 {
+	if cg.failed do return 0
+	if #unlikely(int(cg.rodata_op_count) >= len(cg.rodata_ops)) {
+		cg.rodata_ops = grow_log(cg, cg.rodata_ops, cg.rodata_op_count, 1, CODEGEN_INIT_RODATA_OP_CAP) or { return 0 }
+	}
 	item := op
 	if item.kind == .String && len(item.payload.text) > 0 {
 		// Clone string bytes into `cg.arena` so transient SSA scratch resets cannot invalidate them.
@@ -557,16 +648,13 @@ add_rodata_op :: proc(cg: ^Codegen, op: Rodata_Op) -> u32 {
 			item.payload.text = cloned
 		} else {
 			cg.failed = true
-			return RODATA_LOCAL_BIT
+			return 0
 		}
-	}
-	if #unlikely(int(cg.rodata_op_count) >= len(cg.rodata_ops)) {
-		if !grow_rodata_ops(cg) do return RODATA_LOCAL_BIT
 	}
 	idx := cg.rodata_op_count
 	cg.rodata_ops[idx]  = item
 	cg.rodata_op_count += 1
-	return RODATA_LOCAL_BIT | idx
+	return idx
 }
 
 rodata_emit_comptime_value_aligned :: proc(cg: ^Codegen, tid: checker.Type_Id, cv: checker.Comptime_Value) -> u32 {
@@ -576,17 +664,13 @@ rodata_emit_comptime_value_aligned :: proc(cg: ^Codegen, tid: checker.Type_Id, c
 		value, allocated := memory.arena_allocate(cg.arena, checker.Comptime_Value)
 		if !allocated {
 			cg.failed = true
-			return RODATA_LOCAL_BIT
+			return 0
 		}
 		value^ = cv
 		return add_rodata_op(cg, Rodata_Op {kind = .Comptime_Value, index = {type_id = ctid}, payload = {.value}})
 	}
-	t  := p.types[checker.type_unwrap_distinct(p, ctid)]
-	al := t.align
-	if al < 1 do al = 1
-
-	for (cg.rodata.length % al) != 0 do encoder.emit_u8(&cg.rodata, 0)
-
+	t := p.types[checker.type_unwrap_distinct(p, ctid)]
+	if !buffer_align(&cg.rodata, t.align, u64(t.size)) do return 0
 	ro_off := cg.rodata.length
 	rodata_emit_comptime_value(cg, ctid, cv)
 	return ro_off
@@ -596,11 +680,10 @@ rodata_emit_enum_table :: proc(cg: ^Codegen, enum_tid: checker.Type_Id) -> u32 {
 	if cg.defer_rodata {
 		return add_rodata_op(cg, Rodata_Op {kind = .Enum_Table, index = {type_id = enum_tid}})
 	}
-	p      := cg.program
-	et     := p.types[enum_tid]
-	ro_off := u32(memory.align_forward(int(cg.rodata.length), 8))
-
-	for cg.rodata.length < ro_off do encoder.emit_u8(&cg.rodata, 0)
+	p  := cg.program
+	et := p.types[enum_tid]
+	if !buffer_align(&cg.rodata, 8, 8 * u64(et.field_count)) do return 0
+	ro_off := cg.rodata.length
 
 	for ei := et.first_field; ei < et.first_field + et.field_count; ei += 1 {
 		encoder.emit_u64(&cg.rodata, u64(p.enum_values[ei].value))
@@ -617,28 +700,33 @@ type_size_safe :: proc(p: ^checker.Program, tid: checker.Type_Id) -> u32 {
 // Adds the jump tables of the procedure `symbol` as one area. The writer patches each entry with its distance
 // from the start of the area or the address of its target. Equal entries in two procedures name different targets.
 rodata_add_jump_tables :: proc(cg: ^Codegen, entries: string, symbol: u32, absolute: bool) -> u32 {
-	if cg.defer_rodata do return add_rodata_op(cg, Rodata_Op { kind = .Jump_Pointers if absolute else .Jump_Tables, index = { procedure = symbol }, payload = { text = entries } })
-
 	width := u32(8) if absolute else u32(4)
-
-	for cg.rodata.length % width != 0 do encoder.emit_u8(&cg.rodata, 0)
+	if len(entries) > int(max(u32)) || len(entries) % int(width) != 0 {
+		constant_layout_error(cg)
+		return 0
+	}
+	if cg.defer_rodata do return add_rodata_op(cg, Rodata_Op { kind = .Jump_Pointers if absolute else .Jump_Tables, index = { procedure = symbol }, payload = { text = entries } })
+	if !reserve_patches(cg, u32(len(entries)) / width) do return 0
+	if !buffer_align(&cg.rodata, width, u64(len(entries))) do return 0
 
 	start := cg.rodata.length
 	encoder.buffer_append_bytes(&cg.rodata, transmute([]u8) entries)
 
 	form := Patch_Form.Entry_Absolute_64 if absolute else Patch_Form.Entry_Relative_32
 
-	for at := u32(0); at < u32(len(entries)); at += width do add_rodata_patch(cg, form, .Procedure, start + at, symbol)
+	for at := u32(0); at < u32(len(entries)); at += width do add_patch(cg, form, .Procedure, start + at, symbol, in_rodata = true)
 
 	return start
 }
 
 // Reads the text offset of a jump table entry before the writer patches it.
 // A relative entry includes the compensation for its offset in the table area.
-rodata_jump_entry_target :: proc(cg: ^Codegen, entry: u32, symbol: u32) -> i64 #no_bounds_check {
-	d        := cg.rodata.data
-	in_place := u32(d[entry]) | u32(d[entry + 1]) << 8 | u32(d[entry + 2]) << 16 | u32(d[entry + 3]) << 24
-	return i64(checked_proc_code_offset(cg.program, symbol)) + i64(in_place)
+@(require_results)
+rodata_jump_entry_target :: proc(cg: ^Codegen, entry, procedure_offset: u32) -> (i64, bool) {
+	if entry > cg.rodata.length do return 0, false
+	in_place := endian.get_u32(cg.rodata.data[entry:cg.rodata.length], .Little) or_return
+	target   := i64(procedure_offset) + i64(in_place)
+	return target, target <= i64(max(u32))
 }
 
 @(private = "file")
@@ -665,10 +753,14 @@ grow_rodata_strings :: proc(cg: ^Codegen) -> bool {
 }
 
 rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
+	if len(text) > int(max(u32)) {
+		constant_layout_error(cg)
+		return 0
+	}
 	if cg.defer_rodata {
 		return add_rodata_op(cg, Rodata_Op {kind = .String, payload = {.text}})
 	}
-	if cg.rodata_string_count * 4 >= u32(len(cg.rodata_strings)) * 3 {
+	if u64(cg.rodata_string_count) * 4 >= u64(len(cg.rodata_strings)) * 3 {
 		if !grow_rodata_strings(cg) do return 0
 	}
 	bytes := transmute([]u8) text
@@ -692,7 +784,11 @@ rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
 
 static_emit_text_pointer :: proc(cg: ^Codegen, relocs: ^Data_Reloc_List, base_off: u32, text: checker.Constant_Text, align: u32 = 1, require_terminator := false) -> bool {
 	backing := text.backing
-	addend  := u32(text.offset)
+	if text.offset < 0 || text.offset > len(backing) || text.offset > int(max(u32)) || len(text.visible) > len(backing) - text.offset {
+		constant_layout_error(cg)
+		return false
+	}
+	addend := u32(text.offset)
 	if require_terminator {
 		// A copy for a cstring ends at the end of the visible range.
 		backing = text.visible
@@ -700,19 +796,21 @@ static_emit_text_pointer :: proc(cg: ^Codegen, relocs: ^Data_Reloc_List, base_of
 	}
 	loaded_file, file_offset := checker.program_loaded_file_cstring_view(cg.program, backing) if require_terminator else checker.program_loaded_file_view(cg.program, backing)
 	if loaded_file != 0 {
+		if addend > max(u32) - file_offset {
+			constant_layout_error(cg)
+			return false
+		}
 		static_emit_ptr_reloc(cg, relocs, base_off, .Loaded_File, loaded_file, file_offset + addend)
-		return true
+		return !cg.failed && !cg.rodata.overflowed && (relocs == nil || !relocs.lost)
 	}
 	if len(backing) == 0 && !require_terminator && !text.has_backing do return false
 	offset := rodata_add_string(cg, backing) if align <= 1 else rodata_append_aligned_bytes(cg, transmute([]u8) backing, align)
-	static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, offset + addend)
-	return true
+	static_address(cg, relocs, base_off, .Rodata, offset, addend)
+	return !cg.failed && !cg.rodata.overflowed && (relocs == nil || !relocs.lost)
 }
 
 rodata_append_aligned_bytes :: proc(cg: ^Codegen, bytes: []u8, align: u32) -> u32 {
-	for (cg.rodata.length % align) != 0 {
-		encoder.emit_u8(&cg.rodata, 0)
-	}
+	if !buffer_align(&cg.rodata, align, u64(len(bytes)) + 1) do return 0
 
 	offset := cg.rodata.length
 	encoder.buffer_append_bytes(&cg.rodata, bytes)
@@ -744,26 +842,6 @@ loaded_file_data_offset :: proc(cg: ^Codegen, identifier: u32) -> u32 {
 	cg.loaded_file_size = u32(end)
 	entry^ = u32(offset) + 1
 	return u32(offset)
-}
-
-// Computes the byte offset of parameter `param_index` inside the uniform stack arg block.
-param_block_offset :: proc(p: ^checker.Program, proc_type: checker.Type_Id, param_index: u32) -> u32 {
-	pt     := p.types[proc_type]
-	offset := u32(0)
-
-	for i in 0..<param_index {
-		sz   := p.types[p.fields[pt.first_field + i].type_id].size
-		slot := u32(memory.align_forward(int(sz), 8))
-		if slot < 8 do slot = 8
-		offset += slot
-	}
-
-	return offset
-}
-
-param_block_total :: proc(p: ^checker.Program, proc_type: checker.Type_Id) -> u32 {
-	pt := p.types[proc_type]
-	return param_block_offset(p, proc_type, pt.field_count)
 }
 
 cg_init_file_paths :: proc(cg: ^Codegen) {
@@ -834,7 +912,10 @@ buf_append_cstr :: proc(buf: ^encoder.Byte_Buffer, text: string) {
 }
 
 patch_u16 :: proc(buf: ^encoder.Byte_Buffer, offset: u32, v: u16) {
-	if offset + 2 > buf.capacity do return
+	if buf.overflowed || !checker.constant_object_span(int(buf.length), offset, 2) {
+		buf.overflowed = true
+		return
+	}
 	buf.data[offset]     = u8(v & 0xFF)
 	buf.data[offset + 1] = u8((v >> 8) & 0xFF)
 }
@@ -880,7 +961,12 @@ rodata_add_check_place :: proc(cg: ^Codegen, file_index: checker.File_Id, token:
 rodata_check_place :: proc(cg: ^Codegen, file_index: checker.File_Id, line: u32, column: u32, procedure: u32) -> u32 #no_bounds_check {
 	p      := cg.program
 	symbol := checker.replacement_source_procedure(p, procedure) if procedure != 0 else u32(0)
-	if cg.rodata_check_place_count * 2 >= u32(len(cg.rodata_check_places)) {
+	name   := p.symbols[symbol].name if symbol > 0 else ""
+	if line > u32(max(i32)) || column > u32(max(i32)) || len(p.files[file_index].output_path) > int(max(i32)) || len(name) > int(max(i32)) {
+		constant_layout_error(cg)
+		return 0
+	}
+	if u64(cg.rodata_check_place_count) * 2 >= u64(len(cg.rodata_check_places)) {
 		if !grow_rodata_check_places(cg) do return 0
 	}
 	mask := u32(len(cg.rodata_check_places) - 1)
@@ -893,22 +979,32 @@ rodata_check_place :: proc(cg: ^Codegen, file_index: checker.File_Id, line: u32,
 	}
 
 	file_ro := cg_rodata_file_path(cg, file_index)
-	name    := p.symbols[symbol].name if symbol > 0 else ""
 	if cg.check_place_name_plus_one == 0 || cg.check_place_name_symbol != symbol {
 		cg.check_place_name_symbol   = symbol
 		cg.check_place_name_plus_one = rodata_add_string(cg, name) + 1
 	}
 	name_ro := cg.check_place_name_plus_one - 1
 
-	for cg.rodata.length % 4 != 0 do encoder.emit_u8(&cg.rodata, 0)
+	if !buffer_align(&cg.rodata, 4, size_of([6]u32le)) do return 0
 
-	offset := cg.rodata.length
+	offset        := cg.rodata.length
+	file_distance := i64(file_ro) - i64(offset)
+	name_distance := i64(name_ro) - i64(offset)
+
+	for distance in i64.[file_distance, name_distance] {
+		if distance != i64(i32(distance)) {
+			cg.rodata.displacement_error = distance
+			cg.rodata.overflowed         = true
+			return 0
+		}
+	}
+
 	record := [6]u32le {
-		u32le(u32(i64(file_ro) - i64(offset))),
+		u32le(u32(file_distance)),
 		u32le(len(p.files[file_index].output_path)),
 		u32le(line),
 		u32le(column),
-		u32le(u32(i64(name_ro) - i64(offset))),
+		u32le(u32(name_distance)),
 		u32le(len(name)),
 	}
 	encoder.buffer_append_bytes(&cg.rodata, ([^]u8)(&record)[:len(record) * size_of(u32le)])
@@ -949,42 +1045,49 @@ grow_rodata_check_places :: proc(cg: ^Codegen) -> bool #no_bounds_check {
 	return true
 }
 
-// Writes an integer/enum/bit_set scalar `v` of `size` bytes into `cg.rodata` at `base_off`.
-rodata_patch_scalar :: proc(cg: ^Codegen, base_off: u32, size: u32, v: u64) {
-	if size == 1 {
-		cg.rodata.data[base_off] = u8(v)
-	} else if size == 2 {
-		cg.rodata.data[base_off]     = u8(v & 0xFF)
-		cg.rodata.data[base_off + 1] = u8((v >> 8) & 0xFF)
-	} else if size == 4 {
-		encoder.patch_u32(&cg.rodata, base_off, u32(v))
-	} else if size == 8 {
-		encoder.patch_u64(&cg.rodata, base_off, v)
-	}
-}
-
 // An initializer can point to any other object, including one declared later.
 reserve_constant_array_rodata :: proc(cg: ^Codegen, symbol: u32) {
 	info   := &cg.program.symbols[symbol]
 	layout := &cg.program.types[checker.type_unwrap_distinct(cg.program, info.type_id)]
-	start  := memory.align_forward(int(cg.rodata.length), max(int(layout.align), 1))
-	encoder.buffer_append_zeros(&cg.rodata, u32(start - int(cg.rodata.length)))
-	info.rodata_offset = cg.rodata.length
-	encoder.buffer_append_zeros(&cg.rodata, layout.size)
+	info.rodata_offset = rodata_alloc_zero(cg, u64(layout.size), layout.align)
+}
+
+// Workers and procedure replays can read the original prefix. Only the image emitter extends it.
+image_constants :: proc(cg: ^Codegen) -> ^checker.Program {
+	return cg.constant_view if cg.constant_view != nil else cg.program
+}
+
+image_constants_kept :: proc(cg: ^Codegen) -> bool {
+	return image_storage_kept(cg.program, image_constants(cg))
+}
+
+@(private = "file")
+image_storage_kept :: proc(program, constants: ^checker.Program) -> bool {
+	refusal := constants.static_storage_refusal
+	if len(refusal) == 0 do return true
+	checker.codegen_error_message(program, {texts = {refusal}}, "E5004")
+	return false
+}
+
+image_type_descriptor_table :: proc(program, constants: ^checker.Program, arena: ^memory.Arena, table_type: checker.Type_Id, roots: []checker.Type_Id) -> (checker.Comptime_Value, bool) {
+	value, built := checker.image_type_descriptor_table(constants, arena, table_type, roots)
+	if !image_storage_kept(program, constants) do return {}, false
+	if !built do checker.codegen_error_message(program, { texts = { "cannot emit the runtime type descriptors" } }, "E7048")
+	return value, built
 }
 
 emit_constant_array_rodata :: proc(cg: ^Codegen, symbol: u32) -> bool {
-	p     := cg.program
-	info  := &p.symbols[symbol]
-	value := info.kind_data.constant.comptime_id
+	p         := cg.program
+	constants := image_constants(cg)
+	info      := &p.symbols[symbol]
+	value     := info.kind_data.constant.comptime_id
 	if value != 0 {
-		rodata_write_comptime_value_at(cg, info.type_id, p.comptime_values[value], info.rodata_offset)
+		rodata_write_comptime_value_at(cg, info.type_id, constants.comptime_values[value], info.rodata_offset)
 		return true
 	}
 	decl := p.files[info.file_index].ast.nodes[info.decl_node]
-	errors_before := p.error_count
-	folded, state := checker.fold_static_initializer(p, info.file_index, decl.b, info.type_id)
-	if p.error_count != errors_before do return false
+	folded, state := checker.fold_static_initializer(constants, info.file_index, decl.b, info.type_id)
+	if !image_constants_kept(cg) do return false
 	if state == .Needs_Execution {
 		checker.program_error_named(p, info.file_index, decl.token, "cannot materialize the constant ", info.name, " in the native image", "E7096")
 		return false
@@ -1014,37 +1117,46 @@ codegen_allocation_refused :: proc(program: ^checker.Program, bytes: int, what: 
 	checker.codegen_error_message(program, checker.message_one("the arena of the code generator cannot give ", checker.subject_value(i64(bytes)), what), "E7006")
 }
 
-// Whether the buffers of the code generator on the main thread kept each byte: a growth that its arena refused sets
-// `failed` or `overflowed`, and each later write is lost. Until 2026-12-10 nothing read them after the emission, so such
-// a program was written with lost bytes and no error.
+codegen_buffers_failed :: proc(cg: ^Codegen) -> bool {
+	return cg.failed || cg.code.overflowed || cg.rodata.overflowed
+}
+
+// The main thread must reject incomplete buffers before it publishes an image.
 codegen_buffers_kept :: proc(cg: ^Codegen) -> bool {
-	if !cg.failed && !cg.code.overflowed && !cg.rodata.overflowed do return true
+	if !codegen_buffers_failed(cg) do return true
 	codegen_buffers_refused(cg)
 	return false
 }
 
 @(cold)
+displacement_refused :: proc(program: ^checker.Program, reference: string, displacement: i64) -> bool {
+	checker.codegen_error_message(program, checker.message_two("the displacement of ", checker.subject_name(reference), " is ", checker.subject_value(displacement), " bytes and does not fit in a signed 32-bit field"), "E7095")
+	return false
+}
+
+@(cold)
 codegen_buffers_refused :: proc(cg: ^Codegen) {
+	if cg.code.displacement_error != 0 {
+		_ = displacement_refused(cg.program, "a branch", cg.code.displacement_error)
+		return
+	}
+	if cg.rodata.displacement_error != 0 {
+		_ = displacement_refused(cg.program, "a source location", cg.rodata.displacement_error)
+		return
+	}
+	if cg.invalid_constant {
+		checker.codegen_error_message(cg.program, checker.message_one("a constant or its relocation exceeds the ", checker.subject_value(32), "-bit native image layout"), "E7094")
+		return
+	}
 	what := " bytes of code" if cg.code.overflowed || cg.failed else " bytes of read-only data"
 	size := cg.code.length if cg.code.overflowed || cg.failed else cg.rodata.length
 	checker.codegen_error_message(cg.program, checker.message_one("the arena of the code generator cannot grow past ", checker.subject_value(i64(size)), what), "E7006")
 }
 
-RTTI_INIT_ROOT_CAP :: 256
-
-// Records a `Type_Id` observed while emitting `.rodata` constant aggregates (e.g. `typeid` fields in const tables).
+// A constant table can hold the only reference to a type descriptor.
 rtti_record_root_tid :: proc(cg: ^Codegen, tid: checker.Type_Id) {
-	if tid == checker.TYPE_INVALID do return
-	if int(cg.rtti_root_count) >= len(cg.rtti_root_tids) {
-		new_cap := RTTI_INIT_ROOT_CAP if len(cg.rtti_root_tids) == 0 else len(cg.rtti_root_tids) * 2
-		raw, ok := memory.arena_allocate_bytes(cg.arena, new_cap * size_of(u32), align_of(u32))
-		if !ok do return
-		next := ([^]u32)(raw_data(raw))[:new_cap]
-		if cg.rtti_root_count > 0 {
-			_ = memory.bytes_copy(raw[:int(cg.rtti_root_count) * size_of(u32)], ([^]u8)(raw_data(cg.rtti_root_tids))[:int(cg.rtti_root_count) * size_of(u32)])
-		}
-		cg.rtti_root_tids = next
-	}
-	cg.rtti_root_tids[cg.rtti_root_count] = u32(tid)
-	cg.rtti_root_count += 1
+	if tid == checker.TYPE_INVALID || cg.failed do return
+	roots := &cg.descriptor_roots
+	if roots.allocator.procedure == nil do roots.allocator = memory.arena_allocator(cg.arena)
+	if collections.array_append(roots, tid) != .None do cg.failed = true
 }

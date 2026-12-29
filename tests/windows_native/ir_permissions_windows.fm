@@ -1,0 +1,145 @@
+#+build windows
+#module ir_permissions
+
+#import "base:target"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:sys/windows"
+#import "std:temporal"
+#import "std:testing"
+#import "std:text/utf16"
+#import "../data/native_tools"
+
+// Run on native NTFS. The creator gets full access to each child.
+DIRECTORY_ACCESS :: "D:PAI(A;;FA;;;OW)(A;OICIIO;FA;;;CO)(A;OICI;FA;;;SY)"
+PROTECTED_ACCESS :: "D:P(A;;FR;;;SY)(A;;FA;;;OW)"
+INHERITED_ACE :: 0x10
+FILE_GENERIC_READ :: 0x00120089
+
+create :: proc(test: ^testing.T, name, policy: string, directory: bool) -> bool {
+	text, filename: utf16.Scratch
+	units := utf16.scratch_encode(&text, policy) or { return testing.expect(test, false, policy) }
+	defer utf16.scratch_release(&text)
+	descriptor: rawptr
+	if !testing.expect(test, bool(windows.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+				windows.wstring(raw_data(units)), windows.SDDL_REVISION_1, &descriptor, nil)), policy) do return false
+	defer _ = windows.LocalFree(descriptor)
+	attributes  := windows.SECURITY_ATTRIBUTES {nLength = size_of(windows.SECURITY_ATTRIBUTES), lpSecurityDescriptor = descriptor}
+	wide, error := os.windows_path_encode(&filename, name)
+	if !testing.expect_value(test, error, os.Error.None) do return false
+	defer utf16.scratch_release(&filename)
+	if directory do return testing.expect(test, bool(windows.CreateDirectoryW(wide, &attributes)), name)
+	handle := windows.CreateFileW(wide, windows.GENERIC_WRITE, 0, &attributes, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, nil)
+	if !testing.expect(test, windows.handle_valid(handle), name) do return false
+	return testing.expect(test, bool(windows.CloseHandle(handle)))
+}
+
+// Keep the storage alive while comparing pointers into the self-relative descriptor.
+Access :: struct {
+	storage:      [1024]u32,
+	owner, group: windows.PSID,
+	entries:      [2][]u8,
+}
+
+read_access :: proc(test: ^testing.T, name: string, protected: bool, access: ^Access) -> bool {
+	file, error := os.open(name, {.Read})
+	if !testing.expect_value(test, error, os.Error.None) do return false
+	defer _ = os.close(file)
+	requested := windows.OWNER_SECURITY_INFORMATION | windows.GROUP_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION
+	size, revision: windows.DWORD
+	descriptor := &access.storage
+	if !testing.expect(test, bool(windows.GetKernelObjectSecurity(file.handle, requested, descriptor, size_of(access.storage), &size)), name) do return false
+	control: windows.WORD
+	present, defaulted: windows.BOOL
+	acl: rawptr
+	if !testing.expect(test, bool(windows.GetSecurityDescriptorOwner(descriptor, &access.owner, &defaulted)) && access.owner != nil &&
+		bool(windows.GetSecurityDescriptorGroup(descriptor, &access.group, &defaulted)) && access.group != nil &&
+		bool(windows.GetSecurityDescriptorControl(descriptor, &control, &revision)) &&
+		bool(windows.GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted)) && bool(present) && acl != nil, name) do return false
+	policy := "expected a protected NTFS DACL with two explicit ACEs" if protected else "expected an unprotected NTFS DACL with two inherited ACEs"
+	if !testing.expect(test, (control & windows.SE_DACL_PROTECTED != 0) == protected, policy) do return false
+	info: windows.ACL_SIZE_INFORMATION
+	if !testing.expect(test, bool(windows.GetAclInformation(acl, &info, size_of(info), .AclSizeInformation))) do return false
+	if !testing.expect(test, info.AceCount == 2, policy) do return false
+
+	for index in 0..<len(access.entries) {
+		entry: rawptr
+		if !testing.expect(test, bool(windows.GetAce(acl, windows.DWORD(index), &entry))) do return false
+		header := (^windows.ACE_HEADER)(entry)
+		if !testing.expect(test, header.AceType == 0 && header.AceSize >= 8, name) do return false
+		if !testing.expect(test, (header.AceFlags & INHERITED_ACE != 0) == !protected, policy) do return false
+		mask := FILE_GENERIC_READ if protected && index == 0 else windows.FILE_ALL_ACCESS
+		if !testing.expect_value(test, ([^]windows.DWORD)(entry)[1], mask) do return false
+		access.entries[index] = ([^]u8)(entry)[:header.AceSize]
+	}
+
+	return true
+}
+
+dump :: proc(test: ^testing.T, compiler, source, output: string, deadline: i64) -> bool {
+	build := string.[compiler, "build", source, "--emit", "ir", "-o", output, "--cache", "never", "--release"]
+	_, ok := native_tools.run(test, path.parent(source), deadline, build[:9] if target.DEBUG else build[:])
+	return ok
+}
+
+rewrite :: proc(test: ^testing.T, protected: bool) {
+	// Both policies share a runner with a 120-second limit. Leave time to close jobs and remove the test directories.
+	deadline        := os.monotonic_nanoseconds() + i64(50 * temporal.Second)
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return
+	root, failure := os.make_directory_temp("", "formula-ir-permissions-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer testing.expect_value(test, os.remove_all(root), os.Error.None)
+	folder := path.join(root, "output")
+	if !create(test, folder, DIRECTORY_ACCESS, true) do return
+	output := path.join(folder, "dump.ir")
+	if protected {
+		if !create(test, output, PROTECTED_ACCESS, false) do return
+	} else {
+		if !testing.expect_value(test, os.write_entire_file(output, nil), os.Error.None) do return
+	}
+	before: Access
+	if !read_access(test, output, protected, &before) do return
+	source := path.join(root, "main.fm")
+
+	for program in string.[
+		"#module main\nmain :: proc() -> int { return 17 }\n",
+		"#module main\nmain :: proc() -> int { return 83 }\n",
+	] {
+		if !testing.expect_value(test, os.write_entire_file(source, transmute([]u8) program), os.Error.None) do return
+		// A fresh output gives the complete expected dump for this source.
+		reference := path.join(root, "reference.ir")
+		if !dump(test, compiler, source, reference, deadline) do return
+		expected, read := os.read_entire_file(reference)
+		if !testing.expect(test, read == .None && strings.contains(string(expected), "main:\n")) do return
+		if !testing.expect_value(test, os.remove(reference), os.Error.None) do return
+		previous, opened := os.read_entire_file(output)
+		if !testing.expect(test, opened == .None && !memory.bytes_equal(previous, expected)) do return
+		success       := dump(test, compiler, source, output, deadline)
+		files, listed := os.read_directory(folder)
+		if !testing.expect_value(test, listed, os.Error.None) do return
+		if !testing.expect(test, len(files) == 1 && files[0].name == "dump.ir", folder) || !success do return
+		actual, status := os.read_entire_file(output)
+		if !testing.expect(test, status == .None && memory.bytes_equal(actual, expected), program) do return
+		after: Access
+		if !read_access(test, output, protected, &after) do return
+		testing.expect(test, bool(windows.EqualSid(before.owner, after.owner)))
+		testing.expect(test, bool(windows.EqualSid(before.group, after.group)))
+
+		for index in 0..<len(before.entries) {
+			testing.expect(test, memory.bytes_equal(before.entries[index], after.entries[index]), program)
+		}
+	}
+}
+
+@(test)
+inherited_permissions :: proc(test: ^testing.T) {
+	rewrite(test, false)
+}
+
+@(test)
+protected_permissions :: proc(test: ^testing.T) {
+	rewrite(test, true)
+}

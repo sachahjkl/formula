@@ -1,0 +1,1065 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+
+// Match tests run before any body. Only an explicit fallthrough enters a body
+// without its test. Keep its lexical bindings separate from the selected path.
+Switch_Case :: struct {
+	node: u32,
+	first_binding, binding_count: u32,
+	pattern_binding_count:        u32,
+	type_binding: u32,
+	writes:       u32,
+	match_first, match_end: u32,
+	flow_end, flow_paths:   u32,
+	has_binding: bool,
+	direct:      bool,
+	guard_failed, changes_subject: bool,
+}
+
+Switch_Write :: struct {
+	local: u32,
+	value: Closure_Switch_Value,
+}
+
+Switch_Search :: struct {
+	node, declarations: u32,
+	cases:         collections.Stack(Switch_Case),
+	variants:      collections.Map(u32, Type_Id),
+	bindings:      collections.Stack(u32),
+	writes:        collections.Stack(Switch_Write),
+	matches:       collections.Stack(Switch_Write),
+	local_limit:   u32,
+	subject:       Switch_Subject,
+	subject_truth: Completion_Truth,
+	integer_subject:      i64,
+	flow_start, flow_end: u32,
+	flow_reachable:       bool,
+	has_default, complete, invalid, stopped: bool,
+	integer_kind: Type_Kind,
+	reference, copy_subject, fixed_guard: bool,
+	coverage_start: u32,
+	deferred:       ^Closure_Deferred_Switch,
+}
+
+Switch_Subject_Plan :: struct {
+	node, fallback_local: u32,
+	type_id: Type_Id,
+	reference, through_pointer: bool,
+}
+
+Switch_Subject :: struct {
+	type_id: Type_Id,
+	value:   Closure_Value,
+	places:  ^Closure_Copy,
+}
+
+Switch_Alternatives :: struct {
+	branches: Closure_Branches,
+	flow_end, flow_paths: u32,
+	misses:     bool,
+	saved_dead: bool,
+	can_write:  bool,
+	matches_true, matches_false, matches_integer: bool,
+	test\    _start:   u32,
+	recording_start:   u32,
+	test_failures:     u64,
+	value_subject:     u32,
+	deferred_first:    u32,
+	deferred_required: ^Closure_Branches,
+}
+
+// Only a type switch follows a pointer. A binding of the whole subject keeps its declared type.
+switch_subject_type :: proc(p: ^Program, subject: Type_Id, type_switch: bool) -> (matched: Type_Id, through_pointer: bool) {
+	if type_switch {
+		base := type_unwrap_distinct(p, subject)
+		if p.types[base].kind == .Pointer do return p.types[base].element_type, true
+	}
+	return subject, false
+}
+
+// The journal can restrict entry only when every comparison reads the saved value.
+@(private = "file")
+switch_record_subject :: proc(bc: ^Body_Checker, search: ^Switch_Search, subject: Type_Id) {
+	p := bc.program
+	f := p.files[bc.file_index]
+	n := f.ast.nodes[search.node]
+	search.integer_kind = p.types[type_unwrap_distinct(p, subject)].kind
+	if search.integer_kind == .Union {
+		sequence := bc.closure_sequence
+		if sequence == nil || sequence.owner != bc || sequence.file != bc.file_index || sequence.selection != search.node do return
+		if n.c != parser.NO_NODE || f.ast.nodes[n.a].kind != .Expr_Ident do return
+		declaration := f.ast.nodes[sequence.initializer]
+		symbol      := f.node_symbols[n.a]
+		if symbol < LOCAL_SYMBOL_BASE || symbol != f.node_symbols[declaration.a] do return
+		if f.ast.nodes[declaration.c].kind != .Expr_Nil {
+			source := f.node_types[declaration.c]
+			if source == TYPE_INVALID do return
+			index, _, found := union_find_variant(p, subject, source)
+			if !found do return
+			// Without a stored tag, a nullable union selects nil from the payload.
+			info := &p.types[subject]
+			if !info.is_no_nil && info.kind_data.union_tag.size == 0 do return
+			search.integer_subject = i64(union_variant_tag(p, subject, index))
+		}
+		search.deferred.constant_integer = true
+		return
+	}
+	if search.integer_kind != .Enum && subject != TYPE_INT && subject != TYPE_UNTYPED_INT do return
+	value := switch_checked_integer(bc, search.integer_kind, n.a)
+	search.deferred.constant_integer = closure_loop_bound_fits(p, value, true)
+	search.integer_subject = value.value
+}
+
+@(private = "file")
+switch_checked_integer :: proc(bc: ^Body_Checker, kind: Type_Kind, node: u32) -> Constant_Int {
+	if kind == .Enum do return semantic_enum_member(semantic_view(bc.program, bc.file_index), node)
+	return loop_checked_bound(bc.program, bc.file_index, node)
+}
+
+@(private)
+check_switch :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id = TYPE_INVALID, declarations := parser.NO_NODE) -> Type_Id {
+	p       := bc.program
+	f       := p.files[bc.file_index]
+	n       := f.ast.nodes[node]
+	is_expr := n.kind == .Expr_Switch
+	if int(node) < len(f.expression_flags) do f.expression_flags[node] -= { .Switch_Covers_Subject, .Switch_Reference, .Switch_Copy }
+	saved_target       := bc.case_jump_target
+	bc.case_jump_target = {}
+	defer bc.case_jump_target = saved_target
+	if is_expr {
+		bc.case_jump_target.kind = .Expression
+		if n.flags & parser.NODE_FLAG_PARTIAL != 0 {
+			program_error(p, bc.file_index, node_head_token(n), "`#partial` is not allowed on a `switch` expression", "E5084")
+		}
+	}
+	if n.c != parser.NO_NODE {
+		if !body_push_scope(bc) do return TYPE_INVALID
+		check_stmt(bc, n.c)
+	}
+	defer if n.c != parser.NO_NODE do body_pop_scope(bc)
+	subject := TYPE_BOOL
+	if n.a != parser.NO_NODE do subject = check_expr(bc, n.a, TYPE_INVALID)
+	if is_expr && n.b == parser.NO_NODE {
+		program_error(p, bc.file_index, node_head_token(n), "a `switch` expression must have at least one case", "E5085")
+		return TYPE_INVALID
+	}
+	type_switch := n.flags & parser.NODE_FLAG_TYPE_SWITCH != 0
+	threaded    := n.flags & parser.NODE_FLAG_THREADED != 0
+	if type_switch && subject == TYPE_INVALID do return TYPE_INVALID
+	if type_switch && threaded {
+		program_error(p, bc.file_index, node_head_token(n), "#threaded switch requires an integer or enum scrutinee", "E5059")
+	}
+	matched, through_pointer := switch_subject_type(p, subject, type_switch)
+	if type_switch && p.types[type_unwrap_distinct(p, matched)].kind != .Union {
+		program_error_typed(p, bc.file_index, error_place_node(n.a), "the subject of a type switch must be a union or a pointer to a union, got ", subject, "", "E5060")
+		return TYPE_INVALID
+	}
+	target: Closure_Switch = ---
+	if !is_expr {
+		activate_jump_label(bc, node)
+		bc.loop_depth   += 1
+		bc.switch_depth += 1
+		closure_switch_begin(bc, &target, node)
+		if bc.flow.on do flow_target_begin(bc, node, .Switch)
+	}
+	defer if !is_expr {
+		if bc.flow.on do flow_switch_end(bc)
+		closure_switch_end(bc, &target)
+		bc.switch_depth -= 1
+		bc.loop_depth   -= 1
+	}
+	patterns := switch_needs_pattern_engine(bc, node, subject)
+	if patterns && bc.flow.on {
+		// A structural pattern can miss before its last field runs.
+		kind := p.types[type_unwrap_distinct(p, matched)].kind
+		if type_switch || kind == .Struct || kind == .Array || kind == .Union || n.flags & parser.NODE_FLAG_BY_REF != 0 do flow_stop(bc)
+	}
+	enclosing_threaded := bc.threaded_switch
+	defer bc.threaded_switch = enclosing_threaded
+	if threaded && !patterns && !type_switch do bc.threaded_switch = { active = true, subject_type = subject }
+
+	case\  _buffer: [8]Switch_Case = ---
+	binding_buffer: [8]u32         = ---
+	search := Switch_Search {
+		.node, declarations = declarations if n.c == parser.NO_NODE && n.a == parser.NO_NODE else parser.NO_NODE,
+		cases = walk_stack_make(case_buffer), bindings = walk_stack_make(binding_buffer),
+		writes = walk_stack_make([]Switch_Write {}), matches = walk_stack_make([]Switch_Write {}),
+		local_limit = p.local_count, flow_start = bc.flow.journal.count, flow_reachable = bc.flow.reachable,
+	}
+	if !threaded do search.deferred = closure_defer_switch_begin(bc, node)
+	if !is_expr do target.selection = search.deferred
+	defer closure_defer_switch_end(bc, search.deferred)
+	defer {
+		collections.stack_release(&search.cases)
+		collections.map_destroy(&search.variants)
+		collections.stack_release(&search.bindings)
+		collections.stack_release(&search.writes)
+		collections.stack_release(&search.matches)
+	}
+	if patterns || type_switch {
+		search.variants.allocator = context.allocator
+		plan := switch_subject_plan(bc, node, matched, through_pointer, &search.variants)
+		search.reference   = plan.reference
+		search.subject     = switch_capture_subject(bc, plan)
+		search.local_limit = p.local_count
+		if search.deferred != nil do search.deferred.subject = plan
+	}
+	if search.deferred != nil && !search.reference && !through_pointer && !bc.hit_polymorphic_call && subject != TYPE_INVALID && n.a != parser.NO_NODE {
+		switch_record_subject(bc, &search, subject)
+	}
+	if n.a != parser.NO_NODE && !search.reference && type_is_boolean(p, subject) && !bc.hit_polymorphic_call {
+		path := semantic_completion(p, bc.file_index, n.a, test = .Condition)
+		if path.normal {
+			search.subject_truth = path.truth
+			if search.deferred != nil do search.deferred.literal_boolean = path.truth == .Unknown
+		}
+	}
+
+	branches: Closure_Branches = ---
+	closure_begin_branches(bc, &branches, n.token)
+	defer bc.closure_branches = branches.parent
+	flow := Flow_Branches {journal = search.flow_start, reachable = bc.flow.reachable}
+	if bc.flow.on do bc.flow.nesting += 1
+	ready: bool
+	if patterns {
+		ready = check_pattern_tests(bc, node, &search)
+	} else if type_switch {
+		ready = check_type_tests(bc, node, through_pointer, &search)
+	} else {
+		ready = check_value_tests(bc, node, subject, &search)
+	}
+
+	// A later comparison cannot overwrite a binding read by an earlier body.
+	if bc.closure_journal.count != branches.start do closure_merge_branches(bc, &branches, 0)
+	if bc.flow.on {
+		if bc.flow.journal.count != search.flow_start do flow_undo(bc, search.flow_start)
+		bc.flow.reachable = flow.reachable
+	}
+	if !ready || closure_transfer_refused(bc) {
+		if search.deferred != nil do search.deferred.fallback = true
+		if bc.flow.on do bc.flow.nesting -= 1
+		return TYPE_INVALID
+	}
+	exhaustive := record_switch_coverage(bc, node, search.complete && !search.invalid, search.has_default && !search.invalid)
+	if search.reference do _ = record_expression_flag(p, bc.file_index, node, .Switch_Reference)
+	else if search.copy_subject do _ = record_expression_flag(p, bc.file_index, node, .Switch_Copy)
+	if is_expr || search.stopped do exhaustive = !search.invalid
+	if search.deferred != nil do search.deferred.exhaustive = exhaustive
+	result := switch_expr_result_init(p, expected)
+	check_switch_bodies(bc, node, &search, &flow, &result, exhaustive)
+	closure_join_switch(bc, &branches, exhaustive, nil if is_expr else &target)
+	if bc.flow.on do flow_branches_end(bc, &flow, exhaustive || search.flow_end != 0)
+	if search.invalid || closure_transfer_refused(bc) do return TYPE_INVALID
+	if is_expr do return switch_expr_finalize_result(bc, &result, node)
+	return TYPE_VOID
+}
+
+@(private = "file")
+check_switch_bodies :: proc(bc: ^Body_Checker, node: u32, search: ^Switch_Search,
+	flow: ^Flow_Branches, result: ^Switch_Expr_Result, exhaustive: bool) {
+	p       := bc.program
+	f       := p.files[bc.file_index]
+	n       := f.ast.nodes[node]
+	is_expr := n.kind == .Expr_Switch
+	type_switch := n.flags & parser.NODE_FLAG_TYPE_SWITCH != 0
+	patterns    := n.flags & parser.NODE_FLAG_PATTERN_SWITCH != 0
+	jump_buffer: [4]Case_Jump_Site = ---
+	jumps := walk_stack_make(jump_buffer)
+	defer collections.stack_release(&jumps)
+	saved_dead := bc.closure_dead
+	defer bc.closure_dead = saved_dead
+	applied := u32(0)
+
+	for item, case_index in search.cases.items[:search.cases.count] {
+		if closure_transfer_refused(bc) do return
+		if !body_push_scope(bc) do return
+		current        := f.ast.nodes[item.node]
+		is_default     := current.a == parser.NO_NODE
+		direct         := !search.complete && !search.stopped if is_default else item.direct
+		jumped         := !is_expr && bc.closure_switch.next.reached
+		bc.closure_dead = saved_dead || (!direct && !jumped)
+		deferred: ^Closure_Deferred_Case
+		if search.deferred != nil {
+			deferred        = &search.deferred.cases.items[case_index]
+			deferred.direct = direct
+			deferred.body_first = closure_defer_switch_position(bc, search.deferred)
+		}
+		required := closure_defer_require(bc, bc.closure_branches) if deferred != nil else nil
+		defer if deferred != nil {
+			deferred.body_end = closure_defer_switch_position(bc, search.deferred)
+			_ = closure_defer_require(bc, required)
+		}
+		bindings := search.bindings.items[item.first_binding:item.first_binding + item.binding_count]
+		defer if item.pattern_binding_count != 0 do check_unused_pattern_bindings(bc, current.a, bindings[:item.pattern_binding_count])
+		defer body_pop_scope(bc)
+		if patterns {
+			for local, index in bindings {
+				marks := BINDING_PATTERN if u32(index) < item.pattern_binding_count else 0
+				if p.locals[local].is_ref && bc.flow.on do marks |= BINDING_UNTRACKED
+				body_binding_push(bc, Scope_Binding {name = p.locals[local].name, local_id = local, depth = bc.scope_depth,
+						scope_id = bc.current_scope, .marks})
+			}
+		} else if type_switch && item.type_binding != 0 {
+			local := item.type_binding
+			body_bind_local(bc, local, p.locals[local].name, false, p.locals[local].is_ref)
+		}
+		if item.has_binding do reject_case_jumps_into_bindings(p, &jumps)
+		jumps.count = 0
+
+		// The prefix belongs to all later tests. A default in the middle borrows
+		// the final prefix only for the duration of its own body.
+		if !is_default {
+			switch_apply_writes(bc, search.writes.items[applied:item.writes])
+			applied = item.writes
+		}
+		start := bc.closure_journal.count
+		if direct && is_default do switch_apply_writes(bc, search.writes.items[applied:search.writes.count])
+		if direct do switch_apply_writes(bc, search.matches.items[item.match_first:item.match_end])
+		if direct && (is_default || !patterns) && item.type_binding != 0 {
+			if deferred != nil do closure_defer_switch_binding(bc, item.node, item.type_binding, 0)
+			switch_bind_capture(bc, item.type_binding, &search.subject, 0)
+		}
+		if closure_transfer_refused(bc) do return
+		if bc.flow.on {
+			flow.journal = bc.flow.journal.count
+			end         := search.flow_end if is_default else item.flow_end
+			if direct && end != 0 do flow_merge(bc, end, 1 if is_default else item.flow_paths, false)
+			if !direct && !jumped do bc.flow.reachable = false
+		}
+		if is_expr {
+			check_switch_expr_arm(bc, result, item.node, current.b)
+		} else {
+			closure_switch_case_entry(bc, bc.closure_switch, direct)
+			if closure_transfer_refused(bc) do return
+			saved := bc.case_jump_target
+			bc.case_jump_target = {kind = .Statement, owner = bc, jumps = &jumps}
+			check_statement_list(bc, current.b)
+			bc.case_jump_target = saved
+		}
+		closure_case_end(bc, start, item.node, is_expr, search.writes.count != 0, deferred)
+		if bc.flow.on do flow_branch_end(bc, flow)
+	}
+
+	if !exhaustive do switch_apply_writes(bc, search.writes.items[applied:search.writes.count])
+	if !exhaustive && bc.flow.on && search.flow_end != 0 {
+		flow.journal = bc.flow.journal.count
+		flow_merge(bc, search.flow_end, 1, false)
+		flow_branch_end(bc, flow)
+	}
+}
+
+@(private)
+switch_apply_writes :: proc(bc: ^Body_Checker, changes: []Switch_Write) {
+	if len(changes) == 0 do return
+	// These writes replay bindings from this journal, which keeps its map slots.
+	token := bc.closure_branches.token if bc.closure_branches != nil else 0
+	if !closure_reserve_bindings(bc, 0, 0, u32(len(changes)), token) do return
+	switch_publish_writes(bc, changes)
+}
+
+@(private)
+switch_publish_writes :: proc(bc: ^Body_Checker, changes: []Switch_Write) {
+	for change in changes {
+		value := change.value
+		closure_set(bc, change.local, value.holds, value.depth, value.sources, value.storage)
+	}
+}
+
+// A test can change an outer local through a value block. Retain the checked
+// binding at the test, without evaluating the expression a second time.
+@(private)
+switch_save_writes :: proc(bc: ^Body_Checker, first, limit: u32, writes: ^collections.Stack(Switch_Write),
+	skip_first := u32(0), skip_end := u32(0)) -> bool {
+	if closure_transfer_refused(bc) do return false
+	changes := bc.closure_journal.items[first:bc.closure_journal.count]
+	count   := u32(0)
+
+	for change in changes {
+		if change.local < limit && (change.local < skip_first || change.local >= skip_end) do count += 1
+	}
+
+	if !checker_stack_reserve(writes, count) {
+		storage_error(bc.program, bc.file_index, 0, "the checker cannot store the bindings of a switch test", "E5004")
+		return false
+	}
+
+	for change in changes {
+		if change.local >= limit || (change.local >= skip_first && change.local < skip_end) do continue
+		_ = switch_save_write(bc, change.local, writes)
+	}
+
+	return true
+}
+
+@(private = "file")
+switch_save_write :: proc(bc: ^Body_Checker, local: u32, writes: ^collections.Stack(Switch_Write), initially_empty := false) -> bool {
+	info       := closure_local(bc, local)
+	storage, _ := collections.map_get(&bc.closure_storage, local)
+	value      := Closure_Switch_Value {holds = info.holds_local_closure, depth = info.closure_write_depth, .storage}
+	if bc.closure_loop != nil {
+		state, _     := collections.map_get(&bc.closure_loop.locals, local)
+		value.sources = state.sources
+	}
+	if initially_empty && !value.holds && value.depth == 0 && value.sources == nil && value.storage == nil do return true
+	if collections.stack_push(writes, Switch_Write { .local, .value }) do return true
+	storage_error(bc.program, bc.file_index, 0, "the checker cannot store the bindings of a switch test", "E5004")
+	return false
+}
+
+@(private = "file")
+switch_subject_plan :: proc(bc: ^Body_Checker, node: u32, type_id: Type_Id, through_pointer: bool, variants: ^collections.Map(u32, Type_Id)) -> Switch_Subject_Plan {
+	p         := bc.program
+	f         := p.files[bc.file_index]
+	n         := f.ast.nodes[node]
+	reference := n.flags & parser.NODE_FLAG_BY_REF != 0
+	if !reference {
+		for current := n.b; current != parser.NO_NODE && !reference; current = f.ast.nodes[current].next {
+			for pattern := f.ast.nodes[current].a; pattern != parser.NO_NODE; pattern = f.ast.nodes[pattern].next {
+				if pattern_binds_reference(bc, pattern, type_id, variants) {
+					reference = true
+					break
+				}
+			}
+		}
+	}
+	plan := Switch_Subject_Plan {node = n.a, fallback_local = NO_INDEX_U32, .type_id, .reference, .through_pointer}
+	if reference && !through_pointer {
+		closure_expose_scalar(bc, n.a)
+		flow_expose_place(bc, n.a)
+	}
+	// A temporary has one backing place for all of its reference bindings.
+	// A pointer used by a defer can also have an untracked target at exit.
+	local := f.ast.nodes[n.a].kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE
+	if reference && closure_value_type(p, type_id) && (through_pointer || !local) {
+		if fallback, allocated := body_alloc_local_only(bc, "_", type_id, false, 0, declaration = true); allocated do plan.fallback_local = fallback
+	}
+	return plan
+}
+
+// A copy keeps the value at selection. A reference reads the original place,
+// including any writes by guards that did not select a case.
+@(private)
+switch_capture_subject :: proc(bc: ^Body_Checker, plan: Switch_Subject_Plan) -> Switch_Subject {
+	subject := Switch_Subject {type_id = plan.type_id}
+	if plan.type_id == TYPE_INVALID do return subject
+	if plan.through_pointer {
+		places := closure_storage_read(bc, plan.node)
+		if plan.reference do subject.places = places
+		else do subject.value = switch_read_places(bc, places, 0, plan.type_id)
+	} else if plan.reference {
+		subject.places = closure_copy_place(bc, closure_write_target(bc, plan.node))
+	}
+	if subject.places != nil do return subject
+	if !plan.through_pointer do subject.value = closure_read_value(bc, plan.node)
+	if plan.fallback_local != NO_INDEX_U32 {
+		value := subject.value
+		closure_write(bc, plan.fallback_local, value.holds, value.sources, value.storage)
+		subject.places = closure_copy_add(bc, nil, plan.fallback_local)
+	}
+	return subject
+}
+
+// Offsets are relative to the copied value. Union payloads start at zero.
+@(private)
+switch_project_captures :: proc(bc: ^Body_Checker, value: Closure_Value, start: u32, from_type, to_type: Type_Id) -> Closure_Value {
+	p      := bc.program
+	source := type_unwrap_distinct(p, from_type)
+	target := type_unwrap_distinct(p, to_type)
+	if start == 0 && source == target do return value
+	layout := &p.types[target]
+	if !closure_value_type(p, target) do return {}
+	kind := closure_storage_kind(layout)
+	if closure_alias_kind(kind) do return { storage = closure_header_views(bc, value.storage, closure_point(start)) }
+	if closure_aggregate_kind(kind) {
+		return {
+			storage = closure_copy_fields(bc, nil, value.storage, start, layout.size, 0),
+			sources = closure_copy_sources(bc, nil, value.sources, start, layout.size, 0),
+		}
+	}
+	return {
+		holds   = (value.holds && value.storage == nil && start == 0) || closure_field_captures(value.storage, start),
+		storage = closure_callable_field(bc, value.storage, start, layout.kind),
+		sources = closure_copy_sources(bc, nil, value.sources, start, 1, 0),
+	}
+}
+
+@(private = "file")
+switch_read_places :: proc(bc: ^Body_Checker, places: ^Closure_Copy, offset: u32, type_id: Type_Id) -> Closure_Value {
+	if closure_transfer_refused(bc) do return {}
+	p := bc.program
+	result: Closure_Value
+	found := false
+
+	for place := places; place != nil; place = place.next {
+		part: Closure_Value
+		if closure_valid_local(bc, place.local) {
+			info       := closure_local(bc, place.local)
+			storage, _ := collections.map_get(&bc.closure_storage, place.local)
+			root       := Closure_Value {holds = info.holds_local_closure, sources = closure_local_sources(bc, place.local), .storage}
+			if closure_transfer_refused(bc) do return {}
+			if place.span.repeat == nil {
+				part = switch_project_captures(bc, root, place.offset + offset, info.type_id, type_id)
+			} else if closure_value_type(p, type_id) {
+				layout := &p.types[type_unwrap_distinct(p, type_id)]
+				kind   := closure_storage_kind(layout)
+				if closure_alias_kind(kind) {
+					selected    := closure_compose_spans(bc, place.span, closure_point(offset))
+					part.storage = closure_header_views(bc, root.storage, selected)
+				} else {
+					selected := closure_compose_spans(bc, place.span, closure_point(offset))
+					if closure_transfer_refused(bc) do return {}
+					size        := layout.size if closure_aggregate_kind(kind) else 1
+					part.storage = closure_select_copies(bc, nil, root.storage, selected, size, 0, false)
+					if closure_transfer_refused(bc) do return {}
+					part.sources = closure_select_copies(bc, nil, root.sources, selected, size, 0, true)
+					part.holds   = !closure_aggregate_kind(kind) && closure_has_captures(part.storage)
+					if closure_callable_kind(layout.kind) {
+						addresses   := closure_header_views(bc, root.storage, selected)
+						part.storage = nil
+						if addresses != nil do part.storage = closure_copy_insert(bc, nil, { header = addresses })
+					} else if part.holds do part.storage = nil
+				}
+			}
+		}
+		if closure_transfer_refused(bc) do return {}
+		result = closure_join_values(bc, result, part, type_id) if found else part
+		if closure_transfer_refused(bc) do return {}
+		found = true
+	}
+
+	return result
+}
+
+@(private)
+closure_reference_value :: proc(bc: ^Body_Checker, local, offset: u32, type_id: Type_Id) -> Closure_Value {
+	places, _ := collections.map_get(&bc.closure_storage, local)
+	if closure_local(bc, local).is_soa_ref {
+		row := closure_loop_column_row(bc, local, places)
+		if row.array_type != TYPE_INVALID {
+			return {
+				storage = closure_gather_columns(bc, row, closure_point(0), nil, places, 0, false),
+				sources = closure_gather_columns(bc, row, closure_point(0), nil, places, 0, true) if bc.closure_loop != nil else nil,
+			}
+		}
+	}
+	return switch_read_places(bc, places, offset, type_id)
+}
+
+@(private)
+switch_binding_capture :: proc(bc: ^Body_Checker, local: u32, subject: ^Switch_Subject, offset: u32) -> Closure_Value {
+	info := closure_local(bc, local)
+	if .Capture_Reference in info.flags && subject.places != nil {
+		target := Closure_Target {local = NO_INDEX_U32, place = closure_point(0), pointers = subject.places}
+		return {storage = closure_copy_place(bc, target, offset)}
+	}
+	if subject.places != nil do return switch_read_places(bc, subject.places, offset, info.type_id)
+	return switch_project_captures(bc, subject.value, offset, subject.type_id, info.type_id)
+}
+
+@(private = "file")
+switch_set_binding :: proc(bc: ^Body_Checker, local: u32, value: Closure_Value) {
+	if .Capture_Reference in closure_local(bc, local).flags do closure_set(bc, local, false, 0, nil, value.storage)
+	else do closure_write(bc, local, value.holds, value.sources, value.storage)
+}
+
+@(private)
+switch_bind_capture :: proc(bc: ^Body_Checker, local: u32, subject: ^Switch_Subject, offset: u32) {
+	switch_set_binding(bc, local, switch_binding_capture(bc, local, subject, offset))
+}
+
+@(private)
+switch_add_type_binding :: proc(bc: ^Body_Checker, node: u32, item: ^Switch_Case,
+	search: ^Switch_Search, binding_type: Type_Id) -> bool {
+	p      := bc.program
+	f      := p.files[bc.file_index]
+	n      := f.ast.nodes[node]
+	name   := node_tok_text(p, bc.file_index, n.token)
+	by_ref := n.flags & parser.NODE_FLAG_BY_REF != 0
+	local  := body_alloc_local_only(bc, name, binding_type, false, 0, by_ref, declaration = true) or_return
+	f.node_symbols[item.node] = LOCAL_SYMBOL_BASE + local
+	f.node_types[item.node]   = binding_type
+	if name == "_" do return true
+	if by_ref && search.subject.places != nil do p.locals[local].flags += { .Capture_Reference }
+	if !collections.stack_push(&search.bindings, local) {
+		storage_error(p, bc.file_index, n.token, "the checker cannot store the binding of a type switch", "E5004")
+		return false
+	}
+	item.type_binding   = local
+	item.binding_count += 1
+	item.has_binding    = true
+	return true
+}
+
+@(private)
+switch_alternatives_begin :: proc(bc: ^Body_Checker, search: ^Switch_Search, choices: ^Switch_Alternatives, token: u32) {
+	choices^ = {misses = !search.stopped, saved_dead = bc.closure_dead, value_subject = parser.NO_NODE}
+	closure_begin_branches(bc, &choices.branches, token)
+	bc.closure_dead |= search.stopped
+	if search.deferred != nil {
+		choices.deferred_first    = closure_defer_switch_position(bc, search.deferred)
+		choices.deferred_required = closure_defer_require(bc, &choices.branches)
+	}
+}
+
+@(private)
+switch_alternatives_end :: proc(bc: ^Body_Checker, choices: ^Switch_Alternatives) {
+	if choices.deferred_first != 0 do _ = closure_defer_require(bc, choices.deferred_required)
+	bc.closure_branches = choices.branches.parent
+	bc.closure_dead     = choices.saved_dead
+}
+
+// Each successful alternative contributes its current bindings to the body.
+// The next test runs only on the path that missed all previous alternatives.
+@(private)
+switch_alternative :: proc(bc: ^Body_Checker, search: ^Switch_Search, choices: ^Switch_Alternatives, node: u32, test: Completion_Test,
+	projections: []Pattern_Projection = {}) {
+	if selection := search.deferred; selection != nil && selection.literal_boolean {
+		literal := completion_literal_truth(semantic_view(bc.program, bc.file_index), node)
+		selection.literal_boolean = literal != .Unknown && len(projections) == 0
+		choices.matches_true     |= literal == .True
+		choices.matches_false    |= literal == .False
+	}
+	if !choices.misses || bc.hit_polymorphic_call || closure_transfer_refused(bc) do return
+	mode, expected := completion_case_test(bc.program, bc.file_index, node, test, search.subject_truth)
+	path := semantic_completion(bc.program, bc.file_index, node, test = mode)
+	// Skipping a missed case must also preserve the effects of its tests.
+	if selection := search.deferred; selection != nil && selection.constant_integer {
+		selection.constant_integer = path.normal && !path.can_write && len(projections) == 0
+		if selection.constant_integer && search.integer_kind == .Union {
+			symbol := bc.program.files[bc.file_index].node_symbols[node]
+			selection.constant_integer = node_sym_is_pattern_tag(symbol) && pattern_covers_union_tag(bc.program, bc.file_index, node)
+			choices.matches_integer   |= selection.constant_integer && i64(node_sym_pattern_tag(symbol)) == search.integer_subject
+		} else if selection.constant_integer {
+			value := switch_checked_integer(bc, search.integer_kind, node)
+			selection.constant_integer = closure_loop_bound_fits(bc.program, value, true)
+			choices.matches_integer   |= selection.constant_integer && value.value == search.integer_subject
+		}
+	}
+	choices.can_write |= path.can_write
+	if path.normal {
+		path.truth = completion_case_truth(expected, path.truth)
+		matched   := path.truth != .False
+		unchanged := Switch_Unchanged.Neither
+		if path.can_write && path.truth != .True && choices.test_failures == body_failure_count(bc) &&
+		(test == .Condition || (test == .Value && choices.value_subject != parser.NO_NODE)) &&
+		(choices.test_start != bc.closure_journal.count ||
+			(search.deferred != nil && bc.closure_defer_recording.last_assignment > choices.recording_start)) {
+			unchanged = switch_unchanged(bc, node, choices.value_subject, search.declarations, search.node)
+		}
+		search.declarations = parser.NO_NODE
+		if search.deferred != nil && !choices.saved_dead && (matched || test == .Condition) {
+			if !closure_defer_switch_alternative(bc, node, projections, unchanged, matched) do return
+		}
+		switch_finish_alternative(bc, &choices.branches, choices.test_start, unchanged, matched)
+		if matched && bc.flow.on {
+			choices.flow_paths += 1
+			if bc.flow.journal.count != search.flow_start do flow_snapshot(bc, search.flow_start, &choices.flow_end)
+		}
+	}
+	choices.misses = path.normal && path.truth != .True
+	if bc.flow.on && !choices.misses do bc.flow.reachable = false
+	bc.closure_dead |= !choices.misses
+}
+
+@(private)
+switch_save_test :: proc(bc: ^Body_Checker, search: ^Switch_Search, item: Switch_Case, choices: ^Switch_Alternatives = nil,
+	captures: ^collections.Map(u32, Closure_Value) = nil, matches_tag := false) -> bool {
+	if closure_transfer_refused(bc) do return false
+	p       := bc.program
+	current := p.files[bc.file_index].ast.nodes[item.node]
+	entry   := item
+	entry.direct = true
+	entry.writes = search.writes.count
+	deferred: Closure_Deferred_Case
+	if search.deferred != nil {
+		deferred.is_default   = current.a == parser.NO_NODE
+		deferred.guard        = current.c
+		deferred.test_first   = choices.deferred_first if choices != nil else closure_defer_switch_position(bc, search.deferred)
+		deferred.guard_first  = closure_defer_switch_position(bc, search.deferred)
+		deferred.alternatives = 1 if choices == nil else choices.branches.arm
+		deferred.misses       = choices == nil || choices.misses
+		deferred.matches_integer = matches_tag
+		if choices != nil {
+			deferred.matches_true    = choices.matches_true
+			deferred.matches_false   = choices.matches_false
+			deferred.matches_integer = choices.matches_integer
+		}
+		if entry.binding_count != 0 {
+			deferred.first_local = search.bindings.items[entry.first_binding]
+			deferred.end_local   = search.bindings.items[entry.first_binding + entry.binding_count - 1] + 1
+		}
+	}
+	if choices != nil && current.a != parser.NO_NODE {
+		start := choices.branches.start
+		// Save the miss before the join restores the state at the successful tests.
+		if choices.misses && !switch_save_writes(bc, start, search.local_limit, &search.writes) do return false
+		entry.flow_end   = choices.flow_end
+		entry.flow_paths = choices.flow_paths
+		if bc.flow.on {
+			search.flow_end = 0
+			if choices.misses && bc.flow.journal.count != search.flow_start do flow_snapshot(bc, search.flow_start, &search.flow_end)
+		}
+		guard: Closure_Branches = {parent = choices.branches.parent, .start, token = current.token}
+		bc.closure_branches     = &guard
+		defer bc.closure_branches = guard.parent
+		if bc.closure_journal.count != start do closure_merge_branches(bc, &choices.branches, choices.branches.arm)
+		entry.direct    = choices.branches.arm != 0
+		bc.closure_dead = choices.saved_dead || !entry.direct
+		if entry.direct {
+			if captures != nil {
+				for capture in captures.entries {
+					if capture.state == .Occupied do switch_set_binding(bc, capture.key, capture.value)
+				}
+			}
+			if entry.type_binding != 0 {
+				if search.deferred != nil do closure_defer_switch_binding(bc, item.node, entry.type_binding, 0)
+				switch_bind_capture(bc, entry.type_binding, &search.subject, 0)
+			}
+		}
+		guard_failed := false
+		guard_writes := false
+		guard_start  := bc.closure_journal.count
+		guard_limit  := p.local_count
+		if current.c != parser.NO_NODE {
+			if bc.flow.on {
+				flow_undo(bc, search.flow_start)
+				flow_merge(bc, entry.flow_end, entry.flow_paths, false)
+				bc.flow.reachable = search.flow_reachable && entry.direct
+			}
+			failures := body_failure_count(bc)
+			required := closure_defer_require(bc, &guard) if search.deferred != nil else nil
+			defer if search.deferred != nil do _ = closure_defer_require(bc, required)
+			condition := closure_checkpoint(bc)
+			if condition_type := check_expr(bc, current.c, TYPE_INVALID); condition_type != TYPE_BOOL do condition_check(bc, "if", current.c, condition_type)
+			if search.deferred != nil && closure_finish_check(bc, current.c, condition) do entry.direct = false
+			if entry.direct && !closure_transfer_refused(bc) && !bc.hit_polymorphic_call {
+				path        := semantic_completion(p, bc.file_index, current.c, test = .Condition)
+				guard_failed = path.normal && path.truth != .True
+				guard_writes = path.can_write
+				search.fixed_guard |= !guard_failed
+				entry.direct        = path.normal && path.truth != .False
+				if guard_failed && guard_writes && failures == body_failure_count(bc) &&
+				(guard_start != bc.closure_journal.count ||
+					(search.deferred != nil && bc.closure_defer_recording.last_assignment > search.deferred.start + deferred.guard_first)) {
+					selection := p.files[bc.file_index].ast.nodes[search.node]
+					boolean   := selection.a if item.node == selection.b else parser.NO_NODE
+					deferred.unchanged = switch_unchanged(bc, current.c, boolean = boolean, literal = current.a)
+				}
+			}
+			if bc.flow.on {
+				entry.flow_end   = 0
+				entry.flow_paths = 1
+				flow_snapshot(bc, search.flow_start, &entry.flow_end)
+				if choices.misses {
+					// A missed test bypasses the guard, even when the guard always writes.
+					if guard_failed do flow_snapshot(bc, search.flow_start, &search.flow_end)
+					flow_undo(bc, search.flow_start)
+					flow_merge(bc, search.flow_end, 1 + u32(guard_failed), false)
+					if guard_failed {
+						search.flow_end = 0
+						flow_snapshot(bc, search.flow_start, &search.flow_end)
+					}
+				} else if guard_failed {
+					search.flow_end = entry.flow_end
+				}
+				bc.flow.reachable = search.flow_reachable && (choices.misses || guard_failed)
+			}
+		}
+		deferred.guard_failed = guard_failed
+		entry.guard_failed    = guard_failed
+		if choices.can_write || guard_writes {
+			search.copy_subject = true
+			if search.reference && ((choices.can_write && choices.misses) || guard_failed) {
+				entry.changes_subject = true
+				search.coverage_start = search.cases.count + 1
+			}
+		}
+		entry.match_first = search.matches.count
+		if entry.direct {
+			if !switch_save_writes(bc, start, search.local_limit, &search.matches) do return false
+
+			for local in search.bindings.items[entry.first_binding:entry.first_binding + entry.binding_count] {
+				if !switch_save_write(bc, local, &search.matches, initially_empty = true) do return false
+			}
+		}
+		if !switch_finish_guard(bc, guard_start, deferred.unchanged, &search.matches, guard_limit) do return false
+		entry.match_end = search.matches.count
+		search.stopped  = !choices.misses && !guard_failed
+		// A false guard and a missed pattern are the only paths to the next test.
+		if bc.closure_journal.count != start || search.writes.count != entry.writes {
+			if guard_failed && choices.misses do closure_next_arm(bc, start)
+			if !guard_failed do closure_merge_branches(bc, &guard, 0)
+			if choices.misses do switch_apply_writes(bc, search.writes.items[entry.writes:search.writes.count])
+			bc.closure_branches = guard.parent
+			closure_merge_branches(bc, &guard, u32(guard_failed) + u32(choices.misses))
+			search.writes.count = entry.writes
+			if !switch_save_writes(bc, start, search.local_limit, &search.writes) do return false
+		}
+	}
+	if closure_transfer_refused(bc) do return false
+	if !checker_stack_reserve(&search.cases, 1) {
+		storage_error(p, bc.file_index, current.token, "the checker cannot store the cases of a switch", "E5004")
+		return false
+	}
+	if search.deferred != nil {
+		deferred.test_end = closure_defer_switch_position(bc, search.deferred)
+		if !closure_defer_switch_case(bc, search.deferred, deferred, current.token) do return false
+	}
+	_ = collections.stack_push(&search.cases, entry)
+	return true
+}
+
+@(private = "file")
+check_type_tests :: proc(bc: ^Body_Checker, node: u32, through_pointer: bool, search: ^Switch_Search) -> bool {
+	p       := bc.program
+	f       := p.files[bc.file_index]
+	n       := f.ast.nodes[node]
+	is_expr := n.kind == .Expr_Switch
+	subject := search.subject.type_id
+	union_type := type_unwrap_distinct(p, subject)
+	ensure_type_layout(p, union_type)
+	if !is_expr {
+		by_ref    := n.flags & parser.NODE_FLAG_BY_REF != 0
+		slot_type := type_pointer(p, subject, false) if by_ref || through_pointer else subject
+		local     := body_add_local(bc, "_", slot_type, false, 0) or_return
+		f.node_symbols[node] = LOCAL_SYMBOL_BASE + local
+		f.node_types[node]   = subject
+	}
+
+	variant_count := p.types[union_type].field_count
+	covered_word  := u64(0)
+	covered_marks: [^]bool
+	if variant_count > 64 {
+		covered_marks = parameter_marks(p, bc.file_index, variant_count)
+		if covered_marks == nil do return false
+	}
+	covered_nil := p.types[union_type].is_no_nil
+	binds       := node_tok_text(p, bc.file_index, n.token) != "_"
+
+	for c := n.b; c != parser.NO_NODE; c = f.ast.nodes[c].next {
+		current := f.ast.nodes[c]
+		if current.a == parser.NO_NODE do record_switch_default(bc, current.token, &search.has_default)
+		binding     := subject
+		matches_tag := false
+
+		for test := current.a; test != parser.NO_NODE; test = f.ast.nodes[test].next {
+			match := f.ast.nodes[test]
+			if match.kind == .Expr_Nil {
+				if union_case_accepts_nil(p, bc.file_index, match.token, union_type) {
+					f.node_symbols[test] = 0
+					f.node_types[test]   = TYPE_NIL
+					matches_tag         |= search.integer_subject == 0
+					covered_nil = true
+				}
+				continue
+			}
+			variant         := resolve_type_node(p, bc.file_index, test)
+			index, _, found := union_find_variant(p, union_type, variant)
+			if !found {
+				program_error_typed_two(p, bc.file_index, match.token, "", union_type, " has no variant ", variant, "", "E5010")
+				continue
+			}
+			f.node_symbols[test] = union_variant_tag(p, union_type, index)
+			matches_tag         |= search.integer_subject == i64(f.node_symbols[test])
+			f.node_types[test]   = variant
+			if test == current.a && match.next == parser.NO_NODE do binding = variant
+			if index < 64 do covered_word |= u64(1) << index
+			else do covered_marks[index] = true
+		}
+
+		f.node_types[c] = binding
+		item := Switch_Case {node = c, has_binding = binds, first_binding = search.bindings.count}
+		if !switch_add_type_binding(bc, node, &item, search, binding) do return false
+		if !switch_save_test(bc, search, item, matches_tag = matches_tag) do return false
+	}
+
+	search.complete = covered_nil
+
+	for variant in u32(0)..<variant_count {
+		covered := (covered_word & (u64(1) << variant)) != 0 if variant < 64 else covered_marks[variant]
+		if covered do continue
+		search.complete = false
+		if !search.has_default && (is_expr || n.flags & parser.NODE_FLAG_PARTIAL == 0) {
+			before := closure_checkpoint(bc)
+			union_switch_misses(p, bc.file_index, node_head_token(n), union_type, variant, is_expr)
+			if search.deferred != nil do _ = closure_account_failures(bc, before)
+		}
+		return true
+	}
+
+	if is_expr && !covered_nil && !search.has_default {
+		before := closure_checkpoint(bc)
+		union_switch_misses_nil(p, bc.file_index, node_head_token(n), union_type)
+		if search.deferred != nil do _ = closure_account_failures(bc, before)
+	}
+	return true
+}
+
+@(private = "file")
+check_value_tests :: proc(bc: ^Body_Checker, node: u32, subject: Type_Id, search: ^Switch_Search) -> bool {
+	p       := bc.program
+	f       := p.files[bc.file_index]
+	n       := f.ast.nodes[node]
+	is_expr := n.kind == .Expr_Switch
+	if !is_expr {
+		local := body_add_local(bc, "_", type_default_concrete(p, subject), false, 0) or_return
+		f.node_symbols[node] = LOCAL_SYMBOL_BASE + local
+		f.node_types[node]   = subject
+	}
+	has_subject := n.a != parser.NO_NODE
+	underlying  := type_unwrap_distinct(p, subject) if subject != TYPE_INVALID else TYPE_INVALID
+	enumeration := has_subject && underlying != TYPE_INVALID && p.types[underlying].kind == .Enum
+	boolean     := has_subject && underlying != TYPE_INVALID && type_is_boolean(p, underlying)
+	threaded    := n.flags & parser.NODE_FLAG_THREADED != 0
+	if threaded && (!has_subject || underlying == TYPE_INVALID ||
+		(p.types[underlying].kind != .Int && !enumeration) || p.types[underlying].size > 8) {
+		program_error(p, bc.file_index, n.token, "#threaded switch requires an integer or enum scrutinee", "E5059")
+	}
+	covered_storage: [ENUM_SWITCH_MAX_VARIANTS]bool = ---
+	covered_enum: []bool
+	if enumeration {
+		count := p.types[underlying].field_count
+		if count > ENUM_SWITCH_MAX_VARIANTS {
+			marks := parameter_marks(p, bc.file_index, count)
+			if marks == nil do return false
+			covered_enum = marks[:count]
+		} else {
+			for index in u32(0)..<count do covered_storage[index] = false
+
+			covered_enum = covered_storage[:count]
+		}
+	}
+	covered_true, covered_false := false, false
+	wildcard_token := NO_COVERING_CASE
+
+	for c := n.b; c != parser.NO_NODE; c = f.ast.nodes[c].next {
+		current := f.ast.nodes[c]
+		if !has_subject && current.c != parser.NO_NODE {
+			token := operand_first_token(p, bc.file_index, current.c)
+
+			for token > current.token && f.ast.tokens[token].kind != .Keyword_If do token -= 1
+
+			program_error(p, bc.file_index, token, "a switch with no subject cannot have a case guard", "E5224")
+			program_note(p, .Help, "combine the conditions with `&&`")
+			return false
+		}
+		if current.a == parser.NO_NODE {
+			record_switch_default(bc, current.token, &search.has_default)
+		} else if wildcard_token != NO_COVERING_CASE {
+			case_never_reached(p, bc.file_index, current.a, wildcard_token)
+		}
+		choices: Switch_Alternatives = ---
+		switch_alternatives_begin(bc, search, &choices, current.token)
+		defer switch_alternatives_end(bc, &choices)
+
+		for test := current.a; test != parser.NO_NODE; test = f.ast.nodes[test].next {
+			choices.test_start = bc.closure_journal.count
+			if search.deferred != nil do choices.recording_start = bc.closure_defer_recording.steps.count
+			choices.test_failures = body_failure_count(bc)
+			condition := closure_checkpoint(bc)
+			// Earlier comparisons can change the local after the switch saved its value.
+			choices.value_subject = n.a if c == n.b && test == current.a else parser.NO_NODE
+			match := f.ast.nodes[test]
+			if match.kind == .Expr_Ident && node_tok_text(p, bc.file_index, match.token) == "_" {
+				program_error(p, bc.file_index, match.token, "`_` is no condition: a switch with no subject takes booleans, and `case:` is its default", "E5062")
+				if wildcard_token == NO_COVERING_CASE do wildcard_token = current.token
+			} else if match.kind == .Switch_Range {
+				case_value_check(bc, has_subject, match.a, subject)
+				case_value_check(bc, has_subject, match.b, subject)
+				if underlying != TYPE_INVALID && (p.types[underlying].is_big_endian || (!type_is_integer(p, subject) && !enumeration && !type_is_float(p, subject))) {
+					program_error_typed(p, bc.file_index, error_place_node(test), "a range case needs a host-endian number or enumeration subject, not ", subject, "", "E5063")
+				}
+			} else {
+				case_value_check(bc, has_subject, test, subject)
+			}
+			known := true
+			if enumeration {
+				known = enum_pattern_cover(p, bc.file_index, underlying, test, covered_enum)
+			} else if threaded && match.kind == .Switch_Range {
+				_, low_known  := eval_const_int(p, bc.file_index, match.a)
+				_, high_known := eval_const_int(p, bc.file_index, match.b)
+				known = low_known && high_known
+			} else if (boolean || threaded) && match.kind != .Switch_Range {
+				value, found := eval_const_int(p, bc.file_index, test)
+				known         = found
+				if boolean && found {
+					if value == 1 do covered_true = true
+					if value == 0 do covered_false = true
+				}
+			}
+			if threaded && !known do program_error(p, bc.file_index, match.token, "#threaded switch requires constant case values", "E5064")
+			if search.deferred != nil && closure_finish_check(bc, test, condition) {
+				search.deferred.literal_boolean  = false
+				search.deferred.constant_integer = false
+				choices.misses  = false
+				bc.closure_dead = true
+				continue
+			}
+			switch_alternative(bc, search, &choices, test, .Value if has_subject else .Condition)
+		}
+
+		if !switch_save_test(bc, search, { node = c }, &choices) do return false
+	}
+
+	search.complete = covered_true && covered_false
+	if search.has_default || wildcard_token != NO_COVERING_CASE do return true
+	// Missing cases reject the switch without rejecting a selected transfer.
+	before := closure_checkpoint(bc)
+	if enumeration && (is_expr || n.flags & parser.NODE_FLAG_PARTIAL == 0) {
+		for index in 0..<len(covered_enum) {
+			if covered_enum[index] do continue
+			enum_switch_misses(p, bc.file_index, n.token, underlying, u32(index), is_expr)
+			break
+		}
+	} else if is_expr {
+		if !has_subject {
+			program_error(p, bc.file_index, n.token, "a `switch` expression with no subject must have a `case:` default", "E5086")
+		} else if boolean {
+			if !search.complete do bool_switch_misses(p, bc.file_index, n.token, subject, !covered_true)
+		} else if subject != TYPE_INVALID {
+			program_error_typed(p, bc.file_index, n.token, "the `switch` expression on ", subject, " must have a `case:` default", "E5086")
+		}
+	}
+	if search.deferred != nil do _ = closure_account_failures(bc, before)
+	return true
+}
+
+reject_case_jumps_into_bindings :: proc(p: ^Program, jumps: ^collections.Stack(Case_Jump_Site)) {
+	for index in 0..<jumps.count {
+		site := jumps.items[index]
+		program_error(p, site.file, site.token, "fallthrough goes into a case with bindings", "E5209")
+	}
+}
+
+@(private)
+record_switch_default :: proc(bc: ^Body_Checker, token: u32, seen: ^bool) {
+	if seen^ do program_error(bc.program, bc.file_index, token, "the switch already has a `case:` default", "E5223")
+	seen^ = true
+}
+
+// Reports whether a checked switch statement selects a case for every subject value.
+switch_covers_subject :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
+	source := p.files[file]
+	if int(node) >= len(source.ast.nodes) || source.ast.nodes[node].kind != .Stmt_Switch do return false
+	if has_expression_flag(source, node, .Switch_Covers_Subject) do return true
+
+	// A default follows from syntax. A file with only such proofs needs no flag table.
+	for current := source.ast.nodes[node].b; current != parser.NO_NODE; current = source.ast.nodes[current].next {
+		case_node := &source.ast.nodes[current]
+		if case_node.a == parser.NO_NODE && case_node.c == parser.NO_NODE do return true
+	}
+
+	return false
+}
+
+@(private)
+record_switch_coverage :: proc(bc: ^Body_Checker, node: u32, complete, has_default: bool) -> bool {
+	p := bc.program
+	if p.parallel_abort || p.table_full || bc.hit_polymorphic_call || (p.waiting_mode && p.waiting_hit) ||
+	constant_dependency_blocked(p) do return false
+	// The flag proves that the non-default cases cover the subject.
+	if complete && !record_expression_flag(p, bc.file_index, node, .Switch_Covers_Subject) do return false
+	return has_default || complete
+}

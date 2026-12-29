@@ -1,0 +1,151 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+
+@(private)
+Operator_Parameter :: struct {
+	type_id:  Type_Id,
+	reversed: bool,
+}
+
+@(private)
+Operator_Outcome :: enum u8 { Single, Missing, Collected }
+
+@(private)
+Operator_Path :: struct {
+	result: u32,
+	// Without an alternatives buffer, follow only the branch selected by ordered replay.
+	peers:   ^collections.Stack(Type_Id),
+	outcome: Operator_Outcome,
+}
+
+@(private)
+operator_result_path :: proc(body: ^Body_Checker, node: u32) -> ^Operator_Path {
+	query := operand_type_probe(body)
+	if query == nil || query.operator_path == nil || query.operator_path.result != node do return nil
+	return query.operator_path
+}
+
+@(private)
+known_operator_branch :: proc(query: ^Operand_Type_Query, node: u32) -> u32 {
+	read, input, procedure := query.reading_input, query.input, query.last_procedure
+	query.reading_input     = true
+	defer {
+		// If the condition needs execution, the caller decides when to request it.
+		query.reading_input = read
+		query.input, query.last_procedure = input, procedure
+	}
+	return constant_conditional_branch(query.checker.program, query.checker.file_index, node)
+}
+
+// The enclosing probe still owns the block's locals. Each leaf borrows that scope
+// and rolls back its own declarations and annotations before the next leaf.
+@(private)
+collect_operator_results :: proc(query: ^Operand_Type_Query, root: u32) -> bool {
+	body   := query.checker
+	p      := body.program
+	file   := p.files[body.file_index]
+	choice := file.ast.nodes[root]
+	buffer: [8]u32 = {choice.c}
+	pending       := walk_stack_make(buffer)
+	pending.count  = 1
+	defer collections.stack_release(&pending)
+	sites_buffer: [4]Default_Site = ---
+	sites := walk_stack_make(sites_buffer)
+	defer collections.stack_release(&sites)
+	node := choice.b
+
+	for {
+		expression := file.ast.nodes[node]
+		if expression.kind == .Expr_Ternary && expression.flags & parser.NODE_FLAG_WHEN != 0 {
+			node = known_operator_branch(query, node)
+			if node != parser.NO_NODE do continue
+			if !collections.stack_push(&pending, expression.c) {
+				storage_error(p, body.file_index, expression.token, "the checker cannot store an operator branch", "E5004")
+				return false
+			}
+			node = expression.b
+			continue
+		}
+
+		sites.count = 0
+		path       := Operator_Path {result = node, peers = query.operator_path.peers}
+		branch := Operand_Type_Query {hint = .Operator, parent = query, nominal_owner = query.nominal_owner,
+			default_sites = &sites, operator_path = &path}
+		answer, ready := probe_expression(p, body.file_index, body, node, expression.token, {kind = .Operand_Type, query = &branch})
+		if !ready || ordered_operand_pending(branch.input) || ordered_operand_pending(query.input) do return false
+		if answer == 0 {
+			if path.outcome != .Missing do return false
+		} else if path.outcome == .Single {
+			if branch.result == TYPE_INVALID do return false
+			if (path.peers.count == 0 || path.peers.items[path.peers.count - 1] != branch.result) &&
+			!collections.stack_push(path.peers, branch.result) {
+				storage_error(p, body.file_index, expression.token, "the checker cannot store an operator result", "E5004")
+				return false
+			}
+		}
+		if pending.count == 0 do return true
+		pending.count -= 1
+		node = pending.items[pending.count]
+	}
+}
+
+@(private)
+common_operator_parameter :: proc(bc: ^Body_Checker, token: u32, left: Operator_Operand, second: u32, owner: Module_Id,
+	operand: ^Operator_Operand, pending: ^bool = nil, requires_choice: ^bool = nil) -> Type_Id {
+	p := bc.program
+	buffer: [8]Type_Id = ---
+	peers := walk_stack_make(buffer)
+	defer collections.stack_release(&peers)
+	site_buffer: [4]Default_Site = ---
+	sites := walk_stack_make(site_buffer)
+	defer collections.stack_release(&sites)
+	path  := Operator_Path {result = second, peers = &peers}
+	query := Operand_Type_Query {hint = .Operator, nominal_owner = bc, default_sites = &sites, operator_path = &path}
+	answer, ready := probe_expression(p, bc.file_index, bc, second, token, {kind = .Operand_Type, query = &query})
+	if !ready || answer == 0 || ordered_operand_pending(query.input) do return TYPE_INVALID
+	if path.outcome == .Single && query.result != TYPE_INVALID &&
+	(pending == nil || p.types[query.result].kind == .Struct) {
+		// Keep overload ranking and argument checks in the ordinary operator selection.
+		operand.type_id = query.result
+		operand.replay  = .Peer
+		return TYPE_INVALID
+	}
+	if path.outcome != .Collected || left.context_kind != .Numeric_Run do return TYPE_INVALID
+
+	// Primitive comparisons must settle their required conditions before using a common width.
+	for peer in peers.items[:peers.count] {
+		if u32(peer) >= query.first_type do return TYPE_INVALID
+		if p.types[peer].kind == .Struct do continue
+		if pending == nil && peers.count == 1 && (type_is_integer(p, peer) || type_is_float(p, peer)) {
+			operand.type_id = peer
+			operand.replay  = .Peer
+		}
+		return TYPE_INVALID
+	}
+
+	if pending != nil do pending^ = peers.count != 0
+	common: Operator_Parameter
+	conflicting, needs_context := false, false
+
+	for peer in peers.items[:peers.count] {
+		parameter: Operator_Parameter
+		_, complete := check_operator(bc, second, TYPE_INVALID, token, left, {second, peer}, owner, common = &parameter)
+		if !complete do return TYPE_INVALID
+		if parameter.type_id == TYPE_INVALID do continue
+		if common.type_id == TYPE_INVALID do common = parameter
+		conflicting ||= common != parameter
+		if common.type_id != parameter.type_id && requires_choice != nil && left.type_id == TYPE_UNTYPED_INT && !needs_context {
+			// A lossless late conversion leaves the condition in its written operand.
+			needs_context = !saved_number_fits_context(p, bc.file_index, left.node, common.type_id, left.type_id) ||
+			!saved_number_fits_context(p, bc.file_index, left.node, parameter.type_id, left.type_id)
+		}
+	}
+
+	if conflicting {
+		if requires_choice != nil do requires_choice^ = needs_context
+		return TYPE_INVALID
+	}
+	return common.type_id
+}

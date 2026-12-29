@@ -5,6 +5,7 @@ The array stays in its original storage. Its declared length is the scratch capa
 
 The checker requires writable storage and the exact element type of the slice destinations.
 An array field has the same storage as in an ordinary call. Reuse the writable storage check. Slice explicitly to choose a shorter range.
+Taking a slice of a read-only array does not make it valid scratch. Apply the same check to a view in an insertion or a conditional.
 
 Lower the array to its base address and length. Use the same capacity and overlap checks as for explicit slices.
 The same lowering runs for `#run` and native code.

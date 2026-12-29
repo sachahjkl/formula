@@ -10,6 +10,7 @@ Layout_Level :: struct {
 	element:    Type_Id,
 	next:       u32,
 	poly_depth: u32,
+	abi_owner:  Type_Id,
 }
 
 @(cold)
@@ -34,19 +35,28 @@ layout_cycle_error :: proc(p: ^Program, type: Type_Id) {
 ensure_type_layout :: proc(p: ^Program, tid: Type_Id) {
 	if p.codegen_mode == .Static_Data || !type_id_valid(p, tid) || p.table_full || p.parallel_abort || declaration_type_blocked(p) do return
 	info := &p.types[tid]
-	if info.layout_done || info.layout_check == .Active || info.layout_check == .Failed do return
+	if info.layout_done {
+		if #unlikely(p.abi_signature_scope.probe != nil) do abi_probe_observe_layout(p, tid)
+		return
+	}
+	if request_ordered_layout(p, tid) do return
+	if info.layout_check == .Active || info.layout_check == .Failed do return
 	if p.parallel_mode {
 		p.parallel_abort = true
 		return
 	}
 	walk_type_layout(p, tid)
+	if #unlikely(p.abi_signature_scope.probe != nil) && p.types[tid].layout_done do abi_probe_observe_layout(p, tid)
 }
 
 // An explicit size query needs the result now. An ordinary reference can wait for the enclosing type.
 require_type_layout :: proc(p: ^Program, type: Type_Id) -> bool {
 	if type_id_valid(p, type) {
 		info := &p.types[type]
-		if info.layout_done do return true
+		if info.layout_done {
+			if #unlikely(p.abi_signature_scope.probe != nil) do abi_probe_observe_layout(p, type)
+			return true
+		}
 		if info.layout_check == .Active {
 			layout_cycle_error(p, type)
 			return false
@@ -69,6 +79,7 @@ walk_type_layout :: proc(p: ^Program, root: Type_Id) {
 	before         := p.error_count
 	saved_depth    := p.in_pointer_type_depth
 	saved_poly     := p.poly_depth
+	saved_abi_scope         := p.abi_signature_scope
 	initial: [8]Layout_Level = ---
 	stack := walk_stack_make(initial)
 	defer {
@@ -88,8 +99,9 @@ walk_type_layout :: proc(p: ^Program, root: Type_Id) {
 
 		collections.stack_release(&stack)
 		p.in_pointer_type_depth = saved_depth
-		p.poly_depth    = saved_poly
-		p.layout_depth -= 1
+		p.poly_depth = saved_poly
+		p.abi_signature_scope = saved_abi_scope
+		p.layout_depth       -= 1
 	}
 
 	next := root
@@ -102,11 +114,15 @@ walk_type_layout :: proc(p: ^Program, root: Type_Id) {
 				return
 			}
 			if info.layout_check == .Failed do return
-			if !collections.stack_push(&stack, Layout_Level { type = next, poly_depth = p.poly_depth }) {
+			abi_owner := p.abi_signature_scope.layout
+			if !collections.stack_push(&stack, Layout_Level { type = next, poly_depth = p.poly_depth, .abi_owner }) {
 				storage_error(p, p.place_file, p.place_token, "the checker cannot store the type layout dependencies", "E5004")
 				return
 			}
 			info.layout_check = .Active
+			// A new dependency can still be part of an older instance.
+			if abi_owner == TYPE_INVALID || next < abi_owner do p.abi_signature_scope.layout = next
+			p.abi_signature_scope.layout_type = next
 			// A member can need the enclosing type. Defer its layout until the value walk reaches it.
 			p.in_pointer_type_depth = 1
 			if info.declaration != nil && info.declaration.poly_origin_sym != 0 {
@@ -134,8 +150,10 @@ walk_type_layout :: proc(p: ^Program, root: Type_Id) {
 		}
 		info.layout_check = .Idle
 		p.poly_depth      = level.poly_depth
-		stack.count      -= 1
+		p.abi_signature_scope.layout = level.abi_owner
+		stack.count -= 1
 		if stack.count == 0 do return
+		p.abi_signature_scope.layout_type = stack.items[stack.count - 1].type
 	}
 }
 
@@ -154,11 +172,16 @@ layout_dependency :: proc(p: ^Program, level: ^Layout_Level) -> Type_Id {
 	return TYPE_INVALID
 }
 
+@(private)
+local_member_range :: proc(info: ^Type_Info, count: u32) -> bool {
+	return count != 0 && info.field_count == count && info.declaration != nil && info.declaration.mangled_name_index != 0
+}
+
 @(private = "file")
 prepare_layout :: proc(p: ^Program, level: ^Layout_Level) -> bool {
 	info := &p.types[level.type]
 	if (info.declaration != nil && info.declaration.poly_origin_sym != 0) ||
-	info.is_module_scope && (p.poly_binding_count > 0 || p.local_const_count > 0) {
+	info.is_module_scope && (p.active_bc != nil || p.poly_binding_count > 0 || p.local_const_count > 0 || p.inherited_constants != nil) {
 		return prepare_scoped_layout(p, level)
 	}
 	return prepare_layout_members(p, level)
@@ -231,20 +254,27 @@ complete_layout :: proc(p: ^Program, level: ^Layout_Level) -> bool {
 		info.is_signed    = under.is_signed
 		info.size         = under.size
 		info.align        = under.align
-		info.needs_object_scan = type_needs_object_scan(p, level.element)
+		info.layout_flags = element_layout_flags(p, level.element)
+		if .Implicit_Padding in under.layout_flags do info.layout_flags += { .Implicit_Padding }
 	case .Enum:
 		return complete_enum(p, level.type, file, info.declaration.decl_node, level.element)
 	}
 	return true
 }
 
+finalize_deferred_type_layouts :: proc(p: ^Program, first: u32 = u32(TYPE_FIRST_USER)) {
+	if !settle_deferred_type_layouts(p, first) do return
+	_ = abi_signatures_finalize(p, first)
+}
+
 // New types can appear while a field is resolved. Each walk finishes its entire value
 // dependency chain, so only types appended after the cursor need another visit.
-finalize_deferred_type_layouts :: proc(p: ^Program, first: u32 = u32(TYPE_FIRST_USER)) {
+@(private)
+settle_deferred_type_layouts :: proc(p: ^Program, first: u32) -> bool {
 	layouts := &p.procedure_layouts
 
 	for index := skip_procedures(layouts, first); index < p.type_count; index = skip_procedures(layouts, index + 1) {
-		if p.table_full || declaration_type_blocked(p) do return
+		if p.table_full || declaration_type_blocked(p) do return false
 		info := &p.types[index]
 		if info.layout_done || info.layout_check != .Idle do continue
 		kind := info.kind
@@ -254,18 +284,33 @@ finalize_deferred_type_layouts :: proc(p: ^Program, first: u32 = u32(TYPE_FIRST_
 		(p.files[declaration.decl_file].ast.nodes[declaration.decl_node].flags & parser.NODE_FLAG_POLYMORPHIC) != 0 do continue
 		ensure_type_layout(p, Type_Id(index))
 	}
+
+	return true
+}
+
+// A probe in another layout only needs the types that its signature checks depend on.
+@(private)
+ensure_abi_signature_layouts :: proc(p: ^Program, type_id: Type_Id) {
+	signature := &p.types[type_id]
+	first     := signature.first_field
+	end       := first + signature.field_count
+	ensure_type_layout(p, signature.kind_data.procedure_returns.type_id)
+
+	for index in first..<end {
+		ensure_type_layout(p, p.fields[index].type_id)
+	}
 }
 
 @(private = "file")
 prepare_scoped_layout :: proc(p: ^Program, level: ^Layout_Level) -> bool {
-	saved := save_compile_bindings(p, replace = true)
-	defer restore_compile_bindings(p, &saved)
+	saved := enter_constant_declaration_scope(p)
+	defer leave_constant_declaration_scope(p, &saved)
 	declaration := p.types[level.type].declaration
 	if declaration != nil && declaration.poly_origin_sym != 0 && !bind_layout_arguments(p, declaration) do return false
 	return prepare_layout_members(p, level)
 }
 
-@(private = "file")
+@(private)
 bind_layout_arguments :: proc(p: ^Program, declaration: ^Type_Declaration) -> bool {
 	tsym      := p.symbols[declaration.poly_origin_sym]
 	tf        := p.files[tsym.file_index]

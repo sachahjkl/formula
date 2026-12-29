@@ -1,0 +1,107 @@
+#module default_argument_graph
+
+#import "formula:backend/amd64"
+#import "formula:checker"
+#import "formula:ir"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+
+// Even without sharing, the largest tree has only 511 calls.
+DEPTH :: 8
+
+diamond_source :: proc() -> string {
+	source := strings.builder_make(0, context.temp_allocator)
+	_, _ = strings.builder_write_string(&source, `
+#no_reset flag: bool
+fork0 :: proc() -> int { return 1 }
+`)
+
+	for level in 1..=DEPTH {
+		_, _ = format.write_builder(&source, "fork{} :: proc(left: int = flag ? fork{}() : 0, right: int = fork{}()) -> int", level, level - 1, level - 1)
+		_, _ = strings.builder_write_string(&source, " { return left + right }\n")
+	}
+
+	_, _ = strings.builder_write_string(&source, "shallow :: proc() -> int { return ")
+	_, _ = format.write_builder(&source, "fork{}()", DEPTH / 2)
+	_, _ = strings.builder_write_string(&source, " }\ndeep :: proc() -> int { return ")
+	_, _ = format.write_builder(&source, "fork{}()", DEPTH)
+	_, _ = strings.builder_write_string(&source, " }\n")
+	return strings.to_string(&source)
+}
+
+@(test)
+shared_argument_graph :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the compiler arena") do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created, "Create the compiler program") do return
+	defer checker.program_destroy(&program)
+	machine        := amd64.machine_make(.X86_64)
+	program.machine = &machine
+	program.target_os = "Linux"
+	if !testing.expect(test, checker.load_program(&program, "tests/fixtures/checked_namespace", diamond_source()) &&
+		checker.check_program(&program), checker.program_error_text(&program, false)) do return
+	program.codegen_mode = .Image
+	shallow := check_graph(test, &program, "shallow") or { return }
+	deep    := check_graph(test, &program, "deep") or { return }
+	// Allow a fixed cost per extra level while the first levels have fewer callers.
+	testing.expect(test, deep >= 1 + 2 * DEPTH && deep <= 3 * shallow, "Doubling the depth must at most triple the call count")
+}
+
+check_graph :: proc(test: ^testing.T, program: ^checker.Program, name: string) -> (u32, bool) {
+	symbol := checker.semantic_module_symbol(checker.semantic_view(program, 0), name)
+	if !testing.expect(test, symbol != 0, name) do return 0, false
+	work, allocated := os.arena_reserve(1 << 24)
+	if !testing.expect(test, allocated, "Reserve the lowering arena") do return 0, false
+	defer os.arena_release(work)
+	function, failure := ir.lower_procedure(&work, program, symbol)
+	if !testing.expect(test, failure.reason == .None, name) do return 0, false
+	required := work.used
+	count    := function.value_count
+	calls    := u32(0)
+
+	for value in u32(0)..<count {
+		if function.ops[value] == .Call do calls += 1
+	}
+
+	check_dominance(test, &function)
+
+	short := memory.arena_make(work.buffer[:required - 1])
+	incomplete, refusal := ir.lower_procedure(&short, program, symbol)
+	testing.expect(test, refusal.reason == .Storage && incomplete.value_count == 0 && incomplete.block_count == 0, "Reject a short arena without publishing a partial graph")
+	exact := memory.arena_make(work.buffer[:required])
+	incomplete, refusal = ir.lower_procedure(&exact, program, symbol, count - 1)
+	testing.expect(test, refusal.reason == .Value_Limit && incomplete.value_count == 0 && incomplete.block_count == 0, "Reject a graph missing its last value")
+	return calls, true
+}
+
+check_dominance :: proc(test: ^testing.T, function: ^ir.Ir_Function) {
+	cfg, built := ir.ir_cfg_compute(function, function.arena)
+	if !testing.expect(test, built, "Compute dominators for the shared graph") do return
+	storage: [ir.IR_MAX_OPERANDS]ir.Value_Id
+	operands, available := ir.ir_operand_buffer(function, &storage)
+	if !testing.expect(test, available, "Reserve the operand buffer") do return
+	defer ir.ir_operand_buffer_end(function)
+
+	for block in cfg.order[:cfg.reachable_count] {
+		instructions := function.block_instructions[block]
+
+		for index in u32(0)..<instructions.count {
+			value := instructions.items[index]
+			count := ir.ir_value_operands(function, value, operands)
+			phi   := function.ops[value] == .Phi
+			if phi && !testing.expect_value(test, count, function.block_predecessors[block].count) do return
+
+			for argument in u32(0)..<count {
+				definition := function.blocks[operands[argument]]
+				if definition == ir.NO_BLOCK do continue
+				use := function.block_predecessors[block].items[argument] if phi else block
+				if !testing.expect(test, ir.ir_cfg_dominates(&cfg, definition, use), "Each operand must dominate its use or incoming edge") do return
+			}
+		}
+	}
+}

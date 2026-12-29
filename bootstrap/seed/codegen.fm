@@ -19,38 +19,49 @@ Reloc :: struct {
 }
 
 Defer_Entry :: struct {
-	stmt_node:   u32,
-	block_depth: u32,
-	is_ctx_pop:  bool,
-	ctx_slot:    i32,
-}
-
-Break_Scope :: struct {
-	block_depth: u32,
-	patches:     [64]u32,
-	patch_count: u32,
-}
-
-Switch_Cont :: struct {
+	previous:     ^Defer_Entry,
+	statement:    u32,
 	block_depth:  u32,
-	subj_slot:    i32,
-	subj_type:    u32,
-	dispatch_off: u32,
+	context_slot: i32,
+}
+
+Emit_Jump_Scope :: struct {
+	parent:        ^Emit_Jump_Scope,
+	statement:     u32,
+	block_depth:   u32,
+	break_pending: u32,
+	continue_pending: u32,
+	continue_offset:  u32,
+	dispatch_offset:  u32,
+	next_case:        u32,
+}
+
+Equality_Kind :: enum u8 {
+	Type,
+	Array_End,
+}
+
+Equality_Work :: struct {
+	kind:       Equality_Kind,
+	type_id:    u32,
+	offset:     u32,
+	loop_top:   u32,
+	done_patch: u32,
 }
 
 Windows_Library :: enum u8 {
 	Kernel32,
 	Ntdll,
+	Advapi32,
 	Unsupported,
 }
 
 Windows_Import :: struct {
-	library: Windows_Library,
-	name:    string,
-	slot:    u32,
+	library:     Windows_Library,
+	name:        string,
+	slot:        int,
+	name_offset: int,
 }
-
-WINDOWS_IMPORT_CAPACITY :: 256
 
 Codegen :: struct {
 	c:         ^Compiler,
@@ -59,54 +70,58 @@ Codegen :: struct {
 	data_size: u32,
 	ctx_data_off: u32,
 	streq_off:    u32,
+	cstreq_off:   u32,
+	cstrlen_off:  u32,
 	entry_off:    u32,
 
 	relocs:      [^]Reloc,
 	reloc_count: u32,
 	reloc_cap:   u32,
 
-	win_imports:   [WINDOWS_IMPORT_CAPACITY]Windows_Import,
+	win_imports:   [^]Windows_Import,
 	win_imp_count: u32,
+	win_imp_cap:   u32,
+
+	equality_work:       [^]Equality_Work,
+	equality_work_count: u32,
+	equality_work_cap:   u32,
 
 	// Current procedure state
-	cur_proc:     u32,
-	cur_file:     u32,
-	cur_conv:     Call_Conv,
-	cur_ret_type: u32,
-	cur_sret_off: i32,
-	cur_ret_tmp:  i32,
-	cur_frame_sz: u32,
-	cur_temp_cur: i32,
-	epi_patches:  [1024]u32,
-	epi_count:    u32,
+	cur_proc:         u32,
+	cur_file:         u32,
+	cur_conv:         Call_Conv,
+	cur_ret_type:     u32,
+	cur_sret_off:     i32,
+	cur_ret_tmp:      i32,
+	cur_frame_sz:     u32,
+	cur_temp_cur:     i32,
+	epilogue_pending: u32,
 
-	defers:      [128]Defer_Entry,
-	defer_count: u32,
-	block_depth: u32,
+	defer_head:         ^Defer_Entry,
+	free_defer_entries: ^Defer_Entry,
+	block_depth:        u32,
 
-	brk_stack: [64]Break_Scope,
-	brk_depth: u32,
-	cnt_stack: [64]Break_Scope,
-	cnt_depth: u32,
-	sw_stack:  [16]Switch_Cont,
-	sw_depth:  u32,
+	jump_scope: ^Emit_Jump_Scope,
 }
 
 cg_add_reloc :: proc(cg: ^Codegen, kind: Reloc_Kind, patch_off: u32, target: u32) {
 	if cg.reloc_count >= cg.reloc_cap {
-		fatal_error("reloc table overflow")
+		cg.relocs = ([^]Reloc)(grow_table(&cg.c.arena, rawptr(cg.relocs), &cg.reloc_cap, size_of(Reloc), int(cg.reloc_count) + 1))
 	}
 	cg.relocs[cg.reloc_count] = Reloc {kind = kind, patch_off = patch_off, target = target}
 	cg.reloc_count += 1
 }
 
 cg_add_rodata_str :: proc(cg: ^Codegen, s: string) -> u32 {
-	off := u32(cg.rodata.len)
-	if len(s) > 0 {
-		buf_bytes(&cg.rodata, raw_data(s), len(s))
+	entry := literal_storage(cg.c, s)
+	if entry.emitted do return entry.offset
+	entry.offset  = u32(cg.rodata.len)
+	entry.emitted = true
+	if len(entry.bytes) > 0 {
+		buf_bytes(&cg.rodata, raw_data(entry.bytes), len(entry.bytes))
 	}
-	buf_u8(&cg.rodata, 0) // NUL terminate for convenience
-	return off
+	buf_u8(&cg.rodata, 0)
+	return entry.offset
 }
 
 cg_add_win_import :: proc(cg: ^Codegen, library: Windows_Library, name: string) -> u32 {
@@ -115,7 +130,9 @@ cg_add_win_import :: proc(cg: ^Codegen, library: Windows_Library, name: string) 
 	}
 
 	index := cg.win_imp_count
-	if index >= WINDOWS_IMPORT_CAPACITY do fatal_error("Windows import table overflow")
+	if index >= cg.win_imp_cap {
+		cg.win_imports = ([^]Windows_Import)(grow_table(&cg.c.arena, rawptr(cg.win_imports), &cg.win_imp_cap, size_of(Windows_Import), int(index) + 1))
+	}
 	cg.win_imports[index] = Windows_Import {library = library, name = name}
 	cg.win_imp_count     += 1
 	return index
@@ -214,6 +231,63 @@ cg_emit_streq_helper :: proc(cg: ^Codegen) {
 	x64_ret(b)
 }
 
+// Emits helper `__seed_cstreq(rdi=p1, rsi=p2) -> rax (0 or 1)` for cstring equality.
+cg_emit_cstreq_helper :: proc(cg: ^Codegen) {
+	b := &cg.code
+	cg.cstreq_off = u32(b.len)
+	// Equal pointers, including two nils, are equal.
+	x64_cmp_rr(b, RDI, RSI)
+	j_same := x64_jcc_rel32(b, CC_E)
+	// One nil pointer differs from a non-nil pointer.
+	x64_test_rr(b, RDI, RDI)
+	j_left_nil := x64_jcc_rel32(b, CC_E)
+	x64_test_rr(b, RSI, RSI)
+	j_right_nil := x64_jcc_rel32(b, CC_E)
+	loop_top    := u32(b.len)
+	x64_load(b, RAX, RDI, 0, 1, false)
+	x64_load(b, RCX, RSI, 0, 1, false)
+	x64_cmp_rr(b, RAX, RCX)
+	j_diff := x64_jcc_rel32(b, CC_NE)
+	x64_test_rr(b, RAX, RAX)
+	j_end := x64_jcc_rel32(b, CC_E)
+	x64_alu_ri32(b, 0, RDI, 1)
+	x64_alu_ri32(b, 0, RSI, 1)
+	j_back := x64_jmp_rel32(b)
+	x64_patch_rel32(b, j_back, loop_top)
+	equal_lbl := u32(b.len)
+	x64_patch_rel32(b, j_same, equal_lbl)
+	x64_patch_rel32(b, j_end, equal_lbl)
+	x64_mov_ri64(b, RAX, 1)
+	x64_ret(b)
+	differ_lbl := u32(b.len)
+	x64_patch_rel32(b, j_left_nil, differ_lbl)
+	x64_patch_rel32(b, j_right_nil, differ_lbl)
+	x64_patch_rel32(b, j_diff, differ_lbl)
+	x64_mov_ri64(b, RAX, 0)
+	x64_ret(b)
+}
+
+// Emits helper `__seed_cstrlen(rdi=pointer) -> rax length`, 0 for nil.
+cg_emit_cstrlen_helper :: proc(cg: ^Codegen) {
+	b := &cg.code
+	cg.cstrlen_off = u32(b.len)
+	x64_mov_ri64(b, RAX, 0)
+	x64_test_rr(b, RDI, RDI)
+	j_nil    := x64_jcc_rel32(b, CC_E)
+	loop_top := u32(b.len)
+	x64_load(b, RCX, RDI, 0, 1, false)
+	x64_test_rr(b, RCX, RCX)
+	j_done := x64_jcc_rel32(b, CC_E)
+	x64_alu_ri32(b, 0, RAX, 1)
+	x64_alu_ri32(b, 0, RDI, 1)
+	j_back := x64_jmp_rel32(b)
+	x64_patch_rel32(b, j_back, loop_top)
+	done_lbl := u32(b.len)
+	x64_patch_rel32(b, j_nil, done_lbl)
+	x64_patch_rel32(b, j_done, done_lbl)
+	x64_ret(b)
+}
+
 // Writes constant aggregate (`ELF_SHSTRTAB`, `LINUX_CLONE_TRAMPOLINE`, etc.) into `.rodata`.
 write_const_to_rodata :: proc(cg: ^Codegen, file_id: u32, tid: u32, node_id: u32, base_off: u32) {
 	c := cg.c
@@ -221,6 +295,13 @@ write_const_to_rodata :: proc(cg: ^Codegen, file_id: u32, tid: u32, node_id: u32
 	u := type_unwrap(c, tid)
 	t := c.types[u]
 	n := c.nodes[node_id]
+	check_byte_range(cg.rodata.len, int(base_off), int(t.size))
+	// The destination was zeroed before this walk. Only nil folds to an aggregate without a literal.
+	if n.kind == .Expr_Nil do return
+	if type_is_aggregate_container(c, tid) && n.kind != .Expr_Compound {
+		zero: Const_Val
+		if eval_const(c, file_id, node_id, tid, &zero) && type_is_aggregate_container(c, zero.type_id) do return
+	}
 
 	// An array or a record from a literal, or from the literal of a constant that the element names; seed refuses any other
 	// form, which it would write as zeros.
@@ -243,16 +324,15 @@ write_const_to_rodata :: proc(cg: ^Codegen, file_id: u32, tid: u32, node_id: u32
 		cur := n.b
 
 		for cur != NO_NODE {
+			value := cur
 			if c.nodes[cur].kind == .Expr_Field_Init {
-				kv: Const_Val
-				if eval_const(c, file_id, c.nodes[cur].a, T_INT, &kv) {
-					write_const_to_rodata(cg, file_id, et, c.nodes[cur].b, base_off + u32(kv.i) * es)
-				}
-			} else {
-				write_const_to_rodata(cg, file_id, et, cur, base_off + idx * es)
-				idx += 1
+				idx   = c.nodes[cur].extra
+				value = c.nodes[cur].b
 			}
-			cur = c.nodes[cur].next
+			if idx >= t.count do fatal_error("constant array index out of bounds")
+			write_const_to_rodata(cg, file_id, et, value, base_off + idx * es)
+			idx += 1
+			cur  = c.nodes[cur].next
 		}
 
 		return
@@ -266,8 +346,10 @@ write_const_to_rodata :: proc(cg: ^Codegen, file_id: u32, tid: u32, node_id: u32
 		for cur != NO_NODE {
 			if c.nodes[cur].kind == .Expr_Field_Init {
 				fidx := c.nodes[cur].extra
+				if fidx < ff || fidx >= ff + fc do fatal_error("constant record field out of bounds")
 				write_const_to_rodata(cg, file_id, c.fields[fidx].type_id, c.nodes[cur].b, base_off + c.fields[fidx].offset)
-			} else if idx < fc {
+			} else {
+				if idx >= fc do fatal_error("constant record field out of bounds")
 				f := c.fields[ff + idx]
 				write_const_to_rodata(cg, file_id, f.type_id, cur, base_off + f.offset)
 				idx += 1
@@ -287,27 +369,31 @@ write_const_to_rodata :: proc(cg: ^Codegen, file_id: u32, tid: u32, node_id: u32
 	}
 	// `nil` is zeros, for each type that holds it.
 	if cv.type_id == T_NIL do return
+	if (t.kind == .Rawptr || t.kind == .Pointer || t.kind == .Multi_Pointer || t.kind == .Proc) && !cv.is_str && cv.u == 0 do return
 	// A string: its bytes in `.rodata`, then their address and their length; a `cstring` is the address alone. The address
 	// is absolute: seed writes no relocation of its image, which loads at its base (an ELF of ET_EXEC, a PE with no
 	// DYNAMIC_BASE).
 	if t.kind == .String || u == T_CSTRING {
 		if !cv.is_str {
+			// A typed nil cstring writes a zero address; a typed nil string writes zeros.
+			if cv.u == 0 do return
 			err_unsupported(c, file_id, n.tok, "writes a string of a constant aggregate only from a constant string")
 			return
 		}
-		if len(cv.str) == 0 && t.kind == .String do return
-		at := cg_add_rodata_str(cg, cv.str)
+		if t.kind == .String && constant_string_is_null(cv) do return
+		at := cg_add_rodata_str(cg, constant_string_bytes(cv))
 		cg_add_reloc(cg, .Rodata_Address, base_off, at)
 		if t.kind == .String do buf_put_u64_at(&cg.rodata, int(base_off + 8), u64(len(cv.str)))
 		return
 	}
-	// A f64 from a float constant: seed has no arithmetic of floats, so it converts neither an integer nor a f32 here.
 	if t.kind == .Float {
-		if t.size != 8 || !cv.is_f64 {
-			err_unsupported(c, file_id, n.tok, "writes a float of a constant aggregate only as a f64 from a float literal")
+		if !cv.is_f64 && cv.type_id != T_UNTYPED_INT {
+			err_unsupported(c, file_id, n.tok, "cannot write this constant aggregate element as a float")
 			return
 		}
-		buf_put_u64_at(&cg.rodata, int(base_off), cv.f64_bits)
+		bits := integer_float_bits(cv)
+		if t.size == 4 do buf_put_u32_at(&cg.rodata, int(base_off), constant_binary32(bits))
+		else do buf_put_u64_at(&cg.rodata, int(base_off), bits)
 		return
 	}
 	if t.kind != .Int && t.kind != .Bool && t.kind != .Enum && t.kind != .Bit_Set {
@@ -319,30 +405,112 @@ write_const_to_rodata :: proc(cg: ^Codegen, file_id: u32, tid: u32, node_id: u32
 		return
 	}
 
-	for i := u32(0); i < t.size && i < 8; i += 1 {
-		cg.rodata.data[int(base_off + i)] = u8((cv.u >> (i * 8)) & 0xFF)
+	if type_is_wide_int(c, tid) {
+		buf_put_u64_at(&cg.rodata, int(base_off), cv.u)
+		buf_put_u64_at(&cg.rodata, int(base_off + 8), integer_high_word(c, cv))
+		return
+	}
+	if t.size > 8 do fatal_error("constant integer exceeds the seed value width")
+	destination := byte_range(cg.rodata.data, cg.rodata.len, int(base_off), int(t.size))
+
+	for i := u32(0); i < t.size; i += 1 {
+		destination[i] = u8((cv.u >> (i * 8)) & 0xFF)
 	}
 }
 
-cg_alloc_temp :: proc(cg: ^Codegen, size: u32, align: u32) -> i32 {
-	al := align
-	if al < 8 do al = 8
-	sz := size
-	if sz < 8 do sz = 8
-	cur := int(-cg.cur_temp_cur)
-	cur  = align_up(cur, int(al))
-	cur += int(sz)
-	if align_up(cur, 16) > 0x7fff_ffff do fatal_error("the seed procedure frame exceeds the signed stack offset range")
-	cg.cur_temp_cur = -i32(cur)
-	return cg.cur_temp_cur
+STACK_ALIGNMENT :: 16
+
+cg_reserve_frame_slot :: proc(cursor: ^i32, size: u32, alignment: u32) -> i32 {
+	if alignment > STACK_ALIGNMENT do fatal_error("the seed cannot create stack storage aligned above 16 bytes")
+	// The slot starts at the lower address because the frame grows down.
+	end := align_up(-int(cursor^) + int(size), int(alignment))
+	// The prologue also needs a signed immediate for the aligned frame size.
+	if align_up(end, STACK_ALIGNMENT) > 0x7fff_ffff do fatal_error("the seed procedure frame exceeds the signed stack offset range")
+	cursor^ = -i32(end)
+	return cursor^
 }
 
-// Pre-allocates fixed [rbp - off] frame slots for non-lvalue aggregates, push_context, for-in, and switch subjects!
+cg_alloc_frame_slot :: proc(cg: ^Codegen, size: u32, alignment: u32) -> i32 {
+	return cg_reserve_frame_slot(&cg.cur_temp_cur, size, alignment)
+}
+
+cg_reserve_temp :: proc(cursor: ^i32, size: u32, alignment: u32) -> i32 {
+	slot_size := size
+	if slot_size < 8 do slot_size = 8
+	slot_alignment := alignment
+	if slot_alignment < 8 do slot_alignment = 8
+	return cg_reserve_frame_slot(cursor, slot_size, slot_alignment)
+}
+
+cg_alloc_temp :: proc(cg: ^Codegen, size: u32, alignment: u32) -> i32 {
+	return cg_reserve_temp(&cg.cur_temp_cur, size, alignment)
+}
+
+assignment_discards :: proc(c: ^Compiler, node: u32) -> bool {
+	n := c.nodes[node]
+	return n.kind == .Expr_Ident && tok_text(c, n.file_id, n.tok) == "_"
+}
+
+assignment_source_type :: proc(c: ^Compiler, left, right: u32) -> u32 {
+	if assignment_discards(c, left) do return type_default_concrete(c, c.nodes[right].type_id)
+	return c.nodes[left].type_id
+}
+
+assignment_source_slot :: proc(c: ^Compiler, cursor: ^i32, left, right: u32) -> i32 {
+	value_type := assignment_source_type(c, left, right)
+	if assignment_discards(c, left) {
+		if value_type == T_VOID || value_type == T_INVALID || type_is_scalar(c, value_type) do return 0
+	}
+	ensure_type_layout(c, value_type)
+	return cg_reserve_temp(cursor, c.types[value_type].size, c.types[value_type].align)
+}
+
+prealloc_assignment :: proc(cg: ^Codegen, node_id: u32) {
+	c := cg.c
+	n := c.nodes[node_id]
+	if c.nodes[n.a].next == NO_NODE {
+		if assignment_discards(c, n.a) {
+			c.nodes[node_id].d = u32(assignment_source_slot(c, &cg.cur_temp_cur, n.a, n.b))
+		}
+		return
+	}
+
+	if c.nodes[n.b].next == NO_NODE {
+		ensure_type_layout(c, n.type_id)
+		c.nodes[node_id].d = u32(cg_alloc_temp(cg, c.types[n.type_id].size, c.types[n.type_id].align))
+		return
+	}
+
+	// Both emission passes walk the same frame slots from this cursor.
+	c.nodes[node_id].d = u32(cg.cur_temp_cur)
+	left := n.a
+
+	for right := n.b; right != NO_NODE; right = c.nodes[right].next {
+		_    = assignment_source_slot(c, &cg.cur_temp_cur, left, right)
+		left = c.nodes[left].next
+	}
+}
+
+// Pre-allocate [rbp + offset] slots for values and statements that need temporary storage.
 prealloc_node_temps :: proc(cg: ^Codegen, node_id: u32) {
 	if node_id == NO_NODE do return
 	c := cg.c
 	n := c.nodes[node_id]
 	k := n.kind
+
+	if k == .Expr_Binary {
+		base := c.binary_count
+		left := push_binary_left_spine(c, node_id)
+		prealloc_list_temps(cg, left)
+
+		for c.binary_count > base {
+			c.binary_count -= 1
+			right := c.nodes[c.binary_work[c.binary_count].node].b
+			prealloc_list_temps(cg, right)
+		}
+
+		return
+	}
 
 	// Lower after the final type check. The array and the slice each need their own frame slot.
 	if k == .Expr_Compound && n.extra != 0 && c.types[type_unwrap(c, n.type_id)].kind == .Slice {
@@ -353,8 +521,18 @@ prealloc_node_temps :: proc(cg: ^Codegen, node_id: u32) {
 		k = n.kind
 	}
 
+	if k == .Stmt_Assign {
+		prealloc_assignment(cg, node_id)
+		prealloc_list_temps(cg, n.a)
+		prealloc_list_temps(cg, n.b)
+		return
+	}
+
 	if k == .Stmt_Push_Context {
 		slot := cg_alloc_temp(cg, 96, 16)
+		c.nodes[node_id].d = u32(slot)
+	} else if k == .Expr_Index {
+		slot := cg_alloc_temp(cg, 8, 8)
 		c.nodes[node_id].d = u32(slot)
 	} else if k == .Stmt_For_In {
 		slot := cg_alloc_temp(cg, 24, 8)
@@ -371,10 +549,19 @@ prealloc_node_temps :: proc(cg: ^Codegen, node_id: u32) {
 		}
 	} else if k == .Expr_Proc_Lit && (n.flags & NF_CLOSURE) != 0 {
 		if n.extra > 0 {
-			slot := cg_alloc_temp(cg, n.extra, 8)
+			alignment := u32(8)
+
+			for capture := n.d; capture != NO_NODE; capture = c.nodes[capture].next {
+				captured := c.nodes[capture]
+				if (captured.flags & NF_BY_REF) != 0 do continue
+				captured_alignment := c.types[captured.type_id].align
+				if captured_alignment > alignment do alignment = captured_alignment
+			}
+
+			slot := cg_alloc_temp(cg, n.extra, alignment)
 			c.nodes[node_id].val_i64 = i64(slot)
 		}
-	} else if k == .Expr_Or_Return || k == .Expr_Or_Break || k == .Expr_Or_Continue || k == .Expr_Or_Else {
+	} else if k == .Expr_Or_Return || k == .Expr_Or_Break || k == .Expr_Or_Continue || k == .Expr_Or_Else || k == .Expr_Or_Block {
 		at := c.nodes[n.a].type_id
 		if at != T_INVALID && at != T_VOID {
 			at = type_default_concrete(c, at)
@@ -385,14 +572,15 @@ prealloc_node_temps :: proc(cg: ^Codegen, node_id: u32) {
 	} else if k == .Expr_Call || k == .Expr_Compound || k == .Expr_Slice || k == .Expr_String || k == .Expr_Ternary || k == .Expr_Transmute || k == .Expr_Cast || k == .Expr_Directive || k == .Expr_Maybe_Unwrap || k == .Expr_Type_Assert || k == .Expr_Ident || k == .Expr_Selector {
 		et       := n.type_id
 		need_tmp := et != T_INVALID && et != T_VOID && !type_is_scalar(c, et)
+		if k == .Expr_Call && n.extra != 1 && type_is_wide_int(c, et) do need_tmp = true
 		if (k == .Expr_Ident || k == .Expr_Selector) && need_tmp {
 			// Only need temp for string constants (locals/globals/fields/const_aggs already have addresses!)
 			need_tmp = false
-			if n.sym_id > 0 && n.sym_id < SYM_BUILTIN_BASE && c.syms[n.sym_id].kind == .Const && c.syms[n.sym_id].const_is_str {
+			if n.sym_id > 0 && n.sym_id < SYM_BUILTIN_BASE && c.syms[n.sym_id].kind == .Const && c.syms[n.sym_id].constant.is_str {
 				need_tmp = true
 			} else if n.sym_id >= SYM_LOCAL_BASE {
 				loc := c.locals[c.syms[cg.cur_proc].first_local + (n.sym_id - SYM_LOCAL_BASE)]
-				if loc.is_const && loc.const_is_str do need_tmp = true
+				if loc.is_const && loc.constant.is_str do need_tmp = true
 			}
 		}
 		if need_tmp {
@@ -424,7 +612,32 @@ prealloc_node_temps :: proc(cg: ^Codegen, node_id: u32) {
 		prealloc_list_temps(cg, n.c)
 		return
 	}
-	if k == .Expr_Or_Return || k == .Expr_Or_Break || k == .Expr_Or_Continue || k == .Expr_Or_Else || k == .Expr_Call || k == .Expr_Compound || k == .Expr_Slice || k == .Expr_String || k == .Expr_Ternary || k == .Expr_Transmute || k == .Expr_Cast || k == .Expr_Directive || k == .Expr_Maybe_Unwrap || k == .Expr_Type_Assert || k == .Expr_Ident || k == .Expr_Selector {
+	if k == .Expr_Call && n.extra == CALL_ARGUMENTS_CHECKED {
+		// Traverse each checked value once. Its source sibling is not a child.
+		prealloc_node_temps(cg, n.a)
+
+		for entry := n.c; entry != NO_NODE; entry = c.nodes[entry].next {
+			prealloc_node_temps(cg, c.nodes[entry].a)
+		}
+
+		return
+	}
+	if k == .Expr_Paren {
+		prealloc_node_temps(cg, n.a)
+		return
+	}
+	if k == .Expr_Index {
+		prealloc_node_temps(cg, n.a)
+		prealloc_node_temps(cg, n.b)
+		return
+	}
+	if k == .Expr_Slice {
+		prealloc_node_temps(cg, n.a)
+		prealloc_node_temps(cg, n.b)
+		prealloc_node_temps(cg, n.c)
+		return
+	}
+	if k == .Expr_Or_Return || k == .Expr_Or_Break || k == .Expr_Or_Continue || k == .Expr_Or_Else || k == .Expr_Or_Block || k == .Expr_Call || k == .Expr_Compound || k == .Expr_String || k == .Expr_Ternary || k == .Expr_Transmute || k == .Expr_Cast || k == .Expr_Directive || k == .Expr_Maybe_Unwrap || k == .Expr_Type_Assert || k == .Expr_Ident || k == .Expr_Selector {
 		// n.d is temp slot
 		prealloc_list_temps(cg, n.a)
 		prealloc_list_temps(cg, n.b)
@@ -451,37 +664,98 @@ cg_is_win64_proc :: proc(conv: Call_Conv) -> bool {
 	return conv == .Win64
 }
 
+// Incoming offsets include the saved frame pointer and the return address.
+INCOMING_ARGUMENT_BASE :: 16
+
+Argument_Slots :: struct {
+	is_win64:         bool,
+	integer_register: u8,
+	float_register:   u8,
+	win64_slot:       u8,
+	stack_offset:     int,
+}
+
+argument_slots_start :: proc(is_win64: bool, has_sret: bool) -> Argument_Slots {
+	slots := Argument_Slots {is_win64 = is_win64}
+	if is_win64 {
+		slots.stack_offset = 32
+		if has_sret do slots.win64_slot = 1
+	}
+	return slots
+}
+
+classify_argument :: proc(c: ^Compiler, slots: ^Argument_Slots, type_id: u32) -> Argument_Position {
+	ensure_type_layout(c, type_id)
+	argument_type := c.types[type_id]
+	if argument_type.align > STACK_ALIGNMENT do fatal_error("the seed cannot create argument storage aligned above 16 bytes")
+	is_scalar := type_fits_register(c, type_id)
+	is_float  := type_is_float(c, type_id)
+	position  := Argument_Position {kind = .Stack}
+	if slots.is_win64 {
+		if slots.win64_slot < 4 {
+			position.kind = .Integer_Register
+			if !is_scalar do position.kind = .Indirect_Register
+			else if is_float do position.kind = .Float_Register
+			position.register_index = slots.win64_slot
+			slots.win64_slot       += 1
+			return position
+		}
+		if !is_scalar do position.kind = .Indirect_Stack
+		position.stack_offset = slots.stack_offset
+		slots.stack_offset   += 8
+		return position
+	}
+
+	if is_scalar && !is_float && slots.integer_register < 6 {
+		position.kind = .Integer_Register
+		position.register_index = slots.integer_register
+		slots.integer_register += 1
+		return position
+	}
+	if is_scalar && is_float && slots.float_register < 8 {
+		position.kind = .Float_Register
+		position.register_index = slots.float_register
+		slots.float_register   += 1
+		return position
+	}
+
+	size := int(argument_type.size)
+	if size == 0 do size = 1
+	if argument_type.align > 8 do slots.stack_offset = align_up(slots.stack_offset, int(argument_type.align))
+	position.stack_offset = slots.stack_offset
+	slots.stack_offset   += align_up(size, 8)
+	return position
+}
+
+cg_global_initializer :: proc(c: ^Compiler, symbol_id: u32) -> u32 {
+	s := c.syms[symbol_id]
+	if s.kind != .Global || !s.queued do return NO_NODE
+	declaration := c.nodes[s.decl_node]
+	if s.is_static_loc do return declaration.c
+	return declaration.b
+}
+
 // Compute frame layout for a procedure: parameter register/stack slots + locals + temps.
 layout_proc_frame :: proc(cg: ^Codegen, sym_id: u32) {
 	c        := cg.c
-	s        := &c.syms[sym_id]
+	s        := c.syms[sym_id]
 	pt       := c.types[s.type_id]
 	is_win64 := cg_is_win64_proc(pt.conv)
 
 	// Reserved save slots at top of frame:
 	// [rbp - 8] = saved r12
 	// For win64: [rbp - 16] = saved rsi, [rbp - 24] = saved rdi, [rbp - 32] = saved r15
-	cur_neg := i32(-8)
-	if is_win64 do cur_neg = -32
+	cg.cur_temp_cur = -8
+	if is_win64 do cg.cur_temp_cur = -32
 
 	// Hidden sret slot if return is non-scalar
-	has_sret       := pt.ret_type != T_VOID && !type_is_scalar(c, pt.ret_type)
+	has_sret       := pt.ret_type != T_VOID && !type_fits_register(c, pt.ret_type)
 	cg.cur_sret_off = 0
-	if has_sret {
-		cur_neg        -= 8
-		cg.cur_sret_off = cur_neg
-	}
+	if has_sret do cg.cur_sret_off = cg_alloc_frame_slot(cg, 8, 8)
 	// Temp slot for scalar return value (saved across defers!)
-	cur_neg       -= 8
-	cg.cur_ret_tmp = cur_neg
+	cg.cur_ret_tmp = cg_alloc_frame_slot(cg, 8, 8)
 
-	// Classify parameters
-	g_idx  := 0
-	f_idx  := 0
-	w_slot := 0
-	if is_win64 && has_sret do w_slot = 1 // rcx is sret in win64!
-	stack_pos := i32(16) // [rbp + 16] = first stack arg (above saved rbp and ret addr)
-	if is_win64 do stack_pos = 48 // [rbp + 16 + 32] = above 32B win64 shadow space!
+	slots := argument_slots_start(is_win64, has_sret)
 
 	for i := u32(0); i < s.local_count; i += 1 {
 		loc := &c.locals[s.first_local + i]
@@ -497,63 +771,33 @@ layout_proc_frame :: proc(cg: ^Codegen, sym_id: u32) {
 			al = 8
 		}
 
-		if loc.is_param {
-			is_sc := type_is_scalar(c, loc.type_id)
-			is_fl := type_is_float(c, loc.type_id)
-			if is_win64 {
-				if is_sc && w_slot < 4 {
-					loc.reg_slot = i32(w_slot)
-					w_slot      += 1
-					off         := align_up(int(-cur_neg), 8) + 8
-					cur_neg      = -i32(off)
-					loc.offset   = cur_neg
-				} else if !is_sc && w_slot < 4 {
-					// Win64 aggregate > 8B (or non-pow2): passed by pointer in reg slot!
-					// Actually pass by pointer in reg_slot and copy to local slot in prologue!
-					loc.reg_slot = i32(100 + w_slot)
-					w_slot      += 1
-					off         := align_up(int(-cur_neg), int(al)) + int(sz)
-					cur_neg      = -i32(off)
-					loc.offset   = cur_neg
-				} else {
-					loc.reg_slot = -1
-					loc.offset   = stack_pos
-					stack_pos   += 8
-				}
-			} else {
-				// Internal / C / Contextless ABI:
-				// First 6 non-float scalars -> rdi, rsi, rdx, rcx, r8, r9
-				// First 8 float scalars -> xmm0..xmm7
-				// All aggregates & extra scalars -> stack at [rbp + 16 + ...]
-				if is_sc && !is_fl && g_idx < 6 {
-					loc.reg_slot = i32(g_idx)
-					g_idx       += 1
-					off         := align_up(int(-cur_neg), 8) + 8
-					cur_neg      = -i32(off)
-					loc.offset   = cur_neg
-				} else if is_sc && is_fl && f_idx < 8 {
-					loc.reg_slot = i32(50 + f_idx)
-					f_idx       += 1
-					off         := align_up(int(-cur_neg), 8) + 8
-					cur_neg      = -i32(off)
-					loc.offset   = cur_neg
-				} else {
-					loc.reg_slot = -1
-					loc.offset   = stack_pos
-					stack_pos   += i32(align_up(int(sz), 8))
-				}
-			}
+		if !loc.is_param {
+			loc.offset = cg_alloc_frame_slot(cg, sz, al)
+			continue
+		}
+
+		position := classify_argument(c, &slots, loc.type_id)
+		// The last byte of the slot must fit in a positive signed displacement.
+		if slots.stack_offset + INCOMING_ARGUMENT_BASE > 0x8000_0000 do fatal_error("the seed incoming arguments exceed the signed stack offset range")
+		loc.argument_position = position
+		if position.kind == .Stack {
+			loc.offset = i32(position.stack_offset + INCOMING_ARGUMENT_BASE)
+		} else if position.kind == .Integer_Register || position.kind == .Float_Register {
+			loc.offset = cg_alloc_frame_slot(cg, 8, 8)
 		} else {
-			off       := align_up(int(-cur_neg), int(al)) + int(sz)
-			cur_neg    = -i32(off)
-			loc.offset = cur_neg
+			loc.offset = cg_alloc_frame_slot(cg, sz, al)
 		}
 	}
 
-	cg.cur_temp_cur = cur_neg
 	dn := c.nodes[s.decl_node]
 	prealloc_node_temps(cg, dn.c)
-	cg.cur_frame_sz = u32(align_up(int(-cg.cur_temp_cur), 16))
+	if sym_id == c.entry_sym {
+		// A slice initializer can retain its backing array throughout the entry procedure.
+		for symbol_id := u32(1); symbol_id < c.sym_count; symbol_id += 1 {
+			prealloc_node_temps(cg, cg_global_initializer(c, symbol_id))
+		}
+	}
+	cg.cur_frame_sz = u32(align_up(-int(cg.cur_temp_cur), STACK_ALIGNMENT))
 	s.frame_size    = cg.cur_frame_sz
 }
 
@@ -584,12 +828,9 @@ cg_emit_startup :: proc(cg: ^Codegen) {
 	saved_file := cg.cur_file
 
 	for sid := u32(1); sid < c.sym_count; sid += 1 {
-		s := c.syms[sid]
-		if s.kind != .Global || !s.queued do continue
-		dn        := c.nodes[s.decl_node]
-		init_expr := dn.b
-		if s.is_static_loc do init_expr = dn.c
+		init_expr := cg_global_initializer(c, sid)
 		if init_expr == NO_NODE do continue
+		s := c.syms[sid]
 		cg.cur_file = s.file_id
 		p_g        := x64_lea_rip(b, RAX)
 		cg_add_reloc(cg, .Lea_Data, p_g, s.data_off)
@@ -605,7 +846,7 @@ cg_emit_startup :: proc(cg: ^Codegen) {
 
 emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	c := cg.c
-	s := &c.syms[sym_id]
+	s := c.syms[sym_id]
 	if s.emitted || s.is_poly do return
 	s.emitted = true
 	b        := &cg.code
@@ -629,13 +870,11 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	cg.cur_proc = sym_id
 	cg.cur_file = s.file_id
 	cg.cur_conv = pt.conv
-	cg.cur_ret_type = pt.ret_type
-	cg.epi_count    = 0
-	cg.defer_count  = 0
-	cg.block_depth  = 0
-	cg.brk_depth    = 0
-	cg.cnt_depth    = 0
-	cg.sw_depth     = 0
+	cg.cur_ret_type     = pt.ret_type
+	cg.epilogue_pending = 0
+	cg.defer_head       = nil
+	cg.block_depth      = 0
+	cg.jump_scope       = nil
 
 	layout_proc_frame(cg, sym_id)
 
@@ -684,30 +923,27 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 		else do x64_store(b, RBP, cg.cur_sret_off, R10, 8)
 	}
 
-	// Spill register parameters into their local slots
+	// Spill register parameters and copy indirect parameters into their local slots.
 	for i := u32(0); i < s.local_count; i += 1 {
 		loc := c.locals[s.first_local + i]
-		if !loc.is_param || loc.reg_slot < 0 do continue
-		if is_win64 {
-			if loc.reg_slot < 4 {
-				if type_is_float(c, loc.type_id) {
-					is_f64 := c.types[type_unwrap(c, loc.type_id)].size == 8
-					x64_store_xmm(b, RBP, loc.offset, u8(loc.reg_slot), is_f64)
-				} else {
-					x64_store(b, RBP, loc.offset, win64_arg_reg(int(loc.reg_slot)), 8)
-				}
-			} else if loc.reg_slot >= 100 && loc.reg_slot < 104 {
-				src_r := win64_arg_reg(int(loc.reg_slot - 100))
-				x64_lea(b, RDI, RBP, loc.offset)
-				cg_emit_copy_mem(cg, RDI, src_r, c.types[loc.type_id].size)
+		if !loc.is_param do continue
+		position := loc.argument_position
+		if position.kind == .Integer_Register {
+			register := sysv_arg_reg(int(position.register_index))
+			if is_win64 do register = win64_arg_reg(int(position.register_index))
+			x64_store(b, RBP, loc.offset, register, 8)
+		} else if position.kind == .Float_Register {
+			is_f64 := c.types[type_unwrap(c, loc.type_id)].size == 8
+			x64_store_xmm(b, RBP, loc.offset, position.register_index, is_f64)
+		} else if position.kind == .Indirect_Register || position.kind == .Indirect_Stack {
+			source_register := RSI
+			if position.kind == .Indirect_Register {
+				source_register = win64_arg_reg(int(position.register_index))
+			} else {
+				x64_load(b, RSI, RBP, i32(position.stack_offset + INCOMING_ARGUMENT_BASE), 8, false)
 			}
-		} else {
-			if loc.reg_slot < 6 {
-				x64_store(b, RBP, loc.offset, sysv_arg_reg(int(loc.reg_slot)), 8)
-			} else if loc.reg_slot >= 50 && loc.reg_slot < 58 {
-				is_f64 := c.types[type_unwrap(c, loc.type_id)].size == 8
-				x64_store_xmm(b, RBP, loc.offset, u8(loc.reg_slot - 50), is_f64)
-			}
+			x64_lea(b, RDI, RBP, loc.offset)
+			cg_emit_copy_mem(cg, RDI, source_register, c.types[loc.type_id].size)
 		}
 	}
 
@@ -737,11 +973,7 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	if pt.ret_type != T_VOID do emit_named_results(cg, false)
 
 	// Epilogue
-	epi_off := u32(b.len)
-
-	for i := u32(0); i < cg.epi_count; i += 1 {
-		x64_patch_rel32(b, cg.epi_patches[i], epi_off)
-	}
+	x64_patch_rel32_chain(b, &cg.epilogue_pending, u32(b.len))
 
 	if is_win64 {
 		x64_load(b, R15, RBP, -32, 8, false)
@@ -763,7 +995,7 @@ emit_named_results :: proc(cg: ^Codegen, publish: bool) {
 	if result == NO_NODE do return
 	local_index := symbol.first_named_result
 	return_type := cg.cur_ret_type
-	if type_is_scalar(c, return_type) {
+	if type_fits_register(c, return_type) {
 		if (c.nodes[result].flags & NF_KEYED) == 0 do return
 		local := c.locals[local_index]
 		info  := c.types[type_unwrap(c, return_type)]
@@ -805,41 +1037,193 @@ emit_named_results :: proc(cg: ^Codegen, publish: bool) {
 	}
 }
 
-emit_loop_exit :: proc(cg: ^Codegen, is_break: bool) {
-	scope: ^Break_Scope
-	if is_break {
-		if cg.brk_depth == 0 do return
-		scope = &cg.brk_stack[cg.brk_depth - 1]
-	} else {
-		if cg.cnt_depth == 0 do return
-		scope = &cg.cnt_stack[cg.cnt_depth - 1]
+emit_jump_scope :: proc(cg: ^Codegen, target: u32) -> ^Emit_Jump_Scope {
+	for scope := cg.jump_scope; scope != nil; scope = scope.parent {
+		if scope.statement == target do return scope
 	}
+
+	fatal_error("checked jump has no active target")
+	return nil
+}
+
+emit_loop_exit :: proc(cg: ^Codegen, target: u32, is_break: bool) {
+	scope := emit_jump_scope(cg, target)
+	b     := &cg.code
 	emit_defers_down_to(cg, scope.block_depth + 1, false)
-	if scope.patch_count >= 64 do fatal_error("loop exit patch overflow")
-	scope.patches[scope.patch_count] = x64_jmp_rel32(&cg.code)
-	scope.patch_count += 1
+	patch_offset := x64_jmp_rel32(b)
+	if is_break {
+		x64_link_rel32(b, &scope.break_pending, patch_offset)
+	} else if scope.continue_offset != 0 {
+		x64_patch_rel32(b, patch_offset, scope.continue_offset)
+	} else {
+		x64_link_rel32(b, &scope.continue_pending, patch_offset)
+	}
+}
+
+push_defer :: proc(cg: ^Codegen, statement: u32, context_slot: i32) {
+	entry := cg.free_defer_entries
+	if entry != nil {
+		cg.free_defer_entries = entry.previous
+	} else {
+		entry = (^Defer_Entry)(arena_alloc(&cg.c.arena, size_of(Defer_Entry), 8))
+	}
+
+	entry.previous     = cg.defer_head
+	entry.statement    = statement
+	entry.block_depth  = cg.block_depth
+	entry.context_slot = context_slot
+	cg.defer_head      = entry
+}
+
+recycle_defer_entry :: proc(cg: ^Codegen, entry: ^Defer_Entry) {
+	entry.previous        = cg.free_defer_entries
+	cg.free_defer_entries = entry
 }
 
 emit_defers_down_to :: proc(cg: ^Codegen, min_depth: u32, pop_them: bool) {
-	i := int(cg.defer_count) - 1
+	saved_head := cg.defer_head
 
-	for i >= 0 && cg.defers[i].block_depth >= min_depth {
-		d := cg.defers[i]
-		if d.is_ctx_pop {
-			x64_load(&cg.code, R15, RBP, d.ctx_slot + 88, 8, false)
+	for cg.defer_head != nil && cg.defer_head.block_depth >= min_depth {
+		entry    := cg.defer_head
+		previous := entry.previous
+		// Nested emission sees only earlier entries. Other exits still need the detached list.
+		cg.defer_head = previous
+		if entry.statement == NO_NODE {
+			x64_load(&cg.code, R15, RBP, entry.context_slot + 88, 8, false)
 		} else {
-			saved_cnt := cg.defer_count
-			if !pop_them do cg.defer_count = u32(i)
-			else do cg.defer_count = u32(i)
-			emit_stmt(cg, d.stmt_node)
-			if !pop_them do cg.defer_count = saved_cnt
+			enclosing_scope := cg.jump_scope
+			cg.jump_scope    = nil
+			emit_stmt(cg, entry.statement)
+			cg.jump_scope = enclosing_scope
 		}
-		if pop_them do cg.defer_count = u32(i)
-		i -= 1
+
+		for cg.defer_head != previous {
+			nested       := cg.defer_head
+			cg.defer_head = nested.previous
+			recycle_defer_entry(cg, nested)
+		}
+
+		if pop_them do recycle_defer_entry(cg, entry)
 	}
+
+	if !pop_them do cg.defer_head = saved_head
 }
 
 // ---- Statements ----
+
+emit_assignment_source :: proc(cg: ^Codegen, right, value_type: u32, slot: i32) {
+	if slot == 0 {
+		emit_rval(cg, right, value_type)
+		return
+	}
+	x64_lea(&cg.code, RAX, RBP, slot)
+	emit_store_at(cg, right, value_type)
+}
+
+emit_parallel_assignment :: proc(cg: ^Codegen, n: ^Node) {
+	c := cg.c
+	b := &cg.code
+	if c.nodes[n.b].next == NO_NODE {
+		emit_assignment_source(cg, n.b, n.type_id, i32(n.d))
+		index := u32(0)
+
+		for left := n.a; left != NO_NODE; left = c.nodes[left].next {
+			if !assignment_discards(c, left) {
+				field := c.fields[c.types[n.type_id].first_field + index]
+				_      = emit_addr(cg, left)
+				x64_mov_rr(b, RDI, RAX)
+				x64_lea(b, RSI, RBP, i32(n.d) + i32(field.offset))
+				cg_emit_copy_mem(cg, RDI, RSI, c.types[c.nodes[left].type_id].size)
+			}
+			index += 1
+		}
+
+		return
+	}
+
+	// Stage each value before a later source or target can change it.
+	cursor := i32(n.d)
+	left   := n.a
+
+	for right := n.b; right != NO_NODE; right = c.nodes[right].next {
+		slot := assignment_source_slot(c, &cursor, left, right)
+		emit_assignment_source(cg, right, assignment_source_type(c, left, right), slot)
+		left = c.nodes[left].next
+	}
+
+	// Each target observes the writes to the targets before it.
+	cursor = i32(n.d)
+	left   = n.a
+
+	for right := n.b; right != NO_NODE; right = c.nodes[right].next {
+		slot := assignment_source_slot(c, &cursor, left, right)
+		if !assignment_discards(c, left) {
+			_ = emit_addr(cg, left)
+			x64_mov_rr(b, RDI, RAX)
+			x64_lea(b, RSI, RBP, slot)
+			cg_emit_copy_mem(cg, RDI, RSI, c.types[c.nodes[left].type_id].size)
+		}
+		left = c.nodes[left].next
+	}
+}
+
+// The bridge cannot link a library into the seed. Emit the same scalar checks as std:text/utf8.
+// RAX holds the first byte at RSI, R8 its offset and R9 the available length.
+emit_string_rune_decode :: proc(cg: ^Codegen, position: i32, local_offset: i32) {
+	buffer  := &cg.code
+	invalid := u32(0)
+	done    := u32(0)
+	x64_mov_ri64(buffer, R11, 1)
+	x64_alu_ri32(buffer, 7, RAX, 0x80)
+	x64_link_rel32(buffer, &done, x64_jcc_rel32(buffer, CC_B))
+	x64_alu_ri32(buffer, 7, RAX, 0xC2)
+	x64_link_rel32(buffer, &invalid, x64_jcc_rel32(buffer, CC_B))
+
+	for width := i32(2); width <= 4; width += 1 {
+		last := i32(0xDF)
+		if width == 3 do last = 0xEF
+		if width == 4 do last = 0xF4
+		x64_alu_ri32(buffer, 7, RAX, last)
+		next := x64_jcc_rel32(buffer, CC_A)
+		x64_alu_ri32(buffer, 7, R9, width)
+		x64_link_rel32(buffer, &invalid, x64_jcc_rel32(buffer, CC_B))
+		x64_alu_ri32(buffer, 4, RAX, 0x7F >> u32(width))
+
+		for offset := i32(1); offset < width; offset += 1 {
+			x64_load(buffer, RCX, RSI, offset, 1, false)
+			x64_alu_ri32(buffer, 5, RCX, 0x80)
+			x64_alu_ri32(buffer, 7, RCX, 0x3F)
+			x64_link_rel32(buffer, &invalid, x64_jcc_rel32(buffer, CC_A))
+			x64_shift_imm(buffer, 4, RAX, 6)
+			x64_or_rr(buffer, RAX, RCX)
+		}
+
+		// Check the decoded scalar to exclude overlong forms, surrogates and values above U+10FFFF.
+		if width == 3 {
+			x64_alu_ri32(buffer, 7, RAX, 0x800)
+			x64_link_rel32(buffer, &invalid, x64_jcc_rel32(buffer, CC_B))
+			x64_mov_rr(buffer, RCX, RAX)
+			x64_alu_ri32(buffer, 5, RCX, 0xD800)
+			x64_alu_ri32(buffer, 7, RCX, 0x800)
+			x64_link_rel32(buffer, &invalid, x64_jcc_rel32(buffer, CC_B))
+		} else if width == 4 {
+			x64_alu_ri32(buffer, 7, RAX, 0x10000)
+			x64_link_rel32(buffer, &invalid, x64_jcc_rel32(buffer, CC_B))
+			x64_alu_ri32(buffer, 7, RAX, 0x10FFFF)
+			x64_link_rel32(buffer, &invalid, x64_jcc_rel32(buffer, CC_A))
+		}
+		x64_mov_ri64(buffer, R11, u64(width))
+		x64_link_rel32(buffer, &done, x64_jmp_rel32(buffer))
+		x64_patch_rel32(buffer, next, u32(buffer.len))
+	}
+
+	x64_patch_rel32_chain(buffer, &invalid, u32(buffer.len))
+	x64_mov_ri64(buffer, RAX, 0xFFFD)
+	x64_patch_rel32_chain(buffer, &done, u32(buffer.len))
+	x64_store(buffer, RBP, local_offset, RAX, 4)
+	x64_add_rr(buffer, R8, R11)
+	x64_store(buffer, RBP, position + 16, R8, 8)
+}
 
 emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 	if node_id == NO_NODE do return
@@ -873,13 +1257,7 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 	}
 
 	if n.kind == .Stmt_Defer {
-		if cg.defer_count < 128 {
-			cg.defers[cg.defer_count] = Defer_Entry {
-				stmt_node   = n.a,
-				block_depth = cg.block_depth,
-			}
-			cg.defer_count += 1
-		}
+		push_defer(cg, n.a, 0)
 		return
 	}
 
@@ -925,10 +1303,8 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 
 		// Multi-return unpacking: `a, b := call()`
 		if lcount > 1 && rcount == 1 {
-			rt       := n.type_id
-			tup_addr := emit_addr(cg, n.c)
-			_         = tup_addr
-			// rax = pointer to tuple temp
+			info := c.types[type_unwrap(c, n.type_id)]
+			_     = emit_addr(cg, n.c)
 			x64_push(b, RAX)
 			cur_l := n.a
 			idx   := u32(0)
@@ -937,13 +1313,15 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 				ln    := c.nodes[cur_l]
 				vname := tok_text(c, cg.cur_file, ln.tok)
 				if vname != "_" && ln.sym_id >= SYM_LOCAL_BASE {
-					rel := ln.sym_id - SYM_LOCAL_BASE
-					loc := c.locals[c.syms[cg.cur_proc].first_local + rel]
-					f   := c.fields[c.types[rt].first_field + idx]
+					rel    := ln.sym_id - SYM_LOCAL_BASE
+					loc    := c.locals[c.syms[cg.cur_proc].first_local + rel]
+					size   := c.types[loc.type_id].size
+					offset := idx * size
+					if info.kind == .Tuple do offset = c.fields[info.first_field + idx].offset
 					x64_load(b, RSI, RSP, 0, 8, false)
-					if f.offset != 0 do x64_alu_ri32(b, 0, RSI, i32(f.offset))
+					if offset != 0 do x64_alu_ri32(b, 0, RSI, i32(offset))
 					x64_lea(b, RDI, RBP, loc.offset)
-					cg_emit_copy_mem(cg, RDI, RSI, c.types[loc.type_id].size)
+					cg_emit_copy_mem(cg, RDI, RSI, size)
 				}
 				idx  += 1
 				cur_l = ln.next
@@ -987,107 +1365,17 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 	}
 
 	if n.kind == .Stmt_Assign {
-		op     := c.tokens[n.tok].kind
-		lcount := u32(0)
-		cur    := n.a
-
-		for cur != NO_NODE {
-			lcount += 1
-			cur     = c.nodes[cur].next
-		}
-
-		rcount := u32(0)
-		cur     = n.b
-
-		for cur != NO_NODE {
-			rcount += 1
-			cur     = c.nodes[cur].next
-		}
-
-		// Multi-LHS from single multi-return RHS: `a, b = call()`
-		if lcount > 1 && rcount == 1 {
-			rt := n.type_id
-			_   = emit_addr(cg, n.b)
-			x64_push(b, RAX)
-			cur_l := n.a
-			idx   := u32(0)
-
-			for cur_l != NO_NODE {
-				if !(c.nodes[cur_l].kind == .Expr_Ident && tok_text(c, cg.cur_file, c.nodes[cur_l].tok) == "_") {
-					_ = emit_addr(cg, cur_l)
-					x64_mov_rr(b, RDI, RAX)
-					f := c.fields[c.types[rt].first_field + idx]
-					x64_load(b, RSI, RSP, 0, 8, false)
-					if f.offset != 0 do x64_alu_ri32(b, 0, RSI, i32(f.offset))
-					cg_emit_copy_mem(cg, RDI, RSI, c.types[c.nodes[cur_l].type_id].size)
-				}
-				idx  += 1
-				cur_l = c.nodes[cur_l].next
-			}
-
-			x64_pop(b, RAX)
+		if c.nodes[n.a].next != NO_NODE {
+			emit_parallel_assignment(cg, &n)
 			return
 		}
-
-		// Parallel multi-assign `a, b = x, y` (e.g., `a, b = b, a` swap!)
-		if lcount > 1 && rcount == lcount && op == .Assign {
-			// Evaluate all RHS into temp stack slots first (for scalar swaps like `a, b = b, a`!)
-			// For simplicity, push all RHS scalar values (or addresses for aggregates), then assign in reverse!
-			r_nodes: [16]u32
-			l_nodes: [16]u32
-			cl := n.a
-			cr := n.b
-			k  := u32(0)
-
-			for cl != NO_NODE && cr != NO_NODE && k < 16 {
-				l_nodes[k] = cl
-				r_nodes[k] = cr
-				cl         = c.nodes[cl].next
-				cr         = c.nodes[cr].next
-				k         += 1
-			}
-
-			for i := u32(0); i < k; i += 1 {
-				lt := c.nodes[l_nodes[i]].type_id
-				if lt == T_VOID || lt == T_INVALID || type_is_scalar(c, lt) {
-					emit_rval(cg, r_nodes[i], lt)
-					x64_push(b, RAX)
-				} else {
-					_ = emit_addr(cg, r_nodes[i])
-					x64_push(b, RAX)
-				}
-			}
-
-			for j := int(k) - 1; j >= 0; j -= 1 {
-				ln := l_nodes[j]
-				if c.nodes[ln].kind == .Expr_Ident && tok_text(c, cg.cur_file, c.nodes[ln].tok) == "_" {
-					x64_pop(b, RAX)
-				} else {
-					lt := c.nodes[ln].type_id
-					if type_is_scalar(c, lt) {
-						_ = emit_addr(cg, ln)
-						x64_mov_rr(b, RDI, RAX)
-						x64_pop(b, RAX)
-						x64_store(b, RDI, 0, RAX, c.types[type_unwrap(c, lt)].size)
-					} else {
-						_ = emit_addr(cg, ln)
-						x64_mov_rr(b, RDI, RAX)
-						x64_pop(b, RSI)
-						cg_emit_copy_mem(cg, RDI, RSI, c.types[lt].size)
-					}
-				}
-			}
-
-			return
-		}
+		op := c.tokens[n.tok].kind
 
 		// Single assignment `lhs op= rhs`
 		lhs := n.a
 		rhs := n.b
-		if c.nodes[lhs].kind == .Expr_Ident && tok_text(c, cg.cur_file, c.nodes[lhs].tok) == "_" {
-			rt := c.nodes[rhs].type_id
-			if rt == T_VOID || rt == T_INVALID || type_is_scalar(c, rt) do emit_rval(cg, rhs, rt)
-			else do _ = emit_addr(cg, rhs)
+		if assignment_discards(c, lhs) {
+			emit_assignment_source(cg, rhs, assignment_source_type(c, lhs, rhs), i32(n.d))
 			return
 		}
 
@@ -1107,14 +1395,20 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 		is_fl := type_is_float(c, lt)
 
 		// Load current lhs value
-		x64_load(b, RAX, RAX, 0, lsz, lsig)
+		emit_value_load(b, RAX, 0, &c.types[lu])
+		if type_is_wide_int(c, lt) {
+			emit_wide_operation(cg, op, rhs, lt)
+			x64_pop(b, RDI)
+			emit_value_store(b, &c.types[lu])
+			return
+		}
 		x64_push(b, RAX) // push old lhs val
 		if op == .Shl_Assign || op == .Shr_Assign {
-			emit_rval(cg, rhs, T_U64)
+			emit_shift_count(cg, rhs)
 		} else {
 			emit_rval(cg, rhs, lt)
+			x64_mov_rr(b, RCX, RAX)
 		}
-		x64_mov_rr(b, RCX, RAX) // rcx = rhs
 		x64_pop(b, RAX) // rax = old lhs
 
 		if is_fl {
@@ -1133,7 +1427,8 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 			if is_f64 do x64_movq_rx(b, RAX, 0)
 			else do x64_movd_rx(b, RAX, 0)
 		} else {
-			if op == .Plus_Assign do x64_add_rr(b, RAX, RCX)
+			if op == .Plus_Assign && c.types[lu].kind == .Bit_Set do x64_or_rr(b, RAX, RCX)
+			else if op == .Plus_Assign do x64_add_rr(b, RAX, RCX)
 			else if op == .Minus_Assign {
 				if c.types[lu].kind == .Bit_Set {
 					x64_not(b, RCX)
@@ -1155,10 +1450,8 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 			else if op == .Amp_Tilde_Assign {
 				x64_not(b, RCX)
 				x64_and_rr(b, RAX, RCX)
-			} else if op == .Shl_Assign do x64_shift_cl(b, 4, RAX, lsz == 8)
-			else if op == .Shr_Assign {
-				if lsig do x64_shift_cl(b, 7, RAX, lsz == 8)
-				else do x64_shift_cl(b, 5, RAX, lsz == 8)
+			} else if op == .Shl_Assign || op == .Shr_Assign {
+				emit_shift(b, op == .Shl_Assign, lsz, lsig)
 			} else if op == .And_And_Assign do x64_and_rr(b, RAX, RCX)
 			else if op == .Or_Or_Assign do x64_or_rr(b, RAX, RCX)
 		}
@@ -1172,8 +1465,8 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 		if rt != T_VOID {
 			if n.a == NO_NODE {
 				emit_named_results(cg, false)
-				if type_is_scalar(c, rt) do x64_store(b, RBP, cg.cur_ret_tmp, RAX, 8)
-			} else if type_is_scalar(c, rt) {
+				if type_fits_register(c, rt) do x64_store(b, RBP, cg.cur_ret_tmp, RAX, 8)
+			} else if type_fits_register(c, rt) {
 				emit_rval(cg, n.a, rt)
 				x64_store(b, RBP, cg.cur_ret_tmp, RAX, 8)
 			} else if c.types[rt].kind == .Tuple {
@@ -1207,13 +1500,13 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 				x64_load(b, RAX, RBP, cg.cur_sret_off, 8, false)
 				emit_store_at(cg, n.a, rt)
 			}
-			if n.a != NO_NODE && cg.defer_count != 0 do emit_named_results(cg, true)
+			if n.a != NO_NODE && cg.defer_head != nil do emit_named_results(cg, true)
 		}
 
 		emit_defers_down_to(cg, 0, false)
 
 		// Load scalar return value into rax / xmm0
-		if rt != T_VOID && type_is_scalar(c, rt) {
+		if rt != T_VOID && type_fits_register(c, rt) {
 			u := type_unwrap(c, rt)
 			x64_load(b, RAX, RBP, cg.cur_ret_tmp, 8, false)
 			if type_is_float(c, rt) {
@@ -1222,12 +1515,8 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 			}
 		}
 
-		jp := x64_jmp_rel32(b)
-		if cg.epi_count >= 1024 {
-			fatal_error("epilogue patch overflow")
-		}
-		cg.epi_patches[cg.epi_count] = jp
-		cg.epi_count += 1
+		patch_offset := x64_jmp_rel32(b)
+		x64_link_rel32(b, &cg.epilogue_pending, patch_offset)
 		return
 	}
 
@@ -1257,10 +1546,8 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 		my_depth       := cg.block_depth
 		if n.a != NO_NODE do emit_stmt(cg, n.a)
 
-		cg.brk_stack[cg.brk_depth] = Break_Scope {block_depth = my_depth}
-		cg.brk_depth += 1
-		cg.cnt_stack[cg.cnt_depth] = Break_Scope {block_depth = my_depth}
-		cg.cnt_depth += 1
+		scope        := Emit_Jump_Scope {parent = cg.jump_scope, statement = node_id, block_depth = my_depth}
+		cg.jump_scope = &scope
 
 		top_off  := u32(b.len)
 		j_exit   := u32(0)
@@ -1274,12 +1561,8 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 		emit_stmt(cg, n.d)
 
 		// Continue target
-		cont_off     := u32(b.len)
-		cg.cnt_depth -= 1
-
-		for i := u32(0); i < cg.cnt_stack[cg.cnt_depth].patch_count; i += 1 {
-			x64_patch_rel32(b, cg.cnt_stack[cg.cnt_depth].patches[i], cont_off)
-		}
+		x64_patch_rel32_chain(b, &scope.continue_pending, u32(b.len))
+		scope.continue_offset = top_off
 
 		if n.c != NO_NODE do emit_stmt(cg, n.c)
 		j_back := x64_jmp_rel32(b)
@@ -1287,11 +1570,8 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 
 		end_off := u32(b.len)
 		if has_cond do x64_patch_rel32(b, j_exit, end_off)
-		cg.brk_depth -= 1
-
-		for i := u32(0); i < cg.brk_stack[cg.brk_depth].patch_count; i += 1 {
-			x64_patch_rel32(b, cg.brk_stack[cg.brk_depth].patches[i], end_off)
-		}
+		cg.jump_scope = scope.parent
+		x64_patch_rel32_chain(b, &scope.break_pending, end_off)
 
 		emit_defers_down_to(cg, my_depth, true)
 		cg.block_depth -= 1
@@ -1327,10 +1607,8 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 			x64_store(b, RBP, loc.offset, RAX, isz)
 		}
 
-		cg.brk_stack[cg.brk_depth] = Break_Scope {block_depth = my_depth}
-		cg.brk_depth += 1
-		cg.cnt_stack[cg.cnt_depth] = Break_Scope {block_depth = my_depth}
-		cg.cnt_depth += 1
+		scope        := Emit_Jump_Scope {parent = cg.jump_scope, statement = node_id, block_depth = my_depth}
+		cg.jump_scope = &scope
 
 		top_off := u32(b.len)
 		j_exit  := u32(0)
@@ -1358,12 +1636,7 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 
 		emit_stmt(cg, n.c)
 
-		cont_off     := u32(b.len)
-		cg.cnt_depth -= 1
-
-		for i := u32(0); i < cg.cnt_stack[cg.cnt_depth].patch_count; i += 1 {
-			x64_patch_rel32(b, cg.cnt_stack[cg.cnt_depth].patches[i], cont_off)
-		}
+		x64_patch_rel32_chain(b, &scope.continue_pending, u32(b.len))
 
 		x64_load(b, RAX, RBP, loc.offset, isz, isig)
 		if is_rev {
@@ -1385,11 +1658,8 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 
 		end_off := u32(b.len)
 		x64_patch_rel32(b, j_exit, end_off)
-		cg.brk_depth -= 1
-
-		for i := u32(0); i < cg.brk_stack[cg.brk_depth].patch_count; i += 1 {
-			x64_patch_rel32(b, cg.brk_stack[cg.brk_depth].patches[i], end_off)
-		}
+		cg.jump_scope = scope.parent
+		x64_patch_rel32_chain(b, &scope.break_pending, end_off)
 
 		emit_defers_down_to(cg, my_depth, true)
 		cg.block_depth -= 1
@@ -1430,10 +1700,8 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 		x64_mov_ri64(b, RAX, 0)
 		x64_store(b, RBP, tmp + 16, RAX, 8)
 
-		cg.brk_stack[cg.brk_depth] = Break_Scope {block_depth = my_depth}
-		cg.brk_depth += 1
-		cg.cnt_stack[cg.cnt_depth] = Break_Scope {block_depth = my_depth}
-		cg.cnt_depth += 1
+		scope        := Emit_Jump_Scope {parent = cg.jump_scope, statement = node_id, block_depth = my_depth}
+		cg.jump_scope = &scope
 
 		top_off := u32(b.len)
 		x64_load(b, RAX, RBP, tmp + 16, 8, true) // idx
@@ -1446,42 +1714,47 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 			iloc := c.locals[c.syms[cg.cur_proc].first_local + (n.extra - SYM_LOCAL_BASE)]
 			x64_store(b, RBP, iloc.offset, RAX, 8)
 		}
-		// Compute element address: rsi = data_ptr + idx * elem_sz
-		x64_mov_ri64(b, RDX, u64(elem_sz))
-		x64_imul_rr(b, RAX, RDX)
-		x64_load(b, RSI, RBP, tmp, 8, false)
-		x64_add_rr(b, RSI, RAX)
-		// Store into v local
 		vloc := c.locals[c.syms[cg.cur_proc].first_local + (n.sym_id - SYM_LOCAL_BASE)]
-		if by_ref {
-			x64_store(b, RBP, vloc.offset, RSI, 8)
+		if it_k == .String {
+			// Decode at the byte offset and advance by the rune width before the body.
+			x64_mov_rr(b, R8, RAX)
+			x64_mov_rr(b, R9, RCX)
+			x64_sub_rr(b, R9, R8)
+			x64_load(b, RSI, RBP, tmp, 8, false)
+			x64_add_rr(b, RSI, R8)
+			x64_load(b, RAX, RSI, 0, 1, false)
+			emit_string_rune_decode(cg, tmp, vloc.offset)
 		} else {
-			x64_lea(b, RDI, RBP, vloc.offset)
-			cg_emit_copy_mem(cg, RDI, RSI, elem_sz)
+			// Compute element address: rsi = data_ptr + idx * elem_sz
+			x64_mov_ri64(b, RDX, u64(elem_sz))
+			x64_imul_rr(b, RAX, RDX)
+			x64_load(b, RSI, RBP, tmp, 8, false)
+			x64_add_rr(b, RSI, RAX)
+			// Store into v local
+			if by_ref {
+				x64_store(b, RBP, vloc.offset, RSI, 8)
+			} else {
+				x64_lea(b, RDI, RBP, vloc.offset)
+				cg_emit_copy_mem(cg, RDI, RSI, elem_sz)
+			}
 		}
 
 		emit_stmt(cg, n.c)
 
-		cont_off     := u32(b.len)
-		cg.cnt_depth -= 1
+		x64_patch_rel32_chain(b, &scope.continue_pending, u32(b.len))
 
-		for i := u32(0); i < cg.cnt_stack[cg.cnt_depth].patch_count; i += 1 {
-			x64_patch_rel32(b, cg.cnt_stack[cg.cnt_depth].patches[i], cont_off)
+		if it_k != .String {
+			x64_load(b, RAX, RBP, tmp + 16, 8, true)
+			x64_alu_ri32(b, 0, RAX, 1)
+			x64_store(b, RBP, tmp + 16, RAX, 8)
 		}
-
-		x64_load(b, RAX, RBP, tmp + 16, 8, true)
-		x64_alu_ri32(b, 0, RAX, 1)
-		x64_store(b, RBP, tmp + 16, RAX, 8)
 		j_back := x64_jmp_rel32(b)
 		x64_patch_rel32(b, j_back, top_off)
 
 		end_off := u32(b.len)
 		x64_patch_rel32(b, j_exit, end_off)
-		cg.brk_depth -= 1
-
-		for i := u32(0); i < cg.brk_stack[cg.brk_depth].patch_count; i += 1 {
-			x64_patch_rel32(b, cg.brk_stack[cg.brk_depth].patches[i], end_off)
-		}
+		cg.jump_scope = scope.parent
+		x64_patch_rel32_chain(b, &scope.break_pending, end_off)
 
 		emit_defers_down_to(cg, my_depth, true)
 		cg.block_depth -= 1
@@ -1493,25 +1766,33 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 		return
 	}
 
-	if n.kind == .Stmt_Break {
-		emit_loop_exit(cg, true)
+	if n.kind == .Stmt_Break || (n.kind == .Stmt_Continue && n.a == NO_NODE) {
+		emit_loop_exit(cg, n.extra, n.kind == .Stmt_Break)
 		return
 	}
 
 	if n.kind == .Stmt_Continue {
-		if n.a != NO_NODE && cg.sw_depth > 0 {
-			sc := cg.sw_stack[cg.sw_depth - 1]
-			x64_lea(b, RAX, RBP, sc.subj_slot)
-			emit_store_at(cg, n.a, sc.subj_type)
-			emit_defers_down_to(cg, sc.block_depth + 1, false)
-			jp := x64_jmp_rel32(b)
-			x64_patch_rel32(b, jp, sc.dispatch_off)
-			return
-		}
-		emit_loop_exit(cg, false)
+		scope  := emit_jump_scope(cg, n.extra)
+		target := c.nodes[n.extra]
+		x64_lea(b, RAX, RBP, i32(target.d))
+		emit_store_at(cg, n.a, target.type_id)
+		emit_defers_down_to(cg, scope.block_depth + 1, false)
+		patch_offset := x64_jmp_rel32(b)
+		x64_patch_rel32(b, patch_offset, scope.dispatch_offset)
 		return
 	}
 
+	if n.kind == .Stmt_Fallthrough {
+		scope := emit_jump_scope(cg, n.extra)
+		emit_defers_down_to(cg, scope.block_depth + 1, false)
+		patch_offset := x64_jmp_rel32(b)
+		if scope.next_case != NO_NODE {
+			x64_link_rel32(b, &c.nodes[scope.next_case].extra, patch_offset)
+		} else {
+			x64_link_rel32(b, &scope.break_pending, patch_offset)
+		}
+		return
+	}
 	if n.kind == .Stmt_Push_Context {
 		slot := i32(n.d)
 		// Save old r15 at [rbp + slot + 88]
@@ -1541,17 +1822,10 @@ emit_stmt :: proc(cg: ^Codegen, node_id: u32) {
 		}
 		// Install new r15
 		x64_lea(b, R15, RBP, slot)
-		// Push synthetic ctx restore onto defer stack so early returns restore r15!
+		// Context restoration must run after the defers registered in its scope.
 		cg.block_depth += 1
 		my_depth       := cg.block_depth
-		if cg.defer_count < 128 {
-			cg.defers[cg.defer_count] = Defer_Entry {
-				block_depth = my_depth,
-				is_ctx_pop  = true,
-				ctx_slot    = slot,
-			}
-			cg.defer_count += 1
-		}
+		push_defer(cg, NO_NODE, slot)
 		emit_stmt(cg, n.b)
 		emit_defers_down_to(cg, my_depth, true)
 		cg.block_depth -= 1
@@ -1563,7 +1837,7 @@ emit_stmt_switch :: proc(cg: ^Codegen, node_id: u32) {
 	c := cg.c
 	b := &cg.code
 	n := c.nodes[node_id]
-	if n.extra != 0 do return // type switch stub (unused by stage1)
+	if n.extra != 0 do fatal_error("unchecked type switch reached emission")
 
 	cg.block_depth += 1
 	my_depth       := cg.block_depth
@@ -1577,57 +1851,36 @@ emit_stmt_switch :: proc(cg: ^Codegen, node_id: u32) {
 		emit_store_at(cg, n.a, st)
 	}
 
-	dispatch_off := u32(b.len)
-	if cg.sw_depth < 16 {
-		cg.sw_stack[cg.sw_depth] = Switch_Cont {
-			block_depth  = my_depth,
-			subj_slot    = subj_slot,
-			subj_type    = st,
-			dispatch_off = dispatch_off,
-		}
-		cg.sw_depth += 1
+	scope := Emit_Jump_Scope {
+		parent      = cg.jump_scope,
+		statement   = node_id,
+		block_depth = my_depth,
+		dispatch_offset = u32(b.len),
 	}
+	cg.jump_scope = &scope
 
-	cg.brk_stack[cg.brk_depth] = Break_Scope {block_depth = my_depth}
-	cg.brk_depth += 1
-
-	cases: [256]u32
-	ccount  := u32(0)
-	def_idx := -1
-	cur     := n.b
-
-	for cur != NO_NODE && ccount < 256 {
-		cases[ccount] = cur
-		if c.nodes[cur].a == NO_NODE do def_idx = int(ccount)
-		ccount += 1
-		cur     = c.nodes[cur].next
-	}
-
-	body_patches: [256]u32
-	match_j_patch: [1024]u32
-	match_j_case: [1024]u32
-	match_j_cnt := u32(0)
+	default_case := NO_NODE
 
 	is_str := has_subj && type_is_string(c, st)
 	su     := type_unwrap(c, st)
 	ssz    := c.types[su].size
 	ssig   := c.types[su].is_signed
 
-	for ci := u32(0); ci < ccount; ci += 1 {
-		if int(ci) == def_idx do continue
-		cn := c.nodes[cases[ci]]
-		m  := cn.a
+	// Keep each match chain in the unused case extra field until the body pass.
+	for case_node := n.b; case_node != NO_NODE; case_node = c.nodes[case_node].next {
+		cn := c.nodes[case_node]
+		if cn.a == NO_NODE {
+			default_case = case_node
+			continue
+		}
+		pending := u32(0)
 
-		for m != NO_NODE {
+		for m := cn.a; m != NO_NODE; m = c.nodes[m].next {
 			if !has_subj {
 				emit_rval(cg, m, T_BOOL)
 				x64_test_rr(b, RAX, RAX)
-				jp := x64_jcc_rel32(b, CC_NE)
-				if match_j_cnt < 1024 {
-					match_j_patch[match_j_cnt] = jp
-					match_j_case[match_j_cnt]  = ci
-					match_j_cnt += 1
-				}
+				patch_offset := x64_jcc_rel32(b, CC_NE)
+				x64_link_rel32(b, &pending, patch_offset)
 			} else if c.nodes[m].kind == .Switch_Range {
 				emit_rval(cg, c.nodes[m].a, st)
 				x64_mov_rr(b, RCX, RAX)
@@ -1647,12 +1900,8 @@ emit_stmt_switch :: proc(cg: ^Codegen, node_id: u32) {
 				} else {
 					if !ssig do cc_hi = CC_B
 				}
-				jp := x64_jcc_rel32(b, cc_hi)
-				if match_j_cnt < 1024 {
-					match_j_patch[match_j_cnt] = jp
-					match_j_case[match_j_cnt]  = ci
-					match_j_cnt += 1
-				}
+				patch_offset := x64_jcc_rel32(b, cc_hi)
+				x64_link_rel32(b, &pending, patch_offset)
 				x64_patch_rel32(b, j_skip, u32(b.len))
 			} else if is_str {
 				_ = emit_addr(cg, m)
@@ -1663,80 +1912,51 @@ emit_stmt_switch :: proc(cg: ^Codegen, node_id: u32) {
 				cp := x64_call_rel32(b)
 				x64_patch_rel32(b, cp, cg.streq_off)
 				x64_test_rr(b, RAX, RAX)
-				jp := x64_jcc_rel32(b, CC_NE)
-				if match_j_cnt < 1024 {
-					match_j_patch[match_j_cnt] = jp
-					match_j_case[match_j_cnt]  = ci
-					match_j_cnt += 1
-				}
+				patch_offset := x64_jcc_rel32(b, CC_NE)
+				x64_link_rel32(b, &pending, patch_offset)
 			} else {
 				emit_rval(cg, m, st)
 				x64_mov_rr(b, RCX, RAX)
 				x64_load(b, RAX, RBP, subj_slot, ssz, ssig)
 				x64_cmp_rr(b, RAX, RCX)
-				jp := x64_jcc_rel32(b, CC_E)
-				if match_j_cnt < 1024 {
-					match_j_patch[match_j_cnt] = jp
-					match_j_case[match_j_cnt]  = ci
-					match_j_cnt += 1
-				}
+				patch_offset := x64_jcc_rel32(b, CC_E)
+				x64_link_rel32(b, &pending, patch_offset)
 			}
-			m = c.nodes[m].next
 		}
+
+		c.nodes[case_node].extra = pending
 	}
 
-	j_def := x64_jmp_rel32(b)
+	default_patch := x64_jmp_rel32(b)
+	if default_case != NO_NODE {
+		x64_link_rel32(b, &c.nodes[default_case].extra, default_patch)
+	} else {
+		x64_link_rel32(b, &scope.break_pending, default_patch)
+	}
 
-	end_patches: [256]u32
-	end_pc := u32(0)
-
-	for ci := u32(0); ci < ccount; ci += 1 {
-		body_patches[ci] = u32(b.len)
-		cn := c.nodes[cases[ci]]
+	for case_node := n.b; case_node != NO_NODE; case_node = c.nodes[case_node].next {
+		x64_patch_rel32_chain(b, &c.nodes[case_node].extra, u32(b.len))
+		cn := c.nodes[case_node]
 		cg.block_depth += 1
 		cdepth         := cg.block_depth
-		has_ft         := false
+		scope.next_case = cn.next
 		sb := cn.b
 
 		for sb != NO_NODE {
-			if c.nodes[sb].kind == .Stmt_Fallthrough {
-				has_ft = true
-			} else {
-				emit_stmt(cg, sb)
-			}
+			emit_stmt(cg, sb)
 			sb = c.nodes[sb].next
 		}
 
 		emit_defers_down_to(cg, cdepth, true)
 		cg.block_depth -= 1
-		if !has_ft && ci + 1 < ccount {
-			jp := x64_jmp_rel32(b)
-			if end_pc < 256 {
-				end_patches[end_pc] = jp
-				end_pc += 1
-			}
+		if cn.next != NO_NODE {
+			patch_offset := x64_jmp_rel32(b)
+			x64_link_rel32(b, &scope.break_pending, patch_offset)
 		}
 	}
 
-	end_off := u32(b.len)
-
-	for k := u32(0); k < match_j_cnt; k += 1 {
-		x64_patch_rel32(b, match_j_patch[k], body_patches[match_j_case[k]])
-	}
-
-	if def_idx >= 0 do x64_patch_rel32(b, j_def, body_patches[def_idx])
-	else do x64_patch_rel32(b, j_def, end_off)
-
-	for k := u32(0); k < end_pc; k += 1 {
-		x64_patch_rel32(b, end_patches[k], end_off)
-	}
-
-	if cg.sw_depth > 0 do cg.sw_depth -= 1
-	cg.brk_depth -= 1
-
-	for i := u32(0); i < cg.brk_stack[cg.brk_depth].patch_count; i += 1 {
-		x64_patch_rel32(b, cg.brk_stack[cg.brk_depth].patches[i], end_off)
-	}
+	cg.jump_scope = scope.parent
+	x64_patch_rel32_chain(b, &scope.break_pending, u32(b.len))
 
 	emit_defers_down_to(cg, my_depth, true)
 	cg.block_depth -= 1

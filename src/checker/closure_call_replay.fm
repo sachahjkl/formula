@@ -1,0 +1,337 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+// A loop consumes its own exits. Only an exit from the outermost replay
+// stops the enclosing procedure.
+closure_replay_stopped :: proc(bc: ^Body_Checker) -> bool {
+	if state := bc.closure_iteration; state != nil do return state.stopped
+	return bc.closure_run != nil && bc.closure_run.stopped
+}
+
+closure_stop_replay :: proc(bc: ^Body_Checker, stopped := true) {
+	if state := bc.closure_iteration; state != nil do state.stopped = stopped
+	else if bc.closure_run != nil do bc.closure_run.stopped = stopped
+}
+
+closure_evaluate_demand :: proc(bc: ^Body_Checker) {
+	run  := bc.closure_run
+	p    := bc.program
+	body := closure_body_of(p, run.demand.symbol, owner = run.demand.owner)
+	frame: Closure_Frame
+	if body == nil {
+		if len(run.demand.ports) != 0 && !closure_install_inputs(bc, &frame) do return
+		run.reply.returned = closure_control_exit(bc, run.demand.symbol)
+		if !closure_transfer_refused(bc) do closure_publish_reply(bc)
+		return
+	}
+	allocator := memory.growing_arena_allocator(bc.closure_scratch)
+	bc.closure_journal.allocator   = allocator
+	bc.closure_storage.allocator   = allocator
+	bc.closure_values.allocator    = allocator
+	bc.closure_snapshots.allocator = allocator
+	bc.closure_targets.allocator   = allocator
+	run.read_paths.allocator       = allocator
+	run.proofs.allocator   = allocator
+	run.reported.allocator = allocator
+	run.control.allocator  = allocator
+	if !closure_install_inputs(bc, &frame) do return
+	count := int(p.types[bc.proc_type].kind_data.procedure_returns.count)
+	// Loop scratch can reset between exits. The invocation owns all live slots.
+	run.pending = closure_call_slice(bc, Closure_Value, int(body.pending_count))
+	if run.demand.owner do run.sites = closure_call_slice(bc, Closure_Proof, int(body.pending_count))
+	else do run.reply.values = closure_call_slice(bc, Closure_Value, count + len(frame.cells))
+	if closure_transfer_refused(bc) do return
+	closure_defer_apply_steps(bc, body.steps)
+	if body.normal && !run.stopped && !closure_transfer_refused(bc) do closure_call_exit(bc)
+	if !run.demand.owner && !closure_transfer_refused(bc) do closure_publish_reply(bc)
+}
+
+closure_return_operand :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step, signature: Type_Id) -> Closure_Value {
+	index   := step.result_index
+	p       := bc.program
+	results := p.types[signature].kind_data.procedure_returns
+	if index >= results.count do return {}
+	target := p.fields[results.first_field + index].type_id
+	value: Closure_Value
+	if step.kind == .Return_Local {
+		value = closure_iteration_value(bc, step.node)
+	} else if step.result != NO_INDEX_U32 && closure_value_type(p, target) {
+		actual := p.files[step.file].node_types[step.node]
+		if p.types[actual].kind == .Tuple do actual = p.fields[p.types[actual].first_field + step.result].type_id
+		value = closure_convert_result(bc, closure_read_value(bc, step.node, step.result), target, actual)
+	}
+	return value
+}
+
+// The return operand is evaluated before the next operand and before cleanup.
+closure_call_return :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step) {
+	run   := bc.closure_run
+	value := closure_return_operand(bc, step, bc.proc_type)
+	run.pending[step.pending_slot] = value
+	if run.demand.owner {
+		token := step.return_place if step.return_place != NO_INDEX_U32 else step.source
+		run.sites[step.pending_slot] = {step.file, token}
+	}
+}
+
+@(private = "file")
+closure_report_origin :: proc(bc: ^Body_Checker, site: Closure_Proof) {
+	run := bc.closure_run
+	if !closure_require_exit(run) do return
+	key := u64(site.file) << 32 | u64(site.token)
+	if collections.map_has(&run.reported, key) do return
+	if collections.map_set(&run.reported, key, true) != .None || !collections.stack_push(&run.proofs, site) {
+		closure_call_failure(bc)
+	}
+}
+
+// An exit in a loop outlives that iteration's scratch arena. Copy only new
+// storage into the invocation arena. A missing alias on one exit is significant.
+@(private = "file")
+closure_collect_output :: proc(bc: ^Body_Checker, index: int, type_id: Type_Id, value: Closure_Value) {
+	run   := bc.closure_run
+	slot  := &run.reply.values[index]
+	saved := bc.closure_scratch
+	bc.closure_scratch = &run.solver.work
+	defer bc.closure_scratch = saved
+	incoming := value
+	if saved != bc.closure_scratch do incoming.storage = closure_retain_captures(bc, value.storage, replay = true)
+	if run.reply.returned do incoming = closure_join_values(bc, slot^, incoming, type_id)
+	slot^ = incoming
+}
+
+closure_call_exit :: proc(bc: ^Body_Checker, first_pending := u32(0)) {
+	run := bc.closure_run
+	if !run.demand.owner && !closure_require_exit(run) do return
+	p       := bc.program
+	results := p.types[bc.proc_type].kind_data.procedure_returns
+
+	for index in 0..<int(results.count) {
+		slot    := int(first_pending) + index
+		value   := run.pending[slot]
+		type_id := p.fields[results.first_field + u32(index)].type_id
+		if run.demand.owner {
+			if closure_value_escapes(p, type_id, value) do closure_report_origin(bc, run.sites[slot])
+		} else {
+			closure_collect_output(bc, index, type_id, value)
+		}
+		if closure_transfer_refused(bc) do return
+	}
+
+	if !run.demand.owner {
+		for cell, index in bc.closure_frame.cells {
+			value := closure_iteration_value(bc, closure_cell_base(p) + u32(index))
+			closure_collect_output(bc, int(results.count) + index, cell.type_id, value)
+			if closure_transfer_refused(bc) do return
+		}
+	}
+	run.reply.returned = true
+	closure_stop_replay(bc)
+}
+
+// A completion walk can bind conditions but has no snapshots of callback values.
+@(private = "file")
+closure_prepare_inputs :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step, callee: u32, arguments: ^Closure_Arguments,
+	environment: ^Closure_Copy, conditions_only := false) -> bool {
+	p         := bc.program
+	signature := &p.types[p.symbols[callee].type_id]
+	if conditions_only {
+		has_boolean := false
+
+		for slot in u32(0)..<signature.field_count {
+			if p.types[p.fields[signature.first_field + slot].type_id].kind == .Bool {
+				has_boolean = true
+				break
+			}
+		}
+
+		if !has_boolean do return true
+	}
+	inputs := closure_call_slice(bc, Closure_Value, int(signature.field_count))
+	if closure_transfer_refused(bc) do return false
+	// The argument cursor uses source positions, including named and projected values.
+	actuals := inputs
+	if closure_entry(p, &p.symbols[callee]) != nil do actuals = inputs[1:]
+	if !closure_bind_arguments(bc, step, callee, actuals, &arguments.variadic, conditions_only) do return false
+	if arguments.variadic.length != 0 && len(actuals) != len(inputs) do arguments.variadic.slot += 1
+	file := p.files[step.file]
+	call := file.ast.nodes[step.node]
+	if !conditions_only && call.kind == .Stmt_Assign && callee != file.node_symbols[step.node] && signature.kind_data.procedure_returns.count == 0 {
+		arguments.receiver = file.node_types[call.a]
+	}
+	body := closure_body_of(p, callee)
+	forwards_slots := !conditions_only && body != nil && body.forwards_callback_slots
+	return closure_call_inputs(bc, arguments, signature, inputs, environment, forwards_slots)
+}
+
+closure_apply_call :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step) {
+	if step.source != 0 {
+		closure_apply_target(bc, step, step.source, nil)
+		return
+	}
+	targets := closure_call_targets(bc, step)
+	if targets != nil && targets.next != nil {
+		if !closure_require_exit(bc.closure_run) do return
+		closure_apply_alternatives(bc, step, targets)
+		return
+	}
+	callee, environment := closure_call_target(bc, targets)
+	closure_apply_target(bc, step, callee, environment)
+}
+
+@(private = "file")
+closure_apply_target :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step, callee: u32, environment: ^Closure_Copy) {
+	defer_control  := bc.closure_iteration == nil && bc.closure_switch == nil && bc.closure_run.expansion == nil
+	exit, returned := closure_evaluate_call(bc, step, callee, environment, defer_control)
+	if closure_transfer_refused(bc) do return
+	if !returned {
+		if !step.optional do closure_stop_replay(bc)
+		return
+	}
+	if step.optional || (environment != nil && closure_multiple_cell(bc, environment.local)) {
+		for local, index in exit.cells {
+			value := &exit.values[len(exit.values) - len(exit.cells) + index]
+			value^ = closure_join_values(bc, closure_iteration_value(bc, local), value^, closure_local(bc, local).type_id)
+			if closure_transfer_refused(bc) do return
+		}
+	}
+	if len(exit.values) != 0 do closure_publish_outputs(bc, step.node, exit.values, exit.cells)
+}
+
+Closure_Call_Exit :: struct {
+	values: []Closure_Value,
+	cells:  []u32,
+}
+
+// All origin queries share the same aliases. Even an unmarked call can
+// replace the contents of a cell or return its address.
+@(private)
+closure_evaluate_call :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step, callee: u32, environment: ^Closure_Copy,
+	defer_control := false) -> (Closure_Call_Exit, bool) {
+	p := bc.program
+	if closure_body_of(p, callee) == nil {
+		run := bc.closure_run
+		if run.solver.mode != .Program && closure_callable_body(p, callee) != parser.NO_NODE &&
+		!p.symbols[callee].body_check_failed && closure_transfer_body(p, &p.symbols[callee]) {
+			if closure_require_exit(run) do run.solver.request = { pending = callee }
+			return {}, false
+		}
+		return {}, !closure_transfer_refused(bc) && (step.optional || closure_completion_call(bc, step, callee, defer_control))
+	}
+	if !closure_require_exit(bc.closure_run) do return {}, false
+	arguments: Closure_Arguments
+	if !closure_prepare_inputs(bc, step, callee, &arguments, environment) do return {}, true
+	signature := &p.types[p.symbols[callee].type_id]
+	results   := signature.kind_data.procedure_returns
+	mutation  := arguments.receiver != TYPE_INVALID
+	outputs   := closure_call_slice(bc, Closure_Value, int(results.count) + int(arguments.cells.count) + int(mutation))
+	if closure_transfer_refused(bc) do return {}, false
+	returned := false
+
+	for origin in arguments.origins.items[:arguments.origins.count] {
+		demand := closure_request(bc, callee, arguments.ports.items[:arguments.ports.count], arguments.cell_count, origin)
+		if demand == nil do return {}, false
+		if !demand.reply.returned do continue
+
+		// A combined cell can publish to several locals. The private receiver supplies the setter's input.
+		for &output, index in outputs {
+			source := index
+			cell   := NO_INDEX_U32
+			type_id: Type_Id
+			if mutation && index == 0 {
+				source  = len(demand.reply.values) - 1
+				type_id = arguments.receiver
+			} else if index < int(results.count) {
+				type_id = p.fields[results.first_field + u32(index)].type_id
+			} else {
+				local  := index - int(results.count) - int(mutation)
+				cell    = arguments.links[local].cell if len(arguments.links) != 0 else u32(local)
+				source  = int(results.count) + int(cell)
+				type_id = closure_local(bc, arguments.cells.items[local]).type_id
+			}
+			incoming := closure_call_output(bc, &arguments, type_id, demand.reply.values[source], cell)
+			if returned do incoming = closure_join_values(bc, output, incoming, type_id)
+			if closure_transfer_refused(bc) do return {}, false
+			output = incoming
+		}
+
+		returned = true
+	}
+
+	return {values = outputs, cells = arguments.cells.items[:arguments.cells.count]}, returned
+}
+
+@(private)
+closure_completion_call :: proc(bc: ^Body_Checker, step: Closure_Deferred_Step, callee: u32, defer_control := false) -> bool {
+	p := bc.program
+	if closure_callable_body(p, callee) == parser.NO_NODE do return true
+	target := &p.symbols[callee]
+	run    := bc.closure_run
+	if target.body_check_failed {
+		// In the final pass other paths can still prove an independent escape.
+		if run.solver.mode != .Program && closure_require_exit(run) do run.solver.request = { failed = true }
+		return false
+	}
+	unready := !target.checked || target.body_checking
+	if unready && run.solver.mode == .Program do return !target.body_checking && !workspace_declaration_waiting(target.delivery)
+	// A private scope can replay local writes, but it must resolve earlier calls first.
+	if !defer_control && !closure_require_exit(run) do return false
+	if unready && !defer_control {
+		if run.solver.request.pending == 0 do run.solver.request = { pending = callee }
+		return false
+	}
+	arguments: Closure_Arguments
+	if !closure_prepare_inputs(bc, step, callee, &arguments, nil, conditions_only = true) do return true
+	ports := arguments.ports.items[:arguments.ports.count]
+	if defer_control do return closure_record_control(bc, callee, ports)
+	demand := closure_request(bc, callee, ports, 0, {})
+	return demand == nil || demand.reply.returned
+}
+
+// Resolve nested helpers in their own demand. A long chain then keeps its
+// existing subscriptions as each newly checked body adds its outgoing edge.
+@(private = "file")
+closure_control_exit :: proc(bc: ^Body_Checker, symbol: u32) -> bool {
+	p       := bc.program
+	node    := closure_callable_body(p, symbol)
+	results := p.types[bc.proc_type].kind_data.procedure_returns
+	completion := semantic_completion(p, bc.file_index, node, replay = bc, initial_results = results)
+	return completion.normal || completion.return_node != parser.NO_NODE || completion.untracked_exit
+}
+
+// Results and writes describe one exit. Prepare every allocation before the first visible change.
+closure_publish_outputs :: proc(bc: ^Body_Checker, node: u32, outputs: []Closure_Value, locals: []u32) {
+	if closure_transfer_refused(bc) do return
+	count := len(outputs) - len(locals)
+	slots := 0
+
+	for local, index in locals {
+		value := &outputs[count + index]
+		if value.holds && value.storage == nil && bc.program.types[type_unwrap_distinct(bc.program, closure_local(bc, local).type_id)].kind == .Union {
+			value.storage = closure_copy_add(bc, nil, 0)
+			if closure_transfer_refused(bc) do return
+		}
+		if value.storage != nil && !collections.map_has(&bc.closure_storage, local) do slots += 1
+	}
+
+	if !closure_reserve_bindings(bc, slots, 0, u32(len(locals)), 0) do return
+	if count > 1 && collections.map_reserve(&bc.closure_snapshots, bc.closure_snapshots.count + count) != .None {
+		storage_error(bc.program, bc.file_index, error_place_node(node), "the arena of the checker is exhausted", "E5004")
+		return
+	}
+
+	for index in 0..<count {
+		if count == 1 do closure_save_value(bc, node, outputs[index], keep_empty = true)
+		else if !closure_store_snapshot(bc, node, outputs[index], u32(index + 1)) do return
+	}
+
+	if closure_transfer_refused(bc) do return
+
+	for local, index in locals {
+		value := outputs[count + index]
+		closure_write(bc, local, value.holds, nil, value.storage)
+	}
+}

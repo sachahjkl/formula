@@ -11,7 +11,7 @@ This directory holds a minimal, human-auditable bootstrap chain for x86-64 Linux
 | `m0` | `m0.hex2` | `seed/m0` (4,096 bytes) | `seed/m0.exe` (2,560 bytes) | Symbolic macro expander (`DEFINE NAME BODY`) emitting `hex2` |
 | `proto` | `common/x86_64.def` + `proto.m0` | `seed/proto` (16,384 bytes) | `seed/proto.exe` (9,216 bytes) | Minimal single-file compiler emitting ELF64 or PE32+ (`--pe`) `hex2` |
 | `bridge` | `bridge/os_*.fm` + `bridge/core.fm` | `seed/bridge` (262,144 bytes) | `seed/bridge.exe` | Multi-file subset compiler written in `proto`, emitting ELF64 or PE32+ `hex2` |
-| `seed` | `seed/os_*.fm` + 11 `seed/*.fm` files | `seed/seed` (1,048,576 bytes) | `seed/seed.exe` | Native Formula seed compiler compiling `src/bootstrap` directly to ELF64 or PE32+ |
+| `seed` | `seed/os_*.fm` + 11 `seed/*.fm` files | `seed/seed` | `seed/seed.exe` | Native Formula seed compiler compiling `src/bootstrap` directly to ELF64 or PE32+ |
 | `bootstrap` | `src/bootstrap` + `library/` | `stages/bootstrap` | `stages/bootstrap.exe` | First full Formula compiler, which builds `build/formula-debug` and `build/formula` |
 
 Every binary in this chain enforces strict W^X memory permissions:
@@ -44,7 +44,7 @@ The bootstrap chain checks five invariants:
 1. **`hex0` self-reproduction**: `hex0 hex0.hex0 hex0_check` equals `hex0` byte for byte on Linux and Windows.
 2. **`hex2` fixed point**: `hex2 hex2.hex0 hex2_check` equals `hex2` byte for byte on Linux and Windows.
 3. **Closed-loop execution (`--test`)**: `proto` compiles `tests/hello.fm`, `tests/fib.fm`, and `tests/hex0_proto.fm` (a full `hex0` implementation). Running `hex0_proto` on `linux/hex0.hex0` reproduces `hex0` byte for byte (397 bytes).
-4. **Seed checks (`--test`)**: `seed` builds and runs `tests/seed_load` and `tests/seed_constants`, and refuses every case in `tests/seed_constants_refused/`, `tests/seed_refuses`, `tests/seed_string_order`, and `tests/seed_foreign_library`.
+4. **Seed checks (`--test`)**: `seed` builds and runs the language tests. It must exit with status 1 for every case in `tests/seed_constants_refused/` and [the refusal list](tests/seed_refusals.txt). Each line lists the test name and the expected diagnostic prefix.
 5. **Full self-hosted fixed points**: `formulatool build` verifies `debug-1 == debug-2` (`build/formula-debug`) and `release-1 == release-2` (`build/formula`) byte for byte with zero C compilers.
 
 ## Design Intent

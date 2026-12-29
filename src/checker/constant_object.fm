@@ -6,6 +6,7 @@
 // bounded by `TYPE_NEST_LIMIT`, removing `Comptime_Value` trees and `COMPTIME_VALUE_NEST_LIMIT`.
 
 #import "std:bytes"
+#import "std:io"
 #import "std:memory"
 #import "std:strings"
 
@@ -14,6 +15,29 @@
 constant_integer_storage_bits :: proc "contextless" (value: u64, layout: ^Type_Info) -> u64 {
 	if layout.kind == .Int && layout.is_big_endian do return swap_scalar_bytes(value, layout.size)
 	return value
+}
+
+constant_object_span :: proc "contextless" (length: int, offset, size: u32) -> bool {
+	return size <= max(u32) - offset && int(offset) + int(size) <= length
+}
+
+// A subobject can omit a pointer, but it cannot contain only part of one.
+constant_object_relocations_fit :: proc(object: ^Constant_Object, offset, size, width: u32) -> bool {
+	if !constant_object_span(len(object.bytes), offset, size) || int(object.reloc_count) > len(object.relocs) do return false
+	if object.reloc_count == 0 do return true
+	last := object.relocs[object.reloc_count - 1].offset
+	if !constant_object_span(len(object.bytes), last, width) do return false
+	if size == 0 || last + width <= offset do return true
+	end := offset + size
+	if object.relocs[0].offset >= offset && last + width <= end do return true
+
+	for link in object.relocs[:object.reloc_count] {
+		if link.offset >= end do break
+		if int(link.offset) + int(width) <= int(offset) do continue
+		if link.offset < offset || width > end - link.offset do return false
+	}
+
+	return true
 }
 
 constant_object_put_u16 :: proc "contextless" (dst: []u8, offset: u32, value: u16) #no_bounds_check {
@@ -47,8 +71,9 @@ constant_object_get_u64 :: proc "contextless" (src: []u8, offset: u32) -> u64 #n
 }
 
 constant_object_put_scalar :: proc "contextless" (dst: []u8, offset: u32, size: u32, low: u64, high: u64 = 0) #no_bounds_check {
+	if !constant_object_span(len(dst), offset, size) do return
 	if size == 1 {
-		if int(offset) < len(dst) do dst[offset] = u8(low & 0xFF)
+		dst[offset] = u8(low & 0xFF)
 	} else if size == 2 {
 		constant_object_put_u16(dst, offset, u16(low))
 	} else if size == 4 {
@@ -62,10 +87,8 @@ constant_object_put_scalar :: proc "contextless" (dst: []u8, offset: u32, size: 
 }
 
 constant_object_get_scalar :: proc "contextless" (src: []u8, offset: u32, size: u32) -> (low: u64, high: u64) #no_bounds_check {
-	if size == 1 {
-		if int(offset) < len(src) do return u64(src[offset]), 0
-		return 0, 0
-	}
+	if !constant_object_span(len(src), offset, size) do return 0, 0
+	if size == 1 do return u64(src[offset]), 0
 	if size == 2 do return u64(constant_object_get_u16(src, offset)), 0
 	if size == 4 do return u64(constant_object_get_u32(src, offset)), 0
 	if size == 8 do return constant_object_get_u64(src, offset), 0
@@ -84,30 +107,146 @@ constant_typeid_record :: proc(p: ^Program, tid: Type_Id) {
 	p.constant_typeid_count += 1
 }
 
+// A probe can release the file at place_file before the caller reads the diagnostic.
 @(cold)
-constant_object_storage_error :: proc(p: ^Program) {
-	storage_error(p, p.place_file, p.place_token, "the checker cannot store the constant object", "E5004")
+@(private)
+constant_storage_error :: proc(p: ^Program, message, code: string) {
+	if owner := constraint_output_owner(p); owner != nil && p.codegen_mode == .None && !p.parallel_mode {
+		constraint_storage_record(owner, message, code)
+		// The outer call site survives rollback. Stop its checker before it retries the failed fold.
+		if owner == p.constraint_host && owner.parent == nil do storage_error(p, owner.file, owner.token, message, code)
+		return
+	}
+	storage_error(p, p.place_file, p.place_token, message, code)
 }
 
-constant_object_new :: proc(p: ^Program, size: u32, align: u32) -> (object_id: u32, ok: bool) {
+@(cold)
+constant_object_storage_error :: proc(p: ^Program) {
+	constant_storage_error(p, "the checker cannot store the constant object", "E5004")
+}
+
+@(private)
+Literal_Storage :: struct {
+	work:     ^memory.Growing_Arena,
+	object:   u32,
+	box:      u32,
+	identity: Type_Id,
+}
+
+// An element can publish other objects before the literal is complete. Only its own slot is private.
+@(private = "file")
+release_literal_object :: proc(p: ^Program, object: u32) {
+	if object == 0 do return
+	p.constant_objects[object] = {}
+	if object + 1 == p.constant_object_count {
+		p.constant_object_count = 0 if object == 1 else object
+	} else {
+		p.constant_objects[object].next_free = p.free_constant_object
+		p.free_constant_object = object
+	}
+}
+
+@(private)
+release_literal :: proc(p: ^Program, storage: ^Literal_Storage) {
+	if storage.object == 0 do return
+	release_literal_object(p, storage.box)
+	release_literal_object(p, storage.object)
+	storage^ = {}
+}
+
+@(private = "file")
+retain_literal_object :: proc(p: ^Program, id: u32) -> bool {
+	object := &p.constant_objects[id]
+	if len(object.bytes) != 0 {
+		owned, ready := memory.arena_allocate_bytes_uninitialized(p.arena, len(object.bytes), int(object.align))
+		if !ready {
+			constant_object_storage_error(p)
+			return false
+		}
+		_ = memory.bytes_copy(owned, object.bytes)
+		object.bytes = owned
+	}
+	return true
+}
+
+@(private)
+retain_literal :: proc(p: ^Program, storage: ^Literal_Storage, value: Comptime_Value) -> bool {
+	if storage == nil || storage.object == 0 do return true
+	if !prepare_literal(p, storage, value) do return false
+	storage^ = {}
+	return true
+}
+
+// Keep ownership until all values in the same publication have permanent storage.
+@(private)
+prepare_literal :: proc(p: ^Program, storage: ^Literal_Storage, value: Comptime_Value) -> bool {
+	if storage.object == 0 do return true
+	if value.kind != .Object || (value.object_id != storage.object && value.object_id != storage.box) {
+		release_literal(p, storage)
+		return true
+	}
+	if storage.box != 0 && value.object_id == storage.box {
+		if !retain_literal_object(p, storage.box) do return false
+		box        := &p.constant_objects[storage.box]
+		relocation := box.relocs[0]
+		box.relocs  = nil
+		box.reloc_count = 0
+		if !constant_object_reloc_add(p, storage.box, relocation) do return false
+	}
+	if !retain_literal_object(p, storage.object) do return false
+	if storage.box != 0 {
+		constant_typeid_record(p, storage.identity)
+		if p.table_full || p.parallel_abort do return false
+	}
+	return true
+}
+
+// A freshly folded literal has no other owner. A box can take it without a second copy.
+@(private)
+box_literal :: proc(p: ^Program, storage: ^Literal_Storage, identity: Type_Id) -> (Comptime_Value, bool) {
+	header     := Literal_Storage {work = storage.work}
+	layout     := &p.types[TYPE_ANY]
+	storage.box = constant_object_new(p, layout.size, layout.align, &header) or_return
+	storage.identity  = identity
+	links, allocated := memory.growing_arena_allocate_slice(storage.work, Constant_Reloc, 1)
+	if !allocated {
+		constant_object_storage_error(p)
+		return {}, false
+	}
+	p.constant_objects[storage.box].relocs = links
+	if !constant_object_write_any_header(p, storage.box, 0, identity, { target = storage.object, kind = .Object }) do return {}, false
+	return {kind = .Object, type_id = TYPE_ANY, object_id = storage.box}, true
+}
+
+constant_object_new :: proc(p: ^Program, size: u32, align: u32, temporary: ^Literal_Storage = nil) -> (object_id: u32, ok: bool) {
 	// Object zero is the absent value.
-	if !reserve_entries(p, &p.constant_objects, p.constant_object_count, 2 if p.constant_object_count == 0 else 1) {
+	reuse := p.free_constant_object != 0 && !p.parallel_mode && p.parent_program == nil && !p.table_full
+	if !reuse && !reserve_entries(p, &p.constant_objects, p.constant_object_count, 2 if p.constant_object_count == 0 else 1) {
 		constant_object_storage_error(p)
 		return 0, false
 	}
 	alignment := max(align, u32(1))
 	bytes: []u8
 	if size != 0 {
-		allocated, ready := memory.arena_allocate_bytes(p.arena, int(size), int(alignment))
-		if !ready {
+		if temporary != nil {
+			bytes, ok = memory.growing_arena_allocate_bytes(temporary.work, int(size), int(alignment))
+		} else {
+			bytes, ok = memory.arena_allocate_bytes(p.arena, int(size), int(alignment))
+		}
+		if !ok {
 			constant_object_storage_error(p)
 			return 0, false
 		}
-		bytes = allocated
 	}
-	object_id = max(p.constant_object_count, u32(1))
+	if reuse {
+		object_id = p.free_constant_object
+		p.free_constant_object = p.constant_objects[object_id].next_free
+	} else {
+		object_id = max(p.constant_object_count, u32(1))
+		p.constant_object_count = object_id + 1
+	}
 	p.constant_objects[object_id] = Constant_Object {.bytes, align = alignment}
-	p.constant_object_count       = object_id + 1
+	if temporary != nil do temporary.object = object_id
 	return object_id, true
 }
 
@@ -150,7 +289,8 @@ constant_object_text_bytes :: proc "contextless" (object: ^Constant_Object) -> [
 // so canonical serialization and `constant_objects_equal` do not depend on field initialization order.
 constant_object_reloc_add :: proc(p: ^Program, object_id: u32, reloc: Constant_Reloc) -> bool {
 	if object_id == 0 || object_id >= p.constant_object_count do return false
-	obj       := &p.constant_objects[object_id]
+	obj := &p.constant_objects[object_id]
+	if !constant_object_span(len(obj.bytes), reloc.offset, u32(program_pointer_size(p))) do return false
 	insert_at := obj.reloc_count
 
 	// A slice written in field order appends every relocation.
@@ -217,23 +357,31 @@ type_needs_object_scan :: proc(p: ^Program, tid: Type_Id) -> bool {
 	case .Pointer, .Rawptr, .Cstring, .String, .Slice, .Proc, .Closure, .Any, .Typeid, .Union:
 		return true
 	case .Array, .Distinct, .Struct, .Tuple:
-		return t.needs_object_scan
+		return .Needs_Object_Scan in t.layout_flags
 	}
 	return false
 }
 
-// The header must point to a copy of the value, including any addresses inside that value.
-constant_object_write_any :: proc(p: ^Program, object_id, offset: u32, concrete: Type_Id, value: Comptime_Value) -> bool {
+@(private)
+constant_object_write_any_header :: proc(p: ^Program, object_id, offset: u32, identity: Type_Id, address: Constant_Reloc) -> bool {
+	header     := p.types[TYPE_ANY].first_field
+	link       := address
+	link.offset = offset + p.fields[header].offset
+	if !constant_object_reloc_add(p, object_id, link) do return false
+	constant_object_put_scalar(p.constant_objects[object_id].bytes, offset + p.fields[header + 1].offset, p.types[TYPE_TYPEID].size, u64(identity))
+	return true
+}
+
+// A value without an address needs its own storage, including any addresses inside it.
+constant_object_write_any :: proc(p: ^Program, object_id, offset: u32, concrete, identity: Type_Id, value: Comptime_Value) -> bool {
+	if object_id == 0 || object_id >= p.constant_object_count do return false
+	if !constant_object_span(len(p.constant_objects[object_id].bytes), offset, p.types[TYPE_ANY].size) do return false
 	ensure_type_layout(p, concrete)
 	layout  := &p.types[concrete]
-	header  := p.types[TYPE_ANY].first_field
-	data    := p.fields[header].offset
-	type    := p.fields[header + 1].offset
 	payload := constant_object_new(p, max(layout.size, 1), layout.align) or_return
 	if p.codegen_mode == .Static_Data do p.constant_objects[payload].writable_static = true
 	if !constant_object_write_value(p, payload, 0, concrete, value) do return false
-	constant_object_put_scalar(p.constant_objects[object_id].bytes, offset + type, p.types[TYPE_TYPEID].size, u64(concrete))
-	return constant_object_reloc_add(p, object_id, {offset = offset + data, target = payload, kind = .Object})
+	return constant_object_write_any_header(p, object_id, offset, identity, {target = payload, kind = .Object})
 }
 
 @(private)
@@ -259,7 +407,8 @@ constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, ti
 	ensure_type_layout(p, cur)
 	t := &p.types[cur]
 	if t.size == 0 do return true
-	if int(offset) + int(t.size) > len(p.constant_objects[object_id].bytes) do return false
+	width := u32(program_pointer_size(p))
+	if !constant_object_relocations_fit(&p.constant_objects[object_id], offset, t.size, width) do return false
 
 	// Coercing a variant value directly into a union target.
 	if t.kind == .Union && value.type_id != TYPE_INVALID {
@@ -268,18 +417,14 @@ constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, ti
 			if value.kind == .Int && value.int_val == 0 && !t.is_no_nil && (vcur == TYPE_NIL || vcur == TYPE_UNTYPED_INT) {
 				dst := &p.constant_objects[object_id]
 				constant_object_relocs_clear_range(dst, offset, offset + t.size)
-				if int(offset + t.size) <= len(dst.bytes) {
-					memory.bytes_zero(dst.bytes[offset:offset + t.size])
-				}
+				memory.bytes_zero(dst.bytes[offset:offset + t.size])
 				return true
 			}
 			variant, variant_type, found := union_find_variant(p, cur, value.type_id)
 			if found {
 				dst := &p.constant_objects[object_id]
 				constant_object_relocs_clear_range(dst, offset, offset + t.size)
-				if int(offset + t.size) <= len(dst.bytes) {
-					memory.bytes_zero(dst.bytes[offset:offset + t.size])
-				}
+				memory.bytes_zero(dst.bytes[offset:offset + t.size])
 				if !constant_object_write_value(p, object_id, offset, variant_type, value) do return false
 				if t.kind_data.union_tag.size > 0 {
 					constant_object_put_scalar(p.constant_objects[object_id].bytes, offset + t.kind_data.union_tag.offset, t.kind_data.union_tag.size, u64(union_variant_tag(p, cur, variant)))
@@ -298,10 +443,13 @@ constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, ti
 	if value.kind == .Object {
 		if value.object_id == 0 || value.object_id >= p.constant_object_count do return false
 		if value.object_id == object_id && value.byte_offset == offset do return true
+		size := t.size
+		if !constant_object_span(len(p.constant_objects[value.object_id].bytes), value.byte_offset, size) do return false
+		if !constant_object_notes_ready(p, value.object_id, value.byte_offset, size) do return false
 		// Snapshot source relocations if copying within the same object so clearing dst range does not alias.
 		src := p.constant_objects[value.object_id]
-		if int(value.byte_offset) + int(t.size) > len(src.bytes) do return false
-		src_end := value.byte_offset + t.size
+		if !constant_object_relocations_fit(&src, value.byte_offset, size, width) do return false
+		src_end := value.byte_offset + size
 		dst     := &p.constant_objects[object_id]
 		saved_relocs := src.relocs[:src.reloc_count]
 		if value.object_id == object_id && src.reloc_count > 0 {
@@ -315,8 +463,8 @@ constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, ti
 
 			saved_relocs = cloned
 		}
-		constant_object_relocs_clear_range(dst, offset, offset + t.size)
-		_ = memory.bytes_copy(dst.bytes[offset:offset + t.size], src.bytes[value.byte_offset:src_end])
+		constant_object_relocs_clear_range(dst, offset, offset + size)
+		_ = memory.bytes_copy(dst.bytes[offset:offset + size], src.bytes[value.byte_offset:src_end])
 
 		for rel in saved_relocs {
 			if rel.offset >= value.byte_offset && rel.offset < src_end {
@@ -347,6 +495,7 @@ constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, ti
 		if is_string && !has_text do return false
 		text := constant_value_text(value) if has_text else Constant_Text {}
 		loaded_file, addend := program_loaded_file_view(p, text.backing)
+		if text.offset < 0 || text.offset > int(U32_MAX - addend) || text.offset > len(text.backing) || len(text.visible) > len(text.backing) - text.offset do return false
 		constant_object_put_u64(dst.bytes, offset, 0)
 		if !text.has_backing && len(text.visible) == 0 && loaded_file == 0 {
 			constant_object_put_u64(dst.bytes, offset + 8, 0)
@@ -367,8 +516,11 @@ constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, ti
 	}
 	if t.kind == .Cstring {
 		if value.kind == .String || value.kind == .Bytes {
-			loaded_file, addend := program_loaded_file_cstring_view(p, value.str_val)
-			str_obj := constant_object_text_target(p, value.str_val, loaded_file, 1, true) or_return
+			text := constant_value_text(value)
+			loaded_file, addend := program_loaded_file_cstring_view(p, text.backing)
+			if text.offset < 0 || text.offset > len(text.backing) || text.offset > int(U32_MAX - addend) do return false
+			addend  += u32(text.offset)
+			str_obj := constant_object_text_target(p, text.backing, loaded_file, 1, true) or_return
 			constant_object_put_scalar(p.constant_objects[object_id].bytes, offset, t.size, 0)
 			return constant_object_reloc_add(p, object_id, Constant_Reloc {.offset, target = str_obj, .addend, kind = .Object})
 		}
@@ -426,6 +578,41 @@ constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, ti
 	return false
 }
 
+@(private = "file")
+constant_object_read_integer :: proc(p: ^Program, source: []u8, offset: u32, type: Type_Id, layout: ^Type_Info) -> Comptime_Value {
+	low, high := constant_object_get_scalar(source, offset, layout.size)
+	if layout.size == 16 do return { kind = .Int, type_id = type, int_val = i64(low), int_hi = high }
+	value := constant_integer_storage_bits(low, layout)
+	return {kind = .Int, type_id = type, int_val = comptime_normalize_int(p, type, i64(value))}
+}
+
+// Read a direct field of an existing record object without settling any dependencies.
+@(private)
+constant_object_checked_field :: proc(p: ^Program, record: Comptime_Value, field: u32, type: Type_Id) -> Comptime_Value {
+	if record.kind != .Object || record.object_id == 0 || record.object_id >= p.constant_object_count do return {}
+	if !type_id_valid(p, record.type_id) || !type_id_valid(p, type) do return {}
+	layout := &p.types[type_unwrap_distinct(p, record.type_id)]
+	if layout.kind != .Struct || !layout.layout_done || layout.is_raw_union do return {}
+	if field < layout.first_field || field - layout.first_field >= layout.field_count || field >= p.field_count do return {}
+	selected := &p.fields[field]
+	if selected.type_id != type || .Placed in selected.flags || len(field_derefs(selected)) != 0 do return {}
+	object := &p.constant_objects[record.object_id]
+	if object.writable_static || object.retained_scan != nil do return {}
+	if !constant_object_span(len(object.bytes), record.byte_offset, layout.size) do return {}
+	member := &p.types[type_unwrap_distinct(p, type)]
+	if !member.layout_done || !constant_object_span(int(layout.size), selected.offset, member.size) do return {}
+	offset := record.byte_offset + selected.offset
+	#partial switch member.kind {
+	case .Struct:
+		return {kind = .Object, type_id = type, object_id = record.object_id, byte_offset = offset}
+	case .Bool, .Enum, .Int:
+		// The scalar reader must never materialize pending descriptor notes.
+		if object.descriptor_notes != nil do return {}
+		return constant_object_read_integer(p, object.bytes, offset, type, member)
+	}
+	return {}
+}
+
 // Reads a `Comptime_Value` of type `tid` from `(object_id, byte_offset)`.
 // Only unpack text when the file or the literal table can reproduce its address.
 constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32, tid: Type_Id) -> Comptime_Value {
@@ -434,17 +621,28 @@ constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32
 	ensure_type_layout(p, cur)
 	t   := &p.types[cur]
 	obj := &p.constant_objects[object_id]
+	if !constant_object_span(len(obj.bytes), byte_offset, t.size) do return {}
+	if obj.descriptor_notes != nil {
+		// Aggregates and ordinary slices return a view without reading its contents.
+		#partial switch t.kind {
+		case .Code, .Int, .Bool, .Enum, .Bit_Set, .Bit_Field, .Typeid, .Float, .Proc, .String, .Cstring, .Pointer, .Rawptr:
+		case .Slice:
+			if t.is_soa || type_unwrap_distinct(p, t.element_type) != TYPE_U8 {
+				return {kind = .Object, type_id = tid, .object_id, .byte_offset}
+			}
+		case:
+			return {kind = .Object, type_id = tid, .object_id, .byte_offset}
+		}
+		if !constant_object_notes_ready(p, object_id, byte_offset, t.size) do return {}
+		t   = &p.types[cur]
+		obj = &p.constant_objects[object_id]
+	}
 	#partial switch t.kind {
 	case .Code:
 		handle := constant_object_get_u64(obj.bytes, byte_offset)
 		return syntax_code(p, u32(handle >> 32), u32(handle))
 	case .Int, .Bool, .Enum, .Bit_Set, .Bit_Field, .Typeid:
-		low, high := constant_object_get_scalar(obj.bytes, byte_offset, t.size)
-		if t.size == 16 {
-			return Comptime_Value {kind = .Int, type_id = tid, int_val = i64(low), int_hi = high}
-		}
-		value := constant_integer_storage_bits(low, t)
-		return Comptime_Value {kind = .Int, type_id = tid, int_val = comptime_normalize_int(p, tid, i64(value))}
+		return constant_object_read_integer(p, obj.bytes, byte_offset, tid, t)
 	case .Float:
 		if t.size == 4 {
 			bits := constant_object_get_u32(obj.bytes, byte_offset)
@@ -466,7 +664,7 @@ constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32
 			if target.string_storage || target.loaded_file != 0 {
 				backing := transmute(string) constant_object_text_bytes(target)
 				if int(rel.addend) <= len(backing) && length <= u64(len(backing) - int(rel.addend)) {
-					visible := backing[rel.addend:rel.addend + u32(length)]
+					visible := backing[int(rel.addend):int(rel.addend) + int(length)]
 					return constant_text_value({.visible, .backing, offset = int(rel.addend), has_backing = true}, tid)
 				}
 			}
@@ -478,8 +676,10 @@ constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32
 		if found && rel.kind == .Object && rel.target > 0 && rel.target < p.constant_object_count {
 			target := &p.constant_objects[rel.target]
 			if target.loaded_file != 0 || target.string_storage {
-				backing := constant_object_text_bytes(target)
-				if int(rel.addend) <= len(backing) do return Comptime_Value { kind = .String, type_id = tid, str_val = transmute(string) backing[rel.addend:] }
+				backing := transmute(string) constant_object_text_bytes(target)
+				if int(rel.addend) <= len(backing) {
+					return constant_text_value({visible = backing[rel.addend:], .backing, offset = int(rel.addend), has_backing = true}, tid)
+				}
 			}
 		}
 		if found do return Comptime_Value { kind = .Object, type_id = tid, .object_id, .byte_offset }
@@ -503,7 +703,7 @@ constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32
 			if found && rel.kind == .Object && rel.target > 0 && rel.target < p.constant_object_count {
 				target := &p.constant_objects[rel.target]
 				if target.loaded_file != 0 && int(rel.addend) <= len(target.bytes) && length <= u64(len(target.bytes) - int(rel.addend)) {
-					return Comptime_Value {kind = .Bytes, type_id = tid, str_val = string(target.bytes[rel.addend:rel.addend + u32(length)])}
+					return Comptime_Value {kind = .Bytes, type_id = tid, str_val = string(target.bytes[int(rel.addend):int(rel.addend) + int(length)])}
 				}
 			}
 		}
@@ -516,8 +716,9 @@ constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32
 // Reads field `field_index` from a struct or tuple `Comptime_Value` (auto-dereferencing a single `^Struct` pointer).
 constant_object_field :: proc(p: ^Program, value: Comptime_Value, field_index: u32) -> (result: Comptime_Value, ok: bool) {
 	if value.kind == .Row {
-		cell := constant_object_row_cell(p, value, field_index) or_return
-		return constant_object_read_value(p, cell.object_id, cell.byte_offset, cell.type_id), true
+		cell  := constant_object_row_cell(p, value, field_index) or_return
+		result = constant_object_read_value(p, cell.object_id, cell.byte_offset, cell.type_id)
+		return result, result.kind != .Invalid
 	}
 	if value.kind != .Object || value.object_id == 0 || value.object_id >= p.constant_object_count || value.type_id == TYPE_INVALID do return {}, false
 	obj_id := value.object_id
@@ -535,7 +736,9 @@ constant_object_field :: proc(p: ^Program, value: Comptime_Value, field_index: u
 	t := &p.types[cur]
 	if (t.kind != .Struct && t.kind != .Tuple && t.kind != .Any) || field_index >= t.field_count do return {}, false
 	fld := &p.fields[t.first_field + field_index]
-	return constant_object_read_value(p, obj_id, off + fld.offset, fld.type_id), true
+	if fld.offset > U32_MAX - off do return {}, false
+	result = constant_object_read_value(p, obj_id, off + fld.offset, fld.type_id)
+	return result, result.kind != .Invalid
 }
 
 // Keep the cell as an object view so copying a row preserves every relocation.
@@ -550,7 +753,7 @@ constant_object_row_cell :: proc(p: ^Program, row: Comptime_Value, number: u32) 
 	if size == 0 do return { kind = .Object, type_id = field.type_id, object_id = column }, true
 	if storage.kind == .Slice {
 		pointer := start + u64(number) * u64(program_pointer_size(p))
-		if pointer > U32_MAX do return {}, false
+		if pointer > U32_MAX || !constant_object_span(len(p.constant_objects[column].bytes), u32(pointer), u32(program_pointer_size(p))) do return {}, false
 		link, found := constant_object_reloc_find(&p.constant_objects[column], u32(pointer))
 		if !found || link.kind != .Object || link.target == 0 || link.target >= p.constant_object_count do return {}, false
 		column = link.target
@@ -558,8 +761,9 @@ constant_object_row_cell :: proc(p: ^Program, row: Comptime_Value, number: u32) 
 	} else {
 		start += u64(p.fields[storage.first_field + number].offset)
 	}
+	if start > U32_MAX || row.int_val < 0 || u64(row.int_val) > (u64(U32_MAX) - start) / u64(size) do return {}, false
 	offset := start + u64(row.int_val) * u64(size)
-	if offset > U32_MAX || offset + u64(size) > u64(len(p.constant_objects[column].bytes)) do return {}, false
+	if !constant_object_span(len(p.constant_objects[column].bytes), u32(offset), size) do return {}, false
 	return {kind = .Object, type_id = field.type_id, object_id = column, byte_offset = u32(offset)}, true
 }
 
@@ -570,6 +774,8 @@ constant_object_copy_row :: proc(p: ^Program, destination, source: Comptime_Valu
 	for number in u32(0)..<record.field_count {
 		field := &p.fields[record.first_field + number]
 		if p.types[field.type_id].size == 0 do continue
+		if source.kind != .Row && field.offset > U32_MAX - source.byte_offset do return false
+		if destination.kind != .Row && field.offset > U32_MAX - destination.byte_offset do return false
 		from := Comptime_Value {kind = .Object, type_id = field.type_id, object_id = source.object_id, byte_offset = source.byte_offset + field.offset}
 		into := Comptime_Value {kind = .Object, type_id = field.type_id, object_id = destination.object_id, byte_offset = destination.byte_offset + field.offset}
 		if source.kind == .Row do from = constant_object_row_cell(p, source, number) or_return
@@ -621,15 +827,18 @@ constant_object_write_element :: proc(p: ^Program, object_id: u32, array_type: T
 
 // A retained target can change after the pointer is published. Read the current allocation up to its first NUL.
 @(private)
-constant_object_cstring :: proc(p: ^Program, value: Comptime_Value, relocation: ^Constant_Reloc = nil) -> (string, bool) {
+constant_object_cstring :: proc(p: ^Program, value: Comptime_Value, relocation: ^Constant_Reloc = nil, unterminated: ^bool = nil) -> (string, bool) {
 	if value.object_id == 0 || value.object_id >= p.constant_object_count do return "", false
 	link := constant_object_reloc_find(&p.constant_objects[value.object_id], value.byte_offset) or_return
 	object, offset := constant_view_storage(p, link) or_return
 	storage        := p.constant_objects[object].bytes
-	if int(offset) >= len(storage) do return "", false
+	if int(offset) > len(storage) do return "", false
 	text := transmute(string) storage[offset:]
 	end  := strings.index_byte(text, 0)
-	if end < 0 do return "", false
+	if end < 0 {
+		if unterminated != nil do unterminated^ = true
+		return "", false
+	}
 	if relocation != nil do relocation^ = link
 	return text[:end], true
 }
@@ -656,27 +865,27 @@ constant_object_index :: proc(p: ^Program, value: Comptime_Value, index: u64) ->
 	cur := type_unwrap_distinct(p, value.type_id)
 	ensure_type_layout(p, cur)
 	t := &p.types[cur]
+	kind, element := t.kind, t.element_type
 	if t.is_soa {
 		length := constant_object_length(p, value) or_return
 		if index >= length || index > U32_MAX do return {}, false
-		if !require_type_layout(p, t.element_type) do return {}, false
-		return {kind = .Row, type_id = t.element_type, object_id = value.object_id, byte_offset = value.byte_offset,
+		if !require_type_layout(p, element) do return {}, false
+		return {kind = .Row, type_id = element, object_id = value.object_id, byte_offset = value.byte_offset,
 			int_val = i64(index), int_hi = u64(cur)}, true
 	}
-	if t.kind == .Cstring {
+	if kind == .Cstring {
 		text := constant_object_cstring(p, value) or_return
 		if index >= u64(len(text)) do return {}, false
 		return {kind = .Int, type_id = TYPE_U8, int_val = i64(text[index])}, true
 	}
 	storage, start := value.object_id, value.byte_offset
-	element        := t.element_type
-	if t.kind == .Slice || t.kind == .String {
+	if kind == .Slice || kind == .String {
 		length := constant_object_length(p, value) or_return
 		if index >= length do return {}, false
 		rel := constant_object_reloc_find(&p.constant_objects[value.object_id], value.byte_offset) or_return
 		storage, start = constant_view_storage(p, rel) or_return
-		if t.kind == .String do element = TYPE_U8
-	} else if (t.kind != .Array && t.kind != .Simd) || index >= u64(t.array_length) {
+		if kind == .String do element = TYPE_U8
+	} else if (kind != .Array && kind != .Simd) || index >= u64(t.array_length) {
 		return {}, false
 	}
 	current := type_unwrap_distinct(p, element)
@@ -684,27 +893,31 @@ constant_object_index :: proc(p: ^Program, value: Comptime_Value, index: u64) ->
 	size      := p.types[current].size
 	available := len(p.constant_objects[storage].bytes) - int(start)
 	if available < 0 || size != 0 && index >= u64(available / int(size)) do return {}, false
-	return constant_object_read_value(p, storage, start + u32(index) * size, element), true
+	result = constant_object_read_value(p, storage, start + u32(index) * size, element)
+	return result, result.kind != .Invalid
 }
 
 // Returns the element count of a slice, array, or `#simd` `Comptime_Value`.
-constant_object_length :: proc(p: ^Program, value: Comptime_Value) -> (length: u64, ok: bool) {
+constant_object_length :: proc(p: ^Program, value: Comptime_Value, unterminated: ^bool = nil) -> (length: u64, ok: bool) {
 	if value.kind == .Code_Arguments do return u64(value.int_val), true
+	t := &p.types[type_unwrap_distinct(p, value.type_id)]
+	if value.kind == .String && t.kind == .Cstring {
+		if end := strings.index_byte(value.str_val, 0); end >= 0 do return u64(end), true
+	}
 	if value.kind == .Bytes || value.kind == .String do return u64(len(value.str_val)), true
-	if value.kind == .Int && value.int_val == 0 && p.types[type_unwrap_distinct(p, value.type_id)].kind == .Slice do return 0, true
+	if value.kind == .Int && value.int_val == 0 && (t.kind == .Slice || t.kind == .Cstring) do return 0, true
 	if value.kind != .Object || value.object_id == 0 || value.object_id >= p.constant_object_count || value.type_id == TYPE_INVALID do return 0, false
-	cur := type_unwrap_distinct(p, value.type_id)
-	t   := &p.types[cur]
 	if t.kind == .Array || t.kind == .Simd do return u64(t.array_length), true
 	if t.kind == .Cstring {
-		text := constant_object_cstring(p, value) or_return
+		text := constant_object_cstring(p, value, unterminated = unterminated) or_return
 		return u64(len(text)), true
 	}
 	if t.kind == .Slice || t.kind == .String {
-		word  := slice_word_size(p, t)
-		bytes := p.constant_objects[value.object_id].bytes
-		if t.size < word || int(value.byte_offset) + int(t.size) > len(bytes) do return 0, false
-		length, _ = constant_object_get_scalar(bytes, value.byte_offset + t.size - word, word)
+		word := slice_word_size(p, t)
+		if t.size < word || !constant_object_span(len(p.constant_objects[value.object_id].bytes), value.byte_offset, t.size) do return 0, false
+		offset := value.byte_offset + t.size - word
+		if !constant_object_notes_ready(p, value.object_id, offset, word) do return 0, false
+		length, _ = constant_object_get_scalar(p.constant_objects[value.object_id].bytes, offset, word)
 		return length, true
 	}
 	return 0, false
@@ -712,10 +925,11 @@ constant_object_length :: proc(p: ^Program, value: Comptime_Value) -> (length: u
 
 // Iteratively serializes a `Constant_Object` graph (bytes + relocations) into `builder` for `#bake_arguments` mangling.
 // Uses a visited table so cycles and shared DAG nodes serialize deterministically with zero recursion.
-constant_object_append_contents :: proc(p: ^Program, builder: ^strings.Builder, value: Comptime_Value) {
-	if value.object_id == 0 || value.object_id >= p.constant_object_count || value.type_id == TYPE_INVALID do return
+constant_object_append_contents :: proc(p: ^Program, builder: ^strings.Builder, value: Comptime_Value) -> io.Error {
+	if value.object_id == 0 || value.object_id >= p.constant_object_count || value.type_id == TYPE_INVALID do return .Invalid_Argument
 	cur := type_unwrap_distinct(p, type_default_concrete(p, value.type_id))
 	ensure_type_layout(p, cur)
+	if p.table_full || p.parallel_abort do return .Out_Of_Memory
 	root_size := p.types[cur].size
 
 	Object_Visit :: struct {
@@ -738,28 +952,28 @@ constant_object_append_contents :: proc(p: ^Program, builder: ^strings.Builder, 
 		q_head += 1
 		obj    := &p.constant_objects[item.obj_id]
 		end    := min(item.start + item.length, u32(len(obj.bytes)))
-		_, _    = strings.builder_write_i64(builder, i64(end - item.start))
-		_       = strings.builder_write_byte(builder, '{')
+		_       = strings.builder_write_i64(builder, i64(end - item.start)) or_return
+		strings.builder_write_byte(builder, '{') or_return
 		if end > item.start {
-			_, _ = strings.builder_write_string(builder, string(obj.bytes[item.start:end]))
+			_ = strings.builder_write_string(builder, string(obj.bytes[item.start:end])) or_return
 		}
-		_ = strings.builder_write_byte(builder, '|')
+		strings.builder_write_byte(builder, '|') or_return
 
 		for ri in u32(0)..<obj.reloc_count {
 			rel := obj.relocs[ri]
 			if rel.offset < item.start || rel.offset >= end do continue
-			_, _ = strings.builder_write_i64(builder, i64(rel.offset - item.start))
-			_    = strings.builder_write_byte(builder, ':')
-			_, _ = strings.builder_write_i64(builder, i64(rel.kind))
-			_    = strings.builder_write_byte(builder, ':')
+			_ = strings.builder_write_i64(builder, i64(rel.offset - item.start)) or_return
+			strings.builder_write_byte(builder, ':') or_return
+			_ = strings.builder_write_i64(builder, i64(rel.kind)) or_return
+			strings.builder_write_byte(builder, ':') or_return
 			if rel.kind == .Object {
 				if rel.target < p.constant_object_count {
 					if file_id := p.constant_objects[rel.target].loaded_file; file_id != 0 {
-						_    = strings.builder_write_byte(builder, 'f')
-						_, _ = strings.builder_write_i64(builder, i64(file_id))
-						_    = strings.builder_write_byte(builder, '+')
-						_, _ = strings.builder_write_i64(builder, i64(rel.addend))
-						_    = strings.builder_write_byte(builder, ';')
+						strings.builder_write_byte(builder, 'f') or_return
+						_ = strings.builder_write_i64(builder, i64(file_id)) or_return
+						strings.builder_write_byte(builder, '+') or_return
+						_ = strings.builder_write_i64(builder, i64(rel.addend)) or_return
+						strings.builder_write_byte(builder, ';') or_return
 						continue
 					}
 				}
@@ -778,7 +992,7 @@ constant_object_append_contents :: proc(p: ^Program, builder: ^strings.Builder, 
 					if seen_count >= len(seen_slice) {
 						nc      := len(seen_slice) * 2
 						raw, ok := memory.arena_allocate_bytes_uninitialized(p.arena, nc * size_of(u32), align_of(u32))
-						if !ok do return
+						if !ok do return .Out_Of_Memory
 						grown := ([^]u32)(raw_data(raw))[:nc]
 
 						for si in 0..<seen_count do grown[si] = seen_slice[si]
@@ -790,7 +1004,7 @@ constant_object_append_contents :: proc(p: ^Program, builder: ^strings.Builder, 
 					if q_tail >= len(queue) {
 						nc      := len(queue) * 2
 						raw, ok := memory.arena_allocate_bytes_uninitialized(p.arena, nc * size_of(Object_Visit), align_of(Object_Visit))
-						if !ok do return
+						if !ok do return .Out_Of_Memory
 						grown := ([^]Object_Visit)(raw_data(raw))[:nc]
 
 						for qi in 0..<q_tail do grown[qi] = queue[qi]
@@ -801,29 +1015,31 @@ constant_object_append_contents :: proc(p: ^Program, builder: ^strings.Builder, 
 					queue[q_tail] = Object_Visit {obj_id = rel.target, start = 0, length = tlen}
 					q_tail       += 1
 				}
-				_, _ = strings.builder_write_i64(builder, i64(mapped))
-				_    = strings.builder_write_byte(builder, '+')
-				_, _ = strings.builder_write_i64(builder, i64(rel.addend))
+				_ = strings.builder_write_i64(builder, i64(mapped)) or_return
+				strings.builder_write_byte(builder, '+') or_return
+				_ = strings.builder_write_i64(builder, i64(rel.addend)) or_return
 			} else {
-				_, _ = strings.builder_write_i64(builder, i64(rel.target))
-				_    = strings.builder_write_byte(builder, '+')
-				_, _ = strings.builder_write_i64(builder, i64(rel.addend))
+				_ = strings.builder_write_i64(builder, i64(rel.target)) or_return
+				strings.builder_write_byte(builder, '+') or_return
+				_ = strings.builder_write_i64(builder, i64(rel.addend)) or_return
 			}
-			_ = strings.builder_write_byte(builder, ';')
+			strings.builder_write_byte(builder, ';') or_return
 		}
 
-		_ = strings.builder_write_byte(builder, '}')
+		strings.builder_write_byte(builder, '}') or_return
 	}
+
+	return .None
 }
 
 // Structural equality of two `.Object` `Comptime_Value`s for `#bake_arguments` deduplication.
-constant_objects_equal :: proc(p: ^Program, a: Comptime_Value, b: Comptime_Value) -> bool {
+constant_objects_equal :: proc(p: ^Program, a: Comptime_Value, b: Comptime_Value) -> (bool, io.Error) {
 	if a.object_id == b.object_id && a.byte_offset == b.byte_offset do return true
 	mark := memory.arena_mark(p.arena)
 	defer memory.arena_reset(p.arena, mark)
 	left\  _builder := strings.builder_make(0, memory.arena_allocator(p.arena))
 	right\ _builder := strings.builder_make(0, memory.arena_allocator(p.arena))
-	constant_object_append_contents(p, &left_builder, a)
-	constant_object_append_contents(p, &right_builder, b)
+	constant_object_append_contents(p, &left_builder, a) or_return
+	constant_object_append_contents(p, &right_builder, b) or_return
 	return strings.to_string(&left_builder) == strings.to_string(&right_builder)
 }

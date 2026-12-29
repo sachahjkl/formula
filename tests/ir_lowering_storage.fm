@@ -1,0 +1,294 @@
+#module ir_lowering_storage
+
+#import "formula:backend/amd64"
+#import "formula:checker"
+#import "formula:ir"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+@(test)
+column_address_storage :: proc(test: ^testing.T) {
+	buffer: [8192]u64
+	bytes := memory.slice_to_bytes(buffer[:])
+	program: checker.Program
+	slice := checker.Type_Info {kind = .Slice, is_soa = true, field_count = 2}
+
+	for budget in [0, 3 * size_of(ir.Value_Id), len(bytes)] {
+		arena        := memory.arena_make(bytes)
+		function     := ir.ir_function_init(&arena, 0, 0, false)
+		lower        := ir.Lowerer {arena = &arena, program = &program, function = &function}
+		entry, added := ir.lower_block_new(&lower)
+		if !testing.expect(test, added) do return
+		lower.current_block = entry
+		arena.buffer        = bytes[:min(len(bytes), arena.used + budget)]
+		columns := ir.lower_soa_columns(&lower, 0, &slice)
+		if budget == len(bytes) {
+			testing.expect(test, lower.failure.reason == .None && columns != nil)
+		} else {
+			testing.expect(test, lower.failure.reason == .Storage && columns == nil, "Reject an incomplete column list")
+		}
+	}
+}
+
+SOURCE :: `
+stop_after_loop :: proc() -> ! { for {} }
+stop_expanded :: proc() -> ! #expand { for {} }
+stop_in_expansion :: proc() -> ! { stop_expanded() }
+stop_with_dead_return :: proc() -> ! { for {}; return }
+
+walk_range :: proc() {
+	for index in 0..<3 {
+		_ = index
+	}
+}
+
+Pair :: proc [..](int) -> (int, int)
+
+pair_values :: proc(value: int) -> (int, int) {
+	return value, value
+}
+
+make_pair :: proc() -> Pair {
+	return pair_values
+}
+
+Words :: struct { low, high: int }
+
+add_words :: proc(input: Words) -> int {
+	local := input
+	return local.low + local.high
+}
+
+increment :: proc(value: int) -> int { return value + 1 }
+caller :: proc(value: int) -> int { return increment(value) }
+outer :: proc(value: int) -> int { return caller(value) }
+`
+
+@(test)
+lowering_storage :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the compiler arena") do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created, "Create the compiler program") do return
+	defer checker.program_destroy(&program)
+	machine        := amd64.machine_make(.X86_64)
+	program.machine = &machine
+	program.target_os = "Linux"
+	if !testing.expect(test, checker.load_program(&program, "tests/fixtures/checked_namespace", SOURCE) && checker.check_program(&program), checker.program_error_text(&program, false)) do return
+	program.codegen_mode = .Image
+	work, allocated     := os.arena_reserve(1 << 24)
+	if !testing.expect(test, allocated, "Reserve the lowering arena") do return
+	defer os.arena_release(work)
+	view   := checker.semantic_view(&program, checker.File_Id(0))
+	symbol := checker.semantic_module_symbol(view, "walk_range")
+	if !testing.expect(test, symbol != 0, "Find the checked range loop") do return
+	check_loop_stack(test, &program, &work, symbol)
+	target := checker.semantic_module_symbol(view, "pair_values")
+	if !testing.expect(test, target != 0, "Find the adapter target") do return
+	check_inline_storage(test, &program, &work, target)
+	words := checker.semantic_module_symbol(view, "add_words")
+	if !testing.expect(test, words != 0) do return
+	check_promotion_cache(test, &program, words)
+	increment := checker.semantic_module_symbol(view, "increment")
+	caller    := checker.semantic_module_symbol(view, "caller")
+	outer     := checker.semantic_module_symbol(view, "outer")
+	if !testing.expect(test, increment != 0 && caller != 0 && outer != 0) do return
+	check_inline_budget(test, &program, caller, increment)
+	check_inline_budget(test, &program, outer, caller)
+	check_inline_publication(test, &program, increment)
+
+	for name in string.["stop_after_loop", "stop_in_expansion", "stop_with_dead_return"] {
+		stop := checker.semantic_module_symbol(view, name)
+		if !testing.expect(test, stop != 0, name) do return
+		function, failure := ir.lower_procedure(&work, &program, stop)
+		if !testing.expect(test, failure.reason == .None, name) do return
+		testing.expect(test, ir.ir_next_operation(&function, .Return) == function.value_count, name)
+		testing.expect(test, ir.ir_next_operation(&function, .Trap) < function.value_count, name)
+	}
+
+	for index in u32(1)..<program.symbol_count {
+		info := &program.symbols[index]
+		if info.kind != .Proc do continue
+		identifier := info.kind_data.procedure.closure_info_id
+		if identifier == 0 do continue
+		closure := &program.closures[identifier - 1]
+		if closure.is_thunk && closure.thunk_target_sym == target {
+			check_adapter(test, &program, &work, index)
+			return
+		}
+	}
+
+	testing.expect(test, false, "Find the closure adapter for pair_values")
+}
+
+// The same caller once kept a call with an empty cache and inlined it with a populated cache.
+check_inline_budget :: proc(test: ^testing.T, program: ^checker.Program, caller, callee: u32) {
+	storage: [8192]u64       = ---
+	cache_storage: [8192]u64 = ---
+	cache := ir.Inline_Cache {arena = memory.arena_make(memory.slice_to_bytes(cache_storage[:]))}
+
+	for attempt in 0..<4 {
+		work := memory.arena_make(memory.slice_to_bytes(storage[:]))
+		if attempt == 2 && !testing.expect(test, ir.inline_form(&cache, program, callee, true, &work) != nil) do return
+		function, failure := ir.lower_procedure(&work, program, caller)
+		if !testing.expect(test, failure.reason == .None) do return
+		if attempt < 3 do work.buffer = work.buffer[:work.used + 1024]
+		// Retry with the same caller budget after lifting only the private preparation limit.
+		limit := program.scratch_limit
+		if attempt == 0 do program.scratch_limit = 1024
+		accepted := ir.optimize_release(&function, program, false, &cache)
+		program.scratch_limit = limit
+		if attempt == 0 {
+			testing.expect(test, !accepted, "Incomplete preparation must fail without publishing a refusal")
+			if !testing.expect(test, cache.base != nil && cache.deep != nil) do return
+			testing.expect_value(test, cache.base[callee].load(.Acquire), u64(0))
+			testing.expect_value(test, cache.deep[callee].load(.Acquire), u64(0))
+		} else {
+			if !testing.expect(test, accepted, "Inline with either a private or a published form") do return
+			testing.expect_value(test, ir.ir_next_operation(&function, .Call), function.value_count)
+			testing.expect(test, ir.ir_next_operation(&function, .Add) < function.value_count)
+		}
+	}
+}
+
+check_inline_publication :: proc(test: ^testing.T, program: ^checker.Program, symbol: u32) {
+	storage: [8192]u64       = ---
+	cache_storage: [8192]u64 = ---
+	work   := memory.arena_make(memory.slice_to_bytes(storage[:]))
+	buffer := memory.slice_to_bytes(cache_storage[:])
+	cache  := ir.Inline_Cache {arena = memory.arena_make(buffer)}
+	if !testing.expect(test, ir.inline_form(&cache, program, symbol, false, &work) != nil) do return
+	required := cache.arena.used
+	cache     = {arena = memory.arena_make(buffer)}
+	if !testing.expect(test, ir.inline_cache_tables_make(&cache, &cache.arena, program.symbol_count)) do return
+	tables := cache.arena.used
+	cache.arena.buffer = buffer[:required - 1]
+	testing.expect(test, ir.inline_form(&cache, program, symbol, false, &work) == nil)
+	testing.expect_value(test, cache.arena.used, tables)
+	testing.expect_value(test, cache.base[symbol].load(.Acquire), u64(0))
+	cache.arena.buffer = buffer[:required]
+	testing.expect(test, ir.inline_form(&cache, program, symbol, false, &work) != nil, "Retry after a short publication")
+}
+
+// Workers share the forms, but each worker has its own scratch arena.
+check_inline_storage :: proc(test: ^testing.T, program: ^checker.Program, work: ^memory.Arena, symbol: u32) {
+	empty := memory.arena_make(nil)
+	cache_storage: [8192]u64
+	cache := ir.Inline_Cache {arena = memory.arena_make(memory.slice_to_bytes(cache_storage[:]))}
+	first := ir.inline_form(&cache, program, symbol, true, &empty)
+	testing.expect(test, first == nil, "Do not publish an exhausted worker's refusal")
+	if !testing.expect(test, cache.base != nil && cache.deep != nil, "Allocate both tables of forms") do return
+	testing.expect_value(test, cache.base[symbol].load(.Acquire), u64(0))
+	testing.expect_value(test, cache.deep[symbol].load(.Acquire), u64(0))
+	form := ir.inline_form(&cache, program, symbol, true, work)
+	if !testing.expect(test, form != nil && !form.refused && form.function.value_count != 0, "Prepare the same callee with enough space") do return
+	testing.expect(test, ir.inline_form(&cache, program, symbol, true, &empty) == form, "Read the successful form without scratch storage")
+}
+
+// A worker can lower the copy and remove dead code without enough room for promotion.
+check_promotion_cache :: proc(test: ^testing.T, program: ^checker.Program, symbol: u32) {
+	storage: [8192]u64 = ---
+	buffer := memory.slice_to_bytes(storage[:])
+	arena  := memory.arena_make(buffer)
+	function, failure := ir.lower_procedure(&arena, program, symbol)
+	if !testing.expect(test, failure.reason == .None && ir.ir_next_operation(&function, .Store) < function.value_count, "Lower the stores of the 16-byte copy") do return
+	_ = ir.opt_debug_checks_remove(&function)
+	slots: [ir.SROA_MAX_SLOTS]ir.Value_Id
+	ids, prepared := ir.sroa_prepare_slots(&function, &slots)
+	if !testing.expect(test, prepared && len(ids) != 0) do return
+	limit := arena.used + int(function.value_count) * 5 + 8
+	cache_storage: [8192]u64 = ---
+	cache       := ir.Inline_Cache {arena = memory.arena_make(memory.slice_to_bytes(cache_storage[:]))}
+	arena        = memory.arena_make(buffer)
+	arena.buffer = buffer[:limit]
+	first       := ir.inline_form(&cache, program, symbol, true, &arena)
+	testing.expect(test, first == nil, "Do not publish an unpromoted form from a short arena")
+	if !testing.expect(test, cache.base != nil && cache.deep != nil) do return
+	testing.expect_value(test, cache.base[symbol].load(.Acquire), u64(0))
+	testing.expect_value(test, cache.deep[symbol].load(.Acquire), u64(0))
+	arena.buffer = buffer
+	complete    := ir.inline_form(&cache, program, symbol, true, &arena)
+	if !testing.expect(test, complete != nil && !complete.refused) do return
+	testing.expect_value(test, ir.ir_next_operation(&complete.function, .Store), complete.function.value_count)
+	arena.buffer = buffer[:limit]
+	testing.expect(test, ir.inline_form(&cache, program, symbol, true, &arena) == complete)
+}
+
+check_loop_stack :: proc(test: ^testing.T, program: ^checker.Program, work: ^memory.Arena, symbol: u32) {
+	info   := &program.symbols[symbol]
+	locals := info.kind_data.procedure
+	body   := program.files[info.file_index].ast.nodes[info.decl_node].c
+
+	for enough in bool.[false, true] {
+		mark := memory.arena_mark(work)
+		defer memory.arena_reset(work, mark)
+		function       := ir.ir_function_init(work, symbol, info.type_id, info.uses_context)
+		lower, created := ir.lowerer_make(work, program, &function, info.file_index, symbol, info.type_id, false, 0, locals.first_local, locals.local_count)
+		if !testing.expect(test, created, "Create the range lowerer") do return
+		entry, added := ir.lower_block_new(&lower)
+		if !testing.expect(test, added, "Create the entry block") do return
+		lower.current_block = entry
+		ir.lower_seal_block(&lower, entry)
+
+		for index in u32(0)..<locals.local_count {
+			ir.lower_classify_local(&lower, index, &program.locals[locals.first_local + index])
+		}
+
+		// Isolate the stack growth from the other allocations of the range loop.
+		parent: [1]ir.Loop_Target
+		growth: [2]ir.Loop_Target
+		bytes       := memory.slice_to_bytes(growth[:])
+		budget      := len(bytes) if enough else len(bytes) - 1
+		stack_arena := memory.arena_make(bytes[:budget])
+		lower.loops  = collections.stack_make(parent[:], memory.fixed_arena_allocator(&stack_arena))
+		if !testing.expect(test, collections.stack_push(&lower.loops, ir.Loop_Target { continue_block = ir.NO_BLOCK, label = "parent" })) do return
+		ir.lower_stmt(&lower, body)
+		testing.expect_value(test, lower.loops.count, u32(1))
+		testing.expect_value(test, lower.loops.items[0].label, "parent")
+		if enough {
+			testing.expect(test, lower.failure.reason == .None, "Lower the loop with room for its frame")
+			testing.expect_value(test, lower.loops.capacity, u32(2))
+		} else {
+			testing.expect(test, lower.failure.reason == .Storage, "Reject the missing loop frame")
+			testing.expect_value(test, lower.loops.capacity, u32(1))
+			testing.expect_value(test, stack_arena.used, 0)
+			first := lower.failure
+			ir.lower_reject(&lower, body)
+			testing.expect_value(test, lower.failure.reason, first.reason)
+			testing.expect_value(test, lower.failure.node, first.node)
+			testing.expect_value(test, lower.failure.place.line, first.place.line)
+		}
+	}
+}
+
+check_adapter :: proc(test: ^testing.T, program: ^checker.Program, work: ^memory.Arena, symbol: u32) {
+	mark := memory.arena_mark(work)
+	whole, failure := ir.lower_procedure(work, program, symbol)
+	if !testing.expect(test, failure.reason == .None && whole.return_slot != ir.NO_VALUE && whole.value_count > 1, "Lower the indirect return") do return
+	count    := whole.value_count
+	required := work.used
+	memory.arena_reset(work, mark)
+
+	for budget in required - 1..=required {
+		arena := memory.arena_make(work.buffer[mark.used:budget])
+		function, refusal := ir.lower_procedure(&arena, program, symbol)
+		if budget < required {
+			testing.expect(test, refusal.reason == .Storage && function.value_count == 0 && function.block_count == 0, "Reject a short adapter arena")
+		} else {
+			testing.expect(test, refusal.reason == .None && function.value_count == count, "Accept the exact arena budget")
+		}
+	}
+
+	for limit in u32(1)..=count {
+		function, refusal := ir.lower_procedure(work, program, symbol, limit)
+		if limit < count {
+			testing.expect(test, refusal.reason == .Value_Limit && function.value_count == 0 && function.block_count == 0, "Reject an incomplete adapter")
+		} else {
+			testing.expect(test, refusal.reason == .None && function.value_count == count, "Accept the exact value budget")
+		}
+		memory.arena_reset(work, mark)
+	}
+}

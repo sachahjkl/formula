@@ -37,10 +37,6 @@ Allocation_Fault :: struct {
 	compiler: Source_Place, // the line of the verifier that found it
 }
 
-// A use of a value in a block of the allocation: the bit marks a use by a phi, at the end of the block.
-@(private = "file")
-VERIFY_USE_AT_END :: u32(1) << 31
-
 @(private = "file")
 verify_fault :: proc(rule: Allocation_Rule, value: ir.Value_Id, other: ir.Value_Id, register: u8, float: bool, place := #caller_location) -> Allocation_Fault {
 	return Allocation_Fault {.rule, .value, .other, .register, .float, compiler = place}
@@ -122,11 +118,12 @@ allocation_verify :: proc(function: ^ir.Ir_Function, alloc: ^Register_Allocation
 	registers   := &machine.registers
 	value_count := function.value_count
 	block_count := function.block_count
-	raw_order, order_ok := memory.arena_allocate_bytes(arena, int(block_count + 1), 1)
-	raw_definitions, definitions_ok := memory.arena_allocate_bytes_uninitialized(arena, int(value_count + 1) * size_of(ir.Block_Id), align_of(ir.Block_Id))
+	if #unlikely(block_count > RA_USE_AT_END) do return {}, false
+	raw_order, order_ok := memory.arena_allocate_bytes(arena, (int(block_count) + 1), 1)
+	raw_definitions, definitions_ok := memory.arena_allocate_bytes_uninitialized(arena, (int(value_count) + 1) * size_of(ir.Block_Id), align_of(ir.Block_Id))
 	if !order_ok || !definitions_ok do return {}, false
-	in_order    := ([^]bool)(raw_data(raw_order))[:block_count + 1]
-	definitions := ([^]ir.Block_Id)(raw_data(raw_definitions))[:value_count + 1]
+	in_order    := ([^]bool)(raw_data(raw_order))[:int(block_count) + 1]
+	definitions := ([^]ir.Block_Id)(raw_data(raw_definitions))[:int(value_count) + 1]
 
 	for value in u32(0)..<value_count do definitions[value] = ir.NO_BLOCK
 
@@ -182,27 +179,24 @@ allocation_verify :: proc(function: ^ir.Ir_Function, alloc: ^Register_Allocation
 	// The uses of each value in a register, grouped by value: the block of a use, or the block at the end of which a phi
 	// reads it, the predecessor of its operand. The first pass counts, the second writes.
 	operand_storage: [ir.IR_MAX_OPERANDS]ir.Value_Id = ---
-	operands := ir.ir_operand_buffer(function, &operand_storage)
+	operands := ir.ir_operand_buffer(function, &operand_storage) or_return
 	defer ir.ir_operand_buffer_end(function)
-	raw_starts, starts_ok := memory.arena_allocate_bytes(arena, int(value_count + 2) * size_of(u32), align_of(u32))
-	if !starts_ok do return {}, false
-	use_starts := ([^]u32)(raw_data(raw_starts))[:value_count + 2]
+	// A repeated operand contributes a use each time. The total can exceed the range of a value ID.
+	use_starts := memory.arena_allocate_slice(arena, int, int(value_count) + 1) or_return
+	cursor     := use_starts[1:]
 	uses: []u32
 
 	for pass in 0..<2 {
 		if pass == 1 {
-			// The counts become the starts, and each start moves past its uses as the pass writes them.
-			total := u32(0)
+			// Each cursor finishes at the start of the next range. The first start stays zero.
+			total := 0
 
-			for value in u32(0)..=value_count {
-				count := use_starts[value]
-				use_starts[value] = total
-				total += count
+			for count, value in cursor {
+				cursor[value] = total
+				total        += count
 			}
 
-			raw_uses, uses_ok := memory.arena_allocate_bytes_uninitialized(arena, int(total + 1) * size_of(u32), align_of(u32))
-			if !uses_ok do return {}, false
-			uses = ([^]u32)(raw_data(raw_uses))[:total + 1]
+			uses = memory.arena_allocate_slice_uninitialized(arena, u32, total) or_return
 		}
 
 		for order_index in u32(0)..<alloc.block_order_count {
@@ -228,8 +222,8 @@ allocation_verify :: proc(function: ^ir.Ir_Function, alloc: ^Register_Allocation
 							return verify_fault(.Undefined, used, value, 0, false), true
 						}
 						if !verify_holds_register(function, alloc, used) do continue
-						if pass == 1 do uses[use_starts[used]] = u32(predecessor) | VERIFY_USE_AT_END
-						use_starts[used] += 1
+						if pass == 1 do uses[cursor[used]] = u32(predecessor) | RA_USE_AT_END
+						cursor[used] += 1
 					}
 
 					continue
@@ -242,37 +236,33 @@ allocation_verify :: proc(function: ^ir.Ir_Function, alloc: ^Register_Allocation
 						return verify_fault(.Undefined, used, value, 0, false), true
 					}
 					if !verify_holds_register(function, alloc, used) do continue
-					if pass == 1 do uses[use_starts[used]] = u32(block)
-					use_starts[used] += 1
+					if pass == 1 do uses[cursor[used]] = u32(block)
+					cursor[used] += 1
 				}
 			}
 		}
 	}
 
-	// Each start now holds the end of its uses: the uses of `value` run from its start to the next start.
-	for value := value_count + 1; value > 0; value -= 1 do use_starts[value] = use_starts[value - 1]
-
-	use_starts[0] = 0
 	return verify_liveness(function, alloc, convention, machine, arena, definitions, in_order, use_starts, uses, operands)
 }
 
 // Computes the values in registers that are live at the end of each block, by a walk up from each use to the definition
 // of its value, then walks each block up from its end and checks the rules of the values live at each point.
 @(private = "file")
-verify_liveness :: proc(function: ^ir.Ir_Function, alloc: ^Register_Allocation, convention: ^Register_Convention, machine: ^Machine, arena: ^memory.Arena, definitions: []ir.Block_Id, in_order: []bool, use_starts: []u32, uses: []u32, operands: [^]ir.Value_Id) -> (fault: Allocation_Fault, ok: bool) #no_bounds_check {
+verify_liveness :: proc(function: ^ir.Ir_Function, alloc: ^Register_Allocation, convention: ^Register_Convention, machine: ^Machine, arena: ^memory.Arena, definitions: []ir.Block_Id, in_order: []bool, use_starts: []int, uses: []u32, operands: [^]ir.Value_Id) -> (fault: Allocation_Fault, ok: bool) #no_bounds_check {
 	registers       := &machine.registers
 	value_count     := function.value_count
 	block_count     := function.block_count
-	raw_in, in_ok   := memory.arena_allocate_bytes(arena, int(block_count + 1) * size_of(u32), align_of(u32))
-	raw_out, out_ok := memory.arena_allocate_bytes(arena, int(block_count + 1) * size_of(u32), align_of(u32))
-	raw_stack, stack_ok := memory.arena_allocate_bytes_uninitialized(arena, int(block_count + 1) * size_of(ir.Block_Id), align_of(ir.Block_Id))
-	raw_ends, ends_ok   := memory.arena_allocate_bytes(arena, int(block_count + 2) * size_of(u32), align_of(u32))
+	raw_in, in_ok   := memory.arena_allocate_bytes(arena, (int(block_count) + 1) * size_of(u32), align_of(u32))
+	raw_out, out_ok := memory.arena_allocate_bytes(arena, (int(block_count) + 1) * size_of(u32), align_of(u32))
+	raw_stack, stack_ok := memory.arena_allocate_bytes_uninitialized(arena, (int(block_count) + 1) * size_of(ir.Block_Id), align_of(ir.Block_Id))
+	raw_ends, ends_ok   := memory.arena_allocate_bytes(arena, (int(block_count) + 1) * size_of(u32), align_of(u32))
 	if !in_ok || !out_ok || !stack_ok || !ends_ok do return {}, false
 	// The value plus one that is live into, or out of, each block: a walk marks each block once for each value.
-	marked_in  := ([^]u32)(raw_data(raw_in))[:block_count + 1]
-	marked_out := ([^]u32)(raw_data(raw_out))[:block_count + 1]
-	stack      := ([^]ir.Block_Id)(raw_data(raw_stack))[:block_count + 1]
-	end_starts := ([^]u32)(raw_data(raw_ends))[:block_count + 2]
+	marked_in  := ([^]u32)(raw_data(raw_in))[:int(block_count) + 1]
+	marked_out := ([^]u32)(raw_data(raw_out))[:int(block_count) + 1]
+	stack      := ([^]ir.Block_Id)(raw_data(raw_stack))[:int(block_count) + 1]
+	end_starts := ([^]u32)(raw_data(raw_ends))[:int(block_count) + 1]
 	// The pairs of a block and a value live at its end, in the order of the walks.
 	pairs := ir.U32_List {}
 
@@ -283,11 +273,11 @@ verify_liveness :: proc(function: ^ir.Ir_Function, alloc: ^Register_Allocation, 
 		top        := 0
 
 		for index in use_starts[value]..<use_starts[value + 1] {
-			block := ir.Block_Id(uses[index] &~ VERIFY_USE_AT_END)
-			if (uses[index] & VERIFY_USE_AT_END) != 0 && marked_out[block] != mark {
+			block := ir.Block_Id(uses[index] &~ RA_USE_AT_END)
+			if (uses[index] & RA_USE_AT_END) != 0 && marked_out[block] != mark {
 				marked_out[block] = mark
-				ir.u32_list_push(arena, &pairs, u32(block))
-				ir.u32_list_push(arena, &pairs, value)
+				ir.u32_list_push(arena, &pairs, u32(block)) or_return
+				ir.u32_list_push(arena, &pairs, value) or_return
 			}
 			if block != definition && marked_in[block] != mark {
 				marked_in[block] = mark
@@ -305,8 +295,8 @@ verify_liveness :: proc(function: ^ir.Ir_Function, alloc: ^Register_Allocation, 
 				if !in_order[predecessor] do continue
 				if marked_out[predecessor] != mark {
 					marked_out[predecessor] = mark
-					ir.u32_list_push(arena, &pairs, u32(predecessor))
-					ir.u32_list_push(arena, &pairs, value)
+					ir.u32_list_push(arena, &pairs, u32(predecessor)) or_return
+					ir.u32_list_push(arena, &pairs, value) or_return
 				}
 				if predecessor != definition && marked_in[predecessor] != mark {
 					marked_in[predecessor] = mark
@@ -319,10 +309,10 @@ verify_liveness :: proc(function: ^ir.Ir_Function, alloc: ^Register_Allocation, 
 
 	// The values live at the end of each block, grouped by block.
 	pair_count := pairs.count / 2
-	raw_ending, ending_ok := memory.arena_allocate_bytes_uninitialized(arena, int(pair_count + 1) * size_of(ir.Value_Id), align_of(ir.Value_Id))
-	raw_live, live_ok     := memory.arena_allocate_bytes(arena, int(value_count + 1), 1)
+	raw_ending, ending_ok := memory.arena_allocate_bytes_uninitialized(arena, (int(pair_count) + 1) * size_of(ir.Value_Id), align_of(ir.Value_Id))
+	raw_live, live_ok     := memory.arena_allocate_bytes(arena, (int(value_count) + 1), 1)
 	if !ending_ok || !live_ok do return {}, false
-	ending := ([^]ir.Value_Id)(raw_data(raw_ending))[:pair_count + 1]
+	ending := ([^]ir.Value_Id)(raw_data(raw_ending))[:int(pair_count) + 1]
 
 	for pair in u32(0)..<pair_count do end_starts[pairs.items[2 * pair] + 1] += 1
 
@@ -338,7 +328,7 @@ verify_liveness :: proc(function: ^ir.Ir_Function, alloc: ^Register_Allocation, 
 
 	end_starts[0] = 0
 
-	walk := Verify_Walk {.function, .alloc, live = ([^]bool)(raw_data(raw_live))[:value_count + 1]}
+	walk := Verify_Walk {.function, .alloc, live = ([^]bool)(raw_data(raw_live))[:int(value_count) + 1]}
 
 	for register in 0..<REGISTER_LIMIT {
 		walk.general[register] = ir.NO_VALUE

@@ -35,6 +35,20 @@ Keep punctuation forms such as `.{...}` intact.
 
 Separate procedures and the statements around a loop with a blank line.
 Keep comments and attributes with their subject. Do not pad block edges.
+The test runner attaches caret lines and expected notes to the preceding diagnostic.
+Use the same comment rules when grouping statements. Insert the blank line after the last continuation.
+An ordinary comment after the diagnostic still belongs to the next statement.
+A caret or explicit column tests byte positions. Copy the source line and
+its caret lines verbatim, including tabs and line endings. For a relative
+line number, keep the interval through the target intact so the distance
+cannot change. Use the runner's annotation parser on existing comment gaps.
+Use the original bytes for lexing, comment grouping and annotation positions.
+Only LF ends a source line or a line comment. A bare CR counts as one byte
+in a column. Outside protected lines, treat CR as horizontal whitespace
+around tokens and comments. Keep a bare CR inside a comment body.
+If trailing whitespace is kept, do not absorb a bare CR into the line ending.
+Protect each affected line through its LF or the end of the file.
+Keep spacing at group boundaries and alignment outside protected lines.
 An array comprehension is an expression, not a loop statement.
 
 Formatting must preserve tokens, comments and literal contents. A second

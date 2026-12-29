@@ -1,0 +1,1133 @@
+#module closure_transfer_storage
+
+#import "formula:checker"
+#import "formula:trace"
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+@(test)
+rejected_cleanup_needs_storage :: proc(test: ^testing.T) {
+	buffer: [1]u8
+	arena   := memory.arena_make(buffer[:])
+	program := checker.Program {arena = &arena, codegen_mode = .Static_Data}
+	body    := checker.Body_Checker {program = &program}
+	action  := checker.Closure_Defer_Recording {owner = &body, cleanup = true, steps = {allocator = memory.arena_allocator(&arena)}}
+	body.closure_defer_recording = &action
+	before := checker.closure_checkpoint(&body)
+	body.reported_dependency_failures += 1
+	testing.expect(test, checker.closure_finish_check(&body, 0, before))
+	testing.expect(test, action.rejected == 1 && action.steps.count == 0)
+	testing.expect(test, program.static_storage_refusal != "" && checker.closure_transfer_refused(&body))
+	testing.expect(test, !checker.closure_records_procedure(&body))
+}
+
+@(test)
+fixed_column_storage :: proc(test: ^testing.T) {
+	types := [4]checker.Type_Info {{}, {kind = .Closure, size = 16},
+		{kind = .Struct, size = 32, field_count = 2},
+		{kind = .Array, is_soa = true, array_length = 3, element_type = 2, first_field = 2, field_count = 2}}
+	fields := [4]checker.Field_Info {{type_id = 1}, {type_id = 1, offset = 16}, {type_id = 1}, {type_id = 1}}
+	first  := checker.Closure_Copy {local = 0}
+	second := checker.Closure_Copy {local = 16, next = &first}
+	buffer: [512]u64
+	bytes := memory.slice_to_bytes(buffer[:])
+
+	for tiled in [false, true] {
+		types[3].is_aosoa = tiled
+		fields[3].offset  = 64 if tiled else 48
+		complete, refused: bool
+
+		for limit := 64; limit <= len(bytes); limit += 32 {
+			arena   := memory.arena_make(bytes[:limit])
+			scratch := memory.growing_arena_make(memory.arena_allocator(&arena), limit)
+			defer memory.growing_arena_destroy(&scratch)
+			program := checker.Program {types = types[:], type_count = 4, fields = fields[:], field_count = 4, parallel_mode = true}
+			body    := checker.Body_Checker {program = &program, closure_scratch = &scratch}
+			result  := checker.closure_literal_entry_value(&body, {}, {storage = &second}, {type_id = 2, column_array = 3, count = 3})
+			if program.parallel_abort {
+				refused = true
+				if !testing.expect(test, result.storage == nil && second.next == &first) do return
+				continue
+			}
+			complete = checker.closure_field_captures(result.storage, fields[3].offset + 32) &&
+			checker.closure_field_captures(result.storage, 32)
+			break
+		}
+
+		testing.expect(test, refused && complete)
+	}
+}
+
+@(test)
+column_literal_storage :: proc(test: ^testing.T) {
+	nodes := [2]parser.Ast_Node {{kind = .Expr_Ident}, {kind = .Expr_Ident, next = parser.NO_NODE}}
+	file  := checker.Source_File {ast = {nodes = nodes[:]}}
+	files := [1]^checker.Source_File {&file}
+	types := [3]checker.Type_Info {{}, {kind = .Struct, size = 16}, {kind = .Slice, is_soa = true, element_type = 1}}
+	buffer: [1]checker.Closure_Column_Literal
+	bytes := memory.slice_to_bytes(buffer[:])
+
+	for enough in [true, false] {
+		arena := memory.arena_make(bytes[:len(bytes) - int(!enough)])
+		diagnostics: [2]trace.Diagnostic
+		program := checker.Program {arena = &arena, files = files[:], file_count = 1, diagnostics = diagnostics[:],
+			types = types[:], type_count = 3}
+		states := [1]checker.Compound_State {{type_id = 2, form = .Array, value_kind = .Element,
+				value = parser.NO_NODE, next_element = 1, pos_idx = 1}}
+		body := checker.Body_Checker {program = &program, compound_states = {items = raw_data(states[:]), count = 1, capacity = 1}}
+		_, _, descend, _ := checker.check_compound_resume(&body, {is_compound = true, state = 1}, 1)
+		if enough {
+			testing.expect(test, descend && states[0].first_column_capture != nil && arena.used == len(bytes))
+		} else {
+			testing.expect(test, !descend && states[0].first_column_capture == nil)
+			_ = terminal_refusal(test, &program)
+		}
+	}
+}
+
+@(test)
+column_view_storage :: proc(test: ^testing.T) {
+	types  := [2]checker.Type_Info {{}, {kind = .Closure, size = 16}}
+	fields := [1]checker.Field_Info {{type_id = 1}}
+	array  := checker.Type_Info {kind = .Array, is_soa = true, array_length = 2, field_count = 1}
+	place  := checker.Closure_Copy {local = 0}
+	buffer: [6]checker.Closure_Copy
+	nodes := [1]parser.Ast_Node {{kind = .Expr_Slice, b = parser.NO_NODE, c = parser.NO_NODE}}
+	file  := checker.Source_File {ast = {nodes = nodes[:]}}
+	files := [1]^checker.Source_File {&file}
+
+	for node in [parser.NO_NODE, u32(0)] {
+		complete := false
+
+		for count in 0..=len(buffer) {
+			arena := memory.arena_make(memory.slice_to_bytes(buffer[:count]))
+			program := checker.Program {arena = &arena, types = types[:], type_count = 2, fields = fields[:],
+				field_count = 1, local_count = 1, files = files[:], codegen_mode = .Static_Data}
+			body   := checker.Body_Checker {program = &program}
+			result := checker.closure_column_view(&body, &array, &place, node)
+			if checker.closure_transfer_refused(&body) {
+				testing.expect(test, result == nil, "A refused length cannot expose a partial descriptor")
+				continue
+			}
+			complete = result != nil && result.next != nil && result.header.view.length == 2
+			break
+		}
+
+		testing.expect(test, complete)
+	}
+}
+
+slot_order_source :: `#module app
+Callback :: proc [..]() -> int
+
+value :: proc(first, second: ^Callback, again: bool) -> Callback {
+	if again do return value(second, first, false)
+	return first^
+}
+
+address :: proc(first, second: ^Callback, again: bool) -> ^Callback {
+	if again do return address(second, first, false)
+	return first
+}
+
+neighbor :: proc(first, second: ^Callback, again: bool) -> Callback {
+	if again do return neighbor(second, first, false)
+	return first[1]
+}
+
+pass :: proc(address: ^Callback) -> ^Callback { return address }
+
+forwarded_neighbor :: proc(first, second: ^Callback, again: bool) -> Callback {
+	if again do return forwarded_neighbor(second, first, false)
+	return pass(first)[1]
+}
+
+indirect :: proc(first, second: ^^Callback, again: bool) -> Callback {
+	if again do return indirect(second, first, false)
+	return first^^
+}
+`
+
+@(test)
+only_exact_callback_slots_can_change_order :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(64 << 20)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	files := checker.Source_Override.[{path = "app/main.fm", source = slot_order_source}]
+	table := checker.Source_Table {files = files[:]}
+	program.thread_count = 1
+	if !testing.expect(test, checker.source_table_bind(&program, &table)) do return
+	if !testing.expect(test, checker.load_program(&program, "app") && checker.prepare_analysis(&program)) do return
+	checker.register_declarations(&program)
+	checker.prepare_declarations(&program)
+	checker.resolve_declarations(&program, 1)
+
+	for name in ["value", "address", "neighbor", "forwarded_neighbor", "indirect"] {
+		symbol := checker.lookup_module_symbol(&program, 0, name)
+		if !testing.expect(test, symbol != 0, name) do return
+		checker.check_single_proc_body(&program, symbol)
+		if !testing.expect(test, program.error_count == 0, checker.program_error_text(&program, false)) do return
+		body := program.symbols[symbol].kind_data.procedure.closure_body
+		if !testing.expect(test, body != nil, name) do return
+		testing.expect(test, body.forwards_callback_slots == (name == "value" || name == "address"), name)
+	}
+}
+
+terminal_refusal :: proc(test: ^testing.T, program: ^checker.Program) -> bool {
+	first := program.diagnostics[0].message
+	checker.storage_error(program, 0, 0, "later refusal", "E5004")
+	return testing.expect(test, program.table_full && program.error_count == 1 && program.diagnostic_count == 1 &&
+		program.diagnostics[0].rule_id == "E5004" && first != "" && program.diagnostics[0].message == first,
+		"the first storage error remains the only terminal diagnostic")
+}
+
+@(test)
+history_refusal_preserves_the_expansion_exit :: proc(test: ^testing.T) {
+	for exhausted in [true, false] {
+		diagnostics: [2]trace.Diagnostic
+		types   := [1]checker.Type_Info {{kind = .Proc}}
+		program := checker.Program {diagnostics = diagnostics[:], types = types[:], type_count = 1}
+		buffer: [128]u64
+		bytes  := memory.slice_to_bytes(buffer[:])
+		arena  := memory.arena_make(bytes[:0] if exhausted else bytes)
+		solver := checker.Closure_Solver {work = memory.growing_arena_make(memory.arena_allocator(&arena), 128)}
+		defer memory.growing_arena_destroy(&solver.work)
+		scratch := memory.growing_arena_make(os.page_allocator())
+		defer memory.growing_arena_destroy(&scratch)
+		buffers := checker.Closure_History_Buffers {arena = &scratch}
+		run     := checker.Closure_Run {solver = &solver, buffers = &buffers}
+		frame: checker.Closure_Frame
+		body := checker.Body_Checker {program = &program, closure_run = &run, closure_frame = &frame, closure_scratch = &scratch}
+		action: checker.Closure_Defer
+		history := checker.Closure_History {action = &action}
+		prior   := checker.Closure_State {history = &history}
+		exits   := checker.Closure_States {first = &prior}
+		incoming: checker.Closure_State
+		target := checker.Closure_Expansion {arena = &scratch, exits = &exits, incoming = &incoming}
+		checker.closure_history_return(&body, &target, 0)
+		if !testing.expect(test, exits.first == &prior && prior.next == nil) do return
+		if exhausted {
+			if !terminal_refusal(test, &program) do return
+			testing.expect(test, prior.history == &history, "a refused merge preserves the previous cleanup")
+		} else {
+			testing.expect(test, !program.table_full && prior.history != nil && prior.history.action == nil &&
+				prior.history.alternative == &history, "both cleanup histories survive")
+		}
+	}
+}
+
+@(test)
+request_retains_the_ports_and_subscriber_together :: proc(test: ^testing.T) {
+	buffer: [4096]u64
+	bytes   := ([^]u8)(raw_data(buffer[:]))[:size_of(buffer)]
+	axis    := checker.Closure_Repeat {stride = 16, pattern = checker.closure_point(0)}
+	origin  := checker.Closure_Origin {position = 1, span = {end = 17, repeat = &axis}}
+	pointer := checker.Closure_Copy {local = 3, offset = 16}
+	header  := checker.Closure_Copy {header = &pointer}
+	ports   := [2]checker.Closure_Port {{position = 1, aliases = &header}, {position = 2, aliases = &pointer}}
+
+	// Refuse the subscription independently of the size of the solver's last chunk.
+	for limit := -64; limit <= len(bytes); limit += 64 {
+		arena  := memory.arena_make(bytes[:limit] if limit >= 0 else bytes)
+		solver := checker.Closure_Solver {count = 1, storage = memory.growing_arena_make(memory.arena_allocator(&arena), 64)}
+		defer memory.growing_arena_destroy(&solver.storage)
+		solver.requests.allocator = memory.growing_arena_allocator(&solver.storage)
+		solver.edges.allocator    = solver.requests.allocator
+		empty := memory.arena_make(bytes[:0])
+		if limit < 0 do solver.edges.allocator = memory.arena_allocator(&empty)
+		caller := checker.Closure_Demand {number = 1}
+		run    := checker.Closure_Run {solver = &solver, demand = &caller}
+		diagnostics: [2]trace.Diagnostic
+		program := checker.Program {diagnostics = diagnostics[:]}
+		body    := checker.Body_Checker {program = &program, closure_run = &run, closure_scratch = &solver.work}
+		demand  := checker.closure_request(&body, 2, ports[:], 1, origin)
+		if limit < 0 && !testing.expect(test, program.table_full && len(solver.requests.entries) != 0) do return
+		if !testing.expect(test, body.closure_scratch == &solver.work) do return
+		if program.table_full {
+			if !terminal_refusal(test, &program) do return
+			if !testing.expect(test, demand == nil && solver.count == 1 && solver.requests.count == 0 &&
+				solver.edges.count == 0 && solver.fresh == nil && solver.resumed == nil, "no orphan demand or missing subscriber") do return
+			continue
+		}
+		if !testing.expect(test, demand != nil && solver.fresh == demand && solver.resumed == nil && demand.queued &&
+			demand.consumers != nil && demand.consumers.caller == &caller && len(demand.ports) == 2) do return
+		alias := demand.ports[0].aliases
+		testing.expect(test, alias != nil && alias != &header && alias.header != nil && alias.header != &pointer &&
+			alias.header.offset == 16 && demand.origin.span.repeat != &axis && demand.origin.span.repeat != nil)
+		testing.expect(test, checker.closure_request(&body, 2, ports[:], 1, origin) == demand && solver.count == 2 &&
+			solver.edges.count == 1 && demand.consumers.next == nil && !program.table_full)
+		return
+	}
+
+	testing.expect(test, false, "the request must fit")
+}
+
+@(test)
+procedure_and_expansion_publish_all_results_together :: proc(test: ^testing.T) {
+	nodes        := [2]parser.Ast_Node {{kind = .Expr_Call, a = 1, b = parser.NO_NODE}, {kind = .Expr_Ident}}
+	node_types   := [2]checker.Type_Id {0, 1}
+	node_symbols := [2]u32 {1, 1}
+	file         := checker.Source_File {ast = {nodes = nodes[:]}, node_types = node_types[:], node_symbols = node_symbols[:]}
+	files        := [1]^checker.Source_File {&file}
+	instances    := [1]checker.Expand_Instance {{proc_type = 1}}
+	types        := [2]checker.Type_Info {{kind = .Closure}, {kind = .Proc}}
+	types[1].kind_data.procedure_returns.count = 2
+	fields: [2]checker.Field_Info
+	recording := checker.Closure_Body {normal = true, pending_count = 2}
+	symbols   := [2]checker.Symbol_Info {{}, {kind = .Proc, checked = true, type_id = 1}}
+	symbols[1].kind_data.procedure.closure_body = &recording
+
+	for expansion in [false, true] {
+		node_symbols[0] = checker.EXPAND_SYMBOL_BASE if expansion else 1
+
+		for exhausted in [true, false] {
+			diagnostics: [2]trace.Diagnostic
+			program := checker.Program {diagnostics = diagnostics[:], files = files[:], file_count = 1,
+				symbols = symbols[:], symbol_count = 2, fields = fields[:], types = types[:], type_count = 2,
+				expand_instances = instances[:], expand_instance_count = 1}
+			solver := checker.Closure_Solver {count = 1, work = memory.growing_arena_make(os.page_allocator()),
+				storage = memory.growing_arena_make(os.page_allocator())}
+			defer memory.growing_arena_destroy(&solver.work)
+			defer memory.growing_arena_destroy(&solver.storage)
+			solver.requests.allocator = memory.growing_arena_allocator(&solver.storage)
+			solver.edges.allocator    = solver.requests.allocator
+			caller := checker.Closure_Demand {number = 1}
+			run    := checker.Closure_Run {solver = &solver, demand = &caller}
+			buffer: [4096]u64
+			arena := memory.arena_make(([^]u8)(raw_data(buffer[:]))[:size_of(buffer)])
+			body := checker.Body_Checker {program = &program, closure_run = &run, closure_scratch = &solver.work,
+				closure_snapshots = {allocator = memory.arena_allocator(&arena)}}
+
+			for index in u32(1)..<11 {
+				if !testing.expect(test, checker.closure_store_snapshot(&body, index, { holds = true }, 1)) do return
+			}
+
+			if exhausted do arena.buffer = arena.buffer[:arena.used]
+			steps  := [1]checker.Closure_Deferred_Step {{source = 1, pending_slot = 2, if_exit = true}}
+			values := [2]checker.Closure_Value {{holds = true}, {}}
+			if expansion {
+				checker.closure_replay_expansion(&body, steps[:], false, false)
+			} else {
+				demand := checker.closure_request(&body, 1, nil, 0, {})
+				if !testing.expect(test, demand != nil) do return
+				demand.reply = {returned = true, values = values[:]}
+				checker.closure_apply_call(&body, steps[0])
+			}
+			if !testing.expect(test, run.expansion == nil && !run.stopped && body.closure_scratch == &solver.work) do return
+			if exhausted {
+				if !terminal_refusal(test, &program) do return
+				testing.expect(test, body.closure_snapshots.count == 10, "neither result can escape a refused tuple")
+			} else {
+				testing.expect(test, !program.table_full && body.closure_snapshots.count == 12, "both results survive")
+			}
+		}
+	}
+}
+
+@(test)
+pointer_and_variadic_inputs_survive_only_complete_transfers :: proc(test: ^testing.T) {
+	types := [6]checker.Type_Info {
+		{}, {kind = .Closure, size = 16, align = 8, layout_done = true},
+		{kind = .Pointer, size = 8, align = 8, element_type = 1, layout_done = true},
+		{kind = .Slice, size = 16, element_type = 2}, {kind = .Proc, field_count = 2}, {},
+	}
+	index: [16]checker.Type_Intern_Entry
+	fields    := [2]checker.Field_Info {{type_id = 2}, {type_id = 3, flags = {.Variadic}}}
+	locals    := [3]checker.Local_Info {{type_id = 1, holds_local_closure = true}, {type_id = 2}, {type_id = 3}}
+	recording := checker.Closure_Body {normal = true}
+	symbols   := [2]checker.Symbol_Info {{}, {kind = .Proc, checked = true, type_id = 4}}
+	symbols[1].kind_data.procedure.closure_body = &recording
+	symbols[1].kind_data.procedure.first_local  = 1
+	symbols[1].kind_data.procedure.local_count  = 2
+	base := checker.Program {types = types[:], type_count = 5, type_intern_table = index[:],
+		fields = fields[:], field_count = 2, locals = locals[:], local_count = 3, symbols = symbols[:], symbol_count = 2}
+	checker.program_table(&base, .Types)^  = {capacity = len(types), committed = len(types)}
+	checker.program_table(&base, .Fields)^ = {capacity = len(fields), committed = len(fields)}
+	array := checker.type_array(&base, 2, 2)
+	if !testing.expect(test, array == 5 && types[array].layout_done) do return
+	pointer       := checker.Closure_Copy {local = 0}
+	previous_cell := checker.Closure_Copy {local = base.local_count}
+	last := checker.Closure_Copy {local = 8, header = &previous_cell}
+	nodes := [5]parser.Ast_Node {
+		{kind = .Expr_Call, a = 1, b = 2}, {kind = .Expr_Ident},
+		{kind = .Expr_Ident, next = 3}, {kind = .Expr_Ident, next = 4}, {kind = .Expr_Ident, next = parser.NO_NODE},
+	}
+	node_types   := [5]checker.Type_Id {0, 4, 2, 2, 2}
+	node_symbols := [5]u32 {1, 1, checker.LOCAL_SYMBOL_BASE, checker.LOCAL_SYMBOL_BASE, checker.LOCAL_SYMBOL_BASE}
+	file         := checker.Source_File {ast = {nodes = nodes[:]}, node_types = node_types[:], node_symbols = node_symbols[:]}
+	files        := [1]^checker.Source_File {&file}
+	base.files    = files[:]
+	base.file_count = 1
+	operands       := checker.Body_Checker {program = &base, closure_snapshots = {allocator = os.page_allocator()}}
+	defer collections.map_destroy(&operands.closure_snapshots)
+
+	for node in u32(2)..<5 {
+		if !testing.expect(test, checker.closure_store_snapshot(&operands, node, { storage = &pointer }, 0)) do return
+	}
+
+	buffer: [8192]u64
+	bytes         := ([^]u8)(raw_data(buffer[:]))[:size_of(buffer)]
+	refused_reply := false
+
+	for limit := 0; limit <= len(bytes); limit += 64 {
+		arena := memory.arena_make(bytes[:limit])
+		solver := checker.Closure_Solver {work = memory.growing_arena_make(memory.arena_allocator(&arena), 64),
+			storage = memory.growing_arena_make(memory.arena_allocator(&arena), 64)}
+		defer memory.growing_arena_destroy(&solver.storage)
+		defer memory.growing_arena_destroy(&solver.work)
+		diagnostics: [2]trace.Diagnostic
+		program := base
+		program.diagnostics = diagnostics[:]
+		caller: checker.Closure_Demand
+		link     := checker.Closure_Consumer {caller = &caller}
+		previous := [2]checker.Closure_Value {{}, {storage = &last}}
+		demand   := checker.Closure_Demand {symbol = 1, consumers = &link, reply = {returned = true, values = previous[:]}}
+		run      := checker.Closure_Run {solver = &solver, demand = &demand}
+		body     := checker.Body_Checker {program = &program, closure_run = &run, closure_scratch = &solver.work, proc_type = 4}
+		body.closure_snapshots = operands.closure_snapshots
+		arguments: checker.Closure_Arguments
+		values: [2]checker.Closure_Value
+		if !checker.closure_bind_arguments(&body, {}, 1, values[:], &arguments.variadic) {
+			if !terminal_refusal(test, &program) do return
+			if !testing.expect(test, values[0].storage == nil && arguments.variadic.length == 0 && arguments.variadic.storage == nil,
+				"a refused variadic binding cannot expose the first element") do return
+			continue
+		}
+		if !testing.expect(test, arguments.variadic.length == 2 && values[0].storage == &pointer) do return
+		if !checker.closure_call_inputs(&body, &arguments, &types[4], values[:], nil, forwards_callback_slots = false) {
+			if !terminal_refusal(test, &program) do return
+			if !testing.expect(test, arguments.cells.count == 0 && arguments.cell_count == 0 &&
+				arguments.ports.count == 0 && arguments.origins.count == 0, "a refused layout exposes no partial alias graph") do return
+			continue
+		}
+		if !testing.expect(test, arguments.cells.count == 1 && arguments.cell_count == 2 && arguments.ports.count == 4 &&
+			arguments.origins.count == 1 && arguments.origins.items[0].position == 3) do return
+		demand.ports  = arguments.ports.items[:arguments.ports.count]
+		demand.cells  = arguments.cell_count
+		demand.origin = arguments.origins.items[0]
+		checker.closure_evaluate_demand(&body)
+		if !testing.expect(test, locals[0].holds_local_closure && !locals[1].holds_local_closure && !locals[2].holds_local_closure) do return
+		if program.table_full {
+			if !terminal_refusal(test, &program) do return
+			refused_reply |= run.reply.returned
+			if !testing.expect(test, demand.reply.returned && raw_data(demand.reply.values) == raw_data(previous[:]) &&
+				!previous[0].holds && previous[1].storage == &last && solver.resumed == nil && !caller.queued,
+				"the previous reply stays live and the caller stays asleep") do return
+			continue
+		}
+		if !testing.expect(test, refused_reply && caller.queued && solver.resumed == &caller && solver.fresh == nil &&
+			demand.reply.returned && len(demand.reply.values) == 2 && demand.reply.values[0].holds &&
+			demand.reply.values[1].storage != run.reply.values[1].storage, "only a complete reply wakes the caller") do return
+		memory.growing_arena_clear(&solver.work)
+		header := demand.reply.values[1].storage
+		testing.expect(test, header != nil && header.next != nil && header.header != nil && header.next.header != nil &&
+			header.header.local == 3 && header.next.header.local == 3 && header.local != header.next.local,
+			"both variadic elements reach the same shared cell")
+		return
+	}
+
+	testing.expect(test, false, "the invocation must fit")
+}
+
+@(test)
+field_positions_publish_only_complete_permutations :: proc(test: ^testing.T) {
+	types := [5]checker.Type_Info {
+		{kind = .Proc, field_count = 4}, {kind = .Closure, size = 16},
+		{kind = .Pointer, element_type = 1}, {kind = .Struct, size = 64},
+		{kind = .Proc, first_field = 4, field_count = 1},
+	}
+	fields  := [5]checker.Field_Info {{type_id = 2}, {type_id = 2}, {type_id = 2}, {type_id = 2}, {type_id = 1}}
+	locals  := [1]checker.Local_Info {{type_id = 3}}
+	offsets := [4]u32 {48, 0, 16, 48}
+	addresses: [4]checker.Closure_Copy
+	values: [4]checker.Closure_Value
+
+	for offset, index in offsets {
+		addresses[index]      = {.offset}
+		values[index].storage = &addresses[index]
+	}
+
+	unexposed := checker.Closure_Copy {local = 32}
+	capture   := checker.Closure_Copy {local = 48, next = &unexposed}
+	symbols: [8]checker.Symbol_Info
+	symbols[7]     = {kind = .Proc, type_id = 4}
+	stored_entry  := checker.Closure_Copy {local = checker.NO_INDEX_U32, entry = 7}
+	stored_header := checker.Closure_Copy {local = 16, header = &stored_entry, next = &capture}
+	body := checker.Body_Checker {closure_storage = {allocator = os.page_allocator()}}
+	defer collections.map_destroy(&body.closure_storage)
+	if !testing.expect(test, collections.map_set(&body.closure_storage, u32(0), &stored_header) == .None) do return
+
+	buffer: [1024]u64
+	bytes := ([^]u8)(raw_data(buffer[:]))[:size_of(buffer)]
+	pinned_fits, refused_positions: bool
+
+	// Each budget allows one chunk. The pinned control uses the same inputs without the slot maps.
+	for limit := 64; limit <= len(bytes); limit += 8 {
+		for pinned in [true, false] {
+			if pinned == pinned_fits do continue
+			types[3].is_raw_union = pinned
+			arena   := memory.arena_make(bytes[:limit])
+			scratch := memory.growing_arena_make(memory.arena_allocator(&arena), limit)
+			defer memory.growing_arena_destroy(&scratch)
+			diagnostics: [2]trace.Diagnostic
+			program := checker.Program {types = types[:], type_count = 5, fields = fields[:], field_count = 5,
+				locals = locals[:], local_count = 1, diagnostics = diagnostics[:], symbols = symbols[:], symbol_count = 8}
+			body.program         = &program
+			body.closure_scratch = &scratch
+			arguments: checker.Closure_Arguments
+			complete := checker.closure_call_inputs(&body, &arguments, &types[0], values[:], nil, forwards_callback_slots = true)
+
+			for offset, index in offsets {
+				if !testing.expect(test, addresses[index].offset == offset && addresses[index].local == 0,
+					"the call leaves the original argument aliases intact") do return
+			}
+
+			if !testing.expect(test, stored_header.local == 16 && capture.local == 48 && unexposed.local == 32,
+				"the call leaves the caller's stored positions intact") do return
+			if !complete {
+				if !terminal_refusal(test, &program) do return
+				if !testing.expect(test, arguments.cell_count == 0 && arguments.cells.items == nil &&
+					len(arguments.indices.entries) == 0 && len(arguments.fields) == 0 && arguments.ports.items == nil &&
+					arguments.origins.items == nil, "a refusal publishes no entries from the layout") do return
+				refused_positions |= !pinned
+				continue
+			}
+			if pinned {
+				pinned_fits = true
+				continue
+			}
+			if !testing.expect(test, refused_positions && !program.table_full && arguments.cell_count == 1 &&
+				arguments.ports.count == 5 && len(arguments.fields) == 1 && arguments.fields[0].positions.count == 3,
+				"the slot maps need storage and count each exposed offset once") do return
+			ordered_offsets := [4]u32 {0, 16, 48, 0}
+
+			for offset, index in ordered_offsets {
+				port := arguments.ports.items[index]
+				if !testing.expect(test, port.aliases != nil && port.aliases.offset == offset,
+					"the first occurrence sets the callee offset for all duplicates") do return
+			}
+
+			if !testing.expect(test, arguments.origins.count == 2) do return
+			origin_offsets := [2]u32 {0, 32}
+
+			for offset, index in origin_offsets {
+				origin := arguments.origins.items[index]
+				testing.expect(test, origin.position == 5 && origin.span == checker.closure_point(offset),
+					"the permutation moves exposed origins and leaves unexposed origins in place")
+			}
+
+			header := arguments.ports.items[4].aliases
+			testing.expect(test, header != nil && header.local == 48 && header.header != nil && header.header.entry == 7,
+				"the stored header moves with its slot")
+			arena.buffer = bytes
+			returned    := checker.closure_call_output(&body, &arguments, 2, {storage = arguments.ports.items[0].aliases})
+			testing.expect(test, !program.table_full && returned.storage != nil && returned.storage.local == 0 &&
+				returned.storage.offset == 48 && returned.storage.next == nil, "the returned alias names the original slot")
+			return
+		}
+	}
+
+	testing.expect(test, false, "the field positions must fit")
+}
+
+@(test)
+recursive_views_publish_one_header_per_field :: proc(test: ^testing.T) {
+	types     := [3]checker.Type_Info {{}, {kind = .Struct, size = 16, align = 8, layout_done = true}, {kind = .Proc}}
+	recording := checker.Closure_Body {normal = true}
+	symbols   := [2]checker.Symbol_Info {{}, {kind = .Proc, checked = true, type_id = 2}}
+	symbols[1].kind_data.procedure.closure_body = &recording
+	program := checker.Program {symbols = symbols[:], symbol_count = 2, types = types[:], type_count = 3}
+	solver  := checker.Closure_Solver {work = memory.growing_arena_make(os.page_allocator()), storage = memory.growing_arena_make(os.page_allocator())}
+	defer memory.growing_arena_destroy(&solver.work)
+	defer memory.growing_arena_destroy(&solver.storage)
+	ports  := [1]checker.Closure_Port {{position = 1, type_id = 1}}
+	demand := checker.Closure_Demand {symbol = 1, ports = ports[:], cells = 1}
+	first  := checker.Closure_Copy {local = 0, view = {length = 2, extent = 2, exact_length = true}}
+	second := checker.Closure_Copy {local = 0, offset = 16, view = {length = 1, extent = 1, exact_length = true}, next = &first}
+	empty  := checker.Closure_Copy {local = 0, offset = 32, view = {exact_length = true}, next = &second}
+	before: ^checker.Closure_Copy
+
+	for addresses, index in [&first, &second, &empty, &first] {
+		field := checker.Closure_Copy {header = addresses}
+		ports[0].aliases = &field
+		run  := checker.Closure_Run {solver = &solver, demand = &demand}
+		body := checker.Body_Checker {program = &program, closure_run = &run, closure_scratch = &solver.work, proc_type = 2}
+		checker.closure_evaluate_demand(&body)
+		memory.growing_arena_clear(&solver.work)
+		if !testing.expect(test, demand.reply.returned && len(demand.reply.values) == 1) do return
+		stored := demand.reply.values[0].storage
+		if !testing.expect(test, stored != nil && stored.next == nil && stored.header != nil, "one field owns all its possible views") do return
+		if index == 3 {
+			testing.expect(test, stored.header == before, "a known subset changes no answer")
+			continue
+		}
+		if !testing.expect(test, stored.header != addresses && stored.header.next == before &&
+			stored.header.offset == addresses.offset && stored.header.view == addresses.view, "only new addresses need storage") do return
+		before = stored.header
+	}
+}
+
+@(test)
+replay_only_wakes_callers_for_new_exits :: proc(test: ^testing.T) {
+	types := [2]checker.Type_Info {{kind = .Closure}, {kind = .Proc}}
+	types[1].kind_data.procedure_returns.count = 1
+	fields: [1]checker.Field_Info
+	recording := checker.Closure_Body {normal = true, pending_count = 1}
+	symbols   := [2]checker.Symbol_Info {{}, {kind = .Proc, checked = true, type_id = 1}}
+	symbols[1].kind_data.procedure.closure_body = &recording
+	program := checker.Program {symbols = symbols[:], symbol_count = 2, fields = fields[:], field_count = 1, types = types[:], type_count = 2}
+	solver  := checker.Closure_Solver {work = memory.growing_arena_make(os.page_allocator()), storage = memory.growing_arena_make(os.page_allocator())}
+	defer memory.growing_arena_destroy(&solver.work)
+	defer memory.growing_arena_destroy(&solver.storage)
+	caller: checker.Closure_Demand
+	link   := checker.Closure_Consumer {caller = &caller}
+	demand := checker.Closure_Demand {symbol = 1, consumers = &link}
+	run    := checker.Closure_Run {solver = &solver, demand = &demand}
+	body   := checker.Body_Checker {program = &program, closure_run = &run, closure_scratch = &solver.work, proc_type = 1}
+	checker.closure_evaluate_demand(&body)
+	if !testing.expect(test, demand.reply.returned && !demand.reply.values[0].holds && caller.queued, "the first empty exit resumes the caller") do return
+	// Another path has already returned a capture. Replaying only the empty exit cannot erase it.
+	demand.reply.values[0].holds = true
+	caller.queued  = false
+	solver.resumed = nil
+	run = {solver = &solver, demand = &demand}
+	checker.closure_evaluate_demand(&body)
+	testing.expect(test, demand.reply.values[0].holds && !caller.queued && solver.resumed == nil, "a known exit adds no new fact")
+}
+
+@(test)
+pointer_writes_and_result_share_the_same_exit :: proc(test: ^testing.T) {
+	types   := [2]checker.Type_Info {{kind = .Closure}, {kind = .Pointer, element_type = 0}}
+	cells   := [2]u32 {0, 1}
+	pointer := checker.Closure_Copy {local = 0}
+	outputs := [3]checker.Closure_Value {{holds = true}, {holds = true}, {storage = &pointer}}
+
+	for exhausted in [true, false] {
+		buffer: [4096]u64
+		arena := memory.arena_make(([^]u8)(raw_data(buffer[:]))[:size_of(buffer)])
+		if exhausted do arena.buffer = arena.buffer[:0]
+		diagnostics: [2]trace.Diagnostic
+		locals  := [2]checker.Local_Info {{}, {type_id = 1}}
+		program := checker.Program {diagnostics = diagnostics[:], types = types[:], locals = locals[:], local_count = 2}
+		body := checker.Body_Checker {program = &program, closure_values = {allocator = os.page_allocator()},
+			closure_storage = {allocator = memory.arena_allocator(&arena)}}
+		defer collections.map_destroy(&body.closure_values)
+		checker.closure_publish_outputs(&body, 7, outputs[:], cells[:])
+		if exhausted {
+			if !terminal_refusal(test, &program) do return
+			testing.expect(test, !locals[0].holds_local_closure && body.closure_values.count == 0 &&
+				body.closure_storage.count == 0, "a refused pointer write keeps both the earlier write and the result private")
+		} else {
+			stored, _ := collections.map_get(&body.closure_storage, u32(1))
+			testing.expect(test, !program.table_full && locals[0].holds_local_closure &&
+				body.closure_values.count == 1 && stored == &pointer)
+		}
+	}
+}
+
+@(test)
+array_loop_does_not_publish_after_storage_refusal :: proc(test: ^testing.T) {
+	buffer: [8192]u8
+	types := [1]checker.Type_Info {{kind = .Array}}
+	locals: [2]checker.Local_Info
+	step   := checker.Closure_Source_Projection {kind = .Clip, size = 8}
+	first  := checker.Closure_Copy {local = 0, projection = &step}
+	second := checker.Closure_Copy {local = 1, projection = &step}
+	stored := checker.Closure_Copy {local = 2}
+
+	for parallel in [false, true] {
+		frame := checker.Closure_Loop {local_limit = 2, fixed_count = true, locals = {allocator = os.page_allocator()}}
+		defer collections.map_destroy(&frame.locals)
+		joined := collections.Map(u32, checker.Closure_Join) {allocator = os.page_allocator()}
+		defer collections.map_destroy(&joined)
+		if !testing.expect(test, collections.map_set(&frame.locals, 0, checker.Closure_Loop_Local { sources = &first }) == .None &&
+			collections.map_set(&frame.locals, 1, checker.Closure_Loop_Local {sources = &second}) == .None) do return
+		if !testing.expect(test, collections.map_set(&joined, 0, checker.Closure_Join { holds = true, storage = &stored }) == .None &&
+			collections.map_set(&joined, 1, checker.Closure_Join {holds = true, storage = &stored}) == .None) do return
+		succeeded := false
+
+		for limit := 0; limit <= len(buffer); limit += 8 {
+			arena   := memory.arena_make(buffer[:limit])
+			program := checker.Program {arena = &arena, types = types[:], locals = locals[:], local_count = 2, parallel_mode = parallel}
+			if !parallel do program.codegen_mode = .Static_Data
+			body    := checker.Body_Checker {program = &program, closure_storage = {allocator = os.page_allocator()}}
+			scratch := memory.growing_arena_make(os.page_allocator())
+			defer memory.growing_arena_destroy(&scratch)
+			body.closure_scratch = &scratch
+			defer collections.map_destroy(&body.closure_storage)
+			if !testing.expect(test, collections.map_set(&body.closure_storage, 0, &stored) == .None) do return
+			checker.closure_array_loop_prepare(&body, &frame, &joined, 2, 3)
+			if !testing.expect(test, body.closure_scratch == &scratch, "the loop restores the caller's scratch arena") do return
+			memory.growing_arena_clear(&scratch)
+			if !program.parallel_abort && program.static_storage_refusal == "" {
+				succeeded = testing.expect(test, frame.array_loop != nil && len(frame.array_prefix) == 2, "complete loop result")
+				if succeeded {
+					slot, _ := collections.map_get(&frame.array_loop.slots, u32(0))
+					testing.expect(test, frame.array_prefix[slot] != nil && frame.array_prefix[slot].local == stored.local,
+						"the published prefix owns its captures")
+				}
+				break
+			}
+			if !testing.expect(test, frame.array_loop == nil && len(frame.array_prefix) == 0 && !frame.array_exact,
+				"refusal must not publish the graph or prefix") do return
+			if !testing.expect(test, arena.used == 0, "refusal releases unpublished program storage") do return
+
+			for entry in joined.entries {
+				if entry.state != .Occupied do continue
+				if !testing.expect(test, entry.value.holds && entry.value.storage == &stored, "refusal must keep the original join") do return
+			}
+		}
+
+		testing.expect(test, succeeded, "the bounded arena can fit a retry")
+	}
+}
+
+@(test)
+iteration_refusal_restores_the_incoming_header :: proc(test: ^testing.T) {
+	buffer: [1024]u8
+	arena  := memory.arena_make(buffer[:size_of(checker.Closure_Copy)])
+	types  := [2]checker.Type_Info {{kind = .Closure}, {kind = .Slice, element_type = 0}}
+	locals := [2]checker.Local_Info {{type_id = 1}, {type_id = 1}}
+	nodes := [3]parser.Ast_Node {
+		{kind = .Stmt_For},
+		{kind = .Expr_Ident, next = parser.NO_NODE},
+		{kind = .Expr_Ident, next = parser.NO_NODE},
+	}
+	node_types := [3]checker.Type_Id {0, 1, 1}
+	symbols    := [3]u32 {0, checker.LOCAL_SYMBOL_BASE, checker.LOCAL_SYMBOL_BASE + 1}
+	file       := checker.Source_File {ast = {nodes = nodes[:]}, node_types = node_types[:], node_symbols = symbols[:]}
+	files      := [1]^checker.Source_File {&file}
+	program := checker.Program {arena = &arena, types = types[:], locals = locals[:], local_count = 2,
+		files = files[:], file_count = 1, codegen_mode = .Static_Data}
+	body := checker.Body_Checker {program = &program, closure_storage = {allocator = os.page_allocator()},
+		closure_journal = {allocator = os.page_allocator()}}
+	defer collections.map_destroy(&body.closure_storage)
+	defer collections.stack_release(&body.closure_journal)
+	first  := checker.Closure_Copy {local = 0, view = {length = 1, extent = 1}}
+	second := checker.Closure_Copy {local = 1, view = {length = 1, extent = 1}}
+	if !testing.expect(test, collections.map_set(&body.closure_storage, 0, &first) == .None &&
+		collections.map_set(&body.closure_storage, 1, &second) == .None) do return
+	steps := [3]checker.Closure_Deferred_Step {
+		{kind = .Iteration, span = 3, iteration = {depth = 1, local_limit = 2, post = 3, limit = ~u64(0), skip = true, enter = true, normal = true}},
+		{kind = .Resolve_Target, node = 1},
+		{kind = .Write_Single, node = 1, source = 2},
+	}
+	scratch := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	push_context (allocator = os.heap_allocator(), temp_allocator = memory.growing_arena_allocator(&scratch)) {
+		checker.closure_replay_iteration(&body, steps[:])
+	}
+	stored, _ := collections.map_get(&body.closure_storage, u32(0))
+	if !testing.expect(test, program.static_storage_refusal != "" && stored == &first && first.next == nil &&
+		body.closure_journal.count == 0 && body.closure_iteration == nil, "a refused join rolls back the header") do return
+	testing.expect(test, scratch.total_allocated == 0 && arena.used == 0, "refusal releases unpublished copies and operand maps")
+	arena.buffer = buffer[:]
+	program.static_storage_refusal = ""
+	push_context (allocator = os.heap_allocator(), temp_allocator = memory.growing_arena_allocator(&scratch)) {
+		checker.closure_replay_iteration(&body, steps[:])
+	}
+	stored, _ = collections.map_get(&body.closure_storage, u32(0))
+	testing.expect(test, program.static_storage_refusal == "" && checker.closure_copy_subset(&first, stored) &&
+		checker.closure_copy_subset(&second, stored) && first.next == nil && second.next == nil, "retry publishes both origins")
+	unchanged, _ := collections.map_get(&body.closure_storage, u32(1))
+	testing.expect(test, unchanged == &second && scratch.total_allocated == 0 &&
+		arena.used == 2 * size_of(checker.Closure_Copy), "success retains only the changed header")
+}
+
+@(test)
+zip_binding_refusal_keeps_pointer_and_view_unpublished :: proc(test: ^testing.T) {
+	buffer: [128]u8
+	arena := memory.arena_make(buffer[:0])
+	types := [4]checker.Type_Info {
+		{kind = .Closure, size = 16},
+		{kind = .Array, element_type = 0, array_length = 1},
+		{kind = .Pointer, element_type = 1},
+		{kind = .Slice, element_type = 0},
+	}
+	locals := [5]checker.Local_Info {
+		{type_id = 1}, {type_id = 2}, {type_id = 3},
+		{is_ref = true}, {is_ref = true},
+	}
+	nodes := [3]parser.Ast_Node {
+		{kind = .Stmt_For_Zip, b = 1},
+		{kind = .Expr_Ident, next = 2},
+		{kind = .Expr_Ident, next = parser.NO_NODE},
+	}
+	node_types := [3]checker.Type_Id {0, 2, 3}
+	first      := checker.LOCAL_SYMBOL_BASE
+	symbols    := [3]u32 {first + 3, first + 1, first + 2}
+	file       := checker.Source_File {ast = {nodes = nodes[:]}, node_types = node_types[:], node_symbols = symbols[:]}
+	files      := [1]^checker.Source_File {&file}
+	program := checker.Program {arena = &arena, types = types[:], locals = locals[:], local_count = 5,
+		files = files[:], file_count = 1, codegen_mode = .Static_Data}
+	body := checker.Body_Checker {program = &program, closure_storage = {allocator = os.page_allocator()}}
+	defer collections.map_destroy(&body.closure_storage)
+	pointer := checker.Closure_Copy {local = 0}
+	view    := checker.Closure_Copy {local = 0, view = {length = 1, extent = 1}}
+	if !testing.expect(test, collections.map_set(&body.closure_storage, 1, &pointer) == .None &&
+		collections.map_set(&body.closure_storage, 2, &view) == .None) do return
+
+	checker.closure_bind_loop_elements(&body, 0, 1)
+	if !testing.expect(test, program.static_storage_refusal != "", "the view binding needs a new alias") do return
+	_, pointer_published := collections.map_get(&body.closure_storage, u32(3))
+	_, view_published    := collections.map_get(&body.closure_storage, u32(4))
+	testing.expect(test, !pointer_published && !view_published && locals[3].flags == {} && locals[4].flags == {},
+		"refusal does not publish an earlier zip binding")
+
+	arena.buffer = buffer[:]
+	program.static_storage_refusal = ""
+	checker.closure_bind_loop_elements(&body, 0, 1)
+	pointer_target, _ := collections.map_get(&body.closure_storage, u32(3))
+	view_target, _    := collections.map_get(&body.closure_storage, u32(4))
+	testing.expect(test, program.static_storage_refusal == "" && pointer_target == &pointer && view_target != nil &&
+		.Capture_Reference in locals[3].flags && .Capture_Reference in locals[4].flags, "retry publishes both bindings")
+}
+
+@(test)
+nested_iteration_retains_only_the_outer_jump_header :: proc(test: ^testing.T) {
+	buffer: [128]u64
+	bytes     := ([^]u8)(raw_data(buffer[:]))[:size_of(buffer)]
+	arena     := memory.arena_make(bytes)
+	allocator := os.page_allocator()
+	types := [3]checker.Type_Info {
+		{kind = .Closure, size = 16},
+		{kind = .Slice, size = 16, element_type = 0},
+		{kind = .Array, size = 48, element_type = 1, array_length = 3},
+	}
+	locals := [3]checker.Local_Info {{type_id = 2}, {type_id = 1}, {type_id = 2}}
+	nodes := [6]parser.Ast_Node {
+		{kind = .Stmt_For},
+		{kind = .Stmt_For},
+		{kind = .Expr_Ident},
+		{kind = .Expr_Ident, next = parser.NO_NODE},
+		{kind = .Expr_Compound, next = parser.NO_NODE},
+		{kind = .Expr_Ident, next = parser.NO_NODE},
+	}
+	node_types := [6]checker.Type_Id {0, 0, 2, 1, 2, 2}
+	symbols    := [6]u32 {0, 0, checker.LOCAL_SYMBOL_BASE, checker.LOCAL_SYMBOL_BASE + 1, 0, checker.LOCAL_SYMBOL_BASE + 2}
+	file       := checker.Source_File {ast = {nodes = nodes[:]}, node_types = node_types[:], node_symbols = symbols[:]}
+	files      := [1]^checker.Source_File {&file}
+	program := checker.Program {arena = &arena, types = types[:], locals = locals[:], local_count = 3,
+		files = files[:], file_count = 1, codegen_mode = .Static_Data}
+	body := checker.Body_Checker {program = &program, closure_storage = {.allocator}, closure_journal = {.allocator}}
+	defer collections.map_destroy(&body.closure_storage)
+	defer collections.stack_release(&body.closure_journal)
+	axis := checker.Closure_Repeat {stride = 16, pattern = checker.closure_point(0)}
+	row  := checker.Closure_Repeat {stride = 32, pattern = {first = 0, end = 17, repeat = &axis}}
+	view := checker.Closure_Copy {local = 1, offset = 32, span = {first = 0, end = 49, repeat = &row},
+		view = {length = 1, extent = 1}}
+	if !testing.expect(test, collections.map_set(&body.closure_storage, 0, nil) == .None &&
+		collections.map_set(&body.closure_storage, 1, &view) == .None) do return
+	steps := [8]checker.Closure_Deferred_Step {
+		{kind = .Iteration, span = 8, iteration = {depth = 1, local_limit = 2, post = 8, limit = 1, enter = true, fixed = true}},
+		{kind = .Iteration, node = 1, span = 7, iteration = {depth = 2, local_limit = 2, post = 7, limit = 1, enter = true, fixed = true}},
+		{kind = .Literal, node = 4, source = 3, literal = {type_id = 1, start = 16, count = 2, first = true}},
+		{kind = .Resolve_Target, node = 5},
+		{kind = .Write_Single, node = 5, source = 4},
+		{kind = .Resolve_Target, node = 2},
+		{kind = .Write_Single, node = 2, source = 4},
+		{kind = .Jump, source = 1},
+	}
+	checker.closure_replay_iteration(&body, steps[:])
+	stored, _ := collections.map_get(&body.closure_storage, u32(0))
+	if !testing.expect(test, program.static_storage_refusal == "" && stored != nil && stored.header != nil &&
+		stored.span.repeat != nil, "the jump publishes a repeated aggregate header") do return
+	retained         := stored.header
+	temporary_exists := collections.map_has(&body.closure_storage, u32(2))
+	testing.expect(test, !temporary_exists && arena.used == 2 * size_of(checker.Closure_Copy) + 3 * size_of(checker.Closure_Repeat),
+		"only the published header and its axes occupy program storage")
+	testing.expect(test, retained != &view && retained.offset == 32 && retained.span.repeat != &row &&
+		retained.span.repeat.pattern.repeat != &axis && checker.closure_copy_equal(retained, &view),
+		"the published view owns its nested axes")
+}
+
+@(test)
+iteration_retains_return_paths_in_the_outer_journal :: proc(test: ^testing.T) {
+	buffer: [128]u64
+	bytes     := ([^]u8)(raw_data(buffer[:]))[:size_of(buffer)]
+	arena     := memory.arena_make(bytes[:size_of(checker.Closure_Copy)])
+	allocator := os.page_allocator()
+	types := [3]checker.Type_Info {
+		{kind = .Closure, size = 16},
+		{kind = .Array, size = 32, element_type = 0, array_length = 2},
+		{kind = .Proc},
+	}
+	locals     := [1]checker.Local_Info {{type_id = 1}}
+	nodes      := [2]parser.Ast_Node {{kind = .Stmt_For}, {kind = .Expr_Ident, next = parser.NO_NODE}}
+	node_types := [2]checker.Type_Id {0, 1}
+	symbols    := [2]u32 {0, checker.LOCAL_SYMBOL_BASE}
+	file       := checker.Source_File {ast = {nodes = nodes[:]}, node_types = node_types[:], node_symbols = symbols[:]}
+	loop_file  := checker.Source_File {ast = {nodes = nodes[:1]}}
+	files      := [2]^checker.Source_File {&loop_file, &file}
+	program := checker.Program {arena = &arena, types = types[:], locals = locals[:], local_count = 1,
+		files = files[:], file_count = 2, codegen_mode = .Static_Data}
+	body       := checker.Body_Checker {program = &program, proc_type = 2, closure_storage = {.allocator}, closure_journal = {.allocator}}
+	frame      := checker.Closure_Loop {checker = &body, depth = 1, local_limit = 1, locals = {.allocator}}
+	incoming   := [1]checker.Closure_Loop_Exit {{token = 17}}
+	frame.exits = collections.stack_make(incoming[:], memory.arena_allocator(&arena))
+	frame.exits.count = 1
+	body.closure_loop = &frame
+	defer collections.map_destroy(&body.closure_storage)
+	defer collections.stack_release(&body.closure_journal)
+	defer collections.map_destroy(&frame.locals)
+	defer collections.stack_release(&frame.exits)
+	steps := [2]checker.Closure_Deferred_Step {
+		{kind = .Iteration, span = 2, iteration = {depth = 2, local_limit = 1, post = 2, limit = 1, enter = true, fixed = true}},
+		{kind = .Return_Value, file = 1, node = 1, source = 17, return_place = 17, pending_slot = checker.NO_INDEX_U32},
+	}
+
+	for limit in [size_of(checker.Closure_Copy), size_of(checker.Closure_Copy) + size_of(checker.Closure_Source_Projection)] {
+		arena.buffer = bytes[:limit]
+		program.static_storage_refusal = ""
+		checker.closure_replay_iteration(&body, steps[:])
+		if !testing.expect(test, program.static_storage_refusal != "" && arena.used == 0 &&
+			frame.exits.count == 1 && frame.exits.items[0].token == 17, "refusal leaves the outer return journal in place") do return
+	}
+
+	arena.buffer = bytes[:]
+	program.static_storage_refusal = ""
+	checker.closure_replay_iteration(&body, steps[:])
+	if !testing.expect(test, program.static_storage_refusal == "", program.static_storage_refusal) do return
+	if !testing.expect(test, frame.exits.count == 2 &&
+		frame.exits.items[0].file == 0 && frame.exits.items[0].token == 17 &&
+		frame.exits.items[1].file == 1 && frame.exits.items[1].token == 17, "publication preserves both return sites") do return
+	stored := frame.exits.items[1].sources
+	testing.expect(test, stored != nil && stored.projection != nil && stored.projection.kind == .Clip &&
+		stored.projection.size == 32, "the return owns its projected source path")
+}
+
+@(test)
+projection_does_not_return_partial_captures :: proc(test: ^testing.T) {
+	buffer: [size_of(checker.Closure_Copy) / 8]u64
+	arena    := memory.arena_make(([^]u8)(raw_data(buffer[:]))[:size_of(buffer)])
+	program  := checker.Program {arena = &arena, codegen_mode = .Static_Data}
+	body     := checker.Body_Checker {program = &program}
+	step     := checker.Closure_Source_Projection {kind = .Clip, size = 8, destination = 4}
+	source   := checker.Closure_Copy {projection = &step}
+	last     := checker.Closure_Copy {local = 2}
+	first    := checker.Closure_Copy {local = 0, next = &last}
+	incoming := checker.Closure_Copy {local = 14}
+	result   := checker.closure_apply_source(&body, &incoming, &source, &first)
+	testing.expect(test, result == nil, "projection refusal must discard its partial result")
+	testing.expect(test, program.static_storage_refusal != "", "projection refusal must report its cause")
+}
+
+@(test)
+exact_loop_cycle_preserves_the_u64_remainder :: proc(test: ^testing.T) {
+	buffer: [32]u64
+	arena     := memory.arena_make(([^]u8)(raw_data(buffer[:]))[:size_of(buffer)])
+	program   := checker.Program {arena = &arena, codegen_mode = .Static_Data}
+	body      := checker.Body_Checker {program = &program}
+	point     := checker.Closure_Source_Projection {kind = .Point, place = checker.closure_point(0)}
+	read      := checker.Closure_Copy {local = 0, projection = &point}
+	sources   := [3]checker.Closure_Copy {read, {local = 1, projection = &point}, {local = 2, projection = &point}}
+	bindings  := [3]checker.Closure_Loop_Binding {{local = 0, sources = &sources[1]}, {local = 1, sources = &sources[2]}, {local = 2, sources = &sources[0]}}
+	allocator := os.page_allocator()
+	graph     := checker.Closure_Array_Loop {bindings = collections.stack_make(bindings[:], allocator), slots = {.allocator}}
+	graph.bindings.count = 3
+	defer collections.map_destroy(&graph.slots)
+
+	for index in u32(0)..<3 {
+		if !testing.expect(test, collections.map_set(&graph.slots, index, index) == .None) do return
+	}
+
+	initial := checker.Closure_Copy {}
+
+	for rounds in [u64(0), 1, 2, 3, 10, ~u64(0) - 1, ~u64(0)] {
+		mark   := memory.arena_mark(&arena)
+		query  := checker.Closure_Loop_Query {graph = &graph, sources = &read, .rounds, exact = true}
+		result := checker.closure_evaluate_loop_query(&body, &query, {single = true, local = 0, fields = &initial})
+		testing.expect(test, (result != nil) == (rounds % 3 == 0), "exact transfer follows the cycle residue")
+		testing.expect(test, program.static_storage_refusal == "", program.static_storage_refusal)
+		query.exact = false
+		result      = checker.closure_evaluate_loop_query(&body, &query, {single = true, local = 0, fields = &initial})
+		testing.expect(test, result != nil && result.next == nil, "the prefix preserves the initial capture")
+		memory.arena_reset(&arena, mark)
+	}
+}
+
+@(test)
+failed_branch_join_restores_incoming_bindings :: proc(test: ^testing.T) {
+	buffer: [8192]u8
+	arena     := memory.arena_make(buffer[:])
+	allocator := memory.arena_allocator(&arena)
+	locals: [11]checker.Local_Info
+	types := [3]checker.Type_Info {{kind = .Array}, {kind = .Slice}, {kind = .Pointer}}
+	locals[0].type_id  = 1
+	locals[10].type_id = 2
+	nodes: [1]parser.Ast_Node
+	file  := checker.Source_File {ast = {nodes = nodes[:]}}
+	files := [1]^checker.Source_File {&file}
+	program := checker.Program {arena = &arena, locals = locals[:], local_count = 11, types = types[:],
+		files = files[:], file_count = 1, codegen_mode = .Static_Data}
+	frame := checker.Closure_Loop {locals = {.allocator}}
+	body  := checker.Body_Checker {program = &program, closure_storage = {.allocator}, closure_loop = &frame}
+	journal: [2]checker.Closure_Change
+	body.closure_journal = collections.stack_make(journal[:], allocator)
+	old         := checker.Closure_Copy {local = 1}
+	view        := checker.Closure_Copy {local = 1, view = {length = 2, extent = 2, uncertain = true}}
+	replacement := checker.Closure_Copy {local = 2}
+
+	for index in u32(0)..<10 {
+		storage := &view if index == 0 else &old
+		if !testing.expect(test, collections.map_set(&body.closure_storage, index, storage) == .None &&
+			collections.map_set(&frame.locals, index, checker.Closure_Loop_Local {sources = &old, continue_depth = 2}) == .None) do return
+	}
+
+	branches: checker.Closure_Branches
+	checker.closure_begin_branches(&body, &branches, 0)
+	checker.closure_set(&body, 0, true, 3, &replacement, &replacement)
+	checker.closure_set(&body, 10, true, 3, &replacement, &replacement)
+	if !testing.expect(test, program.static_storage_refusal == "" && body.closure_journal.count == 2 &&
+		body.closure_storage.count == 11 && len(body.closure_storage.entries) == 16 &&
+		frame.locals.count == 11 && len(frame.locals.entries) == 16,
+		"the transaction fills both maps to their growth threshold") do return
+
+	arena.buffer = arena.buffer[:arena.used]
+	if !testing.expect(test, collections.map_set(&body.closure_storage, 0, &replacement) == .Out_Of_Memory &&
+		collections.map_set(&frame.locals, 0, checker.Closure_Loop_Local {sources = &replacement}) == .Out_Of_Memory,
+		"map_set would need storage to update either live slot") do return
+	checker.storage_error(&program, 0, 0, "first refusal", "E5004")
+	body.closure_branches = branches.parent
+	checker.closure_merge_branches(&body, &branches, 1)
+	current, _ := collections.map_get(&body.closure_storage, 0)
+	state, _   := collections.map_get(&frame.locals, 0)
+	testing.expect(test, current == &view && !locals[0].holds_local_closure && locals[0].closure_write_depth == 0,
+		"rollback restores the incoming view and local state")
+	testing.expect(test, state.sources == &old && state.continue_depth == 2, "rollback restores the incoming sources")
+	added, _       := collections.map_get(&body.closure_storage, 10)
+	added_state, _ := collections.map_get(&frame.locals, 10)
+	testing.expect(test, added == nil && added_state.sources == nil && !locals[10].holds_local_closure &&
+		locals[10].closure_write_depth == 0, "rollback clears the new pointer and sources")
+	testing.expect(test, body.closure_journal.count == 0, "rollback drains the journal")
+	testing.expect(test, program.static_storage_refusal == "first refusal", "rollback preserves the first reason")
+}
+
+@(test)
+outer_loop_projection_refusal_does_not_publish_a_query :: proc(test: ^testing.T) {
+	buffer: [2048]u8
+	locals: [1]checker.Local_Info
+	types  := [1]checker.Type_Info {{kind = .Closure}}
+	source := checker.Closure_Copy {}
+	graph_buffer: [1024]u8
+	graph_arena   := memory.arena_make(graph_buffer[:])
+	graph_program := checker.Program {arena = &graph_arena, codegen_mode = .Static_Data}
+	graph_body    := checker.Body_Checker {program = &graph_program}
+	step        := checker.Closure_Source_Projection {kind = .Point, place = checker.closure_point(0)}
+	exit_source := checker.Closure_Copy {projection = &step}
+	exit_sites  := [1]checker.Closure_Loop_Exit {{sources = &exit_source}}
+	inner       := checker.Closure_Loop {exits = collections.stack_make(exit_sites[:], os.page_allocator())}
+	inner.exits.count = 1
+	joined: collections.Map(u32, checker.Closure_Join)
+	checker.closure_array_loop_prepare(&graph_body, &inner, &joined, 0, 1)
+	if !testing.expect(test, inner.array_loop != nil && inner.array_loop.bindings.count == 0,
+		"a projection on an exit can need a query without written bindings") do return
+	outer := checker.Closure_Loop {local_limit = 1, depth = 1}
+
+	for limit := 0; limit <= len(buffer); limit += 8 {
+		arena   := memory.arena_make(buffer[:limit])
+		program := checker.Program {arena = &arena, locals = locals[:], local_count = 1, types = types[:], codegen_mode = .Static_Data}
+		body    := checker.Body_Checker {program = &program, closure_loop = &outer}
+		result  := checker.closure_array_outer_sources(&body, &inner, &source, 1, true)
+		if program.static_storage_refusal == "" {
+			testing.expect(test, result != nil && result.projection != nil && result.projection.kind == .Loop,
+				"the retry publishes a complete query projection")
+			return
+		}
+		if !testing.expect(test, result == nil && arena.used == 0 && body.closure_loop == &outer && body.closure_scratch == nil,
+			"a refused query restores the caller and releases unpublished storage") do return
+	}
+
+	testing.expect(test, false, "the bounded arena can fit the query")
+}
+
+@(test)
+array_loop_without_written_captures_keeps_site_projections :: proc(test: ^testing.T) {
+	buffer: [128]u64
+	bytes  := ([^]u8)(raw_data(buffer[:]))[:size_of(buffer)]
+	types  := [2]checker.Type_Info {{kind = .Closure}, {kind = .Pointer}}
+	locals := [2]checker.Local_Info {{}, {type_id = 1}}
+	point  := checker.Closure_Source_Projection {kind = .Point, place = checker.closure_point(0)}
+	source := checker.Closure_Copy {projection = &point}
+	sites  := [1]checker.Closure_Loop_Exit {{sources = &source}}
+	stored := checker.Closure_Copy {}
+
+	for pointer_write in [false, true] {
+		for projected_site in [false, true] {
+			arena := memory.arena_make(bytes[:size_of(checker.Closure_Array_Loop)])
+			program := checker.Program {arena = &arena, types = types[:], locals = locals[:],
+				local_count = 2, codegen_mode = .Static_Data}
+			body      := checker.Body_Checker {program = &program}
+			allocator := os.page_allocator()
+			frame     := checker.Closure_Loop {local_limit = 2, fixed_count = true, exits = collections.stack_make(sites[:], allocator)}
+			frame.exits.count = u32(projected_site)
+			joined := collections.Map(u32, checker.Closure_Join) {.allocator}
+			defer collections.map_destroy(&joined)
+			if pointer_write && !testing.expect(test, collections.map_set(&joined, 1, checker.Closure_Join { storage = &stored }) == .None) do return
+			checker.closure_array_loop_prepare(&body, &frame, &joined, 1, ~u64(0))
+			if !testing.expect(test, program.static_storage_refusal == "" && len(frame.array_prefix) == 0,
+				"no prefix storage is needed without written capture slots") do return
+			if pointer_write {
+				join, _ := collections.map_get(&joined, u32(1))
+				testing.expect(test, join.storage == &stored, "the pointer write stays in the join")
+			}
+			if !projected_site {
+				testing.expect(test, frame.array_loop == nil && !frame.array_exact && arena.used == 0,
+					"pointer writes alone do not create an array transfer")
+				continue
+			}
+			if !testing.expect(test, frame.array_loop != nil && frame.array_loop.bindings.count == 0 &&
+				frame.array_loop.slots.count == 0 && frame.array_exact == !pointer_write,
+				"only the pointer write prevents exact mode for an empty graph") do return
+
+			arena.buffer = bytes
+			query       := checker.Closure_Loop_Query {graph = frame.array_loop, sources = &source, rounds = ~u64(0), exact = frame.array_exact}
+			fields      := checker.closure_evaluate_loop_query(&body, &query, {single = true, fields = &stored})
+			testing.expect(test, fields != nil && fields.local == 0 && fields.next == nil,
+				"the site projection reads the invariant entry capture")
+		}
+	}
+}
+
+@(test)
+header_storage :: proc(test: ^testing.T) {
+	buffer: [128]u64
+	bytes  := ([^]u8)(raw_data(buffer[:]))[:size_of(buffer)]
+	types  := [2]checker.Type_Info {{kind = .Closure, size = 16}, {kind = .Slice, size = 16, element_type = 0}}
+	origin := checker.Closure_Copy {local = 9, offset = 32, view = {length = 1, extent = 1}}
+	copy   := origin
+	first  := checker.Closure_Copy {local = 16, header = &origin}
+	second := checker.Closure_Copy {local = 16, header = &copy}
+	testing.expect(test, checker.closure_copy_equal(&first, &second))
+	copy.view.length = 0
+	testing.expect(test, !checker.closure_copy_equal(&first, &second))
+
+	for count in [u32(2), u32(1000000)] {
+		arena   := memory.arena_make(bytes)
+		program := checker.Program {arena = &arena, types = types[:], codegen_mode = .Static_Data}
+		body    := checker.Body_Checker {program = &program}
+		value   := checker.closure_repeat_value(&body, {}, {storage = &origin}, 1, 16, count)
+		if !testing.expect(test, program.static_storage_refusal == "" && value.storage != nil &&
+			value.storage.next == nil && value.storage.header == &origin && !checker.closure_has_captures(value.storage)) do return
+		testing.expect(test, arena.used == size_of(checker.Closure_Copy) + size_of(checker.Closure_Repeat),
+			"each range needs one header and one repeat")
+		testing.expect(test, checker.closure_header_views(&body, value.storage, checker.closure_point(16 * count)) == &origin)
+	}
+
+	for parallel in [false, true] {
+		arena   := memory.arena_make(bytes[:size_of(checker.Closure_Copy)])
+		program := checker.Program {arena = &arena, parallel_mode = parallel}
+		if !parallel do program.codegen_mode = .Static_Data
+		body   := checker.Body_Checker {program = &program}
+		header := checker.Closure_Copy {local = 16, header = &origin}
+		joined := checker.closure_join_storage(&body, &header, nil)
+		testing.expect(test, checker.closure_transfer_refused(&body) && joined == nil && header.header == &origin,
+			"a refused join must discard partial headers and preserve the original binding")
+	}
+}

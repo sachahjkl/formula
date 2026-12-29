@@ -25,6 +25,32 @@ parameter directly, its concrete type constrains that argument. The
 caller must still supply the type. Further bakes retain earlier bindings.
 The result can enter an overload group or satisfy a concrete procedure type.
 
+Resolve each supplied value in the caller, with the type from the declaration.
+Match supplied inference patterns in the same order as a call. A concrete argument can give an earlier literal its type.
+When a pattern binds `T`, a bare `T` checks the binding. Only an unbound name needs a constraint from a fixed value.
+Before inferring a contextual callback, use a fixed bare argument to constrain any declared type that its inputs still need.
+An earlier bake's constraint remains active for later bakes of that declaration. A new declaration can shadow it.
+An inferred length and a declared value parameter of the same name share one key position.
+The caller still supplies the declared value. Check that value against the length before publishing an instance.
+Use the declared type in the effective key when a later bake confirms an inferred value.
+Install fixed polymorphic bindings in the declaration scope before resolving dependent inputs and the reduced signature.
+A declared value parameter shadows a capture of the same name before the bake binds it.
+If a baked input uses that parameter in a dimension such as `[count]`, supply it in this bake or an earlier bake.
+Only bindings fixed by the bake remove inference markers from the reduced signature.
+Captured names remain in scope for references that the signature does not declare.
+A complete bake uses the ordinary constraint decision. Apply the modifier before checking the predicates.
+An incomplete bake retains its fixed polymorphic inputs for the later decision.
+An earlier bake binds inputs to the modifier. It cannot fix the destination of an argument whose type depends on those inputs.
+For a call or a later bake, check such an argument against the effective key. Keep independently typed values in argument order.
+Use the effective destination when a complete bake supplies a value that needs type context.
+Use the effective bindings for the signature, defaults and instance identity.
+Recheck arguments fixed by an earlier bake with the same conversions as an ordinary call.
+A fixed procedure name stays a symbol for a procedure destination. For a box or a union, store the converted value.
+During ordered replay, a procedure relocation can reach a retained body without a source reference.
+Make the body available to that replay. Keep the prior probe state for rollback.
+If a parameter gets its type from a default, infer that type again from the effective bindings.
+Keep the original slot of a fixed value. The completed specialization owns any converted slot.
+
 Key each instance by the procedure and the supplied slots in declaration
 order. Include the actual type argument even when it affects only the body.
 Reordering named arguments must preserve procedure identity.
@@ -114,6 +140,12 @@ instance. Apply type constraints and `where` on this path for every caller.
 A probe, a partial specialization and a direct application must agree.
 A cache hit can reuse the result because only valid keys enter the cache.
 
+A record application owns the decisions of its `#modify` block and its
+`where` predicate by its concrete file, node, template and input bindings.
+Keep completed `#run` results across a wait. Separate and nested written
+applications own separate decisions. A refused `#modify` block discards
+its decision.
+
 ## Custom iteration
 
 `for &values` binds `it` to each element, just like `for &item in values`.
@@ -130,10 +162,20 @@ This keeps unrelated imports out of overload resolution. An explicit
 `for :name value, index in collection` selects that expansion even for arrays.
 An import alias in `for :alias.name` selects a public declaration directly.
 Store the identifier or selector as a child so a graph retains it.
+Resolve an unqualified iterator name with the lexical rules of an ordinary
+identifier. A local variable, constant, alias or type shadows any declaration
+of the module with the same name. A local constant alias to a procedure or
+procedure group selects its target with the same signature and selection rules
+as the module name. Reject a local symbol that is not an `#expand` procedure or
+group. Apply a group selection only to a procedure group. A direct iterator
+expands with no group constraint.
 
 Rank eligible expansions in a procedure group by the usual call rules.
-Check a polymorphic candidate's signature and constraints before expanding
-its body. Only the selected body can bind the caller's names. A failed
+Check the receiver against the final signature after `#modify` before
+accepting a candidate. Defer a slice borrow until all candidates that
+take the array have failed. A named iterator supplies the expected type
+of a `#run` receiver. Selecting a member must not execute it twice.
+Only the selected body can bind the caller's names. A failed
 `compiles` probe must leave the next loop free to select another candidate.
 
 The expansion takes the receiver once, the caller's block as `Code`, and
@@ -142,6 +184,18 @@ traversal and binds `it` and `it_index` at `#insert`. Bind the caller's names
 to these locals in a child of the caller's scope. Keep the macro loop active
 for break and continue. Put traversal updates in the loop post statement
 when continue must advance the cursor. No field name describes an iterator.
+
+The inserted block belongs to the caller. Its returns use the caller's
+results, even when the caller is another expansion. A return in the traversal
+only ends the expansion. Resolve jumps in the inserted block against the
+caller's labels, switch cases and `#threaded switch` targets. Its iterator
+denotes the nearest traversal loop at the insertion, even inside a switch.
+Hide the expansion's other loops, switches and threaded switches. Keep the
+physical cleanup scopes intact so each transfer runs the actions it crosses,
+including the traversal's deferred actions. Nested expansions and repeated
+insertions share the caller's targets. Follow the selected traversal in the
+completion proof: it can skip the block, return locally, or transfer control
+through the inserted block.
 
 ## Converting an embedded field
 
@@ -176,6 +230,14 @@ visibility and the identity of each module instance. A literal can take the
 parameter type when its value fits. A typed integer cannot silently become
 a float. A field projection through `#as` cannot introduce a candidate.
 Select by operand types. A result type cannot resolve a tie.
+
+When checking operands before selection, a sibling's type is a hint for
+`#run`, including through a selected `#if` arm. It cannot require a typed
+run to convert to the sibling's type. A numeric literal under `#run` or
+`#if` can still fit the selected parameter, independently of the result
+type. Check the condition and the selected arm in written operand order.
+The inactive arm has no effects, and `compiles` does not execute a run to
+choose an arm.
 
 Only free operators can widen a typed numeric operand implicitly. Both
 types must be integers or both must be floats. The parameter must be
@@ -222,6 +284,8 @@ A declaration or a value parameter can supply the width before the
 checker has annotated the operands. Carry that context through integer
 expressions in both constant walks. A typed left operand keeps its own
 width. For an untyped left operand, check that it fits before rotating.
+Without an integer context, rotate at the width of `int`. A call in a condition or count must preserve that width.
+Defer the range check until the enclosing expression has supplied its type, as for saturation.
 The count has its own unsigned context. Check an untyped count against
 `uint` before reducing it. An explicit `u128` count keeps both words.
 Never store the context on shared syntax: two instances can require
@@ -300,6 +364,10 @@ Check later branches against that signature, including during compile-time
 execution.
 A named lambda shares one instance for each set of argument types. Its
 result must stay the same regardless of which use the checker sees first.
+If the first return has values but their types cannot be inferred, keep the
+result invalid. A caller cannot use this instance as a procedure that returns
+no values. Check independent expressions in later returns without using the
+failed signature to check their result count.
 
 In 22.6, `#bake_arguments` can name a lambda or contain it directly.
 Lift the literal in its declaration scope before binding arguments.
@@ -358,7 +426,38 @@ its own symbols, global storage and imports. Resolve edges against the finite
 source graph so that a cycle cannot restart discovery. Keep instance state
 out of FMDB.
 
+An equal key reuses its instance. Every instance uses the reserved prefix
+described in [Determinism](../infrastructure/compiler_architecture.md#determinism).
+A default sees the completed effective prefix at first observation.
+Keep published names stable. Use the complete key for output symbols.
+A storage refusal stops the current import. A name collision stops the build.
+Complete file copies and import edges before registering their declarations.
+
+An import can bind a child to a nominal type of its unfinished parent.
+The parent can then select a type of that child as a default. Resolving
+values needs no recursive import here, but the effective keys form a cycle.
+Wait until all imports bind before naming output symbols. Walk nominal
+references from each root in declaration order. A repeated reference
+denotes the same vertex. This preserves sharing without replaying defaults.
+An external specialization can observe the same prefix for two types.
+Keep its published string and derive its output name from the final types.
+
 ## Record namespaces
+
+A generic record owns the syntax of its field expressions, even when it
+declares no methods. A run in a field default belongs to that instance.
+Reading the default from another call copies the field value. It does
+not execute the run again. Each computed element owns the runs it
+reaches, including when a later dependency suspends it.
+Keep the concrete declaration across layout retries so completed runs
+and the partial array retain their original bindings.
+
+An omitted record argument runs before the instance key exists. Two
+applications can reach the same instance after evaluating separate
+defaults. Keep the default syntax with the application and parameter
+until the argument supplies its value. Rechecking that application
+must reuse its completed runs. Identify the application by its syntax
+node. Unrolled iterations can share the same source token.
 
 Keep member declarations separate from fields. A record with only one data
 field keeps that field's size and offset. A nested type has one declaration
@@ -379,6 +478,10 @@ requester or an explicit source module. Reject repeated injections.
 Read the same token sequence for declarations, calls and injections.
 An injection needs no following delimiter. Keep the distinguishing token
 for `[]`, `[]=` and `*[]`. Never treat the star in `*[]` as multiplication.
+Pass the active body checker when matching each operator candidate.
+An inferred literal, including the value of an indexed write, needs the
+candidate parameter type and the caller's scope. Only the selected
+operator binds the operand for evaluation.
 Use the same operator index for qualified calls, unary operations,
 updates and indexing inside generic procedures and expansions of the
 exact target module instance. Ordinary bodies retain their lexical scope.
@@ -438,6 +541,14 @@ with unresolved fields.
 When a probe releases files or symbols, discard the record instances
 it created. Even a record with no members can hold a signature with a
 default expression in a released file.
+
+A selected modifier can return a record type, a pointer to it or a
+`typeid` that names it. A constraint can also store a value in retained
+storage. The result owns the declarations and instance keys that made
+those identities. Keep the table positions reached by the constraint.
+Discard the later signature trial. Recreating a record from its printed
+name loses nominal identity and the declaration of its methods.
+If the parent rejects the decision, restore its earlier positions.
 
 Resolve a generic parameter from the instance key before looking for a
 namespace declaration. A qualified parameter has the same value in a

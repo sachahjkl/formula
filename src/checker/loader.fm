@@ -11,7 +11,6 @@ host_path :: #import "std:path"
 #import "std:strings"
 #import "std:sync"
 #import "std:vendor"
-#import "std:threads"
 #import "std:lang/build_tags"
 #import "std:lang/lexer"
 #import "std:lang/parser"
@@ -218,7 +217,8 @@ module_find :: proc(program: ^Program, path, load_identity: string, is_intrinsic
 }
 
 @(private)
-module_add :: proc(program: ^Program, path: string, output_path: string, collection: string, is_intrinsics: bool, is_library: bool, load_identity := "") -> Module_Id {
+module_add :: proc(program: ^Program, path: string, output_path: string, collection: string, is_intrinsics: bool, is_library: bool,
+	load_identity := "", file := NO_FILE, token := u32(0), qualifier := "") -> Module_Id {
 	if int(program.module_count) == len(program.modules) {
 		larger, allocated := grow_source_table(program.arena, program.modules)
 		if !allocated {
@@ -228,18 +228,29 @@ module_add :: proc(program: ^Program, path: string, output_path: string, collect
 		program.modules = larger
 	}
 	id := program.module_count
+	resolved_qualifier := qualifier
+	// The root comes first: each other module is named from it.
+	if id != 0 && qualifier == "" {
+		mark := memory.arena_mark(program.arena)
+		name, failure := module_qualifier_make(program, output_path, collection)
+		if failure != .None {
+			memory.arena_reset(program.arena, mark)
+			storage_error(program, file, token, "the checker cannot store the module qualifier", "E5004")
+			return Module_Id(0)
+		}
+		resolved_qualifier = name
+	}
 	program.module_count += 1
 	program.modules[id] = Module_Info {
 		.path,
 		.load_identity,
 		.output_path,
+		qualifier = resolved_qualifier,
 		.collection,
 		.is_intrinsics,
 		.is_library,
 	}
 	if is_intrinsics do program.modules[id].name = "intrinsics"
-	// The root comes first: each other module is named from it.
-	if id != 0 do program.modules[id].qualifier = module_qualifier_make(program, output_path, collection)
 	return Module_Id(id)
 }
 
@@ -364,10 +375,8 @@ chunk_lex_worker_run :: proc(w: ^Chunk_Worker_State) {
 	w.tok_list, w.lex_ok = lexer.tokenize_range(w.source, w.byte_start, w.byte_end, memory.arena_allocator(&w.arena))
 }
 
-chunk_lex_worker_entry :: proc "contextless" (raw: rawptr) {
-	push_context () {
-		chunk_lex_worker_run((^Chunk_Worker_State)(raw))
-	}
+chunk_lex_worker_entry :: proc(raw: rawptr) {
+	chunk_lex_worker_run((^Chunk_Worker_State)(raw))
 }
 
 chunk_parse_worker_run :: proc(w: ^Chunk_Worker_State) {
@@ -417,10 +426,8 @@ prepare_procedures :: proc(arena: ^memory.Arena, ast: ^parser.Ast, head: u32) ->
 	return records
 }
 
-chunk_parse_worker_entry :: proc "contextless" (raw: rawptr) {
-	push_context () {
-		chunk_parse_worker_run((^Chunk_Worker_State)(raw))
-	}
+chunk_parse_worker_entry :: proc(raw: rawptr) {
+	chunk_parse_worker_run((^Chunk_Worker_State)(raw))
 }
 
 Chunk_Scan_Worker :: struct {
@@ -434,10 +441,8 @@ chunk_scan_worker_run :: proc(w: ^Chunk_Scan_Worker) {
 	w.summary = lexer.scan_chunk_balance(w.source, w.start, w.end)
 }
 
-chunk_scan_worker_entry :: proc "contextless" (raw: rawptr) {
-	push_context () {
-		chunk_scan_worker_run((^Chunk_Scan_Worker)(raw))
-	}
+chunk_scan_worker_entry :: proc(raw: rawptr) {
+	chunk_scan_worker_run((^Chunk_Scan_Worker)(raw))
 }
 
 find_top_level_chunks_parallel :: proc(source: string, max_chunks: int, out_bounds: []int, profile: ^Native_Profile) -> int {
@@ -473,7 +478,7 @@ find_top_level_chunks_parallel :: proc(source: string, max_chunks: int, out_boun
 
 	// Scan `target_chunks` rough slices in parallel to compute exact delimiter deltas and detect multiline constructs.
 	scans: [MAX_COMPILER_THREADS]Chunk_Scan_Worker
-	handles: [MAX_COMPILER_THREADS]threads.Thread
+	worker_threads: [MAX_COMPILER_THREADS]Compiler_Worker
 	spawned := 0
 
 	for ci in 0..<target_chunks {
@@ -481,10 +486,8 @@ find_top_level_chunks_parallel :: proc(source: string, max_chunks: int, out_boun
 	}
 
 	for ci in 1..<target_chunks {
-		th, tok := profile_spawn(profile, spawned, ci, chunk_scan_worker_entry, rawptr(&scans[ci]))
-		if tok {
-			handles[spawned] = th
-			spawned         += 1
+		if compiler_worker_spawn(&worker_threads[spawned], profile, spawned, ci, chunk_scan_worker_entry, rawptr(&scans[ci])) {
+			spawned += 1
 		} else {
 			chunk_scan_worker_run(&scans[ci])
 		}
@@ -492,7 +495,7 @@ find_top_level_chunks_parallel :: proc(source: string, max_chunks: int, out_boun
 
 	main_start := profile_time(profile)
 	chunk_scan_worker_run(&scans[0])
-	profile_join(profile, .Load, handles[:spawned], main_start)
+	compiler_worker_join(worker_threads[:spawned], profile, .Load, main_start)
 
 	for ci in 0..<target_chunks {
 		if scans[ci].summary.has_multiline {
@@ -573,14 +576,12 @@ load_large_file_parallel :: proc(program: ^Program, src: string, prepared: ^[][]
 	}
 
 	// Wave 1: parallel tokenize_range across all chunks.
-	handles: [MAX_COMPILER_THREADS]threads.Thread
+	worker_threads: [MAX_COMPILER_THREADS]Compiler_Worker
 	spawned := 0
 
 	for ci in 1..<chunk_count {
-		th, tok := profile_spawn(program.native_profile, spawned, ci, chunk_lex_worker_entry, rawptr(&workers[ci]))
-		if tok {
-			handles[spawned] = th
-			spawned         += 1
+		if compiler_worker_spawn(&worker_threads[spawned], program.native_profile, spawned, ci, chunk_lex_worker_entry, rawptr(&workers[ci])) {
+			spawned += 1
 		} else {
 			chunk_lex_worker_run(&workers[ci])
 		}
@@ -588,7 +589,7 @@ load_large_file_parallel :: proc(program: ^Program, src: string, prepared: ^[][]
 
 	main_start := profile_time(program.native_profile)
 	chunk_lex_worker_run(&workers[0])
-	profile_join(program.native_profile, .Load, handles[:spawned], main_start)
+	compiler_worker_join(worker_threads[:spawned], program.native_profile, .Load, main_start)
 
 	total_tokens := u32(0)
 	node_cursor  := u32(1)
@@ -651,10 +652,8 @@ load_large_file_parallel :: proc(program: ^Program, src: string, prepared: ^[][]
 	spawned   = 0
 
 	for ci in 1..<chunk_count {
-		th, tok := profile_spawn(program.native_profile, spawned, ci, chunk_parse_worker_entry, rawptr(&workers[ci]))
-		if tok {
-			handles[spawned] = th
-			spawned         += 1
+		if compiler_worker_spawn(&worker_threads[spawned], program.native_profile, spawned, ci, chunk_parse_worker_entry, rawptr(&workers[ci])) {
+			spawned += 1
 		} else {
 			chunk_parse_worker_run(&workers[ci])
 		}
@@ -662,7 +661,7 @@ load_large_file_parallel :: proc(program: ^Program, src: string, prepared: ^[][]
 
 	main_start = profile_time(program.native_profile)
 	chunk_parse_worker_run(&workers[0])
-	profile_join(program.native_profile, .Load, handles[:spawned], main_start)
+	compiler_worker_join(worker_threads[:spawned], program.native_profile, .Load, main_start)
 
 	for ci in 0..<chunk_count {
 		if !workers[ci].parse_ok || workers[ci].parse_res.ast.node_count < workers[ci].node_base {
@@ -871,6 +870,7 @@ load_single_file :: proc(program: ^Program, task: ^Load_File_Task) -> bool {
 			slot_index, existed := file_ast_cache_find_slot(cache, path, path_hash)
 			entry := &cache.entries[slot_index]
 			if existed && entry.file_size == file_size && entry.mtime_ns == mtime_ns {
+				observe_host_read(program, path, .Source)
 				cache.hits += 1
 				src         = entry.source
 				lines       = build_tags.lines_read(build_target_of(program), src)
@@ -886,7 +886,7 @@ load_single_file :: proc(program: ^Program, task: ^Load_File_Task) -> bool {
 				if can_store {
 					cache_mark := memory.arena_mark(cache.arena)
 					t0         := program.timing_clock() if program.timing_clock != nil else 0
-					bytes, read_ok := sys_read_file(cache.arena, path)
+					bytes, read_ok := source_read(program, cache.arena, path)
 					if !read_ok {
 						memory.arena_reset(cache.arena, cache_mark)
 						program_error(program, NO_FILE, 0, path, "E3209")
@@ -968,6 +968,7 @@ load_single_file :: proc(program: ^Program, task: ^Load_File_Task) -> bool {
 			read_error: os.Error
 			bytes, resolved_path, read_error = os.read_regular_file(path, memory.arena_allocator(program.arena))
 			read_ok = read_error == .None
+			if read_ok do observe_host_read(program, resolved_path, .Source)
 		} else {
 			bytes, read_ok = source_read(program, program.arena, path)
 		}
@@ -1003,6 +1004,10 @@ load_single_file :: proc(program: ^Program, task: ^Load_File_Task) -> bool {
 }
 
 load_read_source :: proc(program: ^Program, path: string, resolved_path: string, module_index: Module_Id, source: string, lines: build_tags.Lines, cache_exact: bool = false) -> bool {
+	if len(source) > MAX_SOURCE_BYTES {
+		program_error_path(program, path, lexer.token_error_message("E3008"), "E3008")
+		return false
+	}
 	ast: parser.Ast
 	prepared_procedures: [][]Procedure_Record
 	parse_ok: bool
@@ -1039,8 +1044,13 @@ load_read_source :: proc(program: ^Program, path: string, resolved_path: string,
 		}, lines, parse_ok)
 }
 
-commit_source_file :: proc(program: ^Program, source_file: Source_File, lines: build_tags.Lines, parse_ok: bool, source_input: bool = true, storage: ^Source_File = nil) -> bool {
+commit_source_file :: proc(program: ^Program, source_file: Source_File, lines: build_tags.Lines, parse_ok: bool,
+	source_input: bool = true, storage: ^Source_File = nil) -> bool {
 	file := source_file
+	if parse_ok && !source_places_fit(&file.ast) {
+		program_error_path(program, file.path, SOURCE_PLACE_ERROR, "E3224")
+		return false
+	}
 	if !parse_ok && parser.storage_error(file.ast.error_id) {
 		storage_error(program, NO_FILE, 0, file.ast.error_text, file.ast.error_id)
 		return false
@@ -1053,11 +1063,13 @@ commit_source_file :: proc(program: ^Program, source_file: Source_File, lines: b
 			return false
 		}
 	}
-	named: bool
-	file.output_path, named = module_file_output_path(program, file.module_index, file.path)
-	if !named {
-		storage_error(program, NO_FILE, 0, "cannot allocate the source file output path", "E3208")
-		return false
+	if file.output_path == "" {
+		named: bool
+		file.output_path, named = module_file_output_path(program, file.module_index, file.path)
+		if !named {
+			storage_error(program, NO_FILE, 0, "cannot allocate the source file output path", "E3208")
+			return false
+		}
 	}
 	file_id, added := add_source_file(program, storage)
 	if !added {
@@ -1286,10 +1298,8 @@ load_worker_parse :: proc(program: ^Program, arena: ^memory.Arena, task: ^Load_F
 	return true
 }
 
-load_worker_entry :: proc "contextless" (raw: rawptr) {
-	push_context () {
-		load_worker_run((^Load_Worker_State)(raw))
-	}
+load_worker_entry :: proc(raw: rawptr) {
+	load_worker_run((^Load_Worker_State)(raw))
 }
 
 commit_loaded_task :: proc(program: ^Program, t: ^Load_File_Task) -> bool {
@@ -1336,6 +1346,7 @@ check_std_base_contract :: proc(program: ^Program, std_folder: string, file_inde
 			return false
 		}
 		program.std_contract_input = Loaded_File {path = contract_path, resolved_path = resolved, bytes = raw}
+		observe_host_read(program, resolved, .Source)
 	} else {
 		read_ok: bool
 		raw, read_ok = source_read(program, program.arena, contract_path)
@@ -1578,9 +1589,10 @@ resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, paths
 					target_mod = module_find(program, joined, identity)
 					if target_mod == NO_MODULE {
 						output_path := joined if linked else module_relative_output_path(program, module_index, imp_path, joined)
-						target_mod   = module_add(program, joined, output_path, "" if linked else mod.collection, false, !linked && mod.is_library, identity)
+						target_mod   = module_add(program, joined, output_path, "" if linked else mod.collection, false, !linked && mod.is_library, identity, fid, n.token)
 					}
 				}
+				if program.table_full do return false
 				alias := ""
 				if n.a != 0 {
 					alias = lexer.token_value(f.ast.source, f.ast.tokens[n.a - 1], f.ast.names)
@@ -1652,7 +1664,7 @@ editor_application_root :: proc(program: ^Program, folder: string, target: build
 
 	source, overridden := source_override(program, path)
 	if !overridden {
-		bytes := sys_read_file(program.arena, path, EDITOR_COLLECTION_FILE_LIMIT) or_return
+		bytes := source_read(program, program.arena, path, EDITOR_COLLECTION_FILE_LIMIT) or_return
 		source = transmute(string) bytes
 	}
 	if len(source) > EDITOR_COLLECTION_FILE_LIMIT || build_tags.lines_read(target, source).verdict != .Holds do return false
@@ -1777,6 +1789,8 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 			if has_pins {
 				resolved := &program.pins_resolved_path if program.capture_inputs else nil
 				table, raw_bytes, err_msg, pins_ok := vendor.pins_load_file(pins_file, alloc, resolved)
+				// The parser sets the source path even if it rejects an empty file.
+				if table.source_path != "" do observe_host_read(program, program.pins_resolved_path if program.capture_inputs else pins_file, .Source)
 				if !pins_ok {
 					program_error(program, NO_FILE, 0, err_msg, "E3216")
 					return false
@@ -1784,7 +1798,14 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 				program.pins_path      = pins_file
 				program.pin_table      = table
 				program.pins_raw_bytes = raw_bytes
-				vendor_root := path_join(program.arena, proj_root, "vendor")
+				vendor_root        := path_join(program.arena, proj_root, "vendor")
+				collection_options := vendor.Dependency_Collections_Options {capture = program.capture_inputs}
+				if program.host_read != nil {
+					collection_options.read_data = rawptr(program)
+					collection_options.read = proc(data: rawptr, path: string) {
+						observe_host_read((^Program)(data), path, .Source)
+					}
+				}
 
 				for pi in 0..<int(table.pin_count) {
 					pin := &table.pins[pi]
@@ -1793,7 +1814,7 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 					if index >= 0 && program.collections[index].origin == .Explicit do continue
 					vfolder := path_normalize(program.arena, path_join(program.arena, vendor_root, pin.name))
 					if !os.is_dir(vfolder) do continue
-					dependency, collections_error, ok := vendor.dependency_collections_load(vfolder, alloc, capture = program.capture_inputs)
+					dependency, collections_error, ok := vendor.dependency_collections_load(vfolder, collection_options, alloc)
 					if !ok {
 						program_error(program, NO_FILE, 0, collections_error, "E3217")
 						return false
@@ -2055,7 +2076,7 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 					}
 				}
 				t_wave0 := program.timing_clock() if program.timing_clock != nil else 0
-				handles: [MAX_COMPILER_THREADS]threads.Thread
+				worker_threads: [MAX_COMPILER_THREADS]Compiler_Worker
 				spawned := 0
 
 				for wi in 1..<active_workers {
@@ -2063,10 +2084,8 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 					workers[wi].tasks      = task_slice
 					workers[wi].order      = order
 					workers[wi].next_index = &next_idx
-					th, tok := profile_spawn(program.native_profile, spawned, wi, load_worker_entry, rawptr(&workers[wi]))
-					if tok {
-						handles[spawned] = th
-						spawned         += 1
+					if compiler_worker_spawn(&worker_threads[spawned], program.native_profile, spawned, wi, load_worker_entry, rawptr(&workers[wi])) {
+						spawned += 1
 					}
 				}
 
@@ -2076,7 +2095,7 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 				workers[0].next_index = &next_idx
 				main_start := profile_time(program.native_profile)
 				load_worker_run(&workers[0])
-				profile_join(program.native_profile, .Load, handles[:spawned], main_start)
+				compiler_worker_join(worker_threads[:spawned], program.native_profile, .Load, main_start)
 
 				t_wave1 := program.timing_clock() if program.timing_clock != nil else 0
 				if program.timing_clock != nil {

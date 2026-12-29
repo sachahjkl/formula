@@ -184,9 +184,50 @@ Decided on 2026-12-10 while building step 5 and the open points of scenes 4, 6 a
 - **The case keeps the other modules that it imports**: a folder of the root module gives a folder, one file per file of the module; the case names them as the root named them.
 - **`intrinsics.refuse_lowering()` is the refusal on purpose**: a call that the checker types as an `int` and that the lowering of the IR always refuses, after it lowers its argument when it has one (`intrinsics.refuse_lowering(total)`, an integer, so a test shows that the refusal names the call and not its operand), so a test reaches an internal error through the path of a real one (the record, the event, the box, `formula report`). The reduced case holds it, so the case alone gives the error with no flag. No program has a reason to write it; its doc says so. Refused: a hidden flag of `build` that refuses a kind of node, because the case would give the error only with the flag, and the box and the header would name a hidden flag; and a refusal that only a test build of the compiler makes, because the recording of scene 10 would need a second compiler.
 - **`formula ir` reports a refusal as `formula build` does** (decided on 2026-12-10): the same record, the same text and the same box, and the exit code 1, instead of a line of its own that named a line of the compiler ([diagnostics.md](diagnostics.md), "Internal errors"). `intrinsics.refuse_legalization()` is the refusal on purpose of a legalization ([../infrastructure/backends.md](../infrastructure/backends.md), "The legalization").
-- **`formula ir` makes the IR as the code generator makes it** (`commands.Ir_Dump`), for `formula ir`, `formula build --emit ir` and the IR patterns of a test: the IR of each procedure in an arena of its own, emptied after it; `program.codegen_mode == .Image`, so an error of a guess of the lowering is no error of the program; and the cache of the release inliner for the whole command. Decided on 2026-12-11: the IR shared the arena of the program, which the inliner and the passes reset to a mark, so a diagnostic of a guess that the program added in that time was freed, then written over the IR of a callee, and `formula ir --release` of 319 of the 584 files of `tests/` and `tests/language/` crashed (none in debug). `--root-only` prints only the procedures declared in the root module (`module_index == 0`) and checks on demand when no procedure name is given, so unreachable imported procedures are skipped. The step `ir_dump` of `formulatool test` runs `formula ir --root-only` on every module folder of `src/` and `library/` and every file of `tests/` and `tests/language/`, in debug and `--release`, on one thread per child in a single batch (avoiding repeating the standard library 500+ times while covering the compiler, the standard library, and every test file).
+- **`formula ir` makes the IR as the code generator makes it** (`commands.Ir_Dump`), for `formula ir`, `formula build --emit ir` and the IR patterns of a test: the IR of each procedure in an arena of its own, emptied after it; `program.codegen_mode == .Image`, so an error of a guess of the lowering is no error of the program; and the cache of the release inliner for the whole command. Decided on 2026-12-11: the IR shared the arena of the program, which the inliner and the passes reset to a mark, so a diagnostic of a guess that the program added in that time was freed, then written over the IR of a callee, and `formula ir --release` of 319 of the 584 files of `tests/` and `tests/language/` crashed (none in debug). With `--root-only`, the command checks on demand as `build --emit ir` does. It prints only procedures declared in the root module (`module_index == 0`). Without `--root-only`, the command also checks unused dependency bodies so they can be inspected. In either scope, the procedure name filters output. It does not change checking, IR or costs for the selected procedures. The step `ir_dump` of `formulatool test` runs `formula ir --root-only` on every module folder of `src/` and `library/` and every file of `tests/` and `tests/language/`, in debug and `--release`, on one thread per child in a single batch (avoiding repeating the standard library 500+ times while covering the compiler, the standard library, and every test file).
 - **The bars of the three phases move during their phase.** The loader raises the files that it knows (each wave of imports) and the files that it reads (each worker, each file); the checker raises the procedures that it knows (the queue of the check on demand, or the bodies of pass 4) and the procedures that it checks (each worker, each body); the code generator raises the procedures that it generates, of the total that the check gave. The counters are `Atomic(u32)` in `checker.Progress`, which the command gives the program only when a sink reads the kind `Counter` of the trace (the terminal form); the `Counter` event carries pointers to them, and the region reads them with relaxed loads until the end of the phase gives the exact count. The code of `#run` generates procedures too, so the count of the generation starts at 0 when the phase starts. The workers never wait on the reporter, and no counter is read by the compile, so the output does not change. A body that a parallel wave checks again after a rollback, or a procedure that the main thread generates again, counts twice; the region caps the count at its total.
 - **`formula test` runs both modes by default**; `--mode <both|debug|release>` picks one, as `--cache <mode>` picks a cache. Each file runs in debug, then in release; its line shows its checks and the time of both runs, and each mode that fails gets its own `FAIL` block, which names the mode. The IR patterns of a file are checked in the first run only, as each pattern names its mode. `-O` is no flag of `test`; `--no-simd` is a sub-record (`Vector_Options`), shared with `Optimization_Options`, so the flag keeps one description.
+An assembly procedure and an expansion have no standalone SSA body. `formula ir` can name that limit when listing them.
+`build --emit ir` includes only checked bodies with their own SSA. An alias cannot add another copy of a body.
+
+## Publishing rewritten IR expectations
+
+`formula test --write-ir` compiles the replacement text in memory under the original path and with the same test settings.
+Each IR pattern uses the program checked in the mode that the pattern names, as in an ordinary test run.
+The runner reuses an available program and checks the other mode only when a pattern needs it.
+The replacement text must produce the same IR expectations when rewritten again.
+If source positions change the IR, the command makes one correction and verifies it once.
+Replay uses the checker's normal compile-time interpreter without an output directory.
+A workspace can compile unrelated inputs. It does not inherit the source replacement of the calling test.
+If a workspace or `#load` reads the original file from disk, the replay cannot verify those bytes against the proposed source.
+Refuse that replacement. This rule covers imports, aliases and relative and absolute paths in each checked mode.
+
+The ordinary test runner verifies the replacement text at the original path.
+It checks the retained patterns and runs the test procedures in every mode selected by `--mode`.
+One worker runs all selected modes of a file in order. Other workers can verify other files in parallel.
+All modes of one file use the same in-memory source. The harness compiles that source too.
+The runner finishes verification for the whole batch before it replaces any file.
+It indexes the selected files by file identity. Record host reads as they happen, including reads of the standard library contract and other files' test annotations.
+The loader also observes each dependency's `collections.lex` when it reads the file, even if it rejects the contents.
+A hard link can give a selected test the same identity as that manifest. Reading `pins.lex` alone cannot reveal this dependency.
+An EditorConfig file can name a selected source through an alias. Record the file when the resolver opens it for analysis.
+An absent configuration file has no input bytes. A cache hit reuses the result of the original read.
+The observer belongs to the EditorConfig cache. Its owner supplies it before the first lookup and keeps it alive until cache destruction.
+Otherwise a new observer on a later lookup can miss files that the resolver already read.
+The loader can discard a file after reading its build tags or reject its syntax. A workspace can discard an entire earlier generation.
+Inspecting the surviving programs at the end misses these reads. Nested workspaces share their caller's observer across resets.
+An in-memory replacement is not a host read. Outside `--write-ir`, the compiler needs no observer or list of paths.
+If another test read a selected file, the command keeps that file's original bytes and names the reader.
+This only prevents a replacement. The reader and independent files can still publish.
+If a read has no proven identity, the command cannot rule out a dependency and refuses uncertain replacements.
+If a worker cannot reserve its arena, its jobs fail and its reads remain unknown. The batch cannot publish with an incomplete read set.
+The runner publishes in file order. It reports each final result after the publication decision.
+Each replacement still requires passing checks and a match with the original text. Unchanged files stay intact.
+This rule covers compiler and harness reads. It does not track input and output performed by a running test executable.
+
+The command copies ordinary comments, assembly patterns, and excluded IR blocks byte for byte.
+New pattern lines reuse the original block's line endings in order, then repeat its last line ending.
+
 ## Steps
 
 1. **Done**: the records of options and the procedures of `formula:commands`; `src/driver/main.fm` calls them. The behaviour stays the same.

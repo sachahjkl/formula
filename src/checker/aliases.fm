@@ -3,6 +3,169 @@
 #import "std:collections"
 #import "std:lang/parser"
 #import "std:memory"
+#import "std:os"
+
+Declaration_Alias_Wave :: struct {
+	owner: ^Program,
+	// Links to the previous active wave or to the next spare wave.
+	next:       ^Declaration_Alias_Wave,
+	publishers: []Builtin_Alias_Publishers,
+	publisher_storage: collections.Array(Builtin_Alias_Publishers),
+	names: collections.Stack(Builtin_Alias_Name),
+	has_builtin_publishers: bool,
+	fallback:      bool,
+	builtin_reads: collections.Stack(u32),
+}
+
+Builtin_Alias_Publishers :: struct {
+	insertion:  bool,
+	first_name: u32,
+}
+
+Builtin_Alias_Name :: struct {
+	name: string,
+	next: u32,
+}
+
+declaration_alias_wave_begin :: proc(p: ^Program) -> ^Declaration_Alias_Wave {
+	if p.table_full || p.parallel_abort || p.codegen_mode != .None do return nil
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return nil
+	}
+	wave := p.spare_declaration_alias_waves
+	if wave == nil {
+		storage, allocated := memory.growing_arena_allocate(&p.auxiliary_arena, Declaration_Alias_Wave)
+		if !allocated {
+			storage_error(p, NO_FILE, 0, "the checker cannot store the declaration alias wave", "E5004")
+			return nil
+		}
+		wave = storage
+		wave^ = {
+			publisher_storage = {allocator = os.page_allocator()},
+			names         = walk_stack_make([]Builtin_Alias_Name {}),
+			builtin_reads = walk_stack_make([]u32 {}),
+		}
+		p.spare_declaration_alias_waves = wave
+	}
+	if collections.array_resize(&wave.publisher_storage, int(p.module_count)) != .None {
+		storage_error(p, NO_FILE, 0, "the checker cannot store the pending declaration modules", "E5004")
+		return nil
+	}
+	wave.publishers = wave.publisher_storage.data[:wave.publisher_storage.count]
+	p.spare_declaration_alias_waves = wave.next
+	wave.next  = p.declaration_alias_wave
+	wave.owner = p
+	p.declaration_alias_wave = wave
+	return wave
+}
+
+declaration_alias_wave_end :: proc(p: ^Program, wave: ^Declaration_Alias_Wave) {
+	p.declaration_alias_wave = wave.next
+	wave.owner      = nil
+	wave.publishers = nil
+	wave.publisher_storage.count = 0
+	wave.names.count         = 0
+	wave.builtin_reads.count = 0
+	wave.has_builtin_publishers = false
+	wave.fallback = false
+	wave.next     = p.spare_declaration_alias_waves
+	p.spare_declaration_alias_waves = wave
+}
+
+release_declaration_alias_storage :: proc(p: ^Program) {
+	for wave := p.spare_declaration_alias_waves; wave != nil; wave = wave.next {
+		collections.array_destroy(&wave.publisher_storage)
+		collections.stack_release(&wave.builtin_reads)
+		collections.stack_release(&wave.names)
+	}
+
+	p.spare_declaration_alias_waves = nil
+}
+
+@(private = "file")
+alias_wave_publisher :: proc(p: ^Program, module: Module_Id, name: string) -> ^Declaration_Alias_Wave {
+	wave := p.declaration_alias_wave
+	if wave == nil || wave.owner != p || int(module) >= len(wave.publishers) do return nil
+	publisher := wave.publishers[module]
+	if publisher.insertion do return wave
+
+	for index := publisher.first_name; index != 0; index = wave.names.items[index - 1].next {
+		if wave.names.items[index - 1].name == name do return wave
+	}
+
+	return nil
+}
+
+note_builtin_publisher :: proc(p: ^Program, wave: ^Declaration_Alias_Wave, file: File_Id, token: u32) {
+	name := node_tok_text(p, file, token)
+	if builtin_lookup(name) == 0 do return
+	module    := p.files[file].module_index
+	publisher := &wave.publishers[module]
+	if alias_wave_publisher(p, module, name) != nil do return
+	if !collections.stack_push(&wave.names, Builtin_Alias_Name { .name, next = publisher.first_name }) {
+		storage_error(p, file, token, "the checker cannot store a pending declaration name", "E5004")
+		return
+	}
+	publisher.first_name        = wave.names.count
+	wave.has_builtin_publishers = true
+}
+
+// A closing directive can read the builtin. Remember that binding until no directive can shadow it.
+builtin_alias_ready :: proc(p: ^Program, symbol, initializer: u32, name: string) -> bool {
+	entry := &p.symbols[symbol]
+	wave  := alias_wave_publisher(p, entry.module_index, name)
+	if wave == nil do return true
+	if !wave.fallback {
+		if !p.waiting_mode && !p.probing_declaration_condition do return true
+		p.waiting_hit = true
+		return false
+	}
+	// Only a probe restores the symbol. A silent or suspended condition keeps the builtin value.
+	if p.checking_probe do return true
+	if !collections.stack_push(&wave.builtin_reads, symbol) {
+		storage_error(p, entry.file_index, p.files[entry.file_index].ast.nodes[initializer].token, "the checker cannot store a builtin alias read", "E5004")
+		return false
+	}
+	return true
+}
+
+check_builtin_alias_cycles :: proc(p: ^Program, wave: ^Declaration_Alias_Wave) -> bool {
+	cycle := false
+
+	for symbol in wave.builtin_reads.items[:wave.builtin_reads.count] {
+		entry       := &p.symbols[symbol]
+		initializer := alias_initializer(p, entry)
+		if initializer == parser.NO_NODE do continue
+		if alias_declaration(p, entry.file_index, initializer) == 0 do continue
+		report_declaration_cycle(p, symbol, initializer)
+		cycle = true
+	}
+
+	return cycle
+}
+
+// Only the directive check may use an unresolved alias at a fixed point.
+release_builtin_alias_waits :: proc(p: ^Program, released: ^collections.Stack(u32)) {
+	plain := &p.plain_procedures
+
+	for symbol := skip_procedures(plain, 1); symbol < p.symbol_count; symbol = skip_procedures(plain, symbol + 1) {
+		entry := &p.symbols[symbol]
+		if .Type_Waited not_in entry.delivery do continue
+		node := alias_initializer(p, entry)
+		if node == parser.NO_NODE do continue
+		value := p.files[entry.file_index].ast.nodes[node]
+		if value.kind != .Expr_Ident do continue
+		name := node_tok_text(p, entry.file_index, value.token)
+		if alias_wave_publisher(p, entry.module_index, name) == nil || builtin_lookup(name) == 0 do continue
+		if alias_declaration(p, entry.file_index, node) != 0 do continue
+		if !collections.stack_push(released, symbol) {
+			storage_error(p, entry.file_index, value.token, "the checker cannot store a waiting builtin alias", "E5004")
+			return
+		}
+		entry.delivery -= {.Type_Waited}
+	}
+}
 
 // The declaration stays at its original file and node. Only the target owns the procedure body.
 publish_alias :: proc(p: ^Program, symbol, target: u32) {
@@ -53,7 +216,7 @@ alias_type_intrinsic :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private)
 alias_initializer :: proc(p: ^Program, entry: ^Symbol_Info) -> u32 {
 	if entry.removed || entry.kind != .Const || entry.alias_target != 0 do return parser.NO_NODE
 	source := p.files[entry.file_index]
@@ -135,6 +298,16 @@ invalidate_shadowed_condition_aliases :: proc(p: ^Program, module: Module_Id, na
 	if lookup_module_declaration(p, module, name) != 0 do restore_condition_aliases(p)
 }
 
+@(private)
+intrinsic_selector :: proc(p: ^Program, file: File_Id, value: parser.Ast_Node) -> u32 {
+	if value.kind != .Expr_Selector || value.a == parser.NO_NODE do return 0
+	base := p.files[file].ast.nodes[value.a]
+	if base.kind != .Expr_Ident do return 0
+	module, found := lookup_import(p, file, node_tok_text(p, file, base.token))
+	if !found || !p.modules[module].is_intrinsics do return 0
+	return intrinsic_lookup(node_tok_text(p, file, value.token))
+}
+
 // Probe lookups can reach an alias before the declaration pass. Only publish
 // paths that end in declarations already present when the condition started.
 resolve_condition_alias :: proc(p: ^Program, start: u32) -> u32 {
@@ -163,7 +336,12 @@ resolve_condition_alias :: proc(p: ^Program, start: u32) -> u32 {
 			break
 		}
 		named := alias_declaration(p, entry.file_index, name)
-		if named == 0 do return start
+		if named == 0 {
+			// A query builtin has no declaration. Keep the alias to the constant that names it.
+			if kind == .Expr_Ident && is_type_query_builtin(builtin_lookup(node_tok_text(p, entry.file_index, node.token))) do break
+			if intrinsic_selector(p, entry.file_index, node) != 0 do break
+			return start
+		}
 		if !collections.stack_push(&path, Condition_Alias_Step { symbol = current, .kind }) {
 			storage_error(p, entry.file_index, node.token, "the checker cannot allocate the alias path", "E5004")
 			return start
@@ -206,6 +384,9 @@ workspace_alias_wait :: proc(p: ^Program, sid: u32) -> bool {
 	value := file.ast.nodes[node.b]
 	if value.kind != .Expr_Ident do return false
 	name := node_tok_text(p, symbol.file_index, value.token)
+	if builtin_lookup(name) != 0 && alias_wave_publisher(p, symbol.module_index, name) != nil {
+		return alias_declaration(p, symbol.file_index, node.b) == 0
+	}
 	if const_value_name_declared(p, sid, symbol.file_index, name) do return false
 	return alias_declaration(p, symbol.file_index, node.b) == 0
 }
@@ -213,6 +394,26 @@ workspace_alias_wait :: proc(p: ^Program, sid: u32) -> bool {
 workspace_retry_alias :: proc(p: ^Program, sid: u32) {
 	target := direct_alias_target(p, sid)
 	if target != 0 && target != sid do publish_alias(p, sid, target)
+}
+
+// A constrained bake can wait on a declaration before the alias has a target.
+@(private)
+resolve_baked_procedure_alias :: proc(p: ^Program, symbol: u32) -> (handled, resolved: bool) {
+	entry := &p.symbols[symbol]
+	if entry.kind != .Const || entry.is_polymorphic || entry.alias_target != 0 || entry.const_evaluated do return false, false
+	source := p.files[entry.file_index]
+	node   := source.ast.nodes[entry.decl_node].b
+	if node == parser.NO_NODE || source.ast.nodes[node].kind != .Expr_Bake_Arguments do return false, false
+	if p.waiting_mode do p.waiting_hit = false
+	attempt       := check_attempt_begin(p)
+	target, ready := resolve_bake_arguments(p, nil, entry.file_index, node, false)
+	if ready {
+		publish_alias(p, symbol, target)
+		p.symbols[symbol].const_evaluated = true
+	} else if !constant_check_wait(p, symbol, attempt) && p.error_count != attempt.errors {
+		p.symbols[symbol].delivery += {.Failed}
+	}
+	return true, ready
 }
 
 // An import can need one type before the pass that publishes all alias paths.

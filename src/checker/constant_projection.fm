@@ -5,6 +5,11 @@
 
 Run_Projection_State :: enum u8 { Storage, Value, Failed }
 
+@(private)
+inline_computed_array :: proc(node: parser.Ast_Node) -> bool #expand {
+	return node.kind == .Expr_Compound && node.c != parser.NO_NODE
+}
+
 // A new aggregate initializes in declaration order. Only an active initializer can need one part early.
 run_projection_base_storage :: proc(p: ^Program, symbol: u32) -> (storage, ok: bool) {
 	owner := resolve_symbol_alias(p, symbol)
@@ -54,8 +59,9 @@ constant_projection_value :: proc(p: ^Program, file: File_Id, node: u32, element
 fold_projection_value :: proc(p: ^Program, file: File_Id, node: u32, element: Type_Id) -> (Comptime_Value, bool) {
 	outer_failure := p.constant_operand_failure
 	failure: Constant_Operand_Failure
-	p.constant_operand_failure = &failure if !p.checking_probe && p.codegen_mode == .None else nil
-	defer p.constant_operand_failure = outer_failure
+	checking := p.codegen_mode == .None
+	if checking do p.constant_operand_failure = &failure if !p.checking_probe else nil
+	defer if checking do p.constant_operand_failure = outer_failure
 	errors := p.error_count
 	cycles := p.cycle_count
 	ev     := Comptime_Eval {program = p, constant_value = true}
@@ -71,51 +77,56 @@ fold_projection_value :: proc(p: ^Program, file: File_Id, node: u32, element: Ty
 
 // The static writer and retries must see the bytes read at this point in the literal.
 @(private)
-fold_literal_element :: proc(ev: ^Comptime_Eval, file: File_Id, node: u32, element: Type_Id, depth: u32 = 0) -> (Comptime_Value, bool) {
+fold_literal_element :: proc(ev: ^Comptime_Eval, file: File_Id, node: u32, element: Type_Id, depth: u32 = 0, literal: ^Literal_Storage = nil) -> (Comptime_Value, bool) {
 	p       := ev.program
 	request := Constant_Request {kind = .Element, .file, .node, .element}
 	if answer, found := constant_projection_answer(p, request); found do return answer.value, answer.known
 	owner := p.constant_evaluation
-	if owner == nil || !comptime_can_publish(p) do return constant_value_fold(ev, file, node, element, depth)
+	if owner == nil || !comptime_can_publish(p) do return constant_value_fold(ev, file, node, element, depth, literal)
 	saved := owner.read_storage
 	owner.read_storage = false
 	defer owner.read_storage = saved
 	errors       := p.error_count
 	cycles       := p.cycle_count
-	value, known := constant_value_fold(ev, file, node, element, depth)
+	value, known := constant_value_fold(ev, file, node, element, depth, literal)
 	if owner.read_storage && known && !ev.had_error && p.error_count == errors && p.cycle_count == cycles && comptime_can_publish(p) {
 		request.symbol = owner.symbol
+		if !retain_literal(p, literal, value) do return {}, false
 		if !publish_constant_answer(p, request, { .value, .known }, share_projection = true) do return {}, false
 	}
 	return value, known
 }
 
 @(private)
-stored_root :: proc(p: ^Program, file: File_Id, node: u32, settle := true, deferred: ^bool = nil) -> (value: Comptime_Value, ok: bool) {
+stored_root :: proc(p: ^Program, file: File_Id, node: u32, settle := true, deferred: ^bool = nil, checked := false) -> (value: Comptime_Value, ok: bool) {
 	source := p.files[file]
 	n      := source.ast.nodes[node]
-	if n.kind == .Expr_Ident && p.codegen_mode != .Static_Data {
+	if !checked && n.kind == .Expr_Ident && p.codegen_mode != .Static_Data {
 		if const_node_is_local(source, node) do return {}, false
-		name := node_tok_text(p, file, n.token)
-
-		for index := int(p.local_const_count) - 1; index >= 0; index -= 1 {
-			binding := &p.local_consts[index]
-			if binding.name != name do continue
-			if p.codegen_mode == .None && !p.parallel_mode && p.parent_program == nil do syntax_record_local_binding(p, file, node, name)
-			if binding.comptime_id == 0 do return {}, false
-			return p.comptime_values[binding.comptime_id], true
+		name      := node_tok_text(p, file, n.token)
+		body      := local_scope_body(p, file)
+		reference := local_reference(p, body, name)
+		if reference.kind != .None {
+			constant := read_local_constant(p, body, file, node, reference)
+			return constant, constant.kind != .Invalid
 		}
 	}
-	symbol := const_initializer_named_symbol(p, file, node)
+	symbol := u32(0)
+	if checked {
+		if n.kind == .Expr_Ident do symbol = source.node_symbols[node]
+		if n.kind == .Expr_Selector do symbol = const_initializer_named_symbol(p, file, node)
+	} else {
+		symbol = const_initializer_named_symbol(p, file, node)
+	}
 	if node_sym_is_comptime(symbol) do return p.comptime_values[symbol - COMPTIME_SYMBOL_BASE], true
 	if symbol == 0 || symbol >= COMPTIME_SYMBOL_BASE do return {}, false
 	symbol = resolve_symbol_alias(p, symbol)
 	if symbol == 0 do return {}, false
 	info := &p.symbols[symbol]
 	if info.kind != .Const do return {}, false
-	syntax_record_use(p, file, node, symbol)
+	if !checked do syntax_record_use(p, file, node, symbol)
 	if info.const_busy && !(settle && info.const_settling) do return {}, false
-	if !p.parallel_mode && p.parent_program == nil && p.codegen_mode == .None && !p.checking_probe {
+	if !checked && !p.parallel_mode && p.parent_program == nil && p.codegen_mode == .None && !p.checking_probe {
 		if !info.const_evaluated && !info.const_busy {
 			symbol = evaluated_constant_target(p, symbol)
 			info   = &p.symbols[symbol]
@@ -135,6 +146,38 @@ stored_root :: proc(p: ^Program, file: File_Id, node: u32, settle := true, defer
 	if id == 0 && deferred != nil do deferred^ = info.const_is_array && info.const_settled
 	if id == 0 || id >= p.comptime_value_count do return {}, false
 	return p.comptime_values[id], true
+}
+
+// Follow only checked value bindings. An unresolved initializer cannot supply an object.
+@(private)
+checked_constant_value :: proc(view: Semantic_View, node: u32, depth: u32 = 0) -> Comptime_Value {
+	if depth >= parser.EXPRESSION_NEST_LIMIT do return {}
+	program := semantic_program(view)
+	type    := semantic_type(view, node)
+	if program == nil || type == TYPE_INVALID do return {}
+	symbol := semantic_symbol(view, node)
+	if node_sym_is_comptime(symbol) {
+		index := symbol - COMPTIME_SYMBOL_BASE
+		if index < program.comptime_value_count do return program.comptime_values[index]
+		return {}
+	}
+	entry := semantic_node(view, node)
+	if entry.kind == .Expr_Selector && entry.a != parser.NO_NODE {
+		receiver := semantic_type(view, entry.a)
+		if receiver != TYPE_INVALID {
+			if symbol >= program.field_count || program.fields[symbol].name != semantic_token_text(view, entry.token) do return {}
+			base := checked_constant_value(view, entry.a, depth + 1)
+			if base.type_id != receiver do return {}
+			return constant_object_checked_field(program, base, symbol, type)
+		}
+	}
+	symbol = semantic_constant_symbol(view, node, symbol)
+	if symbol == 0 do return {}
+	constant := &program.symbols[symbol]
+	if !constant.const_evaluated || constant.const_busy || constant.const_is_load do return {}
+	index := constant.kind_data.constant.comptime_id
+	if index == 0 || index >= program.comptime_value_count do return {}
+	return program.comptime_values[index]
 }
 
 // Taking a view needs no bytes. Its first content read can require a deferred array literal.
@@ -164,11 +207,11 @@ constant_view_storage :: proc(p: ^Program, link: Constant_Reloc) -> (object, off
 	return value.object_id, value.byte_offset + link.addend, true
 }
 
-stored_length :: proc(p: ^Program, file: File_Id, node: u32) -> (length: u64, ok: bool) {
-	if value, found := stored_root(p, file, node); found do return constant_object_length(p, value)
+stored_length :: proc(p: ^Program, file: File_Id, node: u32, places: ^Source_Place_Context = nil) -> (length: u64, ok: bool) {
+	if value, found := stored_root(p, file, node, checked = places != nil); found do return constant_length_at(p, file, node, value)
 	if p.files[file].ast.nodes[node].kind == .Expr_Ident do return 0, false
-	value := stored_projection(p, file, node) or_return
-	return constant_object_length(p, value)
+	value := stored_projection(p, file, node, places = places) or_return
+	return constant_length_at(p, file, node, value)
 }
 
 // Code uses the file and node pair of the IR interpreter. The parser determines its byte range.
@@ -210,7 +253,7 @@ code_arguments :: proc(p: ^Program, value: Comptime_Value) -> (Comptime_Value, b
 	return {kind = .Object, type_id = array, object_id = object}, true
 }
 
-constant_projection_step :: proc(p: ^Program, file: File_Id, node: u32, base: Comptime_Value, unknown_index: ^bool = nil, constant_read := false) -> (value: Comptime_Value, ok: bool) {
+constant_projection_step :: proc(p: ^Program, file: File_Id, node: u32, base: Comptime_Value, unknown_index: ^bool = nil, constant_read := false, places: ^Source_Place_Context = nil, inline_array := false) -> (value: Comptime_Value, ok: bool) {
 	if base.kind == .Code_Arguments && p.files[file].ast.nodes[node].kind == .Expr_Index {
 		position, known := constant_array_position(p, file, p.files[file].ast.nodes[node].b)
 		if !known {
@@ -227,19 +270,28 @@ constant_projection_step :: proc(p: ^Program, file: File_Id, node: u32, base: Co
 	if n.kind == .Expr_Index {
 		if info.kind == .Struct do return {}, false
 		key   := info.index_enum if info.kind == .Array else TYPE_INVALID
-		index := constant_position_operand(p, file, n.b, key)
+		index := constant_position_operand(p, file, n.b, key, places = places)
 		if !index.ok {
 			if unknown_index != nil do unknown_index^ = true
 			return {}, false
 		}
+		info      = &p.types[concrete]
 		position := array_index_position(p, index, info)
+		if base.kind == .String && position >= u64(len(base.str_val)) {
+			bound := index.value if constant_fits_int(p, index) else -1
+			record_constant_text_bounds(places, file, n.b, bound, i64(len(base.str_val)))
+		}
 		// Type queries and ordinary code must leave the bounds check to the executed read.
-		if p.codegen_mode == .None && !p.checking_probe && (constant_read || p.constant_evaluation != nil) &&
-		(info.kind == .Slice || info.kind == .String || info.kind == .Untyped_String) {
+		view_read := (constant_read || p.constant_evaluation != nil) &&
+		(info.kind == .Slice || info.kind == .String || info.kind == .Untyped_String)
+		fixed_read := inline_array && !p.probing_declaration_condition && info.kind == .Array
+		if p.codegen_mode == .None && !p.checking_probe && (view_read || fixed_read) {
+			errors, cycles := p.error_count, p.cycle_count
 			if length, known := constant_object_length(p, base); known && position >= length {
-				program_error_index_bounds(p, file, error_place_node(n.b), index, base.type_id, &length)
+				program_error_index_bounds(p, file, error_place_node(n.b), index, base.type_id, nil if fixed_read else &length)
 				return {}, false
 			}
+			if projection_interrupted(p, errors, cycles) do return {}, false
 		}
 		return constant_object_index(p, base, position)
 	}
@@ -283,14 +335,35 @@ constant_projection_step :: proc(p: ^Program, file: File_Id, node: u32, base: Co
 	if info.is_soa && concrete == type_unwrap_distinct(p, base.type_id) {
 		column := soa_column_field(p, info, name, read_only = p.parallel_mode || p.parent_program != nil || p.checking_probe || p.codegen_mode != .None) or_return
 		if column.type_id == TYPE_INVALID do return {}, false
-		return constant_object_read_value(p, base.object_id, base.byte_offset + column.offset, column.type_id), true
+		value = constant_object_read_value(p, base.object_id, base.byte_offset + column.offset, column.type_id)
+		return value, value.kind != .Invalid
 	}
 	return {}, false
 }
 
-// A committed object can have no literal syntax. Resolve its path from the binding outwards.
+// A position field needs no backing object.
+@(private)
+constant_place_field :: proc(p: ^Program, file: File_Id, base, field: u32, places: ^Source_Place_Context = nil) -> (Comptime_Value, bool) {
+	directive := p.files[file].ast.nodes[base]
+	name      := node_tok_text(p, file, directive.token)
+	if name != "#location" && name != "#caller_location" do return {}, false
+	fields := constant_place_fields(p, file, base, places, use_caller = name == "#caller_location") or_return
+	return fields[field - p.types[p.place_type].first_field], true
+}
+
+@(private = "file")
+constant_place_projection :: proc(p: ^Program, file: File_Id, base, selector: u32, places: ^Source_Place_Context) -> (Comptime_Value, bool) {
+	if places == nil && p.codegen_mode != .None && p.codegen_mode != .Static_Data do return {}, false
+	source := p.files[file]
+	member := source.ast.nodes[selector]
+	if source.ast.nodes[base].kind != .Expr_Directive || member.kind != .Expr_Selector do return {}, false
+	field := lookup_struct_field(p, p.place_type, node_tok_text(p, file, member.token)) or_return
+	return constant_place_field(p, file, base, field, places)
+}
+
+// Resolve the path from the binding or the inline computed object outwards.
 // A scalar reader can try the selected initializer before it asks for the backing object.
-stored_projection :: proc(p: ^Program, file: File_Id, node: u32, settle := true, unknown_index: ^bool = nil, constant_read := false) -> (value: Comptime_Value, ok: bool) {
+stored_projection :: proc(p: ^Program, file: File_Id, node: u32, settle := true, unknown_index: ^bool = nil, constant_read := false, places: ^Source_Place_Context = nil, fold_inline := false) -> (value: Comptime_Value, ok: bool) {
 	if node == parser.NO_NODE do return {}, false
 	source  := p.files[file]
 	current := node
@@ -314,7 +387,7 @@ stored_projection :: proc(p: ^Program, file: File_Id, node: u32, settle := true,
 		if n.kind != .Expr_Selector && n.kind != .Expr_Index do break
 		if n.a == parser.NO_NODE do return {}, false
 		if n.kind == .Expr_Selector {
-			if p.codegen_mode == .Static_Data {
+			if places != nil || p.codegen_mode == .Static_Data {
 				if const_initializer_named_symbol(p, file, current) != 0 do break
 			} else if source.ast.nodes[n.a].kind == .Expr_Ident {
 				if _, imported := lookup_import(p, file, node_tok_text(p, file, source.ast.nodes[n.a].token)); imported do break
@@ -329,10 +402,29 @@ stored_projection :: proc(p: ^Program, file: File_Id, node: u32, settle := true,
 
 	if value.kind == .Invalid {
 		if path.count == 0 do return {}, false
-		if p.constant_operand_failure != nil do remember_constant_operand_failure(p, file, current)
+		if places == nil && p.constant_operand_failure != nil do remember_constant_operand_failure(p, file, current)
+		if projected, known := constant_place_projection(p, file, current, path.items[path.count - 1], places); known {
+			value       = projected
+			path.count -= 1
+		}
+	}
+	inline_array := false
+	if value.kind == .Invalid && fold_inline && path.count != 0 {
+		if inline_computed_array(source.ast.nodes[current]) {
+			inline_array = true
+			known: bool
+			value, known = fold_inline_array_root(p, file, current, constant_read)
+			if !known {
+				// There is no literal element to select if the object is unavailable.
+				if unknown_index != nil do unknown_index^ = true
+				return {}, false
+			}
+		}
+	}
+	if value.kind == .Invalid {
 		deferred := false
 		known: bool
-		value, known = stored_root(p, file, current, settle, &deferred)
+		value, known = stored_root(p, file, current, settle, &deferred, checked = places != nil)
 		if !known {
 			if !settle || !deferred || path.count < 2 || constant_dependency_blocked(p) do return {}, false
 			if p.codegen_mode != .None || p.parallel_mode || p.parent_program != nil do return {}, false
@@ -343,7 +435,7 @@ stored_projection :: proc(p: ^Program, file: File_Id, node: u32, settle := true,
 
 	for path.count > 0 {
 		path.count -= 1
-		value       = constant_projection_step(p, file, path.items[path.count], value, unknown_index, constant_read) or_return
+		value       = constant_projection_step(p, file, path.items[path.count], value, unknown_index, constant_read, places, inline_array) or_return
 	}
 
 	return value, true

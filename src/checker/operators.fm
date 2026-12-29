@@ -1,5 +1,6 @@
 #module checker
 
+#import "std:collections"
 #import "std:lang/lexer"
 #import "std:lang/parser"
 #import "std:memory"
@@ -30,6 +31,7 @@ register_operator :: proc(p: ^Program, symbol: u32, kind: lexer.Token_Kind, symm
 	}
 	entry^      = {next = p.operators, .symbol, .kind, .symmetric}
 	p.operators = entry
+	p.operator_tokens[kind] = true
 }
 
 // The declaration token distinguishes the three bracket spellings without a
@@ -154,6 +156,154 @@ operator_left_context :: proc(p: ^Program, file: ^Source_File, node: u32, expect
 	return expected
 }
 
+operator_wrapper :: proc(operand: ^parser.Ast_Node) -> bool #expand {
+	return operand.kind == .Expr_Run || operand.kind == .Expr_Ternary
+}
+
+// Only a compile-time choice forwards a hint to one selected expression.
+selected_operator_wrapper :: proc(operand: ^parser.Ast_Node) -> bool #expand {
+	return operand.kind == .Expr_Run || (operand.kind == .Expr_Ternary && operand.flags & parser.NODE_FLAG_WHEN != 0)
+}
+
+@(private)
+selected_operator_operand :: proc(p: ^Program, file: File_Id, node: u32) -> u32 {
+	source   := p.files[file]
+	selected := node
+
+	for source.ast.nodes[selected].kind == .Expr_Ternary && source.ast.nodes[selected].flags & parser.NODE_FLAG_WHEN != 0 {
+		selected = check_conditional_branch(p, file, selected)
+		if selected == parser.NO_NODE do break
+	}
+
+	return selected
+}
+
+// Keep the folder's evaluation order for primitive expressions.
+@(private)
+check_initializer_operators :: proc(p: ^Program, file: File_Id, body: ^Body_Checker, node: u32, expected: Type_Id) -> bool {
+	if node == parser.NO_NODE || p.operators == nil || p.checking_probe || p.parallel_mode || p.codegen_mode != .None do return true
+	source := p.files[file]
+	if !expression_contains_input(source, node, .Free_Operator, &p.operator_tokens) do return true
+	expression := source.ast.nodes[node]
+	token      := expression.token
+	operators: Initializer_Operators
+	query := Operand_Type_Query {.expected, initializer = &operators, hint = .Operator}
+	_      = probe_expression(p, file, body, node, token, {kind = .Operand_Type, query = &query}) or_return
+	if operators.forbidden_operator_token == NO_INDEX_U32 && operators.needs_input {
+		errors := p.error_count
+		cycles := p.cycle_count
+		// Resolve required choices in one walk, without replaying the probe for each choice.
+		_ = check_inferred_expression(p, file, node, token, body, .Initializer, &query)
+		if projection_interrupted(p, errors, cycles) do return false
+	}
+	if operators.forbidden_operator_token == NO_INDEX_U32 do return true
+	const_value_call_error(p, 0, file, operators.forbidden_operator_token, operator_spelling(p, file, operators.forbidden_operator_token))
+	return false
+}
+
+arithmetic_operand_hint :: proc(p: ^Program, operand: ^parser.Ast_Node, expected: Type_Id) -> Operand_Hint #expand {
+	// Only a run can turn a block with statements into a constant.
+	if operand.kind != .Expr_Block && expected != TYPE_INVALID && (type_is_integer(p, expected) || type_is_float(p, expected)) do return .Numeric
+	return .Operator
+}
+
+// Only result expressions contribute to the saved number. A condition can have effects.
+@(private)
+saved_number_fits_context :: proc(p: ^Program, file_index: File_Id, root: u32, expected, actual: Type_Id) -> bool {
+	source      := &p.types[run_execution_type(p, actual)]
+	target      := &p.types[type_unwrap_distinct(p, expected)]
+	same_domain := source.kind == target.kind && source.size == target.size && source.is_signed == target.is_signed
+	if same_domain && actual != TYPE_UNTYPED_INT do return true
+	// Constant rotations and saturations use int before the result enters the wide slot.
+	default_integer := target.kind == .Int && target.is_signed && target.size == p.types[TYPE_INT].size
+	file := p.files[file_index]
+	inline_nodes: [16]u32 = ---
+	results := walk_stack_make(inline_nodes)
+	defer collections.stack_release(&results)
+	walk_push(&results, root)
+
+	for results.count > 0 {
+		results.count -= 1
+		node       := results.items[results.count]
+		expression := file.ast.nodes[node]
+		#partial switch expression.kind {
+		case .Expr_Run: walk_push(&results, expression.a)
+		case .Expr_Block: walk_push(&results, expression.b)
+		case .Expr_Ternary:
+			if expression.flags & parser.NODE_FLAG_WHEN != 0 {
+				selected := checked_conditional_branch(file, node)
+				if selected == parser.NO_NODE do return false
+				walk_push(&results, selected)
+			} else {
+				walk_push(&results, expression.b)
+				walk_push(&results, expression.c)
+			}
+		case:
+			if same_domain {
+				// Only ordinary untyped arithmetic and numeric builtins preserve signed 128-bit intermediates.
+				#partial switch expression.kind {
+				case .Expr_Unary: walk_push(&results, expression.a)
+				case .Expr_Binary:
+					operator := file.ast.tokens[expression.token].kind
+					if !untyped_binary_operator(operator) do return false
+					walk_push(&results, expression.a)
+					if !lexer.takes_shift_count(operator) do walk_push(&results, expression.b)
+				case .Expr_Call:
+					if len(bound_ordering_name(file.node_symbols[node])) == 0 do return false
+
+					for argument := expression.b; argument != parser.NO_NODE; argument = file.ast.nodes[argument].next {
+						walk_push(&results, argument)
+					}
+				case:
+					if file.node_types[node] != TYPE_UNTYPED_INT do return false
+				}
+				continue
+			}
+			if !is_untyped_const_numeric_expr(p, file_index, node, checked_fold = !default_integer) do return false
+			if target.kind == .Float && file.node_types[node] == TYPE_UNTYPED_INT {
+				// Compare the pure folds at the destination precision, including the sign of zero.
+				converted, folded := eval_integer_float(p, file_index, node)
+				number, known     := eval_const_float(p, file_index, node)
+				if !folded || !known do return false
+				if target.size == 4 {
+					if transmute(u32) f32(number) != transmute(u32) f32(converted) do return false
+				} else if transmute(u64) number != transmute(u64) converted do return false
+			}
+		}
+	}
+
+	return true
+}
+
+@(private = "file")
+check_saved_calculation :: proc(body: ^Body_Checker, operand: u32, expected, actual: Type_Id) -> bool {
+	program := body.program
+	file    := program.files[body.file_index]
+	if type_is_untyped(program, expected) || (!type_is_integer(program, expected) && !type_is_float(program, expected)) do return true
+	if file.ast.nodes[operand].kind != .Expr_Run &&
+	(file.ast.nodes[operand].kind != .Expr_Ternary || !expression_contains_input(file, operand, .Argument_Run)) do return true
+	if saved_number_fits_context(program, body.file_index, operand, expected, actual) do return true
+	program_error_typed(program, body.file_index, error_place_node(operand), "the operator requires ", expected,
+		" after the operand was evaluated: give the calculation inside `#run` an explicit type", "E4066")
+	return false
+}
+
+// A run checked for selection already has its value. Convert it without executing it again.
+convert_checked_number :: proc(body: ^Body_Checker, operand: u32, expected, actual: Type_Id) -> Type_Id {
+	program := body.program
+	file    := program.files[body.file_index]
+	if !types_assignable(program, expected, actual) do return actual
+	if !check_saved_calculation(body, operand, expected, actual) do return TYPE_INVALID
+	if type_is_float(program, expected) {
+		check_float_argument(program, body.file_index, operand, actual, expected)
+	} else {
+		value := eval_const_typed(program, body.file_index, operand, false)
+		check_const_fits_int_wide(program, body.file_index, operand, value, expected)
+	}
+	file.node_types[operand] = expected
+	return expected
+}
+
 operator_module :: proc(p: ^Program, operand: Type_Id) -> Module_Id {
 	info := &p.types[operand]
 	if info.declaration != nil do return info.declaration.module_index
@@ -258,6 +408,140 @@ check_operator_argument :: proc(bc: ^Body_Checker, node: u32) -> Type_Id {
 	return check_expr(bc, node, TYPE_INVALID)
 }
 
+Operator_Replay :: enum u8 { None, Peer, Store_Value }
+
+Operator_Operand :: struct {
+	node:         u32,
+	type_id:      Type_Id,
+	context_kind: Argument_Context,
+	replay:       Operator_Replay,
+	implicit_address: bool,
+}
+
+@(private)
+inspect_operator_operand :: proc(bc: ^Body_Checker, node: u32, arithmetic := false) -> (Operator_Operand, bool) #expand {
+	if arithmetic {
+		if operator_literal_result(bc, node) do return { node = node, context_kind = .Literal }, true
+		operand := &bc.program.files[bc.file_index].ast.nodes[node]
+		if !operator_wrapper(operand) && operand.kind != .Expr_Block do return { node = node }, true
+	}
+	shorthand: bool
+	kind, actual := inspect_contextual_run_argument(bc, node, &shorthand) or_return
+	return { node = node, type_id = actual, context_kind = .Literal if shorthand else kind }, true
+}
+
+// A selected branch or the result of a block can still be a shorthand literal.
+@(private)
+operator_literal_result :: proc(bc: ^Body_Checker, root: u32) -> bool {
+	p    := bc.program
+	file := p.files[bc.file_index]
+	node := root
+
+	for node != parser.NO_NODE {
+		if operator_argument_context(file, node) do return true
+		operand := file.ast.nodes[node]
+		#partial switch operand.kind {
+		case .Expr_Run: node = operand.a
+		case .Expr_Block: node = operand.b
+		case .Expr_Ternary:
+			if operand.flags & parser.NODE_FLAG_WHEN == 0 do return false
+			node = checked_conditional_branch(file, node)
+			if node == parser.NO_NODE {
+				condition := file.ast.nodes[operand.a]
+				if condition.kind != .Expr_Bool do return false
+				node = operand.b if node_tok_text(p, bc.file_index, condition.token) == "true" else operand.c
+			}
+		case: return false
+		}
+	}
+
+	return false
+}
+
+// An opaque peer can still supply a structure. Keep the pending width when
+// a free operator can supply the destination's result.
+@(private = "file")
+operator_can_supply_numeric_result :: proc(bc: ^Body_Checker, kind: lexer.Token_Kind, expected: Type_Id) -> bool {
+	p := bc.program
+	if !p.operator_tokens[kind] do return false
+
+	for entry := p.operators; entry != nil; entry = entry.next {
+		if entry.kind != kind do continue
+		candidate := &p.symbols[entry.symbol]
+		if candidate.removed do continue
+		if candidate.type_id == TYPE_INVALID do return true
+		signature := &p.types[candidate.type_id]
+		if signature.field_count != 2 || !types_assignable(p, expected, signature.kind_data.procedure_returns.type_id) do continue
+		left  := p.fields[signature.first_field].type_id
+		right := p.fields[signature.first_field + 1].type_id
+		left\  _record := p.types[left].kind == .Struct
+		right\ _record := p.types[right].kind == .Struct
+		if left_record != right_record && (right_record || entry.symmetric) &&
+		operator_visible(bc, entry.symbol, NO_MODULE, left, right) do return true
+	}
+
+	return false
+}
+
+@(private)
+check_contextual_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, token, first, second: u32, owner := NO_MODULE,
+	destination := false) -> (Type_Id, bool) {
+	p    := bc.program
+	file := p.files[bc.file_index]
+	left_context := operator_literal_result(bc, first)
+	if !left_context && operator_wrapper(&file.ast.nodes[first]) {
+		errors      := p.error_count
+		left, ready := inspect_operator_operand(bc, first)
+		if !ready do return TYPE_INVALID, true
+		if left.context_kind != .None {
+			peer, parameter, pending := inspect_operator_peer(bc, token, second, TYPE_INVALID, .Operator, left, owner)
+			if p.error_count != errors do return TYPE_INVALID, true
+			if peer.type_id != TYPE_INVALID && p.types[peer.type_id].kind == .Struct {
+				return check_operator(bc, node, expected, token, left, peer, owner)
+			}
+			if parameter != TYPE_INVALID || pending {
+				actual := TYPE_INVALID
+				kind   := file.ast.tokens[token].kind
+				if parameter == TYPE_INVALID && destination && passes_floating_peer(kind) && !operator_can_supply_numeric_result(bc, kind, expected) {
+					// The primitive operation still has a destination even if its peer has no type yet.
+					actual = check_operand_with_hint(bc, first, expected)
+				} else {
+					actual = check_expr(bc, first, parameter)
+				}
+				if file.ast.nodes[node].kind != .Expr_Call {
+					result, _ := check_binary_arithmetic(bc, node, expected, actual, .No, false)
+					return result, true
+				}
+				peer_type := check_operand_with_hint(bc, second, TYPE_INVALID, hint = .Operator)
+				if actual == TYPE_INVALID || peer_type == TYPE_INVALID do return TYPE_INVALID, true
+				result, found := check_operator(bc, node, expected, token, {first, actual}, {second, peer_type}, owner)
+				if !found do program_error(p, bc.file_index, token, "no visible operator takes these operands", "E6399")
+				return result, true
+			}
+		}
+	}
+	if !left_context && file.ast.nodes[node].kind != .Expr_Call do return TYPE_INVALID, false
+	right_context := operator_literal_result(bc, second)
+	if !left_context && !right_context do return TYPE_INVALID, false
+	errors := p.error_count
+	left   := Operator_Operand { node = first, context_kind = .Literal if left_context else .None }
+	right  := Operator_Operand { node = second, context_kind = .Literal if right_context else .None }
+	if !left_context {
+		left.type_id = check_expr(bc, first, TYPE_INVALID)
+		closure_operator_operand(bc, first, left.type_id)
+	}
+	if !right_context {
+		if left_context {
+			right, _, _ = inspect_operator_peer(bc, token, second, TYPE_INVALID, .Operator, left, owner)
+		}
+		if right.type_id == TYPE_INVALID && p.error_count == errors do right.type_id = check_expr(bc, second, TYPE_INVALID)
+	}
+	if p.error_count != errors do return TYPE_INVALID, true
+	result, found := check_operator(bc, node, expected, token, left, right, owner)
+	if !found do program_error(p, bc.file_index, token, "no visible operator takes these operands", "E6399")
+	return result, true
+}
+
 check_explicit_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 	p      := bc.program
 	f      := p.files[bc.file_index]
@@ -285,17 +569,37 @@ check_explicit_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id)
 		program_error(p, bc.file_index, callee.token, "an operator call takes positional arguments, with a third value only for []=", "E6398")
 		return TYPE_INVALID
 	}
-	left     := check_expr(bc, first, TYPE_INVALID)
+	if !check_arguments_without_spread(p, bc.file_index, first) do return TYPE_INVALID
+	if operator_needs_calls(bc, f, first, second, third) {
+		return check_operator_calls(bc, node, expected)
+	}
+	binary := second != 0 && !store && !place_operator(f.ast.tokens[callee.token].kind) && f.ast.tokens[callee.token].kind != INDEX_READ
+	if binary {
+		if result, handled := check_contextual_operator(bc, node, expected, callee.token, first, second, owner); handled do return result
+	}
+	left := check_expr(bc, first, TYPE_INVALID)
+	if second != 0 do closure_operator_operand(bc, first, left)
 	argument := &f.ast.nodes[first]
 	if place_operator(f.ast.tokens[callee.token].kind) && argument.kind == .Expr_Unary && f.ast.tokens[argument.token].kind == .Ampersand && !operator_writable(bc, argument.a) {
 		program_error(p, bc.file_index, argument.token, "the receiver pointer must refer to a writable structure", "E6414")
 		return TYPE_INVALID
 	}
 	right := TYPE_INVALID
+	if binary && p.types[left].kind == .Struct {
+		operand, ready := inspect_operator_operand(bc, second, arithmetic = true)
+		if !ready do return TYPE_INVALID
+		if operand.context_kind != .None {
+			if value, found := check_operator(bc, node, expected, callee.token, { first, left }, operand, owner); found do return value
+		}
+	}
 	if second != 0 do right = check_operator_argument(bc, second)
-	value := TYPE_INVALID
-	if third != 0 do value = check_operator_argument(bc, third)
-	result, found := check_operator(bc, node, expected, callee.token, first, second, left, right, owner, third = third, value = value)
+	result: Type_Id
+	found: bool
+	if store {
+		result, found = check_index_store(bc, node, expected, callee.token, {first, left}, second, third, right, owner)
+	} else {
+		result, found = check_operator(bc, node, expected, callee.token, {first, left}, {second, right}, owner)
+	}
 	if !found do program_error(p, bc.file_index, callee.token, "no visible operator takes these operands", "E6399")
 	return result
 }
@@ -376,39 +680,98 @@ operator_operand_matches :: proc(p: ^Program, file: File_Id, node: u32, actual, 
 	return suppress_end(p, saved)
 }
 
-check_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, token, first, second: u32, left, right: Type_Id, owner := NO_MODULE, operation := lexer.Token_Kind.Invalid, third := u32(0), value := TYPE_INVALID, compound_key: ^Type_Id = nil, atomic_element := TYPE_INVALID) -> (Type_Id, bool) {
+// A value can select the key type. Keep its compile-time results until the setter consumes its inputs.
+// An inserted index checks its key in the fragment and its value in the assignment's file.
+@(private = "file")
+check_index_store :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, token: u32, receiver: Operator_Operand, key, value: u32, right: Type_Id, owner := NO_MODULE, store_file := NO_FILE) -> (Type_Id, bool) {
+	p      := bc.program
+	source := bc.file_index
+	file   := p.files[source]
+	if right == TYPE_INVALID && !operator_argument_context(file, key) do return TYPE_INVALID, true
+	closure_operator_operand(bc, key, right)
+	value_source := store_file if store_file != NO_FILE else source
+	value_file   := p.files[value_source]
+	literal      := operator_argument_context(value_file, value)
+	inspect      := right == TYPE_INVALID && !literal
+	index_calls  := bc.argument_calls
+	value_calls  := index_calls
+	if store_file != NO_FILE {
+		for value_calls != nil && value_calls.file != value_file do value_calls = value_calls.previous
+	}
+	scope: Argument_Calls = ---
+	keep := (value_calls == nil || value_calls.file != value_file) &&
+	(inspect || (store_file != NO_FILE && operator_needs_calls(bc, value_file, value, parser.NO_NODE)))
+	defer if keep {
+		release_argument_calls(bc, &scope)
+		bc.argument_calls = index_calls
+	}
+	element := TYPE_INVALID
+	{
+		bc.file_index     = value_source
+		bc.argument_calls = value_calls
+		defer bc.file_index = source
+		defer bc.argument_calls = index_calls
+		if keep {
+			begin_argument_calls(bc, &scope)
+			value_calls = &scope
+		}
+		inspection: Argument_Inspection = ---
+		if inspect do begin_argument_inspection(bc, &inspection, value_file.ast.nodes[value].token if store_file != NO_FILE else token)
+		defer if inspect do end_argument_inspection(bc, &inspection)
+		element = check_operator_argument(bc, value)
+	}
+	if element == TYPE_INVALID && !literal do return TYPE_INVALID, true
+	replay := Operator_Replay.Store_Value if inspect && !value_calls.inspection else Operator_Replay.None
+	return check_operator(bc, node, expected, token, receiver, {key, right}, owner, INDEX_WRITE,
+		{node = value, type_id = element, .replay}, store_file = store_file, value_calls = value_calls)
+}
+
+check_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, token: u32, left: Operator_Operand, right: Operator_Operand = {}, owner := NO_MODULE, operation := lexer.Token_Kind.Invalid, value: Operator_Operand = {}, compound_key: ^Type_Id = nil, atomic_element := TYPE_INVALID, common: ^Operator_Parameter = nil, store_file := NO_FILE, value_calls: ^Argument_Calls = nil) -> (Type_Id, bool) {
 	p := bc.program
-	if left == TYPE_INVALID do return TYPE_INVALID, false
-	f        := p.files[bc.file_index]
-	kind     := f.ast.tokens[token].kind if operation == .Invalid else operation
-	receiver := left
+	if left.type_id == TYPE_INVALID && left.context_kind == .None do return TYPE_INVALID, false
+	source := bc.file_index
+	f      := p.files[source]
+	value_source := store_file if store_file != NO_FILE else source
+	value_file   := p.files[value_source]
+	kind         := f.ast.tokens[token].kind if operation == .Invalid else operation
+	receiver     := left.type_id
 	if place_operator(kind) {
-		receiver = operator_receiver(p, left)
+		receiver = operator_receiver(p, receiver)
 		if receiver == TYPE_INVALID do return TYPE_INVALID, false
-	} else if p.types[left].kind != .Struct && p.types[right].kind != .Struct do return TYPE_INVALID, false
-	count := 2 if second != 0 else 1
+	} else if p.types[receiver].kind != .Struct && p.types[right.type_id].kind != .Struct &&
+	left.context_kind != .Literal && right.context_kind != .Literal do return TYPE_INVALID, false
+	count := 2 if right.node != 0 else 1
 	if kind == INDEX_WRITE {
-		if value == TYPE_INVALID && !operator_argument_context(f, third) do return TYPE_INVALID, false
+		if value.type_id == TYPE_INVALID && !operator_argument_context(value_file, value.node) do return TYPE_INVALID, false
 		count = 3
 	}
-	fixed_store := kind == INDEX_WRITE && third == 0
-	arguments   := [first, second, third]
-	types       := [left, right, value]
-	contextual: [3]Argument_Context
+	fixed_store := kind == INDEX_WRITE && value.node == 0
+	written     := [left, right, value]
+	arguments   := [left.node, right.node, value.node]
+	types       := [left.type_id, right.type_id, value.type_id]
+	contextual  := [left.context_kind, right.context_kind, value.context_kind]
 
 	for index in 0..<count {
-		operand := arguments[index]
+		if contextual[index] != .None do continue
+		operand := written[index].node
+		file    := value_file if index == 2 else f
+		if written[index].replay == .Peer && type_is_untyped(p, types[index]) && expression_contains_input(file, operand, .Argument_Run) {
+			contextual[index] = .Numeric_Run
+			continue
+		}
 		if operand != 0 && types[index] == TYPE_INVALID {
-			if !operator_argument_context(f, operand) do return TYPE_INVALID, false
+			if !operator_argument_context(file, operand) do return TYPE_INVALID, false
 			contextual[index] = .Literal
 			continue
 		}
 		if operand == 0 || atomic_element != TYPE_INVALID || fixed_store do continue
-		if f.ast.nodes[operand].kind == .Expr_Float {
+		if file.ast.nodes[operand].kind == .Expr_Float {
 			types[index] = TYPE_UNTYPED_FLOAT
-		} else if (f.node_symbols[operand] == 0 || f.ast.nodes[operand].kind == .Expr_Ident) &&
-		(type_is_integer(p, types[index]) || type_is_float(p, types[index])) && expr_is_untyped_const_int(bc, operand) {
-			types[index] = TYPE_UNTYPED_INT
+		} else if (file.node_symbols[operand] == 0 || file.ast.nodes[operand].kind == .Expr_Ident) &&
+		(type_is_integer(p, types[index]) || type_is_float(p, types[index])) {
+			if index == 2 do bc.file_index = value_source
+			if expr_is_untyped_const_int(bc, operand) do types[index] = TYPE_UNTYPED_INT
+			bc.file_index = source
 		}
 	}
 
@@ -422,8 +785,8 @@ check_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, token, f
 	for order in 0..<orders {
 		if order == 1 {
 			if winner != 0 && !widened do break
-			arguments  = [second, first, third]
-			types      = [types[1], types[0], value]
+			arguments  = [right.node, left.node, value.node]
+			types      = [types[1], types[0], value.type_id]
 			contextual = [contextual[1], contextual[0], .None]
 		}
 
@@ -431,14 +794,15 @@ check_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, token, f
 			if entry.kind != kind || (order == 1 && !entry.symmetric) do continue
 			candidate := &p.symbols[entry.symbol]
 			if candidate.removed || candidate.is_polymorphic || candidate.is_expand do continue
-			if !operator_visible(bc, entry.symbol, owner, receiver, right) do continue
+			if !operator_visible(bc, entry.symbol, owner, receiver, right.type_id) do continue
+			if common != nil && candidate.type_id == TYPE_INVALID do return TYPE_INVALID, false
 			if candidate.type_id == TYPE_INVALID do _ = resolve_type_query_declaration(p, entry.symbol)
 			if candidate.type_id == TYPE_INVALID do continue
 			signature := &p.types[candidate.type_id]
 			if int(signature.field_count) != count do continue
 			if compound_key != nil && kind == INDEX_ADDRESS {
 				_, key, element := index_signature(p, kind, signature)
-				if atomic_element != TYPE_INVALID && key != right && key != compound_key^ do continue
+				if atomic_element != TYPE_INVALID && key != right.type_id && key != compound_key^ do continue
 				if element == TYPE_INVALID || p.types[type_unwrap_distinct(p, element)].kind != .Atomic do continue
 				if atomic_element != TYPE_INVALID && element != atomic_element do continue
 			}
@@ -454,15 +818,24 @@ check_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, token, f
 				if !fixed_store && operator_widens(p, types[index], parameter) {
 					matched_types[index] = parameter
 					widens = true
-				} else if !operator_operand_matches(p, bc.file_index, arguments[index], types[index], parameter) {
+				} else if !operator_operand_matches(p, value_source if index == 2 else source, arguments[index], types[index], parameter) {
 					compatible = false
 					break
 				}
 			}
 
 			if !compatible do continue
+			if common != nil {
+				// A refused argument probe cannot exclude a candidate with a deferred input.
+				parameter := p.fields[signature.first_field + u32(order)].type_id
+				if !types_assignable(p, parameter, left.type_id) do continue
+				if !type_is_float(p, parameter) && !type_is_integer(p, parameter) do return TYPE_INVALID, false
+				if common.type_id != TYPE_INVALID && (common.type_id != parameter || common.reversed != (order == 1)) do return TYPE_INVALID, false
+				common^ = {parameter, order == 1}
+				continue
+			}
 			borrow         := false
-			matched, exact := match_proc_candidate(p, bc.file_index, arguments[:count], matched_types[:count], contextual[:count], entry.symbol, &borrow)
+			matched, exact := match_proc_candidate(bc, arguments[:count], matched_types[:count], contextual[:count], entry.symbol, &borrow, last_argument_file = store_file)
 			exact = exact && !widens
 			if !matched || borrow || (best && !exact) do continue
 			tied     = winner != 0 && exact == best
@@ -473,12 +846,13 @@ check_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, token, f
 		}
 
 		if order == 1 && !reversed {
-			arguments  = [first, second, third]
-			types      = [types[1], types[0], value]
+			arguments  = [left.node, right.node, value.node]
+			types      = [types[1], types[0], value.type_id]
 			contextual = [contextual[1], contextual[0], .None]
 		}
 	}
 
+	if common != nil do return TYPE_INVALID, true
 	if tied {
 		program_error(p, bc.file_index, token, "the operator is ambiguous for these operand types", "E6400")
 		return TYPE_INVALID, true
@@ -487,12 +861,44 @@ check_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, token, f
 	procedure := p.symbols[winner].type_id
 	signature := &p.types[procedure]
 
-	for index in 0..<count {
+	bound := true
+
+	for position in 0..<count {
+		index       := 1 - position if reversed else position
+		operand     := written[position]
+		index_calls := bc.argument_calls
+		file        := f
+		if store_file != NO_FILE && position == 2 {
+			bc.file_index     = value_source
+			bc.argument_calls = value_calls
+			file = value_file
+		}
+		defer bc.file_index = source
+		defer bc.argument_calls = index_calls
+		if (operand.replay == .Peer && contextual[index] == .None && check_operand_with_hint(bc, operand.node, TYPE_INVALID) == TYPE_INVALID) ||
+		(operand.replay == .Store_Value && check_expr(bc, operand.node, TYPE_INVALID) == TYPE_INVALID) {
+			bound = false
+			continue
+		}
 		if contextual[index] != .None || type_is_untyped(p, types[index]) {
 			parameter := p.fields[signature.first_field + u32(index)].type_id
-			_ = check_expr(bc, arguments[index], parameter)
+			if contextual[index] == .None {
+				// A runtime choice has no saved symbol of its own.
+				if file.ast.nodes[operand.node].kind == .Expr_Ternary && !node_sym_is_comptime(file.node_symbols[operand.node]) &&
+				!check_saved_calculation(bc, operand.node, parameter, types[index]) do return TYPE_INVALID, true
+				_ = convert_operator_operand(bc, arguments[index], parameter)
+			} else {
+				actual := check_expr(bc, arguments[index], parameter)
+				if actual == TYPE_INVALID {
+					bound = false
+					continue
+				}
+				if kind == INDEX_WRITE && index == 1 && !fixed_store do closure_operator_operand(bc, operand.node, actual)
+			}
 		}
 	}
+
+	if !bound do return TYPE_INVALID, true
 
 	// An atomic getter determines the key and element types without making a call.
 	if compound_key != nil && kind == INDEX_READ {
@@ -500,18 +906,64 @@ check_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, token, f
 		element      := signature.kind_data.procedure_returns.type_id
 		if element != TYPE_INVALID && p.types[type_unwrap_distinct(p, element)].kind == .Atomic do return element, true
 	}
-	if reversed && !record_expression_flag(p, bc.file_index, node, .Reverse_Operands) do return TYPE_INVALID, true
-	f.node_symbols[node] = winner
-	call := &f.ast.nodes[node]
-	if call.kind == .Expr_Call {
-		f.node_symbols[call.a] = winner
-		f.node_types[call.a]   = procedure
+	if query := initializer_operator_query(bc); query != nil {
+		if query.forbidden_operator_token == NO_INDEX_U32 do query.forbidden_operator_token = token
+		return TYPE_INVALID, true
 	}
-	check_call_effects(bc, node, call, winner, procedure)
+	constant_call := bc.constant_check == .Initializer || (bc.constant_check == .Computed_Element && !bc.frame_input.computed_run)
+	if constant_call && !bc.unevaluated_operand && !p.checking_probe {
+		const_value_call_error(p, 0, bc.file_index, token, operator_spelling(p, bc.file_index, token))
+		return TYPE_INVALID, true
+	}
+	// The receiver's address belongs to the operand file, even for an inserted setter.
+	if left.implicit_address && bc.flow.on && bc.flow.reachable && !p.checking_probe && !bc.unevaluated_operand {
+		flow_expose_place(bc, left.node)
+	}
+	index_calls := bc.argument_calls
+	// The assignment owns the setter binding. Its fragment owns the getter binding.
+	if store_file != NO_FILE {
+		bc.file_index = store_file
+		if !fixed_store do bc.argument_calls = value_calls
+	}
+	defer bc.file_index = source
+	defer bc.argument_calls = index_calls
+	if reversed && !record_expression_flag(p, bc.file_index, node, .Reverse_Operands) do return TYPE_INVALID, true
+	binding_file := p.files[bc.file_index]
+	binding_file.node_symbols[node] = winner
+	call := &binding_file.ast.nodes[node]
+	if call.kind == .Expr_Call {
+		binding_file.node_symbols[call.a] = winner
+		binding_file.node_types[call.a]   = procedure
+	}
+	if !check_operator_effects(bc, node, call, winner, procedure) do return TYPE_INVALID, true
+	if !fixed_store && closure_recording_call(bc) {
+		last := value.node if value.node != 0 else right.node if right.node != 0 else left.node
+		file := value_file if value.node != 0 else f
+		closure_operator_operand(bc, last, file.node_types[last])
+		closure_record_call(bc, node, winner)
+	}
 	result := signature.kind_data.procedure_returns.type_id
 	if result != TYPE_INVALID && !p.types[result].layout_done do ensure_type_layout(p, result)
 	if call.kind == .Expr_Call do return result, true
 	return check_expr_finish(bc, node, expected, result), true
+}
+
+// A replay still checks the operands for flow. One node can bind several
+// operators during a compound update, so each selected procedure has its own check.
+@(private = "file")
+check_operator_effects :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, winner: u32, procedure: Type_Id) -> bool {
+	p     := bc.program
+	scope := bc.argument_calls
+	if scope != nil && scope.file == p.files[bc.file_index] && !p.checking_probe && !bc.unevaluated_operand {
+		key := [node, winner]
+		if _, checked := collections.map_get(&scope.operator_effects, key); checked do return true
+		if scope.inspection && collections.map_set(&scope.operator_effects, key, true) != .None {
+			storage_error(p, bc.file_index, call.token, "the checker cannot store operator effects in an argument", "E5004")
+			return false
+		}
+	}
+	check_call_effects(bc, node, call, winner, procedure)
+	return true
 }
 
 // Only the target spine requests a place. Indices inside the key, the right
@@ -531,17 +983,21 @@ check_iterable_place :: proc(bc: ^Body_Checker, node: u32, by_reference: bool) -
 }
 
 operator_place_use :: proc(bc: ^Body_Checker, node: u32) -> lexer.Token_Kind {
+	p     := bc.program
 	place := bc.operator_place
-	if place.file != bc.file_index do return INDEX_READ
-	file := bc.program.files[bc.file_index]
+	source, current := expression_source(p, place.file, place.root)
+	whole := true
 
-	for current := place.root; current != 0; current = file.ast.nodes[current].a {
-		if current == node {
-			if current == place.root && place.statement != 0 do return INDEX_WRITE
+	for current != parser.NO_NODE {
+		if source == bc.file_index && current == node {
+			if whole && place.statement != 0 do return INDEX_WRITE
 			return INDEX_ADDRESS
 		}
-		kind := file.ast.nodes[current].kind
+		part := p.files[source].ast.nodes[current]
+		kind := part.kind
 		if kind != .Expr_Selector && kind != .Expr_Index && kind != .Expr_Type_Assert && kind != .Expr_Maybe_Unwrap do break
+		whole = false
+		source, current = expression_source(p, source, part.a)
 	}
 
 	return INDEX_READ
@@ -549,10 +1005,12 @@ operator_place_use :: proc(bc: ^Body_Checker, node: u32) -> lexer.Token_Kind {
 
 operator_writable :: proc(bc: ^Body_Checker, node: u32) -> bool {
 	p := bc.program
-	f := p.files[bc.file_index]
 	if !expr_is_lvalue(p, bc.file_index, node, variable_only = true) do return false
 
-	for current := node; current != 0; current = f.ast.nodes[current].a {
+	source, current := expression_source(p, bc.file_index, node)
+
+	for current != parser.NO_NODE {
+		f    := p.files[source]
 		item := f.ast.nodes[current]
 		if item.kind == .Expr_Ident {
 			symbol := f.node_symbols[current]
@@ -565,39 +1023,60 @@ operator_writable :: proc(bc: ^Body_Checker, node: u32) -> bool {
 		if item.kind != .Expr_Selector && item.kind != .Expr_Index do break
 		base := &p.types[f.node_types[item.a]]
 		if base.kind == .Pointer || base.kind == .Slice || base.kind == .Rel_Pointer do break
+		source, current = expression_source(p, source, item.a)
 	}
 
 	return true
 }
 
 check_record_index :: proc(bc: ^Body_Checker, node: u32, receiver, expected: Type_Id) -> Type_Id {
-	p     := bc.program
-	f     := p.files[bc.file_index]
-	index := f.ast.nodes[node]
-	use   := operator_place_use(bc, node)
-	key   := check_operator_argument(bc, index.b)
+	p         := bc.program
+	f         := p.files[bc.file_index]
+	index     := f.ast.nodes[node]
+	use       := operator_place_use(bc, node)
+	store     := bc.operator_place
+	statement := parser.Ast_Node {}
+	compound  := false
+	store_file := NO_FILE
+	if use == INDEX_WRITE {
+		source   := p.files[store.file]
+		statement = source.ast.nodes[store.statement]
+		compound  = source.ast.tokens[statement.token].kind != .Assign
+		if store.file != bc.file_index do store_file = store.file
+	}
+	local_value := statement.b if use == INDEX_WRITE && !compound && store_file == NO_FILE else parser.NO_NODE
+	keep_calls  := operator_needs_calls(bc, f, index.b, local_value)
+	scope: Argument_Calls = ---
+	if keep_calls do begin_argument_calls(bc, &scope)
+	defer if keep_calls do release_argument_calls(bc, &scope)
+
+	if use == INDEX_READ {
+		closure_operator_operand(bc, index.a, receiver)
+	} else if closure_recording_call(bc) {
+		closure_defer_record(bc, .Resolve_Target, index.a)
+	}
+	key := check_operator_argument(bc, index.b)
 	if key == TYPE_INVALID && !operator_argument_context(f, index.b) do return TYPE_INVALID
 	if use != INDEX_READ && !operator_writable(bc, index.a) {
 		program_error(p, bc.file_index, index.token, "an indexed write or address needs a writable structure", "E6406")
 		return TYPE_INVALID
 	}
+	place := Operator_Operand {node = index.a, implicit_address = true}
 	if use == INDEX_ADDRESS {
-		pointer       := type_pointer(p, receiver, false)
-		result, found := check_operator(bc, node, TYPE_INVALID, index.token, index.a, index.b, pointer, key, operation = INDEX_ADDRESS)
+		place.type_id  = type_pointer(p, receiver, false)
+		result, found := check_operator(bc, node, TYPE_INVALID, index.token, place, {index.b, key}, operation = INDEX_ADDRESS)
 		if !found do program_error(p, bc.file_index, index.token, "taking this element address requires operator *[]", "E6407")
 		if result == TYPE_INVALID || p.types[result].kind != .Pointer do return TYPE_INVALID
 		return check_expr_finish(bc, node, expected, p.types[result].element_type)
 	}
-	statement := bc.operator_place.statement
-	compound  := use == INDEX_WRITE && f.ast.tokens[f.ast.nodes[statement].token].kind != .Assign
-	element   := TYPE_INVALID
+	element := TYPE_INVALID
 	if use == INDEX_READ || compound {
 		found         := false
-		element, found = check_operator(bc, node, expected, index.token, index.a, index.b, receiver, key, operation = INDEX_READ, compound_key = &key if compound else nil)
+		element, found = check_operator(bc, node, expected, index.token, { index.a, receiver }, { index.b, key }, operation = INDEX_READ, compound_key = &key if compound else nil)
 		if compound && (!found || (element != TYPE_INVALID && p.types[type_unwrap_distinct(p, element)].kind == .Atomic)) {
-			pointer        := type_pointer(p, receiver, false)
+			place.type_id   = type_pointer(p, receiver, false)
 			written        := f.node_types[index.b] if found else key
-			address, bound := check_operator(bc, node, TYPE_INVALID, index.token, index.a, index.b, pointer, written, operation = INDEX_ADDRESS, compound_key = &key, atomic_element = element)
+			address, bound := check_operator(bc, node, TYPE_INVALID, index.token, place, {index.b, written}, operation = INDEX_ADDRESS, compound_key = &key, atomic_element = element)
 			if bound {
 				if address == TYPE_INVALID do return TYPE_INVALID
 				return check_expr_finish(bc, node, expected, p.types[address].element_type)
@@ -610,18 +1089,18 @@ check_record_index :: proc(bc: ^Body_Checker, node: u32, receiver, expected: Typ
 		if !found do program_error(p, bc.file_index, index.token, "no visible operator [] reads this structure with this index", "E6408")
 		if use == INDEX_READ || element == TYPE_INVALID do return element
 	}
-	target := f.ast.nodes[statement]
-	value  := u32(0)
-	if !compound {
-		value   = target.b
-		element = check_operator_argument(bc, value)
-		if element == TYPE_INVALID && !operator_argument_context(f, value) do return TYPE_INVALID
+	token        := statement.token if store_file == NO_FILE else index.token
+	place.type_id = type_pointer(p, receiver, false)
+	result: Type_Id
+	found: bool
+	if compound {
+		result, found = check_operator(bc, store.statement, TYPE_INVALID, token, place, {index.b, key}, operation = INDEX_WRITE, value = {type_id = element}, store_file = store_file)
+	} else {
+		result, found = check_index_store(bc, store.statement, TYPE_INVALID, token, place, index.b, statement.b, key, store_file = store_file)
 	}
-	pointer       := type_pointer(p, receiver, false)
-	result, found := check_operator(bc, statement, TYPE_INVALID, target.token, index.a, index.b, pointer, key, operation = INDEX_WRITE, third = value, value = element)
 	if !found do program_error(p, bc.file_index, index.token, "no visible operator []= stores this element with this index", "E6409")
 	if result == TYPE_INVALID do return TYPE_INVALID
-	setter := &p.types[p.symbols[f.node_symbols[statement]].type_id]
+	setter := &p.types[p.symbols[p.files[store.file].node_symbols[store.statement]].type_id]
 	element = p.fields[setter.first_field + 2].type_id
 	return check_expr_finish(bc, node, expected, element)
 }
@@ -638,20 +1117,39 @@ check_record_update :: proc(bc: ^Body_Checker, node: u32, receiver: Type_Id, ind
 	p         := bc.program
 	f         := p.files[bc.file_index]
 	statement := f.ast.nodes[node]
-	if !indexed && !operator_writable(bc, statement.a) {
-		program_error(p, bc.file_index, statement.token, "an in-place operator requires a writable structure", "E6410")
-		return
+	if !indexed {
+		source, target := expression_source(p, bc.file_index, statement.a)
+		if target == parser.NO_NODE || !check_assignment_binding(bc, statement.a, source, target) do return
+		access := assignment_place_access(p, source, target, .Address)
+		if access == .Context_Field {
+			report_context_field_assignment(bc, statement.a)
+			return
+		}
+		if access != .Writable || !operator_writable(bc, statement.a) {
+			program_error(p, bc.file_index, statement.token, "an in-place operator requires a writable structure", "E6410")
+			return
+		}
+	}
+	keep_calls := operator_needs_calls(bc, f, statement.b, 0)
+	scope: Argument_Calls = ---
+	if keep_calls do begin_argument_calls(bc, &scope)
+	defer if keep_calls do release_argument_calls(bc, &scope)
+
+	if !indexed && closure_recording_call(bc) {
+		closure_defer_record(bc, .Resolve_Target, statement.a)
+		closure_operator_operand(bc, statement.a, receiver)
 	}
 	argument := check_operator_argument(bc, statement.b)
 	if argument == TYPE_INVALID && !operator_argument_context(f, statement.b) do return
+	// An indexed update takes the address of the getter's temporary result.
 	setter        := f.node_symbols[node]
-	pointer       := type_pointer(p, receiver, false)
-	result, found := check_operator(bc, node, TYPE_INVALID, statement.token, statement.a, statement.b, pointer, argument)
+	place         := Operator_Operand {node = statement.a, type_id = type_pointer(p, receiver, false), implicit_address = !indexed}
+	result, found := check_operator(bc, node, TYPE_INVALID, statement.token, place, {statement.b, argument})
 	// Ambiguity is a match with an error. Only absence permits a value operator.
 	if !found {
 		operation, valid := assign_binary_operator(f.ast.tokens[statement.token].kind)
 		if valid {
-			result, found = check_operator(bc, node, TYPE_INVALID, statement.token, statement.a, statement.b, receiver, argument, operation = operation)
+			result, found = check_operator(bc, node, TYPE_INVALID, statement.token, {statement.a, receiver}, {statement.b, argument}, operation = operation)
 		}
 		if !found {
 			program_error(p, bc.file_index, statement.token, "no visible mutation or binary operator takes these operands", "E6411")
@@ -665,5 +1163,7 @@ check_record_update :: proc(bc: ^Body_Checker, node: u32, receiver: Type_Id, ind
 	if indexed && result != TYPE_INVALID {
 		f.node_types[node]   = p.symbols[f.node_symbols[node]].type_id
 		f.node_symbols[node] = setter
+	} else if found && result == receiver && closure_recording_call(bc) {
+		closure_defer_record(bc, .Write_Single, statement.a, node)
 	}
 }

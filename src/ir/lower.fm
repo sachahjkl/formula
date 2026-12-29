@@ -5,6 +5,7 @@
 // and `lower_procedure` entry point.
 
 #import "std:collections"
+#import "std:math"
 #import "std:memory"
 #import "std:strings"
 #import "std:lang/parser"
@@ -33,9 +34,8 @@ Braun_Def_Slot :: struct {
 	value: Value_Id,
 }
 
-LOWER_BRAUN_MAP_INIT_CAP :: u32(64)
-
 Loop_Target :: struct {
+	hidden_targets: u32,
 	break\  _block: Block_Id,
 	continue_block: Block_Id,
 	// A counted loop makes the block of its step at the first `continue` or `or_continue` that needs it, so a loop
@@ -62,12 +62,13 @@ Threaded_Switch_Target :: struct {
 }
 
 Lower_Defer :: struct {
-	previous:     u32,
-	file_index:   checker.File_Id,
-	stmt_node:    u32,
-	local_frame:  ^Lower_Local_Frame,
-	scope_depth:  u32,
-	registration: u32, // Scratch SSA variable plus one; zero for an unconditional defer.
+	previous:       u32,
+	file_index:     checker.File_Id,
+	stmt_node:      u32,
+	local_frame:    ^Lower_Local_Frame,
+	default_places: Lower_Default_Places,
+	scope_depth:    u32,
+	registration:   u32, // Scratch SSA variable plus one; zero for an unconditional defer.
 	// The restore of a `push_context`: `Context_Set(old_context)` instead of a statement.
 	restores_context: bool,
 	old\    _context: Value_Id,
@@ -76,6 +77,11 @@ Lower_Defer :: struct {
 }
 
 Lower_Expand_Frame :: struct {
+	caller_loops: u32,
+	// The caller's exits that an iterator's inserted body shares.
+	caller_fallthrough_block: Block_Id,
+	caller_fallthrough_depth: u32,
+	caller_threaded_switches: u32,
 	local_frame:   ^Lower_Local_Frame,
 	ret\  _type:   checker.Type_Id,
 	proc\ _type:   checker.Type_Id,
@@ -98,10 +104,11 @@ Lowerer :: struct {
 	program:     ^checker.Program,
 	file_index:  checker.File_Id,
 	symbol_id:   u32,
-	proc_type:   checker.Type_Id,
-	function:    ^Ir_Function,
-	failed:      bool,
-	failure:     Lower_Failure,
+	position_owner: u32,
+	default_places: Lower_Default_Places,
+	proc_type:      checker.Type_Id,
+	function:       ^Ir_Function,
+	failure:        Lower_Failure,
 	// The innermost node in lowering, so a refusal in a catch-all `case:` still names its construct, and its file: a
 	// default argument, an `#expand` body or an `#insert` lowers from another file and returns to this one.
 	current_node: u32,
@@ -113,7 +120,7 @@ Lowerer :: struct {
 	max_values:      u32,
 
 	current_block: Block_Id,
-	// A dead continuation stays closed to control flow until the enclosing expression emits an instruction in it.
+	// Producing a placeholder for an enclosing expression cannot restore control flow.
 	dead_expression_block: u32, // Block plus one, or zero.
 	source_place: Ir_Source_Place,
 	first_local:  u32,
@@ -176,7 +183,7 @@ Lowerer :: struct {
 	// The locals in a slot of their own, each with the depth of the block that declared it: the end of that
 	// block marks each one with `Slot_End` (src/md/infrastructure/ir_stack_slots.md).
 	scoped_slots: collections.Stack(Lower_Scoped_Slot),
-	// The operators of chains that wait for their left operand (`lower_scalar_chain`): one list for the procedure,
+	// The scalar and wide integer operators that wait for their left operand: one list for the procedure,
 	// which each chain uses above the levels of the chains that hold it.
 	scalar_levels: collections.Stack(u32),
 	// The levels of chains of `&&` and `||` in conditions whose right operand waits (`lower_branch_cond`).
@@ -208,6 +215,8 @@ Lowerer :: struct {
 	into_from_driver: bool,
 	// Declaration defaults wait on this work list while their caller's IR is emitted.
 	default_arguments: ^Lower_Default_Arguments,
+	default_owner, default_bodies: ^Lower_Default_Body,
+	shared_defaults: bool,
 }
 
 LOWER_SOURCE_BYTES_PER_VALUE :: u32(4)
@@ -427,12 +436,11 @@ type_is_scalar :: proc(program: ^checker.Program, type_id: checker.Type_Id) -> b
 	return ok
 }
 
-// Why a procedure cannot take the IR path: the line of the compiler that refused it,
-// and the source node in lowering (`parser.NO_NODE` when the refusal comes before the body).
+// The compiler location can be zero in a seed build. Only the reason determines success.
+Lower_Reason :: enum u8 { None, Construct, Storage, Value_Limit }
+
 Lower_Failure :: struct {
-	// Each refusal sets it; the other fields only describe the refusal for the report. A place can be all zeros: the
-	// seed compiler `fm2` gave no place to `#caller_location` before its fix.
-	refused:    bool,
+	reason:     Lower_Reason,
 	place:      Source_Place,
 	file_index: checker.File_Id,
 	node:       u32,
@@ -446,10 +454,9 @@ Lower_Failure :: struct {
 // lowering that lowered an operand, then refused, named the operand: the error of `store$T` named "the call of
 // `size_of`" (`tests/internal_error_reports.fm`). Saving and restoring `current_node` at each exit cost 0.12% of a build.
 @(cold)
-lower_reject :: proc(lower: ^Lowerer, node: u32 = parser.NO_NODE, place := #caller_location) {
-	if !lower.failed {
-		lower.failed  = true
-		lower.failure = Lower_Failure {refused = true, .place, file_index = lower.current_file, node = lower.current_node}
+lower_reject :: proc(lower: ^Lowerer, node: u32 = parser.NO_NODE, reason: Lower_Reason = .Construct, place := #caller_location) {
+	if lower.failure.reason == .None {
+		lower.failure = Lower_Failure {.reason, .place, file_index = lower.current_file, node = lower.current_node}
 		if node != parser.NO_NODE {
 			lower.failure.file_index = lower.file_index
 			lower.failure.node       = node
@@ -458,32 +465,31 @@ lower_reject :: proc(lower: ^Lowerer, node: u32 = parser.NO_NODE, place := #call
 }
 
 @(cold)
-lower_fail :: proc(lower: ^Lowerer, node: u32 = parser.NO_NODE, place := #caller_location) -> Value_Id {
-	lower_reject(lower, node, place)
+lower_fail :: proc(lower: ^Lowerer, node: u32 = parser.NO_NODE, reason: Lower_Reason = .Construct, place := #caller_location) -> Value_Id {
+	lower_reject(lower, node, reason, place)
 	return NO_VALUE
 }
 
 // Refuses a procedure before its Lowerer exists.
 @(cold)
-lower_refuse :: proc(place := #caller_location) -> (function: Ir_Function, failure: Lower_Failure) {
-	return Ir_Function {}, Lower_Failure {refused = true, .place, node = parser.NO_NODE}
+lower_refuse :: proc(reason: Lower_Reason = .Construct, place := #caller_location) -> (function: Ir_Function, failure: Lower_Failure) {
+	return Ir_Function {}, Lower_Failure {.reason, .place, node = parser.NO_NODE}
 }
 
 // Puts `item` on a stack of the lowering. Each stack grows in the arena of the lowering, which is reset after each
-// procedure, so no stack is released; only an exhausted arena refuses, which is a fault of the compiler, not of the
-// program.
+// procedure. A refused push must leave the parent frame on top.
 lower_push :: proc(lower: ^Lowerer, stack: ^collections.Stack($Item), item: Item) -> bool {
 	if collections.stack_push(stack, item) do return true
-	lower_reject(lower)
+	lower_reject(lower, reason = .Storage)
 	return false
 }
 
 // A list of `count` values in the arena of the lowering, for a construct whose size the source decides: the arguments
 // of a call, the names of a declaration.
 lower_value_list :: proc(lower: ^Lowerer, count: u32) -> [^]Value_Id #no_bounds_check {
-	raw, ok := memory.arena_allocate_bytes(lower.arena, int(count + 1) * size_of(Value_Id), align_of(Value_Id))
+	raw, ok := memory.arena_allocate_bytes(lower.arena, (int(count) + 1) * size_of(Value_Id), align_of(Value_Id))
 	if !ok {
-		lower_reject(lower)
+		lower_reject(lower, reason = .Storage)
 		return nil
 	}
 	return ([^]Value_Id)(raw_data(raw))
@@ -491,9 +497,9 @@ lower_value_list :: proc(lower: ^Lowerer, count: u32) -> [^]Value_Id #no_bounds_
 
 // `count` flags, all false, in the arena of the lowering.
 lower_flag_list :: proc(lower: ^Lowerer, count: u32) -> [^]bool #no_bounds_check {
-	raw, ok := memory.arena_allocate_bytes(lower.arena, int(count + 1), 1)
+	raw, ok := memory.arena_allocate_bytes(lower.arena, int(count) + 1, 1)
 	if !ok {
-		lower_reject(lower)
+		lower_reject(lower, reason = .Storage)
 		return nil
 	}
 	return ([^]bool)(raw_data(raw))
@@ -515,7 +521,7 @@ lower_node_list :: proc(lower: ^Lowerer, first: u32) -> []u32 #no_bounds_check {
 	count   := int(lower_node_count(lower, first))
 	raw, ok := memory.arena_allocate_bytes_uninitialized(lower.arena, (count + 1) * 4, 4)
 	if !ok {
-		lower_reject(lower)
+		lower_reject(lower, reason = .Storage)
 		return nil
 	}
 	list  := ([^]u32)(raw_data(raw))[:count]
@@ -531,20 +537,11 @@ lower_node_list :: proc(lower: ^Lowerer, first: u32) -> []u32 #no_bounds_check {
 
 @(cold)
 lower_braun_grow :: proc(lower: ^Lowerer, block: Block_Id) #no_bounds_check {
-	capacity := LOWER_BRAUN_INIT_CAP if lower.braun_capacity == 0 else lower.braun_capacity
-
-	for capacity <= u32(block) {
-		capacity *= 2
-	}
-
-	raw_sealed, ok2 := memory.arena_allocate_bytes(lower.arena, int(capacity), 1)
-	raw_inc, ok3    := memory.arena_allocate_bytes(lower.arena, int(capacity) * size_of(Incomplete_Phi_List), align_of(Incomplete_Phi_List))
-	if !ok2 || !ok3 {
-		lower_reject(lower)
-		return
-	}
-	next_sealed := ([^]bool)(raw_data(raw_sealed))
-	next_inc    := ([^]Incomplete_Phi_List)(raw_data(raw_inc))
+	capacity    := ir_next_capacity(lower.braun_capacity, LOWER_BRAUN_INIT_CAP, u64(block) + 1) or { lower_reject(lower, reason = .Storage); return }
+	sealed_at   := int(capacity) * size_of(Incomplete_Phi_List)
+	raw         := memory.arena_allocate_bytes(lower.arena, sealed_at + int(capacity), align_of(Incomplete_Phi_List)) or { lower_reject(lower, reason = .Storage); return }
+	next_sealed := ([^]bool)(raw_data(raw)[sealed_at:])
+	next_inc    := ([^]Incomplete_Phi_List)(raw_data(raw))
 
 	for i in u32(0)..<lower.braun_capacity {
 		next_sealed[i] = lower.block_sealed[i]
@@ -558,18 +555,14 @@ lower_braun_grow :: proc(lower: ^Lowerer, block: Block_Id) #no_bounds_check {
 
 @(cold)
 lower_braun_map_grow :: proc(lower: ^Lowerer) #no_bounds_check {
-	new_cap: u32
-	if lower.braun_map_cap == 0 {
-		new_cap = 32
-		need   := lower.local_count * 4
-
-		for new_cap < need do new_cap <<= 1
-	} else {
-		new_cap = lower.braun_map_cap * 4
-	}
+	// The mask requires a power of two. A wrapped capacity also makes the search for an empty slot unbounded.
+	required := u64(lower.braun_map_cap) * 4
+	if required == 0 do required = max(u64(32), math.next_power_of_two(u64(lower.local_count) * 4))
+	if required > U32_MAX_U64 { lower_reject(lower, reason = .Storage); return }
+	new_cap := u32(required)
 	raw, ok := memory.arena_allocate_bytes(lower.arena, int(new_cap) * size_of(Braun_Def_Slot), align_of(Braun_Def_Slot))
 	if !ok {
-		lower_reject(lower)
+		lower_reject(lower, reason = .Storage)
 		return
 	}
 	next    := ([^]Braun_Def_Slot)(raw_data(raw))
@@ -601,10 +594,13 @@ lower_braun_ensure :: proc(lower: ^Lowerer, block: Block_Id) #no_bounds_check {
 	lower_braun_grow(lower, block)
 }
 
-lower_block_new :: proc(lower: ^Lowerer) -> Block_Id {
-	block := ir_block_add(lower.function)
-	lower_braun_ensure(lower, block)
-	return block
+@(require_results)
+lower_block_new :: proc(lower: ^Lowerer) -> (Block_Id, bool) {
+	if lower.failure.reason != .None do return NO_BLOCK, false
+	lower_braun_ensure(lower, Block_Id(lower.function.block_count))
+	if lower.failure.reason != .None do return NO_BLOCK, false
+	block := ir_block_add(lower.function) or { lower_reject(lower, reason = .Storage); return NO_BLOCK, false }
+	return block, true
 }
 
 lower_block_terminated :: proc(lower: ^Lowerer, block: Block_Id) -> bool #no_bounds_check {
@@ -617,58 +613,66 @@ lower_flag_add :: proc "contextless" (lower: ^Lowerer, value: Value_Id, flag: u8
 	if u32(value) < lower.function.value_count do lower.function.flags[value] |= flag
 }
 
-lower_emit :: proc(lower: ^Lowerer, op: Ir_Op, kind: Ir_Type) -> Value_Id #no_bounds_check {
-	if #unlikely(lower.dead_expression_block == u32(lower.current_block) + 1) {
-		lower.dead_expression_block = 0
+// The inliner and the lowering sweep limit all values, including slots, phis and folded constants.
+@(require_results)
+lower_value_new :: proc(lower: ^Lowerer, op: Ir_Op, kind: Ir_Type, block: Block_Id, list: ^Value_List = nil) -> (Value_Id, bool) #no_bounds_check {
+	if #unlikely(lower.failure.reason != .None) do return NO_VALUE, false
+	if #unlikely(lower.max_values != 0 && lower.function.value_count >= lower.max_values) {
+		lower_reject(lower, reason = .Value_Limit)
+		return NO_VALUE, false
 	}
-	fn  := lower.function
-	cnt := fn.value_count
-	if #unlikely(lower.max_values != 0 && cnt >= lower.max_values) {
-		lower_reject(lower)
+	id := ir_value_new(lower.function, op, kind, block, list) or { return lower_fail(lower, reason = .Storage), false }
+	if op == .Slot && lower.default_owner != nil {
+		value_list_push(lower.arena, &lower.default_owner.storage.slots, id) or { return lower_fail(lower, reason = .Storage), false }
 	}
-	if #unlikely(cnt >= fn.value_capacity) {
-		ir_values_grow_slow(fn, 1)
-	}
-	id  := Value_Id(cnt)
-	blk := lower.current_block
-	fn.value_count   = cnt + 1
-	fn.epoch        += 1
-	fn.ops[id]       = op
-	fn.types[id]     = kind
-	fn.flags[id]     = 0
-	fn.operand_a[id] = u32(NO_VALUE)
-	fn.operand_b[id] = u32(NO_VALUE)
-	fn.operand_c[id] = u32(NO_VALUE)
-	fn.constants[id] = 0
-	fn.blocks[id]    = blk
-	if #unlikely(fn.source_places != nil) do fn.source_places[id] = lower.source_place
-	list := &fn.block_instructions[blk]
-	if #likely(list.count < list.capacity) {
-		list.items[list.count] = id
-		list.count += 1
-	} else {
-		value_list_push(fn.arena, list, id)
-	}
+	return id, true
+}
+
+// A constant is a complete expression. Consumers that need its type or bits use the guarded IR accessors.
+lower_constant :: proc(lower: ^Lowerer, kind: Ir_Type, value: i64) -> Value_Id #no_bounds_check {
+	if #unlikely(ir_type_is_vector(kind)) do return lower_fail(lower)
+	id := lower_value_new(lower, .Constant, kind, NO_BLOCK) or { return NO_VALUE }
+	lower.function.constants[id] = value
 	return id
 }
 
+// Braun can discover a missing definition after the defining block has closed.
+lower_zero_value :: proc(lower: ^Lowerer, kind: Ir_Type, definition_block: Block_Id = NO_BLOCK) -> Value_Id {
+	if ir_type_is_vector(kind) do return lower_vector_zero(lower, kind, definition_block)
+	return lower_constant(lower, kind, 0)
+}
+
+@(require_results)
+lower_emit :: proc(lower: ^Lowerer, op: Ir_Op, kind: Ir_Type) -> (Value_Id, bool) #no_bounds_check {
+	if #unlikely(lower.failure.reason != .None) do return NO_VALUE, false
+	fn := lower.function
+	if #unlikely(ir_terminator(fn, lower.current_block) != NO_VALUE) {
+		lower_diverge_expression(lower)
+		if lower.failure.reason != .None do return NO_VALUE, false
+	}
+	block := lower.current_block
+	id    := lower_value_new(lower, op, kind, block, &fn.block_instructions[block]) or { return NO_VALUE, false }
+	if #unlikely(fn.source_places != nil) do fn.source_places[id] = lower.source_place
+	return id, true
+}
+
 lower_emit_jump :: proc(lower: ^Lowerer, target: Block_Id) #no_bounds_check {
-	if #unlikely(lower.failed) || lower_block_terminated(lower, lower.current_block) do return
-	v := lower_emit(lower, .Jump, .Void)
+	if #unlikely(lower.failure.reason != .None) || lower_block_terminated(lower, lower.current_block) do return
+	v := lower_emit(lower, .Jump, .Void) or { return }
 	lower.function.operand_a[v] = u32(target)
-	block_list_push(lower.arena, &lower.function.block_predecessors[target], lower.current_block)
+	block_list_push(lower.arena, &lower.function.block_predecessors[target], lower.current_block) or { lower_reject(lower, reason = .Storage); return }
 }
 
 lower_emit_branch :: proc(lower: ^Lowerer, condition: Value_Id, true_block: Block_Id, false_block: Block_Id, hint: u8 = 0) #no_bounds_check {
-	if #unlikely(lower.failed) || lower_block_terminated(lower, lower.current_block) do return
-	v := lower_emit(lower, .Branch, .Void)
+	if #unlikely(lower.failure.reason != .None) || lower_block_terminated(lower, lower.current_block) do return
+	v := lower_emit(lower, .Branch, .Void) or { return }
 	lower.function.operand_a[v] = u32(condition)
 	lower.function.operand_b[v] = u32(true_block)
 	lower.function.operand_c[v] = u32(false_block)
 	lower.function.flags[v]     = hint
-	block_list_push(lower.arena, &lower.function.block_predecessors[true_block], lower.current_block)
+	block_list_push(lower.arena, &lower.function.block_predecessors[true_block], lower.current_block) or { lower_reject(lower, reason = .Storage); return }
 	if false_block != true_block {
-		block_list_push(lower.arena, &lower.function.block_predecessors[false_block], lower.current_block)
+		block_list_push(lower.arena, &lower.function.block_predecessors[false_block], lower.current_block) or { lower_reject(lower, reason = .Storage); return }
 	}
 }
 
@@ -698,14 +702,14 @@ lower_no_alias_checks :: proc(lower: ^Lowerer, sym: ^checker.Symbol_Info, parame
 			overlap := lower_binary(lower, .Bit_And, .Unsigned_8, nonempty_i, nonempty_j)
 			overlap  = lower_binary(lower, .Bit_And, .Unsigned_8, overlap, lower_binary(lower, .Less, .Unsigned_8, start_i, end_j))
 			overlap  = lower_binary(lower, .Bit_And, .Unsigned_8, overlap, lower_binary(lower, .Less, .Unsigned_8, start_j, end_i))
-			zero    := ir_constant_new(lower.function, .Unsigned_8, 0)
+			zero    := lower_constant(lower, .Unsigned_8, 0)
 			promised, other := local_i, local_j
 			if .No_Alias not_in local_i.flags do promised, other = local_j, local_i
 			builder := strings.builder_make(0, memory.arena_allocator(lower.arena))
-			_, _     = strings.builder_write_string(&builder, TRAP_NO_ALIAS_PREFIX)
-			_, _     = strings.builder_write_string(&builder, promised.name)
-			_, _     = strings.builder_write_string(&builder, " overlaps ")
-			_, _     = strings.builder_write_string(&builder, other.name)
+			_        = strings.builder_write_string(&builder, TRAP_NO_ALIAS_PREFIX) or { lower_reject(lower, reason = .Storage); return }
+			_        = strings.builder_write_string(&builder, promised.name) or { lower_reject(lower, reason = .Storage); return }
+			_        = strings.builder_write_string(&builder, " overlaps ") or { lower_reject(lower, reason = .Storage); return }
+			_        = strings.builder_write_string(&builder, other.name) or { lower_reject(lower, reason = .Storage); return }
 			token   := lower_parameter_token(lower, sym, promised.name)
 			lower_debug_check(lower, lower_binary(lower, .Equal, .Unsigned_8, overlap, zero), strings.to_string(&builder), token)
 		}
@@ -731,9 +735,9 @@ lower_slice_extent :: proc(lower: ^Lowerer, rel: u32, element_size: u32) -> (sta
 	address := lower_local_addr(lower, rel)
 	start    = lower_load(lower, address, .Integer_64, 0)
 	length  := lower_load(lower, address, .Integer_64, 8)
-	zero    := ir_constant_new(lower.function, .Integer_64, 0)
+	zero    := lower_constant(lower, .Integer_64, 0)
 	nonempty = lower_binary(lower, .Greater, .Unsigned_8, length, zero, FLAG_SIGNED)
-	bytes   := lower_binary(lower, .Multiply, .Integer_64, length, ir_constant_new(lower.function, .Integer_64, i64(element_size)))
+	bytes   := lower_binary(lower, .Multiply, .Integer_64, length, lower_constant(lower, .Integer_64, i64(element_size)))
 	end      = lower_binary(lower, .Add, .Integer_64, start, bytes)
 	return start, end, nonempty
 }
@@ -752,7 +756,7 @@ lower_scope_slots_end :: proc(lower: ^Lowerer, depth: u32, falls_through: bool) 
 	for lower.scoped_slots.count > 0 && lower.scoped_slots.items[lower.scoped_slots.count - 1].scope_depth >= depth {
 		lower.scoped_slots.count -= 1
 		if falls_through {
-			marker := lower_emit(lower, .Slot_End, .Void)
+			marker := lower_emit(lower, .Slot_End, .Void) or { return }
 			lower.function.operand_a[marker] = u32(lower.scoped_slots.items[lower.scoped_slots.count].slot)
 		}
 	}
@@ -760,7 +764,7 @@ lower_scope_slots_end :: proc(lower: ^Lowerer, depth: u32, falls_through: bool) 
 
 // During #run, taking the address can run an initializer on this path.
 lower_global_address :: proc(lower: ^Lowerer, symbol: u32) -> Value_Id #no_bounds_check {
-	address := lower_emit(lower, .Global_Address, .Integer_64) if lower.program.codegen_mode == .Run else ir_value_new(lower.function, .Global_Address, .Integer_64, NO_BLOCK)
+	address := lower_emit(lower, .Global_Address, .Integer_64) or { return NO_VALUE } if lower.program.codegen_mode == .Run else lower_value_new(lower, .Global_Address, .Integer_64, NO_BLOCK) or { return NO_VALUE }
 	lower.function.operand_a[address] = symbol
 	return address
 }
@@ -779,12 +783,11 @@ lower_local_addr :: proc(lower: ^Lowerer, rel: u32) -> Value_Id #no_bounds_check
 // rune, the mask of a bit set). Its arrays grow on demand.
 lower_scratch_variable :: proc(lower: ^Lowerer, kind: Ir_Type) -> u32 #no_bounds_check {
 	if lower.next_braun_local >= lower.variable_capacity {
-		capacity := lower.variable_capacity * 2
-		if capacity < 16 do capacity = 16
+		capacity := ir_next_capacity(lower.variable_capacity, 16, u64(lower.next_braun_local) + 1) or { lower_reject(lower, reason = .Storage); return 0 }
 		raw_types, types_ok := memory.arena_allocate_bytes_uninitialized(lower.arena, int(capacity), 1)
 		raw_cache, cache_ok := memory.arena_allocate_bytes(lower.arena, int(capacity) * 8, 4)
 		if !types_ok || !cache_ok {
-			lower_reject(lower)
+			lower_reject(lower, reason = .Storage)
 			return 0
 		}
 		types := ([^]Ir_Type)(raw_data(raw_types))
@@ -793,7 +796,7 @@ lower_scratch_variable :: proc(lower: ^Lowerer, kind: Ir_Type) -> u32 #no_bounds
 		for index in u32(0)..<lower.next_braun_local {
 			types[index] = lower.local_types[index]
 			cache[index] = lower.local_def_block[index]
-			cache[capacity + index] = u32(lower.local_def_value[index])
+			cache[int(capacity) + int(index)] = u32(lower.local_def_value[index])
 		}
 
 		lower.local_types       = types
@@ -813,7 +816,7 @@ lower_zero_local :: proc(lower: ^Lowerer, relative: u32, type_id: checker.Type_I
 		lower_default_into(lower, lower.local_slots[relative], type_id)
 		return
 	}
-	zero := ir_constant_new(lower.function, lower.local_types[relative], 0)
+	zero := lower_zero_value(lower, lower.local_types[relative])
 	lower_write_variable(lower, relative, lower.current_block, zero)
 	if lower.local_is_i128[relative] {
 		lower_write_variable(lower, lower.local_hi_idx[relative], lower.current_block, zero)
@@ -822,10 +825,10 @@ lower_zero_local :: proc(lower: ^Lowerer, relative: u32, type_id: checker.Type_I
 
 lower_write_variable :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id, value: Value_Id) #no_bounds_check {
 	if #unlikely(u32(block) >= lower.braun_capacity) do lower_braun_grow(lower, block)
-	if #unlikely(lower.failed) do return
-	if #unlikely(lower.braun_map_count * 2 >= lower.braun_map_cap) {
+	if #unlikely(lower.failure.reason != .None) do return
+	if #unlikely(lower.braun_map_count >= lower.braun_map_cap / 2) {
 		lower_braun_map_grow(lower)
-		if #unlikely(lower.failed) do return
+		if #unlikely(lower.failure.reason != .None) do return
 	}
 	lower.local_def_block[local_index] = u32(block) + 1
 	lower.local_def_value[local_index] = value
@@ -850,9 +853,14 @@ lower_write_variable :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id,
 	}
 }
 
-lower_phi_new :: proc(lower: ^Lowerer, kind: Ir_Type, block: Block_Id) -> Value_Id #no_bounds_check {
-	phi := ir_value_new(lower.function, .Phi, kind, block)
-	// Insert phis at the front of the block (before non-phi instructions).
+@(require_results)
+lower_phi_new :: proc(lower: ^Lowerer, kind: Ir_Type, block: Block_Id) -> (Value_Id, bool) #no_bounds_check {
+	return lower_after_phis(lower, .Phi, kind, block)
+}
+
+@(require_results)
+lower_after_phis :: proc(lower: ^Lowerer, op: Ir_Op, kind: Ir_Type, block: Block_Id) -> (Value_Id, bool) #no_bounds_check {
+	if lower.failure.reason != .None do return NO_VALUE, false
 	list := &lower.function.block_instructions[block]
 	pos  := u32(0)
 
@@ -860,8 +868,9 @@ lower_phi_new :: proc(lower: ^Lowerer, kind: Ir_Type, block: Block_Id) -> Value_
 		pos += 1
 	}
 
-	ir_insert_before(lower.function, block, pos, phi)
-	return phi
+	value := lower_value_new(lower, op, kind, block, list) or { return NO_VALUE, false }
+	ir_move_last_before(list, pos)
+	return value, true
 }
 
 // Records that Phi `user` takes `value` as an operand when `value` is a Phi. A missed record only keeps a trivial
@@ -870,10 +879,8 @@ lower_mark_phi_user :: proc(lower: ^Lowerer, value: Value_Id, user: Value_Id) #n
 	function := lower.function
 	if value == NO_VALUE || u32(value) >= function.value_count || function.ops[value] != .Phi do return
 	if u32(value) >= lower.phi_user_capacity {
-		capacity := lower.phi_user_capacity * 2
-		if capacity < function.value_capacity do capacity = function.value_capacity
-		if capacity <= u32(value) do capacity = u32(value) + 1
-		raw, ok := memory.arena_allocate_bytes(lower.arena, int(capacity) * 4, 4)
+		capacity := ir_next_capacity(lower.phi_user_capacity, function.value_capacity, u64(value) + 1) or { return }
+		raw, ok  := memory.arena_allocate_bytes(lower.arena, int(capacity) * 4, 4)
 		if !ok do return
 		grown := ([^]u32)(raw_data(raw))
 
@@ -883,7 +890,7 @@ lower_mark_phi_user :: proc(lower: ^Lowerer, value: Value_Id, user: Value_Id) #n
 		lower.phi_user_capacity = capacity
 	}
 	if lower.phi_user_count >= lower.phi_user_node_capacity {
-		capacity := lower.phi_user_node_capacity * 2 if lower.phi_user_node_capacity > 0 else 64
+		capacity := ir_next_capacity(lower.phi_user_node_capacity, 64, u64(lower.phi_user_count) + 1) or { return }
 		raw, ok  := memory.arena_allocate_bytes_uninitialized(lower.arena, int(capacity) * size_of(Phi_User), align_of(Phi_User))
 		if !ok do return
 		grown := ([^]Phi_User)(raw_data(raw))
@@ -913,7 +920,8 @@ lower_try_remove_trivial_phi :: proc(lower: ^Lowerer, phi: Value_Id) -> Value_Id
 	}
 
 	if same == NO_VALUE {
-		same = ir_constant_new(function, function.types[phi], 0)
+		same = lower_zero_value(lower, function.types[phi], function.blocks[phi])
+		if lower.failure.reason != .None do return NO_VALUE
 	}
 	ir_replace_with(function, phi, same)
 	first := lower.phi_user_first[phi] if u32(phi) < lower.phi_user_capacity else 0
@@ -947,6 +955,7 @@ lower_try_remove_trivial_phi :: proc(lower: ^Lowerer, phi: Value_Id) -> Value_Id
 
 		if uses_phi {
 			_ = lower_try_remove_trivial_phi(lower, v)
+			if lower.failure.reason != .None do return NO_VALUE
 		}
 	}
 
@@ -958,12 +967,13 @@ lower_add_phi_operands :: proc(lower: ^Lowerer, local_index: u32, phi: Value_Id)
 	block      := function.blocks[phi]
 	preds      := &function.block_predecessors[block]
 	pred_count := preds.count
-	list_at    := ir_list_add(function, pred_count)
+	list_at    := ir_list_add(function, pred_count) or { return lower_fail(lower, reason = .Storage) }
 	function.operand_c[phi] = list_at
 
 	for i in u32(0)..<pred_count {
 		pred := preds.items[i]
 		val  := lower_read_variable(lower, local_index, pred)
+		if lower.failure.reason != .None do return NO_VALUE
 		function.extra.items[list_at + 1 + i] = u32(val)
 		lower_mark_phi_user(lower, val, phi)
 	}
@@ -972,7 +982,7 @@ lower_add_phi_operands :: proc(lower: ^Lowerer, local_index: u32, phi: Value_Id)
 }
 
 lower_read_variable :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id) -> Value_Id #no_bounds_check {
-	if #unlikely(lower.failed) do return NO_VALUE
+	if #unlikely(lower.failure.reason != .None) do return NO_VALUE
 	function := lower.function
 	if lower.local_def_block[local_index] == u32(block) + 1 {
 		val := lower.local_def_value[local_index]
@@ -1003,7 +1013,7 @@ lower_read_variable :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id) 
 		}
 	}
 	if #unlikely(u32(block) >= lower.braun_capacity) do lower_braun_grow(lower, block)
-	if #unlikely(lower.failed) do return NO_VALUE
+	if #unlikely(lower.failure.reason != .None) do return NO_VALUE
 	return lower_read_variable_recursive(lower, local_index, block)
 }
 
@@ -1012,6 +1022,24 @@ lower_read_variable :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id) 
 // changes form changes nothing in the IR: a test of the stack address costs less than a count of the depth, as for the
 // pre-scan (`PRESCAN_STACK_BYTES`).
 LOWER_READ_STACK_BYTES :: uintptr(512 * 1024)
+
+// Both predecessor walks must queue the same phi before the block is sealed.
+@(private)
+lower_incomplete_phi :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id, value: Value_Id) -> bool #no_bounds_check {
+	list := &lower.block_incomplete[block]
+	if list.count == list.capacity {
+		capacity := ir_next_capacity(list.capacity, LOWER_LIST_INIT_CAP, u64(list.count) + 1) or_return
+		items    := memory.arena_allocate_slice_uninitialized(lower.arena, Incomplete_Phi, int(capacity)) or_return
+
+		for index in u32(0)..<list.count do items[index] = list.items[index]
+
+		list.items    = raw_data(items)
+		list.capacity = capacity
+	}
+	list.items[list.count] = Incomplete_Phi {.local_index, phi_value = value}
+	list.count += 1
+	return true
+}
 
 // The read of a variable in a block that defines none of it (Braun et al. 2013), by recursion on the predecessors
 // while the stack allows, then with `lower_read_from_predecessors`: a chain of join blocks (a chain of `else if`, a
@@ -1023,39 +1051,23 @@ lower_read_variable_recursive :: proc(lower: ^Lowerer, local_index: u32, block: 
 	kind     := lower.local_types[local_index]
 	val: Value_Id
 	if !lower.block_sealed[block] {
-		val  = lower_phi_new(lower, kind, block)
-		inc := &lower.block_incomplete[block]
-		if inc.count == inc.capacity {
-			new_cap := LOWER_LIST_INIT_CAP if inc.capacity == 0 else inc.capacity * 2
-			raw, ok := memory.arena_allocate_bytes_uninitialized(lower.arena, int(new_cap) * size_of(Incomplete_Phi), align_of(Incomplete_Phi))
-			if !ok {
-				lower_reject(lower)
-				return NO_VALUE
-			}
-			next := ([^]Incomplete_Phi)(raw_data(raw))
-
-			for i in u32(0)..<inc.count {
-				next[i] = inc.items[i]
-			}
-
-			inc.items    = next
-			inc.capacity = new_cap
-		}
-		inc.items[inc.count] = Incomplete_Phi {.local_index, phi_value = val}
-		inc.count += 1
+		val = lower_phi_new(lower, kind, block) or { return NO_VALUE }
+		if !lower_incomplete_phi(lower, local_index, block, val) do return lower_fail(lower, reason = .Storage)
 	} else {
 		preds := &function.block_predecessors[block]
 		if preds.count == 0 {
-			val = ir_constant_new(function, kind, 0)
+			val = lower_zero_value(lower, kind, block)
 		} else if preds.count == 1 {
 			val = lower_read_variable(lower, local_index, preds.items[0])
 		} else {
-			phi := lower_phi_new(lower, kind, block)
+			phi := lower_phi_new(lower, kind, block) or { return NO_VALUE }
 			lower_write_variable(lower, local_index, block, phi)
+			if lower.failure.reason != .None do return NO_VALUE
 			val = lower_add_phi_operands(lower, local_index, phi)
 		}
 	}
 	lower_write_variable(lower, local_index, block, val)
+	if lower.failure.reason != .None do return NO_VALUE
 	return val
 }
 
@@ -1085,6 +1097,7 @@ lower_read_from_predecessors :: proc(lower: ^Lowerer, local_index: u32, block: B
 		for current != NO_BLOCK {
 			if !defined_checked {
 				value, found := lower_read_definition(lower, local_index, current)
+				if lower.failure.reason != .None do return NO_VALUE
 				if found {
 					result  = value
 					current = NO_BLOCK
@@ -1093,44 +1106,25 @@ lower_read_from_predecessors :: proc(lower: ^Lowerer, local_index: u32, block: B
 			}
 			defined_checked = false
 			if !lower.block_sealed[current] {
-				result = lower_phi_new(lower, kind, current)
-				inc   := &lower.block_incomplete[current]
-				if inc.count == inc.capacity {
-					new_cap := LOWER_LIST_INIT_CAP if inc.capacity == 0 else inc.capacity * 2
-					raw, ok := memory.arena_allocate_bytes_uninitialized(lower.arena, int(new_cap) * size_of(Incomplete_Phi), align_of(Incomplete_Phi))
-					if !ok {
-						lower_reject(lower)
-						result  = NO_VALUE
-						current = NO_BLOCK
-						break
-					}
-					next := ([^]Incomplete_Phi)(raw_data(raw))
-
-					for i in u32(0)..<inc.count {
-						next[i] = inc.items[i]
-					}
-
-					inc.items    = next
-					inc.capacity = new_cap
-				}
-				inc.items[inc.count] = Incomplete_Phi {.local_index, phi_value = result}
-				inc.count += 1
+				result = lower_phi_new(lower, kind, current) or { return NO_VALUE }
+				if !lower_incomplete_phi(lower, local_index, current, result) do return lower_fail(lower, reason = .Storage)
 				lower_write_variable(lower, local_index, current, result)
 				current = NO_BLOCK
 				break
 			}
 			preds := &function.block_predecessors[current]
 			if preds.count == 0 {
-				result = ir_constant_new(function, kind, 0)
+				result = lower_zero_value(lower, kind, current)
 				lower_write_variable(lower, local_index, current, result)
 				current = NO_BLOCK
 				break
 			}
 			frame := Read_Frame {block = current, phi = NO_VALUE}
 			if preds.count > 1 {
-				frame.phi = lower_phi_new(lower, kind, current)
+				frame.phi = lower_phi_new(lower, kind, current) or { return NO_VALUE }
 				lower_write_variable(lower, local_index, current, frame.phi)
-				frame.list_at = ir_list_add(function, preds.count)
+				if lower.failure.reason != .None do return NO_VALUE
+				frame.list_at = ir_list_add(function, preds.count) or { return lower_fail(lower, reason = .Storage) }
 				function.operand_c[frame.phi] = frame.list_at
 			}
 			if !lower_push(lower, &lower.read_frames, frame) do return NO_VALUE
@@ -1138,6 +1132,8 @@ lower_read_from_predecessors :: proc(lower: ^Lowerer, local_index: u32, block: B
 		}
 
 		// Up: give `result` to the frames that wait for it, until one asks for its next predecessor.
+		if lower.failure.reason != .None do return NO_VALUE
+
 		for lower.read_frames.count > base {
 			top := &lower.read_frames.items[lower.read_frames.count - 1]
 			if top.phi != NO_VALUE {
@@ -1147,8 +1143,10 @@ lower_read_from_predecessors :: proc(lower: ^Lowerer, local_index: u32, block: B
 				current   = lower_read_next_predecessor(lower)
 				if current != NO_BLOCK do break
 				result = lower_try_remove_trivial_phi(lower, top.phi)
+				if lower.failure.reason != .None do return NO_VALUE
 			}
 			lower_write_variable(lower, local_index, top.block, result)
+			if lower.failure.reason != .None do return NO_VALUE
 			lower.read_frames.count -= 1
 		}
 
@@ -1158,7 +1156,7 @@ lower_read_from_predecessors :: proc(lower: ^Lowerer, local_index: u32, block: B
 
 // The value that `block` defines for the variable, when it defines one; `found` with NO_VALUE when the lowering fails.
 lower_read_definition :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id) -> (value: Value_Id, found: bool) #no_bounds_check {
-	if #unlikely(lower.failed) do return NO_VALUE, true
+	if #unlikely(lower.failure.reason != .None) do return NO_VALUE, true
 	function := lower.function
 	if lower.local_def_block[local_index] == u32(block) + 1 {
 		return ir_resolve(function, lower.local_def_value[local_index]), true
@@ -1182,7 +1180,7 @@ lower_read_definition :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id
 		}
 	}
 	lower_braun_ensure(lower, block)
-	if lower.failed do return NO_VALUE, true
+	if lower.failure.reason != .None do return NO_VALUE, true
 	return NO_VALUE, false
 }
 
@@ -1201,13 +1199,13 @@ lower_read_next_predecessor :: proc(lower: ^Lowerer) -> Block_Id #no_bounds_chec
 
 lower_seal_block :: proc(lower: ^Lowerer, block: Block_Id) #no_bounds_check {
 	lower_braun_ensure(lower, block)
-	if lower.failed || lower.block_sealed[block] do return
+	if lower.failure.reason != .None || lower.block_sealed[block] do return
 	// Mark sealed BEFORE resolving incomplete phis so recursive reads on `block`
 	// never append new incomplete phis (Braun et al. 2013, Algorithm 4).
 	lower.block_sealed[block] = true
 	i := u32(0)
 
-	for i < lower.block_incomplete[block].count {
+	for lower.failure.reason == .None && i < lower.block_incomplete[block].count {
 		entry := lower.block_incomplete[block].items[i]
 		_      = lower_add_phi_operands(lower, entry.local_index, entry.phi_value)
 		i     += 1
@@ -1245,7 +1243,7 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 	base := lower.prescan_items.count
 	lower_prescan_visit(lower, node, in_addr_of, in_lhs)
 
-	for lower.prescan_items.count > base && !lower.failed {
+	for lower.prescan_items.count > base && lower.failure.reason == .None {
 		lower.prescan_items.count -= 1
 		item := lower.prescan_items.items[lower.prescan_items.count]
 		lower.file_index = item.file
@@ -1266,7 +1264,7 @@ lower_prescan_defer :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs
 // The work of one node of the pre-scan: a call for each child while the frames of the walk are above
 // `prescan_floor`, else an item on the list of the lowering.
 lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: bool, start_lhs: bool) #no_bounds_check {
-	if start_node == parser.NO_NODE || lower.failed do return
+	if start_node == parser.NO_NODE || lower.failure.reason != .None do return
 	marker: u8 = ---
 	if #unlikely(uintptr(&marker) < lower.prescan_floor) {
 		lower_prescan_defer(lower, start_node, start_addr_of, start_lhs)
@@ -1282,7 +1280,7 @@ lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: boo
 	in_addr_of := start_addr_of
 	in_lhs     := start_lhs
 
-	for node != parser.NO_NODE && !lower.failed {
+	for node != parser.NO_NODE && lower.failure.reason == .None {
 		n := &nodes[node]
 		// Boxing a place gives `any` its address, including when that place is a field or an element.
 		if has_any_temps && int(node) < len(f.any_temp_locals) && f.any_temp_locals[node] == checker.ANY_TEMP_DIRECT_LVALUE {
@@ -1328,7 +1326,7 @@ lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: boo
 					lower_prescan_visit(lower, n.a, false, false)
 				}
 			}
-			if n.b == parser.NO_NODE do return
+			if n.b == parser.NO_NODE || checker.has_expression_flag(f, node, .Short_Circuit) do return
 			bk := nodes[n.b].kind
 			if bk >= min_leaf_skip && bk <= .Expr_Directive do return
 			node       = n.b
@@ -1651,7 +1649,7 @@ lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: boo
 			continue
 		case .Stmt_Switch, .Expr_Switch:
 			// `&name` in a pattern and `switch &v in u` write the switched variable through its place.
-			by_reference := lower_switch_binds_reference(lower, node)
+			by_reference := checker.has_expression_flag(f, node, .Switch_Reference)
 			if n.c != parser.NO_NODE do lower_prescan_visit(lower, n.c, false, false)
 			if n.a != parser.NO_NODE do lower_prescan_visit(lower, n.a, by_reference, by_reference)
 			cur := n.b
@@ -1829,7 +1827,7 @@ lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: boo
 			}
 			return
 		case .Expr_Insert:
-			generated, expression, inserted := lower_inserted_expression(lower, node)
+			generated, expression, inserted := checker.inserted_expression(lower.program, lower.file_index, node)
 			if inserted {
 				saved_file      := lower.file_index
 				lower.file_index = generated
@@ -1843,7 +1841,7 @@ lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: boo
 	}
 }
 
-lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32) -> (function: Ir_Function, failure: Lower_Failure) #no_bounds_check {
+lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32, max_values: u32, record_source_places: bool) -> (function: Ir_Function, failure: Lower_Failure) #no_bounds_check {
 	sym := &program.symbols[symbol_id]
 	ci  := &program.closures[sym.kind_data.procedure.closure_info_id - 1]
 	fpt := &program.types[sym.type_id]
@@ -1856,43 +1854,39 @@ lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Pr
 		if !type_is_supported(program, pf.type_id) || type_is_vector_ir(program, pf.type_id) do return lower_refuse()
 	}
 
-	function    = ir_function_init(arena, symbol_id, sym.type_id, sym.uses_context)
-	entry      := ir_block_add(&function)
+	function = ir_function_init(arena, symbol_id, sym.type_id, sym.uses_context)
+	function.record_source_places = record_source_places
+	lower, allocated := lowerer_make(arena, program, &function, sym.file_index, symbol_id, sym.type_id, false, max_values, 0, 0)
+	if !allocated do return lower_refuse(.Storage)
+	entry := lower_block_new(&lower) or { return {}, lower.failure }
+	lower.current_block = entry
+	lower_seal_block(&lower, entry)
 	needs_sret := fpt.kind_data.procedure_returns.count > 1 || (fpt.kind_data.procedure_returns.type_id != checker.TYPE_VOID && !type_is_scalar(program, fpt.kind_data.procedure_returns.type_id))
 	sret_v     := NO_VALUE
 	if needs_sret {
-		sret_v = ir_value_new(&function, .Parameter, .Integer_64, entry)
+		sret_v = lower_emit(&lower, .Parameter, .Integer_64) or { return {}, lower.failure }
 		function.operand_a[sret_v] = 0
 		function.flags[sret_v]     = FLAG_PARAM_SRET
 		function.return_slot       = sret_v
-		ir_block_append(&function, entry, sret_v)
 	}
 
 	// Param 0 is `__closure_env: rawptr` (holds dynamic proc pointer for dynamic thunks).
-	env_v := ir_value_new(&function, .Parameter, .Integer_64, entry)
+	env_v := lower_emit(&lower, .Parameter, .Integer_64) or { return {}, lower.failure }
 	function.operand_a[env_v] = 0
-	ir_block_append(&function, entry, env_v)
 
 	// Params 1 ..< fpt.field_count are forwarded directly to the target procedure.
-	raw_arguments, arguments_ok := memory.arena_allocate_bytes(arena, int(ppt.field_count + 1) * size_of(Value_Id), align_of(Value_Id))
-	if !arguments_ok do return lower_refuse()
+	if ppt.field_count == IR_NO_INDEX do return lower_refuse(.Storage)
+	raw_arguments, arguments_ok := memory.arena_allocate_bytes(arena, (int(ppt.field_count) + 1) * size_of(Value_Id), align_of(Value_Id))
+	if !arguments_ok do return lower_refuse(.Storage)
 	arg_vals := ([^]Value_Id)(raw_data(raw_arguments))
 
 	for ui in u32(0)..<ppt.field_count {
 		pf := &program.fields[ppt.first_field + ui]
 		ir_t, is_sc := ir_type_from_checker(program, pf.type_id)
-		if is_sc {
-			pv := ir_value_new(&function, .Parameter, ir_t, entry)
-			function.operand_a[pv] = ui + 1
-			ir_block_append(&function, entry, pv)
-			arg_vals[ui] = pv
-		} else {
-			pv := ir_value_new(&function, .Parameter, .Integer_64, entry)
-			function.operand_a[pv] = ui + 1
-			function.flags[pv]     = FLAG_PARAM_IN_MEMORY
-			ir_block_append(&function, entry, pv)
-			arg_vals[ui] = pv
-		}
+		parameter   := lower_emit(&lower, .Parameter, ir_t if is_sc else .Integer_64) or { return {}, lower.failure }
+		function.operand_a[parameter] = ui + 1
+		if !is_sc do function.flags[parameter] = FLAG_PARAM_IN_MEMORY
+		arg_vals[ui] = parameter
 	}
 
 	ret_ir := Ir_Type.Void
@@ -1902,22 +1896,17 @@ lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Pr
 		if !rok do return lower_refuse()
 	}
 
-	call_block := entry
 	if effects := checker.thunk_entry_checks(program, symbol_id, ci.thunk_target_sym); effects != 0 {
-		target    := &program.symbols[ci.thunk_target_sym]
-		lower, ok := lowerer_make(arena, program, &function, target.file_index, symbol_id, sym.type_id, false, 0, 0, 0)
-		if !ok do return lower_refuse()
-		lower.current_block = entry
-		lower_seal_block(&lower, entry)
+		target := &program.symbols[ci.thunk_target_sym]
+		lower.file_index = target.file_index
 		lower_contract_entry(&lower, effects, program.files[target.file_index].ast.nodes[target.decl_node].token)
-		if lower.failed do return Ir_Function {}, lower.failure
-		call_block = lower.current_block
+		if lower.failure.reason != .None do return Ir_Function {}, lower.failure
 	}
 
-	call_v := ir_value_new(&function, .Call, ret_ir, call_block)
+	call_v := lower_emit(&lower, .Call, ret_ir) or { return {}, lower.failure }
 	function.operand_b[call_v] = u32(sret_v)
 	if ci.thunk_target_sym != 0 {
-		list_at := ir_list_add(&function, ppt.field_count)
+		list_at := ir_list_add(&function, ppt.field_count) or { return lower_refuse(.Storage) }
 
 		for ui in u32(0)..<ppt.field_count {
 			function.extra.items[list_at + 1 + ui] = u32(arg_vals[ui])
@@ -1927,7 +1916,7 @@ lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Pr
 		function.operand_a[call_v] = ci.thunk_target_sym
 		function.operand_c[call_v] = list_at
 	} else {
-		list_at := ir_list_add(&function, ppt.field_count + 1)
+		list_at := ir_list_add(&function, ppt.field_count + 1) or { return lower_refuse(.Storage) }
 		function.extra.items[list_at + 1] = u32(env_v)
 
 		for ui in u32(0)..<ppt.field_count {
@@ -1939,15 +1928,15 @@ lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Pr
 		function.operand_c[call_v] = list_at
 		function.constants[call_v] = i64(ci.plain_proc_type)
 	}
-	ir_block_append(&function, call_block, call_v)
 
-	ret_v := ir_value_new(&function, .Return, .Void, call_block)
-	if !needs_sret && fpt.kind_data.procedure_returns.type_id != checker.TYPE_VOID {
-		function.operand_a[ret_v] = u32(call_v)
+	if fpt.is_noreturn {
+		_ = lower_emit(&lower, .Trap, .Void) or { return {}, lower.failure }
 	} else {
-		function.operand_a[ret_v] = u32(NO_VALUE)
+		ret_v := lower_emit(&lower, .Return, .Void) or { return {}, lower.failure }
+		if !needs_sret && fpt.kind_data.procedure_returns.type_id != checker.TYPE_VOID {
+			function.operand_a[ret_v] = u32(call_v)
+		}
 	}
-	ir_block_append(&function, call_block, ret_v)
 	ir_resolve_operands(&function)
 	return function, Lower_Failure {}
 }
@@ -1965,7 +1954,11 @@ Lower_Startup :: struct {
 lower_startup :: proc(lower: ^Lowerer, startup: ^Lower_Startup) #no_bounds_check {
 	p := lower.program
 	saved_file := lower.file_index
-	defer lower.file_index = saved_file
+	saved_position_owner := lower.position_owner
+	defer {
+		lower.file_index     = saved_file
+		lower.position_owner = saved_position_owner
+	}
 	first_value := lower.function.value_count
 	defer lower_mark_static_slots(lower.function, first_value)
 
@@ -1976,16 +1969,18 @@ lower_startup :: proc(lower: ^Lowerer, startup: ^Lower_Startup) #no_bounds_check
 		declaration := p.files[global.file_index].ast.nodes[global.decl_node]
 		initializer := declaration.c if global.is_static_local else declaration.b
 		if initializer == parser.NO_NODE && len(checker.aggregate_defaults(p, global.type_id)) == 0 do continue
-		lower.file_index = global.file_index
-		address         := lower_global_address(lower, symbol)
+		lower.file_index     = global.file_index
+		lower.position_owner = global.kind_data.global.position_owner
+		address := lower_global_address(lower, symbol)
 		if initializer == parser.NO_NODE {
 			lower_default_into(lower, address, global.type_id)
 		} else {
 			lower_initializer_into(lower, initializer, address, global.type_id)
 		}
-		if lower.failed do return
+		if lower.failure.reason != .None do return
 	}
 
+	lower.position_owner = 0
 	if startup.context_defaults {
 		context_info := &p.types[p.context_type]
 
@@ -1997,17 +1992,17 @@ lower_startup :: proc(lower: ^Lowerer, startup: ^Lower_Startup) #no_bounds_check
 			lower.file_index = context_default.file_index
 			field := &p.fields[context_info.first_field + context_default.field_index]
 			lower.function.uses_context = true
-			record := lower_emit(lower, .Context_Address, .Integer_64)
+			record := lower_emit(lower, .Context_Address, .Integer_64) or { return }
 			lower_initializer_into(lower, context_default.value_node, lower_add_offset(lower, record, i64(field.offset)), field.type_id)
-			if lower.failed do return
+			if lower.failure.reason != .None do return
 		}
 	}
 
 	for symbol in startup.init_procedures {
-		call := lower_emit(lower, .Call, .Void)
+		call := lower_emit(lower, .Call, .Void) or { return }
 		lower.function.operand_a[call] = symbol
 		lower.function.operand_b[call] = u32(NO_VALUE)
-		lower.function.operand_c[call] = ir_list_add(lower.function, 0)
+		lower.function.operand_c[call] = ir_list_add(lower.function, 0) or { lower_reject(lower, reason = .Storage); return }
 	}
 }
 
@@ -2022,50 +2017,65 @@ lower_mark_static_slots :: proc(function: ^Ir_Function, first_value: u32) #no_bo
 lower_startup_function :: proc(arena: ^memory.Arena, program: ^checker.Program, startup: ^Lower_Startup) -> (function: Ir_Function, failure: Lower_Failure) {
 	function = ir_function_init(arena, 0, checker.TYPE_INVALID, false)
 	lower, allocated := lowerer_make(arena, program, &function, checker.File_Id(0), 0, checker.TYPE_INVALID, false, 0, 0, 0)
-	if !allocated do return lower_refuse()
-	if !ir_value_columns_allocate(&function, &function, IR_VALUES_INIT_CAP) || !ir_blocks_grow(&function) do return lower_refuse()
-	entry := lower_block_new(&lower)
-	if lower.failed do return Ir_Function {}, lower.failure
+	if !allocated do return lower_refuse(.Storage)
+	if !ir_value_columns_allocate(&function, &function, IR_VALUES_INIT_CAP) || !ir_blocks_grow(&function) do return lower_refuse(.Storage)
+	entry := lower_block_new(&lower) or { return {}, lower.failure }
+	if lower.failure.reason != .None do return Ir_Function {}, lower.failure
 	lower.current_block = entry
 	lower_seal_block(&lower, entry)
 	lower_startup(&lower, startup)
-	if lower.failed do return Ir_Function {}, lower.failure
+	if lower.failure.reason != .None do return Ir_Function {}, lower.failure
 
 	if !lower_block_terminated(&lower, lower.current_block) {
-		result := lower_emit(&lower, .Return, .Void)
+		result := lower_emit(&lower, .Return, .Void) or { return {}, lower.failure }
 		function.operand_a[result] = u32(NO_VALUE)
 	}
 
 	for block in u32(0)..<function.block_count do lower_seal_block(&lower, Block_Id(block))
 
-	if lower.failed do return Ir_Function {}, lower.failure
-	ir_resolve_operands(&function)
-	return function, Lower_Failure {}
+	return lower_finish_function(&lower)
 }
 
-// `--lowering-sweep`: lowers `symbol_id` whole once to count its values, then once with each cap below that count, and
-// throws each result away. A lowering stops at its cap at any place of any form, as the inliner stops a callee
-// (`INLINE_LOWER_MAX_VALUES`), so a form that goes on after the stop and reads or writes a table at `NO_VALUE` crashes
-// the compiler here, at each place, in one run (src/md/infrastructure/one_ir.md, "A failed lowering reads no table at
-// NO_VALUE"). A procedure of n values costs about n * n / 2 values: a test of the compiler, never a build. The code
-// generator asks it before the lowering of each procedure; a test of the flag in `lower_procedure` cost each lowering 60
-// to 190 instructions (+0.006 % to +0.022 % in a debug build of `src/driver`).
+// A sweep is a test of a complete procedure. The inliner and the interpreter request their own lowerings.
+lower_for_codegen :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32, startup: ^Lower_Startup = nil, record_source_places: bool = false) -> (Ir_Function, Lower_Failure) {
+	if program.lowering_sweep {
+		failure := lower_sweep(arena, program, symbol_id, startup, record_source_places)
+		if failure.reason != .None do return {}, failure
+	}
+	return lower_procedure(arena, program, symbol_id, 0, startup, record_source_places)
+}
+
+// Each cutoff must reach the same value limit as the inliner. A different refusal can hide an untested form.
 @(cold)
-lower_sweep :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32, startup: ^Lower_Startup) {
-	mark     := memory.arena_mark(arena)
-	whole, _ := lower_procedure(arena, program, symbol_id, 0, startup)
-	count    := whole.value_count
+lower_sweep :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32, startup: ^Lower_Startup, record_source_places: bool) -> Lower_Failure {
+	mark := memory.arena_mark(arena)
+	whole, failure := lower_procedure(arena, program, symbol_id, 0, startup, record_source_places)
+	count := whole.value_count
 	memory.arena_reset(arena, mark)
+	if failure.reason != .None do return failure
 
 	for cap in u32(1)..<count {
-		_, _ = lower_procedure(arena, program, symbol_id, cap, startup)
+		partial, stop := lower_procedure(arena, program, symbol_id, cap, startup, record_source_places)
 		memory.arena_reset(arena, mark)
+		if stop.reason != .None && stop.reason != .Value_Limit do return stop
+		if stop.reason != .Value_Limit || partial.value_count != 0 || partial.block_count != 0 {
+			return Lower_Failure {reason = .Construct, place = #location, node = parser.NO_NODE}
+		}
 	}
+
+	exact, stop := lower_procedure(arena, program, symbol_id, count, startup, record_source_places)
+	memory.arena_reset(arena, mark)
+	if stop.reason != .None do return stop
+	if exact.value_count != count || exact.block_count != whole.block_count {
+		return Lower_Failure {reason = .Construct, place = #location, node = parser.NO_NODE}
+	}
+	return {}
 }
 
 // The state of a lowering: its tables of locals, sized for `local_count` locals, and its stacks. `lower_procedure`
 // lowers a procedure with it, and `lower_run_expression` the expression of a `#run`.
 lowerer_make :: proc(arena: ^memory.Arena, program: ^checker.Program, function: ^Ir_Function, file_index: checker.File_Id, symbol_id: u32, proc_type: checker.Type_Id, no_bounds_check: bool, max_values: u32, first_local: u32, local_count: u32) -> (lower: Lowerer, ok: bool) #no_bounds_check {
+	if u64(local_count) * 2 > U32_MAX_U64 do return {}, false
 	loc_cap := int(local_count)
 	if loc_cap < 1 do loc_cap = 1
 	types_cap        := loc_cap * 2
@@ -2088,6 +2098,7 @@ lowerer_make :: proc(arena: ^memory.Arena, program: ^checker.Program, function: 
 		.program,
 		.file_index,
 		.symbol_id,
+		position_owner = symbol_id,
 		.proc_type,
 		.function,
 		.no_bounds_check,
@@ -2122,14 +2133,13 @@ lowerer_make :: proc(arena: ^memory.Arena, program: ^checker.Program, function: 
 	}, true
 }
 
-// Lowers procedure `symbol_id` to Braun SSA IR. Returns `ok = false` cleanly on any unsupported feature. The entry
-// procedure of an executable takes `startup`, which runs before its body.
+// The entry procedure of an executable takes `startup`, which runs before its body.
 lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32, max_values: u32 = 0, startup: ^Lower_Startup = nil, record_source_places: bool = false) -> (function: Ir_Function, failure: Lower_Failure) #no_bounds_check {
 	if symbol_id == 0 || symbol_id >= program.symbol_count do return lower_refuse()
 	sym := &program.symbols[symbol_id]
 	if sym.kind != .Proc || !sym.checked || sym.is_foreign || sym.is_polymorphic || sym.is_asm || sym.is_expand do return lower_refuse()
 	if sym.kind_data.procedure.closure_info_id != 0 && program.closures[sym.kind_data.procedure.closure_info_id - 1].is_thunk {
-		return lower_closure_thunk_procedure(arena, program, symbol_id)
+		return lower_closure_thunk_procedure(arena, program, symbol_id, max_values, record_source_places)
 	}
 	f    := program.files[sym.file_index]
 	decl := f.ast.nodes[sym.decl_node]
@@ -2166,23 +2176,23 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	function = ir_function_init(arena, symbol_id, sym.type_id, sym.uses_context)
 	function.record_source_places = record_source_places
 	// Estimate from the source span to avoid reallocating the value columns as most bodies grow.
-	if sym.span_end > sym.span_start do ir_values_grow(&function, (sym.span_end - sym.span_start) / LOWER_SOURCE_BYTES_PER_VALUE)
+	if sym.span_end > sym.span_start do ir_values_grow(&function, (sym.span_end - sym.span_start) / LOWER_SOURCE_BYTES_PER_VALUE) or { return lower_refuse(.Storage) }
 	lower, lower_ok := lowerer_make(arena, program, &function, sym.file_index, symbol_id, sym.type_id, (decl.flags & parser.NODE_FLAG_NO_BOUNDS_CHECK) != 0, max_values, sym.kind_data.procedure.first_local, sym.kind_data.procedure.local_count)
-	if !lower_ok do return lower_refuse()
+	if !lower_ok do return lower_refuse(.Storage)
 
 	// Pre-scan body to detect address-taken and written locals.
 	lower_prescan_results(&lower, sym.type_id)
 	lower_prescan_node(&lower, decl.c, false, false)
-	if lower.failed do return Ir_Function {}, lower.failure
+	if lower.failure.reason != .None do return Ir_Function {}, lower.failure
 
-	entry := lower_block_new(&lower)
+	entry := lower_block_new(&lower) or { return {}, lower.failure }
 	lower.current_block = entry
 	lower_seal_block(&lower, entry)
 
 	// Emit hidden indirect-return pointer parameter for multi-return or aggregate-return procedures.
 	needs_sret := pt.kind_data.procedure_returns.count > 1 || (pt.kind_data.procedure_returns.type_id != checker.TYPE_VOID && !type_is_register_value(program, pt.kind_data.procedure_returns.type_id))
 	if needs_sret {
-		ret_ptr := lower_emit(&lower, .Parameter, .Integer_64)
+		ret_ptr := lower_emit(&lower, .Parameter, .Integer_64) or { return {}, lower.failure }
 		function.operand_a[ret_ptr] = 0
 		function.flags[ret_ptr]     = FLAG_PARAM_SRET
 		function.return_slot        = ret_ptr
@@ -2203,7 +2213,7 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 		if i >= pt.field_count && loc.is_param do continue
 		if !loc.is_param || loc.is_ref || loc.static_symbol != 0 {
 			lower_classify_local(&lower, i, loc)
-			if lower.failed do return Ir_Function {}, lower.failure
+			if lower.failure.reason != .None do return Ir_Function {}, lower.failure
 			continue
 		}
 		ir_t, is_sc         := ir_type_from_checker(program, loc.type_id)
@@ -2217,7 +2227,7 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 			lower.local_is_slot[i] = true
 			if (!is_sc || in_memory) && !lower.local_written[i] && !lower.local_addr_taken[i] {
 				// Read-only aggregate parameter: reference directly via Parameter(FLAG_PARAM_IN_MEMORY)!
-				param_v := lower_emit(&lower, .Parameter, .Integer_64)
+				param_v := lower_emit(&lower, .Parameter, .Integer_64) or { return {}, lower.failure }
 				function.operand_a[param_v] = loc.param_index
 				function.flags[param_v]     = FLAG_PARAM_IN_MEMORY | na_flag
 				lower.local_slots[i]        = param_v
@@ -2225,7 +2235,7 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 				slot := lower_slot_of(&lower, loc.type_id)
 				lower.local_slots[i] = slot
 				if is_sc && !in_memory {
-					param_v := lower_emit(&lower, .Parameter, ir_t)
+					param_v := lower_emit(&lower, .Parameter, ir_t) or { return {}, lower.failure }
 					function.operand_a[param_v] = loc.param_index
 					function.flags[param_v]     = na_flag
 					if is_rel_ptr_loc {
@@ -2236,7 +2246,7 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 						lower_store(&lower, slot, param_v, 0)
 					}
 				} else {
-					param_v := lower_emit(&lower, .Parameter, .Integer_64)
+					param_v := lower_emit(&lower, .Parameter, .Integer_64) or { return {}, lower.failure }
 					function.operand_a[param_v] = loc.param_index
 					function.flags[param_v]     = FLAG_PARAM_IN_MEMORY | na_flag
 					if local_kind == .Rel_Slice {
@@ -2249,7 +2259,7 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 				}
 			}
 		} else {
-			param_v := lower_emit(&lower, .Parameter, ir_t)
+			param_v := lower_emit(&lower, .Parameter, ir_t) or { return {}, lower.failure }
 			function.operand_a[param_v] = loc.param_index
 			function.flags[param_v]     = na_flag
 			lower_write_variable(&lower, i, entry, param_v)
@@ -2266,7 +2276,7 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	}
 
 	lower_initialize_results(&lower, sym.type_id, lower.first_local + pt.field_count)
-	if lower.failed do return Ir_Function {}, lower.failure
+	if lower.failure.reason != .None do return Ir_Function {}, lower.failure
 
 	lower_no_alias_checks(&lower, sym, pt.field_count)
 
@@ -2290,7 +2300,7 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 				} else {
 					ptr_v := env_ptr
 					if cap.env_field_offset != 0 {
-						off_c := ir_constant_new(&function, .Integer_64, i64(cap.env_field_offset))
+						off_c := lower_constant(&lower, .Integer_64, i64(cap.env_field_offset))
 						ptr_v  = lower_binary(&lower, .Add, .Integer_64, env_ptr, off_c)
 					}
 					lower_write_variable(&lower, rel, entry, ptr_v)
@@ -2301,49 +2311,48 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 
 	if startup != nil {
 		lower_startup(&lower, startup)
-		if lower.failed do return Ir_Function {}, lower.failure
+		if lower.failure.reason != .None do return Ir_Function {}, lower.failure
 	}
 
 	if int(symbol_id) < len(program.contract_effects) && pt.calling_convention == .Formula {
 		lower_contract_entry(&lower, program.contract_effects[symbol_id], decl.token)
-		if lower.failed do return Ir_Function {}, lower.failure
+		if lower.failure.reason != .None do return Ir_Function {}, lower.failure
 	}
 
 	// Lower body.
 	lower_stmt(&lower, decl.c)
-	if lower.failed do return Ir_Function {}, lower.failure
+	if lower.failure.reason != .None do return Ir_Function {}, lower.failure
 
-	// Ensure final block terminates cleanly.
+	// A structural join cannot supply a result or return from a non-returning body.
 	if !lower_block_terminated(&lower, lower.current_block) {
-		lower_emit_defers_down_to(&lower, 0, true)
-		if lower.failed do return Ir_Function {}, lower.failure
-		if !lower_block_terminated(&lower, lower.current_block) {
-			if pt.kind_data.procedure_returns.type_id == checker.TYPE_VOID {
-				ret_v := lower_emit(&lower, .Return, .Void)
-				function.operand_a[ret_v] = u32(NO_VALUE)
-			} else if needs_sret {
-				sz := program.types[checker.type_unwrap_distinct(program, pt.kind_data.procedure_returns.type_id)].size
-				z  := lower_emit(&lower, .Zero, .Void)
-				function.operand_a[z] = u32(function.return_slot)
-				function.operand_c[z] = sz
-				ret_v := lower_emit(&lower, .Return, .Void)
-				function.operand_a[ret_v] = u32(NO_VALUE)
-			} else {
-				ret_ir, _ := ir_type_from_checker(program, pt.kind_data.procedure_returns.type_id)
-				z         := ir_constant_new(&function, ret_ir, 0)
-				ret_v     := lower_emit(&lower, .Return, .Void)
-				function.operand_a[ret_v] = u32(z)
+		if pt.is_noreturn || pt.kind_data.procedure_returns.count != 0 {
+			_ = lower_emit(&lower, .Trap, .Void) or { return {}, lower.failure }
+		} else {
+			lower_emit_defers_down_to(&lower, 0, true)
+			if lower.failure.reason != .None do return {}, lower.failure
+			if !lower_block_terminated(&lower, lower.current_block) {
+				ret := lower_emit(&lower, .Return, .Void) or { return {}, lower.failure }
+				function.operand_a[ret] = u32(NO_VALUE)
 			}
 		}
 	}
 
 	// Seal any remaining unsealed blocks so no incomplete Phi escapes with `operand_c == NO_VALUE`.
 	for blk in u32(0)..<function.block_count {
-		lower_seal_block(&lower, Block_Id(blk))
+		block := Block_Id(blk)
+		lower_seal_block(&lower, block)
+		terminator := ir_terminator(&function, block)
+		// Lowering can visit a return after a structural join that the checker proved unreachable.
+		if pt.is_noreturn && terminator != NO_VALUE && function.ops[terminator] == .Return {
+			function.ops[terminator]       = .Trap
+			function.operand_a[terminator] = u32(NO_VALUE)
+		}
+		// An enclosing expression can leave instructions in a detached continuation.
+		if lower.dead_expression_block != 0 && block != entry && function.block_predecessors[block].count == 0 &&
+		function.block_instructions[block].count != 0 && terminator == NO_VALUE {
+			_ = lower_value_new(&lower, .Trap, .Void, block, &function.block_instructions[block]) or { return {}, lower.failure }
+		}
 	}
 
-	if lower.failed do return Ir_Function {}, lower.failure
-
-	ir_resolve_operands(&function)
-	return function, Lower_Failure {}
+	return lower_finish_function(&lower)
 }

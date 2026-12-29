@@ -1,0 +1,221 @@
+#module checker
+
+// A span names capture offsets, not the bytes occupied by their values.
+// A single position has no repeat. A repeated span views a periodic pattern
+// through [first, end). Clipping can leave the pattern origin before zero.
+Closure_Span :: struct {
+	first, end: u32,
+	origin:     i64,
+	repeat:     ^Closure_Repeat,
+}
+
+Closure_Repeat :: struct {
+	stride:  u32,
+	pattern: Closure_Span,
+}
+
+closure_span_equal :: proc(left, right: Closure_Span) -> bool {
+	first, second := left, right
+
+	for {
+		if first.first != second.first || first.end != second.end || first.origin != second.origin do return false
+		if first.repeat == second.repeat do return true
+		if first.repeat == nil || second.repeat == nil || first.repeat.stride != second.repeat.stride do return false
+		first, second = first.repeat.pattern, second.repeat.pattern
+	}
+}
+
+closure_point :: proc(position: u32) -> Closure_Span {
+	if position == U32_MAX do return { first = position, end = position }
+	return {first = position, end = position + 1}
+}
+
+closure_shift_span :: proc(span: Closure_Span, shift: i64) -> Closure_Span {
+	if span.first == span.end do return span
+	result      := span
+	result.first = u32(i64(span.first) + shift)
+	result.end   = u32(min(i64(U32_MAX), i64(span.end) + shift))
+	if result.repeat != nil do result.origin += shift
+	return result
+}
+
+closure_span :: proc(item: ^Closure_Copy, dependencies: bool) -> Closure_Span {
+	if item.span.repeat != nil do return item.span
+	position := item.destination if dependencies else item.local
+	return closure_point(position)
+}
+
+closure_alias_span :: proc(item: ^Closure_Copy) -> Closure_Span {
+	return item.span if item.span.repeat != nil else closure_point(item.offset)
+}
+
+@(private)
+closure_span_next :: proc(span: Closure_Span, start: u32) -> u32 {
+	current := span
+	base    := i64(0)
+	best    := i64(span.end)
+	limit   := best
+
+	for {
+		if i64(start) <= base + i64(current.first) do return u32(min(best, base + i64(current.first)))
+		if i64(start) >= base + i64(current.end) || current.repeat == nil do return u32(best)
+		limit   = min(limit, base + i64(current.end))
+		period := i64(current.repeat.stride)
+		within := (i64(start) - base - current.origin) % period
+		base    = i64(start) - within
+		current = current.repeat.pattern
+		next   := base + period + i64(current.first)
+		if next < limit do best = min(best, next)
+		if base + i64(current.first) >= limit do return u32(best)
+	}
+}
+
+closure_span_intersects :: proc(span: Closure_Span, start, size: u32) -> bool {
+	first := closure_span_next(span, start)
+	return first < span.end && first - start < size
+}
+
+closure_has_repeated_positions :: proc(copies: ^Closure_Copy) -> bool {
+	for item := copies; item != nil; item = item.next {
+		if item.span.repeat != nil do return true
+	}
+
+	return false
+}
+
+// Map a capture to a new destination without changing its source identity.
+closure_add_span :: proc(bc: ^Body_Checker, incoming: ^Closure_Copy, item: Closure_Copy,
+	span: Closure_Span, dependencies: bool) -> ^Closure_Copy {
+	if span.first == span.end do return incoming
+	copy := item
+	if dependencies do copy.destination = span.first
+	else do copy.local = span.first
+	copy.span = span if span.repeat != nil else Closure_Span {}
+	return closure_copy_insert(bc, incoming, copy)
+}
+
+closure_clip_span :: proc(span: Closure_Span, start, end: u32) -> Closure_Span {
+	first := closure_span_next(span, start)
+	limit := i64(min(span.end, end))
+	if i64(first) >= limit do return {}
+	if i64(closure_span_next(span, first + 1)) >= limit do return closure_point(first)
+
+	current := span
+	base    := i64(0)
+
+	for current.repeat != nil {
+		pattern := current.repeat.pattern
+		stride  := i64(current.repeat.stride)
+		origin  := base + current.origin
+		period  := i64(first) - (i64(first) - origin) % stride
+		// The next occurrence starts at its first capture, which can follow padding.
+		if period + stride + i64(pattern.first) < limit do break
+		base, current = period, pattern
+		limit         = min(limit, base + i64(pattern.end))
+	}
+
+	return {.first, end = u32(limit), origin = base + current.origin, repeat = current.repeat}
+}
+
+closure_clip_copies :: proc(bc: ^Body_Checker, incoming, stored: ^Closure_Copy, start, size, destination: u32,
+	dependencies: bool) -> ^Closure_Copy {
+	result := incoming
+	end    := u32(min(u64(U32_MAX), u64(start) + u64(size)))
+	shift  := i64(destination) - i64(start)
+
+	for item := stored; item != nil; item = item.next {
+		if dependencies && item.projection != nil {
+			result = closure_source_clip(bc, result, item^, start, size, destination)
+			if closure_transfer_refused(bc) do return nil
+			continue
+		}
+		span  := closure_clip_span(closure_span(item, dependencies), start, end)
+		result = closure_add_span(bc, result, item^, closure_shift_span(span, shift), dependencies)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return result
+}
+
+closure_erase_span :: proc(bc: ^Body_Checker, stored: ^Closure_Copy, start, size: u32,
+	dependencies: bool) -> ^Closure_Copy {
+	if size == 0 do return stored
+	result: ^Closure_Copy
+	end := start + size
+
+	for item := stored; item != nil; item = item.next {
+		if dependencies && item.projection != nil {
+			result = closure_source_clip(bc, result, item^, 0, start, 0)
+			if closure_transfer_refused(bc) do return nil
+			result = closure_source_clip(bc, result, item^, end, U32_MAX - end, end)
+			if closure_transfer_refused(bc) do return nil
+			continue
+		}
+		span := closure_span(item, dependencies)
+		if !closure_span_intersects(span, start, size) {
+			result = closure_copy_insert(bc, result, item^)
+			if closure_transfer_refused(bc) do return nil
+			continue
+		}
+		result = closure_add_span(bc, result, item^, closure_clip_span(span, 0, start), dependencies)
+		if closure_transfer_refused(bc) do return nil
+		result = closure_add_span(bc, result, item^, closure_clip_span(span, end, U32_MAX), dependencies)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return result
+}
+
+closure_repeat_span :: proc(bc: ^Body_Checker, pattern: Closure_Span, start, stride, count: u32) -> Closure_Span {
+	if count == 0 || pattern.first == pattern.end do return {}
+	if count == 1 || stride == 0 do return closure_shift_span(pattern, i64(start))
+	if closure_transfer_refused(bc) do return {}
+	repeat, allocated := closure_transfer_allocate(bc, Closure_Repeat)
+	if !allocated {
+		storage_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
+		return {}
+	}
+	repeat^ = {.stride, .pattern}
+	end    := u64(start) + u64(count - 1) * u64(stride) + u64(pattern.end)
+	return {
+		first  = start + pattern.first,
+		end    = u32(min(u64(U32_MAX), end)),
+		origin = i64(start),
+		.repeat,
+	}
+}
+
+// Each outer axis describes a full array. Its stride is at least twice
+// the next axis's stride, so 32-bit type layouts bound this walk.
+closure_compose_spans :: proc(bc: ^Body_Checker, outer, inner: Closure_Span) -> Closure_Span {
+	if outer.first == outer.end || inner.first == inner.end do return {}
+	if outer.repeat == nil do return closure_shift_span(inner, i64(outer.first))
+	axis    := outer.repeat
+	count   := closure_axis_count(outer)
+	pattern := closure_compose_spans(bc, axis.pattern, inner)
+	return closure_repeat_span(bc, pattern, u32(outer.origin), axis.stride, count)
+}
+
+// Only selection spans have full repetitions and an origin inside the local.
+closure_axis_count :: proc(span: Closure_Span) -> u32 {
+	return (span.end - u32(span.origin) - span.repeat.pattern.end) / span.repeat.stride + 1
+}
+
+closure_place_copies :: proc(bc: ^Body_Checker, incoming, stored: ^Closure_Copy, place: Closure_Span,
+	size: u32, dependencies: bool) -> ^Closure_Copy {
+	result := incoming
+
+	for item := stored; item != nil; item = item.next {
+		if dependencies && item.projection != nil {
+			if place.repeat == nil do result = closure_source_clip(bc, result, item^, 0, size, place.first)
+			else do result = closure_project_source(bc, result, item^, { kind = .Place, .place, .size })
+			if closure_transfer_refused(bc) do return nil
+			continue
+		}
+		pattern := closure_clip_span(closure_span(item, dependencies), 0, size)
+		result   = closure_add_span(bc, result, item^, closure_compose_spans(bc, place, pattern), dependencies)
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return result
+}

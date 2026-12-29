@@ -1,0 +1,166 @@
+#module checker
+
+#import "std:collections"
+
+Closure_Source_Kind :: enum u8 { Clip, Select, Place, Point, Loop }
+
+Closure_Source_Projection :: struct {
+	previous: ^Closure_Source_Projection,
+	kind:     Closure_Source_Kind,
+	place:    Closure_Span,
+	size, destination: u32,
+	loop_query:        ^Closure_Loop_Query,
+	input_local:       u32,
+}
+
+// Loop queries belong to the published transfer graph. Only the path and its axes can be temporary.
+closure_retain_projection :: proc(bc: ^Body_Checker, projection: ^Closure_Source_Projection) -> ^Closure_Source_Projection {
+	result: ^Closure_Source_Projection
+	tail := &result
+
+	for step := projection; step != nil && !closure_transfer_refused(bc); step = step.previous {
+		copy, ready := closure_transfer_allocate(bc, Closure_Source_Projection)
+		if !ready {
+			storage_error(bc.program, bc.file_index, 0, "the checker cannot retain the loop capture path", "E5004")
+			return nil
+		}
+		copy^         = step^
+		copy.place    = closure_retain_span(bc, step.place)
+		copy.previous = nil
+		tail^         = copy
+		tail = &copy.previous
+	}
+
+	return result
+}
+
+closure_source_projection_equal :: proc(left, right: ^Closure_Source_Projection) -> bool {
+	first, second := left, right
+
+	for first != second {
+		if first == nil || second == nil || first.kind != second.kind ||
+		first.size != second.size || first.destination != second.destination ||
+		first.loop_query != second.loop_query || first.input_local != second.input_local ||
+		!closure_span_equal(first.place, second.place) do return false
+		first, second = first.previous, second.previous
+	}
+
+	return true
+}
+
+closure_project_source :: proc(bc: ^Body_Checker, incoming: ^Closure_Copy, source: Closure_Copy,
+	projection: Closure_Source_Projection) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	step, allocated := closure_transfer_allocate(bc, Closure_Source_Projection)
+	if !allocated {
+		storage_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
+		return nil
+	}
+	copy         := source
+	step^         = projection
+	step.previous = source.projection
+	copy.projection = step
+	return closure_copy_insert(bc, incoming, copy)
+}
+
+closure_source_clip :: proc(bc: ^Body_Checker, incoming: ^Closure_Copy, source: Closure_Copy, start, size, destination: u32) -> ^Closure_Copy {
+	if size == 0 do return incoming
+	from, length, to := start, size, destination
+	copy     := source
+	previous := source.projection
+	if previous != nil {
+		first, end, bounded := closure_source_bounds(previous)
+		if bounded {
+			if first >= start + size || end <= start do return incoming
+			if first >= start && end <= start + size && start == destination do return closure_copy_insert(bc, incoming, source)
+		}
+	}
+	if previous != nil && previous.kind == .Clip {
+		first := max(start, previous.destination)
+		end   := min(start + size, previous.destination + previous.size)
+		if first >= end do return incoming
+		from   = previous.place.first + (first - previous.destination)
+		length = end - first
+		to     = destination + (first - start)
+		copy.projection = previous.previous
+	}
+	return closure_project_source(bc, incoming, copy, {kind = .Clip, place = closure_point(from), size = length, destination = to})
+}
+
+@(private = "file")
+closure_source_bounds :: proc(step: ^Closure_Source_Projection) -> (first, end: u32, known: bool) {
+	switch step.kind {
+	case .Clip, .Select:
+		return step.destination, step.destination + step.size, true
+	case .Place:
+		return step.place.first, step.place.end + step.size - 1, true
+	case .Point:
+		return step.place.first, step.place.end, true
+	case .Loop:
+		return 0, 0, false
+	}
+	return 0, 0, false
+}
+
+closure_source_select :: proc(bc: ^Body_Checker, incoming: ^Closure_Copy, source: Closure_Copy, place: Closure_Span,
+	size, destination: u32) -> ^Closure_Copy {
+	previous := source.projection
+	if previous.kind == .Place && closure_span_equal(previous.place, place) {
+		copy := source
+		copy.projection = previous.previous
+		return closure_source_clip(bc, incoming, copy, 0, min(size, previous.size), destination)
+	}
+	return closure_project_source(bc, incoming, source, {kind = .Select, .place, .size, .destination})
+}
+
+closure_source_with_projection :: proc(bc: ^Body_Checker, incoming: ^Closure_Copy, source: ^Closure_Copy,
+	projection: Closure_Source_Projection) -> ^Closure_Copy {
+	input := source^
+	if input.projection == nil {
+		point := closure_project_source(bc, nil, {local = source.local, offset = source.offset},
+			{kind = .Point, place = closure_span(source, true), destination = source.offset})
+		if point == nil do return nil
+		input = point^
+	}
+	return closure_project_source(bc, incoming, input, projection)
+}
+
+// A projection acts on actual capture offsets, never on a list of array elements.
+closure_apply_source :: proc(bc: ^Body_Checker, incoming: ^Closure_Copy, source: ^Closure_Copy,
+	input: ^Closure_Copy) -> ^Closure_Copy {
+	if closure_transfer_refused(bc) do return nil
+	if input == nil do return incoming
+	if source.projection == nil {
+		if !closure_field_captures(input, source.offset) do return incoming
+		return closure_add_span(bc, incoming, {}, closure_span(source, true), false)
+	}
+
+	buffer: [8]^Closure_Source_Projection = ---
+	steps := walk_stack_make(buffer)
+	defer collections.stack_release(&steps)
+
+	for step := source.projection; step != nil; step = step.previous {
+		if !closure_transfer_push(bc, &steps, step) do return nil
+	}
+
+	fields := input
+
+	for index := steps.count; index != 0 && fields != nil; index -= 1 {
+		step := steps.items[index - 1]
+		switch step.kind {
+		case .Clip:
+			fields = closure_copy_fields(bc, nil, fields, step.place.first, step.size, step.destination)
+		case .Select:
+			fields = closure_select_copies(bc, nil, fields, step.place, step.size, step.destination, false)
+		case .Place:
+			fields = closure_place_copies(bc, nil, fields, step.place, step.size, false)
+		case .Point:
+			fields = closure_add_span(bc, nil, {}, step.place, false) if closure_field_captures(fields, step.destination) else nil
+		case .Loop:
+			fields = closure_evaluate_loop_query(bc, step.loop_query, {single = true, local = step.input_local, .fields})
+		}
+		if closure_transfer_refused(bc) do return nil
+	}
+
+	return closure_copy_union(bc, incoming, fields)
+}

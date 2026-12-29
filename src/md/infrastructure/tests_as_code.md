@@ -116,9 +116,12 @@ procedure :: proc(...) {
 ```
 
 - **A block of patterns describes the declaration below it**, after comment and attribute lines. Each pattern is `// ir[ debug| release][ not]: text`; `ir:` reads both modes.
-- **The debug IR is the IR as lowered; the release IR is the IR after the passes, with the registers and the slots of the allocator**: the first and the last part of `formula ir --release`. The runner lowers the procedure itself, in each test run, whatever the mode of the run.
+- **Each pattern uses the program checked in the mode it names.** This includes compile-time conditions such as `target.DEBUG`. The runner checks each required mode at most once per source for the patterns. The `--mode` option selects the modes that run test procedures. It does not change the modes of the patterns.
+- **The debug IR is the IR as lowered.** The release IR includes the optimization passes and the registers and slots of the allocator.
 - **A positive pattern holds in a line after the line of the previous positive pattern; a negative pattern holds in no line between the two positive patterns around it**, or to the end. `{{.*}}` matches any text, as in FileCheck. A value number (`v12`) is a fact of the output: a pattern that must not depend on it uses `{{.*}}`.
-- **`formula test --write-ir <file>` replaces each block whose patterns are positive and on consecutive lines with one `// ir debug:` or `// ir release:` line for each line of the current IR**, in the modes that the block names. A block with a negative pattern states a property that a person writes: the command keeps it and says so.
+- **`formula test --write-ir <file>` prepares new patterns for each block whose patterns are positive and on consecutive lines.** It writes one `// ir debug:` or `// ir release:` line for each line of IR in the modes that the block names. It keeps blocks with negative patterns and checks them against the replacement text.
+- **Publication is per file.** The command checks all patterns and runs the selected test modes on the same in-memory replacement at the original path. It writes the replacement only when those checks pass. Other files can still publish when a file fails.
+- **A `#load` of the file being rewritten prevents publication.** This includes reads from an import and reads that use another path to the same file.
 - **A file may hold only patterns**: it then runs no executable.
 
 ### Patterns over the machine code
@@ -132,7 +135,7 @@ procedure :: proc(...) {
 ```
 
 - **Each pattern is `// asm[ debug| release][ not]: text`**, in the block of the declaration below, with the rules of the IR patterns: the order, the negative form, `{{.*}}`. The IR patterns and the assembly patterns of one procedure are two blocks, and each reads its own text.
-- **The text is the disassembly of the procedure in an image of the program**, which `codegen.compile_workspace_image` writes once for each mode that a pattern names, after the IR patterns. One line is one instruction, `0012: mov rax, rcx`: its offset from the start of the procedure, then its text in the syntax of `#asm` without the `%` of the registers ([backends.md](backends.md), "The modules"). A jump inside the procedure names the offset of its target, a call or a jump to another procedure its name.
+- **The text is the disassembly of the procedure in the program checked in the mode that the pattern names.** The runner generates one image for each mode that an assembly pattern names, after the IR patterns. One line is one instruction, `0012: mov rax, rcx`: its offset from the start of the procedure, then its text in the syntax of `#asm` without the `%` of the registers ([backends.md](backends.md), "The modules"). A jump inside the procedure names the offset of its target, a call or a jump to another procedure its name.
 - **A failed pattern prints the disassembly of the procedure**, as an IR pattern prints the IR.
 - **A pattern names the instructions that matter, not the registers that the allocator picked**, unless the register is the property: `cmp {{.*}}, [{{.*}}]` states that the compare reads memory. A pattern that names registers changes with the allocator.
 - **`--write-ir` keeps the assembly patterns**: their text is the property that an author states, not a copy of the output.
@@ -193,6 +196,8 @@ Keep the init, table and runner counts. Use a byte offset when a source has no l
 Report explicit state access, verified host APIs and foreign, assembly or syscall boundaries as facts.
 An API fact describes a reachable call site, not a call that ran or an input that it consumed.
 Keep gaps separate from facts. Use the checked effect resolver to follow direct calls and proven indirect calls.
+Report a procedure literal in callee position as a static indirect call, even when the checker bound the call to its concrete symbol.
+Use that symbol when the call selects a specialization. A call that names a local procedure constant keeps its named binding.
 A mutable procedure slot does not prove a call target, even with a known initial value.
 Resolve arguments and omitted defaults from the checked call signature. A proven target can have a different signature.
 Walk each omitted default in the file that declares it.

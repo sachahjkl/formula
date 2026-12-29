@@ -1,14 +1,14 @@
 #module commands
 
 // `formula test <file|folder>`: each file is a test as code (`test_code.fm`, src/md/infrastructure/tests_as_code.md).
-// This file runs the files of a folder as parallel jobs, one file in one mode each, builds the harness of a file and
-// runs it with its output in a file, gives the test programs the compiler in FORMULA_TEST_BIN, and records the run and
-// each file as spans of the trace (src/trace).
+// This file schedules the test modes, runs their harnesses and records the results. A rewrite keeps all modes of
+// one file on the same worker. The batch shares one publication phase after verification.
 
 #import "std:collections"
 #import "std:devenv/editorconfig"
 #import "std:memory"
 #import "std:os"
+#import "std:path"
 #import "std:sort"
 #import "std:strings"
 #import "std:sync"
@@ -85,40 +85,47 @@ reasons_add :: proc(reasons: ^strings.Builder, reason: string) {
 }
 
 // Runs one test file: reads it unless `source` is already loaded, then runs it as a test as code.
-run_single_test_file :: proc(arena: ^memory.Arena, file_path: string, run: ^Test_Run, seq: int, preloaded: string = "") -> trace.Test_Status {
+run_single_test_file :: proc(arena: ^memory.Arena, file_path: string, run: ^Test_Run, seq: int, preloaded: string = "", rewrite: ^Test_IR_Rewrite = nil) -> trace.Test_Status {
 	mark := memory.arena_mark(arena)
 	defer memory.arena_reset(arena, mark)
-	source := preloaded
-	if len(source) == 0 {
-		source_bytes, read_ok := checker.sys_read_file(arena, file_path)
-		if !read_ok {
-			test_write(run, file_path)
-			test_write(run, ": cannot read file\n")
-			run.failed = 1
-			return .Failed
-		}
+	source  := preloaded
+	read_ok := true
+	if rewrite != nil {
+		read_ok = rewrite.read_ok
+		source  = strings.to_string(&rewrite.candidate) if rewrite.written > 0 else rewrite.original
+	} else if len(source) == 0 {
+		source_bytes: []u8
+		source_bytes, read_ok = checker.sys_read_file(arena, file_path)
 		source = transmute(string) source_bytes
 	}
-	return code_test_file_status(arena, file_path, source, run, seq)
+	if !read_ok {
+		test_write(run, file_path)
+		test_write(run, ": cannot read file\n")
+		run.failed = 1
+		return .Failed
+	}
+	return code_test_file_status(arena, file_path, source, run, seq, rewrite)
 }
 
 // Checks and emits the harness before the worker gives its compiler pages back.
-build_test_harness :: proc(arena: ^memory.Arena, file_path, harness_src, output: string, run: ^Test_Run, source: string) -> bool {
+build_test_harness :: proc(arena: ^memory.Arena, file_path, harness_src, output: string, run: ^Test_Run, source: string, overrides: []checker.Source_Override = nil, rewrite: ^Test_IR_Rewrite = nil) -> bool {
 	prog2, ok2 := checker.program_create(arena)
 	if !ok2 {
 		test_write(run, file_path)
 		test_write(run, ": failed to initialize compiler tables for test harness\n")
 		return false
 	}
-	defer checker.program_destroy(&prog2)
+	defer destroy_test_program(&prog2)
 	apply_cli_options(&prog2, &run.settings)
 	// The harness checks and builds what its entry reaches, as a build does: with every body of every imported module
 	// it touched 1.3 GB and spent most of the time of a test file.
 	prog2.demand_driven = true
 	configuration: editorconfig.Cache
 	defer editorconfig.destroy(&configuration)
-	if run.compiler_key != "" do prog2.analysis_configuration = &configuration
+	if run.compiler_key != "" && !run.write_ir do prog2.analysis_configuration = &configuration
 	prog2.ast_cache = run.ast_cache
+	prog2.overrides = overrides
+	observe_test_reads(&prog2, rewrite)
 	if !checker.load_program(&prog2, file_path, harness_src) || !checker.check_program(&prog2) {
 		test_write(run, file_path)
 		test_write(run, ": the harness does not check\n")
@@ -126,6 +133,7 @@ build_test_harness :: proc(arena: ^memory.Arena, file_path, harness_src, output:
 		test_write(run, harness_src)
 		return false
 	}
+	if rewrite != nil && rewrite.written > 0 && !test_rewrite_reads_safe(run, rewrite, file_path) do return false
 	entry_sym := checker.lookup_module_symbol(&prog2, 0, "__fm_test_main")
 	if entry_sym == 0 {
 		test_write(run, file_path)
@@ -148,6 +156,10 @@ build_test_harness :: proc(arena: ^memory.Arena, file_path, harness_src, output:
 		test_write(run, file_path)
 		test_write(run, ": the code generation failed\n")
 		_, _, _ = report_errors(run.streams, &prog2, report_command(arena, &run.settings, file_path))
+		return false
+	}
+	if rewrite != nil && rewrite.written > 0 && !test_rewrite_reads_safe(run, rewrite, file_path) {
+		_ = os.remove(output)
 		return false
 	}
 	if run.explain_reuse do explain_test_image(run, &prog2)
@@ -262,6 +274,7 @@ test_dispatch_less :: proc(left: Test_Dispatch, right: Test_Dispatch) -> bool {
 @(private = "file")
 Test_Pool :: struct {
 	run:     ^Test_Run,
+	rewrite: ^Test_Rewrite_Batch,
 	paths:   []string,
 	sources: []string,
 	jobs:    []Test_Job,
@@ -288,6 +301,96 @@ test_pool_post :: proc(pool: ^Test_Pool, event: int) {
 	sync.sema_post(&pool.signal)
 }
 
+@(private = "file")
+test_worker_job :: proc(pool: ^Test_Pool, arena: ^memory.Arena, run: ^Test_Run, index: int, reserved: bool, rewrite: ^Test_IR_Rewrite = nil, defer_end := false) {
+	job := &pool.jobs[index]
+	test_pool_post(pool, 2 * index)
+	if rewrite != nil && rewrite.refused {
+		job.result.status = .Skipped
+		if !defer_end do test_pool_post(pool, 2 * index + 1)
+		return
+	}
+	if run.explain_reuse do strings.clear(&run.reuse)
+	if reserved {
+		source := pool.sources[job.file] if len(pool.sources) > 0 else ""
+		test_job_run(arena, run, pool.paths[job.file], source, job, index, rewrite)
+		arena^ = os.arena_discard(arena^)
+	} else {
+		job.result = trace.Mode_Result {ran = true, status = .Failed, failed = 1, output = "the arena of a test job cannot be reserved\n"}
+	}
+	if run.explain_reuse {
+		if run.reuse.length == 0 do explain_no_test_image(run)
+		job.result.reuse, _ = strings.clone(strings.to_string(&run.reuse), context.allocator)
+	}
+	if !defer_end do test_pool_post(pool, 2 * index + 1)
+}
+
+// Only the last worker out enters publication. The last event of each file carries its final verdict.
+@(private = "file")
+test_worker_publish :: proc(pool: ^Test_Pool, arena: ^memory.Arena, run: ^Test_Run, mode_count: int) {
+	batch := pool.rewrite
+	unknown_reader := ""
+
+	for &rewrite, index in batch.files {
+		if !rewrite.unknown_read do continue
+		unknown_reader = batch.paths[index]
+		break
+	}
+
+	for &rewrite, index in batch.files {
+		defer test_rewrite_release(&rewrite)
+		if !rewrite.passed || rewrite.written == 0 do continue
+		result  := &pool.jobs[(index + 1) * mode_count - 1].result
+		path    := batch.paths[index]
+		started := os.monotonic_nanoseconds()
+		strings.clear(&run.output)
+		test_write(run, result.output)
+		reason, subject := test_rewrite_publication_issue(batch, &rewrite, unknown_reader)
+		published       := false
+		if reason != "" {
+			_ = ir_rewrite_problem(run, path, reason, subject)
+		} else {
+			mark := memory.arena_mark(arena)
+			defer memory.arena_reset(arena, mark)
+			published = publish_ir_patterns(run, arena, path, &rewrite)
+		}
+		if !published {
+			result.status  = .Failed
+			result.failed += 1
+		}
+		if output, error := strings.clone(strings.to_string(&run.output), context.allocator); error == .None {
+			memory.free(transmute([]u8) result.output, context.allocator)
+			result.output = output
+		}
+		result.nanoseconds += os.monotonic_nanoseconds() - started
+	}
+
+	for index in 0..<len(batch.files) do test_pool_post(pool, 2 * ((index + 1) * mode_count - 1) + 1)
+}
+
+// Each mode borrows the same snapshot. A candidate owns the bytes needed after the worker resets its arena.
+@(private = "file")
+test_worker_rewrite :: proc(pool: ^Test_Pool, arena: ^memory.Arena, run: ^Test_Run, first: int, reserved: bool) {
+	rewrite := &pool.rewrite.files[pool.jobs[first].file]
+	mark: memory.Arena_Mark
+	defer if reserved do memory.arena_reset(arena, mark)
+	if reserved {
+		mark = memory.arena_mark(arena)
+		raw: []u8
+		raw, rewrite.read_ok = checker.sys_read_file(arena, pool.paths[pool.jobs[first].file])
+		rewrite.original     = transmute(string) raw
+	} else {
+		rewrite.passed       = false
+		rewrite.unknown_read = true
+	}
+	mode_count := len(pool.jobs) / len(pool.paths)
+	end        := first + mode_count
+
+	for index in first..<end do test_worker_job(pool, arena, run, index, reserved, rewrite, index + 1 == end)
+
+	if pool.rewrite.remaining.sub(1, .Seq_Cst) == 1 do test_worker_publish(pool, arena, run, mode_count)
+}
+
 // Runs jobs until none is left, with an arena and a record of the run of its own. After each job the arena is reset and
 // gives its pages back, so the next job gets zero pages for what it touches instead of zeroing what the last one used.
 @(private = "file")
@@ -303,21 +406,8 @@ test_worker_run :: proc(pool: ^Test_Pool) {
 		slot := pool.next.add(1, .Relaxed)
 		if slot >= len(pool.order) do break
 		index := pool.order[slot]
-		job   := &pool.jobs[index]
-		test_pool_post(pool, 2 * index)
-		if run.explain_reuse do strings.clear(&run.reuse)
-		if reserved {
-			source := pool.sources[job.file] if len(pool.sources) > 0 else ""
-			test_job_run(&arena, &run, pool.paths[job.file], source, job, index)
-			arena = os.arena_discard(arena)
-		} else {
-			job.result = trace.Mode_Result {ran = true, status = .Failed, failed = 1, output = "the arena of a test job cannot be reserved\n"}
-		}
-		if run.explain_reuse {
-			if run.reuse.length == 0 do explain_no_test_image(&run)
-			job.result.reuse, _ = strings.clone(strings.to_string(&run.reuse), context.allocator)
-		}
-		test_pool_post(pool, 2 * index + 1)
+		if run.write_ir do test_worker_rewrite(pool, &arena, &run, index, reserved)
+		else do test_worker_job(pool, &arena, &run, index, reserved)
 	}
 
 	strings.destroy(&run.output)
@@ -342,7 +432,7 @@ test_worker_entry :: proc "contextless" (raw: rawptr) {
 
 // Runs one file in the mode of job, with the record run of the worker; what the record holds after it goes to the job.
 @(private = "file")
-test_job_run :: proc(arena: ^memory.Arena, run: ^Test_Run, path: string, source: string, job: ^Test_Job, sequence: int) {
+test_job_run :: proc(arena: ^memory.Arena, run: ^Test_Run, path: string, source: string, job: ^Test_Job, sequence: int, rewrite: ^Test_IR_Rewrite = nil) {
 	run.settings.release = job.mode == .Release
 	log       := trace.trace_make()
 	job_trace := Test_Job_Trace {.run, .job}
@@ -365,10 +455,11 @@ test_job_run :: proc(arena: ^memory.Arena, run: ^Test_Run, path: string, source:
 	run.patterns_done = !job.patterns
 	run.closed        = {}
 	run.suite         = trace.Suite_Usage {requested = run.reuse_results}
-	started   := os.monotonic_nanoseconds()
-	status    := run_single_test_file(arena, path, run, sequence, source)
-	job.result = trace.Mode_Result {ran = true, .status, failed = run.failed, nanoseconds = os.monotonic_nanoseconds() - started}
-	job.result.suite     = run.suite
+	started := os.monotonic_nanoseconds()
+	status  := run_single_test_file(arena, path, run, sequence, source, rewrite)
+	if rewrite != nil do rewrite.passed = rewrite.passed && (status == .Passed || status == .Known_Fault)
+	job.result       = trace.Mode_Result {ran = true, .status, failed = run.failed, nanoseconds = os.monotonic_nanoseconds() - started}
+	job.result.suite = run.suite
 	job.result.output, _ = strings.clone(strings.to_string(&run.output), context.allocator)
 	job.checks     = run.checks
 	job.reasons, _ = strings.clone(strings.to_string(&run.reasons), context.allocator)
@@ -411,6 +502,15 @@ test_file_of_jobs :: proc(index: int, path: string, name: string, jobs: []Test_J
 // workers. It records the start, each file as its last job ends, and the end with every file in the order of the
 // folder, so the sinks write the summary, the failures, the known faults and the slowest files.
 command_test :: proc(arena: ^memory.Arena, named_path: string, run: ^Test_Run) -> Test_Result {
+	// Normalization can discard a link before "..". Check the original parents before selecting any files.
+	if run.write_ir && strings.contains(named_path, "..") {
+		// The loader accepts either separator on every host.
+		spelling := strings.replace_all(named_path, "\\", "/", memory.arena_allocator(arena)) or { return { exit_code = arena_failed(run.streams) } }
+		if directory, problem := output_parent_error(spelling); problem != "" {
+			command_error(run.streams, {problem = .Operation, detail = "cannot rewrite IR patterns through this parent: ", subject = directory})
+			return {exit_code = 1}
+		}
+	}
 	// The path as the loader names the file in its diagnostics (`path_normalize`), once: the annotations of a file
 	// compare with its errors by that path, which `./tests/a.fm` or `tests\a.fm` would not match.
 	root_path := checker.path_normalize(arena, named_path)
@@ -454,6 +554,15 @@ command_test :: proc(arena: ^memory.Arena, named_path: string, run: ^Test_Run) -
 			result.exit_code = 1
 			return result
 		}
+
+		// Reject the folder before any job can rewrite a different file.
+		for name in fm_names {
+			if !path.is_component(name) {
+				command_error(streams, {problem = .Operation, detail = "the test file name contains a drive prefix or a path separator: ", subject = name})
+				return {exit_code = 1}
+			}
+		}
+
 		names = fm_names
 	}
 	name_width := 0
@@ -476,13 +585,14 @@ command_test :: proc(arena: ^memory.Arena, named_path: string, run: ^Test_Run) -
 		modes[mode_count] = .Release
 		mode_count       += 1
 	}
-	paths, paths_error       := memory.make_slice(string, len(names), memory.arena_allocator(arena))
-	sources, sources_error   := memory.make_slice(string, len(names) if len(names) > 1 && !run.write_ir else 0, memory.arena_allocator(arena))
-	jobs, jobs_error         := memory.make_slice(Test_Job, len(names) * mode_count, context.allocator)
-	order, order_error       := memory.make_slice(int, len(names) * mode_count, memory.arena_allocator(arena))
-	dispatch, dispatch_error := memory.make_slice(Test_Dispatch, len(names) * mode_count, memory.arena_allocator(arena))
-	events, events_error     := memory.make_slice(int, 2 * len(jobs), context.allocator)
-	jobs_left, left_error    := memory.make_slice(int, len(names), memory.arena_allocator(arena))
+	paths, paths_error     := memory.make_slice(string, len(names), memory.arena_allocator(arena))
+	sources, sources_error := memory.make_slice(string, len(names) if len(names) > 1 && !run.write_ir else 0, memory.arena_allocator(arena))
+	jobs, jobs_error       := memory.make_slice(Test_Job, len(names) * mode_count, context.allocator)
+	dispatch_count         := len(names) if run.write_ir else len(names) * mode_count
+	order, order_error     := memory.make_slice(int, dispatch_count, memory.arena_allocator(arena))
+	dispatch, dispatch_error    := memory.make_slice(Test_Dispatch, dispatch_count, memory.arena_allocator(arena))
+	events, events_error        := memory.make_slice(int, 2 * len(jobs), context.allocator)
+	jobs_left, left_error       := memory.make_slice(int, len(names), memory.arena_allocator(arena))
 	file_started, started_error := memory.make_slice(trace.Tick, len(names), memory.arena_allocator(arena))
 	if paths_error != .None || sources_error != .None || jobs_error != .None || order_error != .None || dispatch_error != .None || events_error != .None || left_error != .None || started_error != .None {
 		result.exit_code = arena_failed(streams)
@@ -518,9 +628,12 @@ command_test :: proc(arena: ^memory.Arena, named_path: string, run: ^Test_Run) -
 		for mode, mode_index in modes[:mode_count] {
 			job_index      := index * mode_count + mode_index
 			jobs[job_index] = Test_Job {file = index, .mode, patterns = mode_index == 0}
-			mode_bonus     := i64(1) if mode == .Release else i64(0)
+			if run.write_ir do continue
+			mode_bonus         := i64(1) if mode == .Release else i64(0)
 			dispatch[job_index] = Test_Dispatch {job = job_index, weight = base_weight + mode_bonus}
 		}
+
+		if run.write_ir do dispatch[index] = Test_Dispatch { job = index * mode_count, weight = base_weight }
 	}
 
 	if len(dispatch) > 1 do sort.sort_slice(dispatch, test_dispatch_less)
@@ -540,9 +653,14 @@ command_test :: proc(arena: ^memory.Arena, named_path: string, run: ^Test_Run) -
 		}
 	}
 	pool := Test_Pool {run = &worker_run, .paths, .sources, .jobs, .order, .events}
+	rewrite_batch: Test_Rewrite_Batch
+	if run.write_ir {
+		if !test_rewrite_batch_init(&rewrite_batch, arena, paths) do return { exit_code = arena_failed(streams) }
+		pool.rewrite = &rewrite_batch
+	}
 
 	mode_text    := "debug + release" if mode_count == 2 else trace.mode_name(modes[0])
-	worker_count := min(threads_of(&run.settings), len(jobs))
+	worker_count := min(threads_of(&run.settings), len(order))
 	test_run     := trace.Test_Run {root = root_path, mode = mode_text, threads = worker_count, files = len(names), .name_width}
 	started      := trace.begin(streams.trace, .Test_Run, &test_run)
 	workers, workers_error := memory.make_slice(Test_Worker, worker_count, memory.arena_allocator(arena))

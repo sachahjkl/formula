@@ -4,6 +4,7 @@
 
 #import "std:collections"
 #import "std:memory"
+#import "std:os"
 #import "std:sort"
 #import "std:strings"
 #import "std:lang/parser"
@@ -225,9 +226,9 @@ wasm_data_put_u64 :: proc(buf: []u8, off: u32, v: u64) {
 	for k in u32(0)..<8 do buf[off + k] = u8(v >> (k * 8))
 }
 
-// Iteratively emits `Program.constant_objects[obj_id]` and all transitively referenced objects into `m.data_buf`.
-wasm_ensure_constant_object :: proc(m: ^Wasm_Module, obj_id: u32) -> u32 {
-	p := m.program
+// Iteratively emits an object and its references from the supplied constant view.
+wasm_ensure_constant_object :: proc(m: ^Wasm_Module, constants: ^checker.Program, obj_id: u32) -> u32 {
+	p := constants
 	if m.failed || obj_id == 0 || obj_id >= p.constant_object_count do return 0
 	if len(m.constant_object_addrs) < int(p.constant_object_count) {
 		grown, allocated := wasm_grow_table(m, m.constant_object_addrs, int(p.constant_object_count), " bytes to the WASM constant object addresses")
@@ -241,9 +242,9 @@ wasm_ensure_constant_object :: proc(m: ^Wasm_Module, obj_id: u32) -> u32 {
 	q_head := 0
 	q_tail := 0
 
-	reserve_one :: proc(m: ^Wasm_Module, id: u32, queue: ^[]u32, q_tail: ^int) -> u32 {
+	reserve_one :: proc(m: ^Wasm_Module, constants: ^checker.Program, id: u32, queue: ^[]u32, q_tail: ^int) -> u32 {
 		if m.constant_object_addrs[id] != 0 do return m.constant_object_addrs[id]
-		obj := &m.program.constant_objects[id]
+		obj := &constants.constant_objects[id]
 		// The relocation carries the view offset, so reserve only the base of its file.
 		if obj.loaded_file != 0 do return wasm_loaded_file_address(m, obj.loaded_file)
 		if obj.string_storage do return wasm_intern_bytes(m, checker.constant_object_text_bytes(obj))
@@ -266,7 +267,7 @@ wasm_ensure_constant_object :: proc(m: ^Wasm_Module, obj_id: u32) -> u32 {
 		return addr
 	}
 
-	root_addr := reserve_one(m, obj_id, &queue, &q_tail)
+	root_addr := reserve_one(m, constants, obj_id, &queue, &q_tail)
 	if root_addr == 0 do return 0
 
 	for q_head < q_tail {
@@ -281,7 +282,7 @@ wasm_ensure_constant_object :: proc(m: ^Wasm_Module, obj_id: u32) -> u32 {
 			switch rel.kind {
 			case .Object:
 				if rel.target > 0 && rel.target < p.constant_object_count {
-					t_addr := reserve_one(m, rel.target, &queue, &q_tail)
+					t_addr := reserve_one(m, constants, rel.target, &queue, &q_tail)
 					if t_addr == 0 do return 0
 					// View descriptors already have a zero upper half; other pointer fields can be four bytes wide.
 					wasm_data_put_u32(m.data_buf.data, cur_off + rel.offset, t_addr + rel.addend)
@@ -301,16 +302,16 @@ wasm_ensure_constant_object :: proc(m: ^Wasm_Module, obj_id: u32) -> u32 {
 }
 
 // Writes a checked constant value at its reserved offset.
-wasm_write_comptime_value :: proc(m: ^Wasm_Module, off: u32, tid: checker.Type_Id, cv: checker.Comptime_Value) -> bool {
+wasm_write_comptime_value :: proc(m: ^Wasm_Module, constants: ^checker.Program, off: u32, tid: checker.Type_Id, cv: checker.Comptime_Value) -> bool {
 	if m.failed || cv.kind == .Invalid do return false
-	p   := m.program
+	p   := constants
 	cur := checker.type_unwrap_distinct(p, tid)
 	t   := &p.types[cur]
 	if cv.kind == .Row {
 		for number in u32(0)..<t.field_count {
 			cell  := checker.constant_object_row_cell(p, cv, number) or_return
 			field := &p.fields[t.first_field + number]
-			if !wasm_write_comptime_value(m, off + field.offset, field.type_id, cell) do return false
+			if !wasm_write_comptime_value(m, constants, off + field.offset, field.type_id, cell) do return false
 		}
 
 		return true
@@ -328,7 +329,7 @@ wasm_write_comptime_value :: proc(m: ^Wasm_Module, off: u32, tid: checker.Type_I
 			place := off + (rel.offset - cv.byte_offset)
 			switch rel.kind {
 			case .Object:
-				address := wasm_ensure_constant_object(m, rel.target)
+				address := wasm_ensure_constant_object(m, constants, rel.target)
 				if address == 0 do return false
 				wasm_data_put_u32(m.data_buf.data, place, address + rel.addend)
 			case .Procedure:
@@ -357,6 +358,10 @@ wasm_write_comptime_value :: proc(m: ^Wasm_Module, off: u32, tid: checker.Type_I
 		case .Union, .Slice, .Rel_Slice, .Closure:
 			return cv.int_val == 0 && cv.int_hi == 0
 		case: return false
+		}
+		if cur == checker.TYPE_TYPEID && cv.int_val > 0 && u64(cv.int_val) < u64(p.type_count) && m.descriptor_roots.allocator.procedure != nil {
+			queued := collections.array_append(&m.descriptor_roots, checker.Type_Id(cv.int_val))
+			if !wasm_allocation_kept(m, queued == .None, size_of(checker.Type_Id), " bytes to the WASM descriptor roots") do return false
 		}
 		bits := checker.constant_integer_storage_bits(u64(cv.int_val), t)
 		checker.constant_object_put_scalar(m.data_buf.data, off, t.size, bits, cv.int_hi)
@@ -489,11 +494,32 @@ wasm_write_pending_constants :: proc(m: ^Wasm_Module) {
 		} else if number := checker.const_symbol_wide_value(program, symbol); number.ok {
 			constant = {kind = .Int, int_val = number.value, int_hi = number.high}
 		}
-		if !wasm_write_comptime_value(m, offset, s.type_id, constant) && !m.failed {
+		if !wasm_write_comptime_value(m, program, offset, s.type_id, constant) && !m.failed {
 			m.failed = true
 			checker.codegen_error_message(program, checker.message_one("the WASM constant ", checker.subject_name(s.name), " has no storage value"), "E7007")
 		}
 	}
+}
+
+@(private = "file")
+wasm_write_type_descriptors :: proc(m: ^Wasm_Module, symbol: u32) -> bool {
+	program   := m.program
+	allocator := os.heap_allocator()
+	constants := checker.image_program_view(program, m.arena, allocator)
+	if !wasm_allocation_kept(m, constants != nil, size_of(checker.Program), " bytes to the image constant view") do return false
+	defer checker.image_program_view_destroy(constants, allocator)
+
+	table_type := program.symbols[symbol].type_id
+	roots      := m.descriptor_roots.data[:m.descriptor_roots.count]
+	value      := backend.image_type_descriptor_table(program, constants, m.arena, table_type, roots) or_return
+	if value.kind == .Invalid do return true
+	offset := m.sym_to_data_addr[symbol] - m.data_base
+	if wasm_write_comptime_value(m, constants, offset, table_type, value) do return true
+	if !m.failed {
+		m.failed = true
+		checker.codegen_error_message(program, {texts = {"cannot emit the runtime type descriptors"}}, "E7048")
+	}
+	return false
 }
 
 @(private = "file")
@@ -515,16 +541,23 @@ wasm_add_start_function :: proc(module: ^Wasm_Module, reachable: []bool) -> bool
 	context_defaults   := program.has_context_use && program.context_type != checker.TYPE_INVALID
 	startup, allocated := backend.startup_plan(module.arena, program, reachable, context_defaults)
 	if !allocated {
-		checker.codegen_error_message(program, {texts = {"the arena of the code generator cannot allocate the WASM startup plan"}}, "E7007")
+		checker.codegen_error_message(program, {texts = {"cannot reserve IR storage for the WASM startup plan"}}, "E7057")
 		return false
 	}
 	function, failure := ir.lower_startup_function(module.arena, program, &startup)
-	if failure.refused {
+	if failure.reason == .Storage {
+		checker.codegen_error_message(program, {texts = {"cannot reserve IR storage for lowering the WASM module startup"}}, "E7057")
+		return false
+	}
+	if failure.reason != .None {
 		checker.codegen_error_message(program, {texts = {"WASM lowering refused the module startup"}}, "E7007")
 		return false
 	}
 	if function.value_count == 1 do return true
-	if module.release_mode do ir.optimize_release(&function, program, true, nil)
+	if module.release_mode && !ir.optimize_release(&function, program, true, nil) {
+		checker.codegen_error_message(program, {texts = {"cannot reserve IR storage for optimization of the WASM module startup"}}, "E7057")
+		return false
+	}
 	if !wasm_add_ir_function(module, 0, {}, function) do return false
 	module.start_definition = module.func_count
 	return true
@@ -577,24 +610,33 @@ compile_bytes :: proc(arena: ^memory.Arena, program: ^checker.Program, reachable
 			if s.decl_node == parser.NO_NODE || u32(s.file_index) >= program.file_count do continue
 			if program.files[s.file_index].ast.nodes[s.decl_node].c == parser.NO_NODE do continue
 		}
-		fn, failure := ir.lower_procedure(arena, program, sid)
-		if failure.refused {
+		fn, failure := ir.lower_for_codegen(arena, program, sid)
+		if failure.reason == .Storage do return nil, backend.ir_storage_error(program, sid, .Lowering)
+		if failure.reason != .None {
 			checker.codegen_error_message(program, checker.message_one("WASM lowering refused ", checker.subject_name(s.name), ""), "E7007")
 			return nil, false
 		}
-		if release_mode do ir.optimize_release(&fn, program, true, nil)
+		if release_mode && !ir.optimize_release(&fn, program, true, nil) {
+			return nil, backend.ir_storage_error(program, sid, .Optimization)
+		}
 		if !wasm_add_ir_function(&m, sid, wasm_proc_func_type(&m, s.type_id), fn) do return nil, false
 	}
 
 	if !wasm_add_start_function(&m, reachable) do return nil, false
 
 	// Allocate BSS (zero-initialized globals) at WASM_STACK_TOP, then active data at data_base.
-	bss_cursor := WASM_STACK_TOP
+	bss_cursor        := WASM_STACK_TOP
+	descriptor_symbol := u32(0)
 
 	for sid in sorted_sids {
 		if !reachable[sid] do continue
 		s := &program.symbols[sid]
 		if s.kind != .Global || s.is_foreign || s.type_id == checker.TYPE_INVALID do continue
+		if checker.is_type_descriptor_global(program, sid) {
+			descriptor_symbol = sid
+			m.descriptor_roots.allocator = memory.arena_allocator(arena)
+			continue
+		}
 		if s.kind_data.global.retained_value != 0 do continue
 		t         := &program.types[checker.type_unwrap_distinct(program, s.type_id)]
 		sz        := t.size if t.size > 0 else u32(1)
@@ -641,7 +683,7 @@ compile_bytes :: proc(arena: ^memory.Arena, program: ^checker.Program, reachable
 		if s.kind != .Global || s.is_foreign || s.type_id == checker.TYPE_INVALID do continue
 		if value := s.kind_data.global.retained_value; value != 0 {
 			offset := m.sym_to_data_addr[sid] - m.data_base
-			if !wasm_write_comptime_value(&m, offset, s.type_id, program.comptime_values[value]) {
+			if !wasm_write_comptime_value(&m, program, offset, s.type_id, program.comptime_values[value]) {
 				if !m.failed do checker.codegen_error_message(program, checker.message_one("the WASM global ", checker.subject_name(s.name), " has no retained storage value"), "E7007")
 				return nil, false
 			}
@@ -655,6 +697,8 @@ compile_bytes :: proc(arena: ^memory.Arena, program: ^checker.Program, reachable
 
 	wasm_write_pending_constants(&m)
 	if m.failed || program.error_count != errors do return nil, false
+	// The static writes can contribute type IDs. The start function reads the finished table from active data.
+	if descriptor_symbol != 0 && !wasm_write_type_descriptors(&m, descriptor_symbol) do return nil, false
 
 	// Imports occupy indices 0 .. import_count - 1 in canonical symbol order.
 	for sid in sorted_sids {

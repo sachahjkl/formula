@@ -36,9 +36,18 @@ stmt_contains_simd_forbidden :: proc(p: ^Program, file_index: File_Id, node: u32
 // Uses checked call identity and type so a user procedure named `trap` is an ordinary call.
 semantic_call_is_noreturn :: proc(view: Semantic_View, expression: u32) -> bool {
 	call := semantic_node(view, expression)
-	if call.kind != .Expr_Call do return false
+	if call.kind != .Expr_Call && call.kind != .Stmt_For && call.kind != .Stmt_For_In do return false
 	p      := semantic_program(view)
 	symbol := semantic_symbol(view, expression)
+	if symbol >= EXPAND_SYMBOL_BASE && symbol < BUILTIN_SYMBOL_BASE {
+		index := symbol - EXPAND_SYMBOL_BASE
+		if index >= p.expand_instance_count do return false
+		instance := &p.expand_instances[index]
+		return instance.body_node != parser.NO_NODE && instance.proc_type != TYPE_INVALID && p.types[instance.proc_type].is_noreturn
+	}
+	if call.kind != .Expr_Call do return false
+	// A conversion names the destination type in the callee slot.
+	if node_sym_is_type(symbol) do return false
 	if symbol == BUILTIN_SYMBOL_BASE + BUILTIN_TRAP || symbol == BUILTIN_SYMBOL_BASE + BUILTIN_PANIC do return true
 	if symbol > 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Proc {
 		type := p.symbols[symbol].type_id
@@ -49,298 +58,11 @@ semantic_call_is_noreturn :: proc(view: Semantic_View, expression: u32) -> bool 
 	return (info.kind == .Proc || info.kind == .Closure) && info.is_noreturn
 }
 
-// Returns true if execution can reach the end of `node` without returning or trapping.
-stmt_can_fallthrough :: proc(p: ^Program, file_index: File_Id, node: u32, stop_at_jump := false) -> bool {
-	if node == parser.NO_NODE do return true
-	f := p.files[file_index]
-	n := f.ast.nodes[node]
-	if stop_at_jump && (n.kind == .Stmt_Break || n.kind == .Stmt_Continue) do return false
-	if n.kind == .Stmt_Return || n.kind == .Stmt_Continue_Switch do return false
-	if n.kind == .Stmt_Expr do return !semantic_call_is_noreturn(semantic_view(p, file_index), n.a)
-	if n.kind == .Stmt_Block {
-		cur := n.a
-
-		for cur != parser.NO_NODE {
-			if !stmt_can_fallthrough(p, file_index, cur, stop_at_jump) do return false
-			cur = f.ast.nodes[cur].next
-		}
-
-		return true
-	}
-	if n.kind == .Stmt_If {
-		// A chain falls through when one of its branches does, or when no `else` ends it.
-		clause := node
-
-		for {
-			cn   := &f.ast.nodes[clause]
-			rest := cn.c if clause == node else cn.next
-			if rest == parser.NO_NODE || stmt_can_fallthrough(p, file_index, cn.b, stop_at_jump) do return true
-			if f.ast.nodes[rest].kind != .If_Clause do return stmt_can_fallthrough(p, file_index, rest, stop_at_jump)
-			clause = rest
-		}
-	}
-	if n.kind == .Stmt_When {
-		taken := f.node_symbols[node]
-		if taken == 1 do return stmt_can_fallthrough(p, file_index, n.b, stop_at_jump)
-		if taken == 2 {
-			if n.c != parser.NO_NODE do return stmt_can_fallthrough(p, file_index, n.c, stop_at_jump)
-			return true
-		}
-		// A rejected condition selected neither branch. Do not diagnose it again during flow analysis.
-		return false
-	}
-	if n.kind == .Stmt_Comptime_For {
-		enc := f.node_symbols[node]
-		if enc == 0 do return true
-		gen_fi := File_Id(enc - 1)
-		return stmt_can_fallthrough(p, gen_fi, p.files[gen_fi].ast.root, stop_at_jump)
-	}
-	if n.kind == .Stmt_For {
-		if n.b == parser.NO_NODE do return false
-		return true
-	}
-	if n.kind == .Stmt_Switch {
-		has_default := false
-		c := n.b
-
-		for c != parser.NO_NODE {
-			cn := f.ast.nodes[c]
-			if cn.a == parser.NO_NODE do has_default = true
-			case_falls := true
-			s := cn.b
-
-			for s != parser.NO_NODE {
-				sn := f.ast.nodes[s]
-				if sn.kind == .Stmt_Fallthrough {
-					case_falls = false
-					break
-				}
-				if !stmt_can_fallthrough(p, file_index, s) {
-					case_falls = false
-					break
-				}
-				s = sn.next
-			}
-
-			if case_falls do return true
-			c = cn.next
-		}
-
-		if has_default do return false
-		// Non-partial enum switch that covered every member also does not fall through.
-		if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) == 0 && (n.flags & parser.NODE_FLAG_PARTIAL) == 0 && n.a != parser.NO_NODE {
-			st := f.node_types[n.a]
-			if st != TYPE_INVALID && p.types[type_unwrap_distinct(p, st)].kind == .Enum do return false
-		}
-		return true
-	}
-	if n.kind == .Stmt_Push_Context do return stmt_can_fallthrough(p, file_index, n.b, stop_at_jump)
-	if n.kind == .Stmt_Labeled do return stmt_can_fallthrough(p, file_index, n.a, stop_at_jump)
-	if n.kind == .Stmt_Insert do return false
-	return true
-}
-
-// Returns true if `node` contains a `break` targeting the enclosing loop at `depth == 0` (or matching `label`).
-stmt_can_break_target :: proc(p: ^Program, file_index: File_Id, node: u32, depth: int, label: string) -> bool {
-	if node == parser.NO_NODE do return false
-	f := p.files[file_index]
-	n := f.ast.nodes[node]
-	if n.kind == .Stmt_Break {
-		if n.a != 0 {
-			return len(label) > 0 && node_tok_text(p, file_index, n.a - 1) == label
-		}
-		return depth == 0
-	}
-	if n.kind == .Stmt_Block {
-		for cur := n.a; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
-			if stmt_can_break_target(p, file_index, cur, depth, label) do return true
-		}
-
-		return false
-	}
-	if n.kind == .Stmt_If {
-		clause := node
-
-		for {
-			cn := &f.ast.nodes[clause]
-			if stmt_can_break_target(p, file_index, cn.b, depth, label) do return true
-			rest := cn.c if clause == node else cn.next
-			if rest == parser.NO_NODE do return false
-			if f.ast.nodes[rest].kind != .If_Clause do return stmt_can_break_target(p, file_index, rest, depth, label)
-			clause = rest
-		}
-	}
-	if n.kind == .Stmt_When {
-		taken := f.node_symbols[node]
-		if taken == 1 do return stmt_can_break_target(p, file_index, n.b, depth, label)
-		if taken == 2 do return stmt_can_break_target(p, file_index, n.c, depth, label)
-		return false
-	}
-	if n.kind == .Stmt_Comptime_For || n.kind == .Stmt_Insert {
-		enc := f.node_symbols[node]
-		if enc == 0 do return false
-		gen_fi := File_Id(enc - 1)
-		return stmt_can_break_target(p, gen_fi, p.files[gen_fi].ast.root, depth, label)
-	}
-	if n.kind == .Stmt_For do return stmt_can_break_target(p, file_index, n.d, depth + 1, label)
-	if n.kind == .Stmt_For_Range || n.kind == .Stmt_For_In || n.kind == .Stmt_For_Zip do return stmt_can_break_target(p, file_index, n.c, depth + 1, label)
-	if n.kind == .Stmt_Switch {
-		for c := n.b; c != parser.NO_NODE; c = f.ast.nodes[c].next {
-			for s := f.ast.nodes[c].b; s != parser.NO_NODE; s = f.ast.nodes[s].next {
-				if stmt_can_break_target(p, file_index, s, depth + 1, label) do return true
-			}
-		}
-
-		return false
-	}
-	if n.kind == .Stmt_Push_Context do return stmt_can_break_target(p, file_index, n.b, depth, label)
-	if n.kind == .Stmt_Labeled do return stmt_can_break_target(p, file_index, n.a, depth, label)
-	return false
-}
-
-// Returns true if `node` inside an `or { ... }` block unconditionally exits without falling through to its closing `}`.
-stmt_or_block_diverges :: proc(p: ^Program, file_index: File_Id, node: u32, inner_loop_depth: int, inner_switch_depth: int, err_local_id: u32, inner_labels: []string) -> bool {
-	if node == parser.NO_NODE do return false
-	f := p.files[file_index]
-	n := f.ast.nodes[node]
-	if n.kind == .Stmt_Return || n.kind == .Stmt_Continue_Switch do return true
-	if n.kind == .Stmt_Break {
-		if n.a != 0 {
-			label := node_tok_text(p, file_index, n.a - 1)
-
-			for inner in inner_labels {
-				if inner == label do return false
-			}
-
-			return true
-		}
-		return inner_loop_depth == 0 && inner_switch_depth == 0
-	}
-	if n.kind == .Stmt_Continue {
-		if n.a != 0 {
-			label := node_tok_text(p, file_index, n.a - 1)
-
-			for inner in inner_labels {
-				if inner == label do return false
-			}
-
-			return true
-		}
-		return inner_loop_depth == 0
-	}
-	if n.kind == .Stmt_Expr && n.a != parser.NO_NODE {
-		en := f.ast.nodes[n.a]
-		if semantic_call_is_noreturn(semantic_view(p, file_index), n.a) do return true
-		if en.kind == .Expr_Or_Return && err_local_id != 0 && en.a != parser.NO_NODE {
-			// `err or_return` inside `or err { ... }` always returns because `err` is guaranteed to be a failure.
-			if f.ast.nodes[en.a].kind == .Expr_Ident && f.node_symbols[en.a] == LOCAL_SYMBOL_BASE + err_local_id {
-				return true
-			}
-		}
-		return false
-	}
-	if n.kind == .Stmt_Block {
-		cur := n.a
-
-		for cur != parser.NO_NODE {
-			if stmt_or_block_diverges(p, file_index, cur, inner_loop_depth, inner_switch_depth, err_local_id, inner_labels) do return true
-			cur = f.ast.nodes[cur].next
-		}
-
-		return false
-	}
-	if n.kind == .Stmt_If {
-		clause := node
-
-		for {
-			cn   := &f.ast.nodes[clause]
-			rest := cn.c if clause == node else cn.next
-			if rest == parser.NO_NODE || !stmt_or_block_diverges(p, file_index, cn.b, inner_loop_depth, inner_switch_depth, err_local_id, inner_labels) do return false
-			if f.ast.nodes[rest].kind != .If_Clause do return stmt_or_block_diverges(p, file_index, rest, inner_loop_depth, inner_switch_depth, err_local_id, inner_labels)
-			clause = rest
-		}
-	}
-	if n.kind == .Stmt_When {
-		taken := f.node_symbols[node]
-		if taken == 1 do return stmt_or_block_diverges(p, file_index, n.b, inner_loop_depth, inner_switch_depth, err_local_id, inner_labels)
-		if taken == 2 {
-			if n.c != parser.NO_NODE do return stmt_or_block_diverges(p, file_index, n.c, inner_loop_depth, inner_switch_depth, err_local_id, inner_labels)
-			return false
-		}
-		cv := eval_const_int(p, file_index, n.a) or_return
-		if cv != 0 do return stmt_or_block_diverges(p, file_index, n.b, inner_loop_depth, inner_switch_depth, err_local_id, inner_labels)
-		if n.c != parser.NO_NODE do return stmt_or_block_diverges(p, file_index, n.c, inner_loop_depth, inner_switch_depth, err_local_id, inner_labels)
-		return false
-	}
-	if n.kind == .Stmt_Comptime_For || n.kind == .Stmt_Insert {
-		enc := f.node_symbols[node]
-		if enc == 0 do return false
-		gen_fi := File_Id(enc - 1)
-		return stmt_or_block_diverges(p, gen_fi, p.files[gen_fi].ast.root, inner_loop_depth, inner_switch_depth, err_local_id, inner_labels)
-	}
-	if n.kind == .Stmt_For {
-		// Infinite loop `for { ... }` diverges unless a break targets it.
-		return n.b == parser.NO_NODE && !stmt_can_break_target(p, file_index, n.d, 0, "")
-	}
-	if n.kind == .Stmt_Switch {
-		has_default := false
-		c := n.b
-
-		for c != parser.NO_NODE {
-			cn := f.ast.nodes[c]
-			if cn.a == parser.NO_NODE do has_default = true
-			case_diverges := false
-			s := cn.b
-
-			for s != parser.NO_NODE {
-				sn := f.ast.nodes[s]
-				if sn.kind == .Stmt_Fallthrough {
-					case_diverges = cn.next != parser.NO_NODE
-					break
-				}
-				if stmt_or_block_diverges(p, file_index, s, inner_loop_depth, inner_switch_depth + 1, err_local_id, inner_labels) {
-					case_diverges = true
-					break
-				}
-				s = sn.next
-			}
-
-			if !case_diverges do return false
-			c = cn.next
-		}
-
-		if has_default do return true
-		if (n.flags & parser.NODE_FLAG_PARTIAL) == 0 && n.a != parser.NO_NODE {
-			if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0 do return true
-			st := f.node_types[n.a]
-			if st != TYPE_INVALID {
-				sk := p.types[type_unwrap_distinct(p, st)].kind
-				if sk == .Enum || sk == .Bool || sk == .Union do return true
-			}
-		}
-		return false
-	}
-	if n.kind == .Stmt_Push_Context do return stmt_or_block_diverges(p, file_index, n.b, inner_loop_depth, inner_switch_depth, err_local_id, inner_labels)
-	if n.kind == .Stmt_Labeled {
-		label := node_tok_text(p, file_index, n.token)
-		if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Stmt_For && f.ast.nodes[n.a].b == parser.NO_NODE {
-			return !stmt_can_break_target(p, file_index, f.ast.nodes[n.a].d, 0, label)
-		}
-		next_labels: [16]string
-		count := len(inner_labels)
-		if count < 15 {
-			for idx in 0..<count do next_labels[idx] = inner_labels[idx]
-
-			next_labels[count] = label
-			return stmt_or_block_diverges(p, file_index, n.a, inner_loop_depth, inner_switch_depth, err_local_id, next_labels[:count + 1])
-		}
-		return stmt_or_block_diverges(p, file_index, n.a, inner_loop_depth, inner_switch_depth, err_local_id, inner_labels)
-	}
-	return false
-}
 // Lexical scope node forming a tree for hygienic `#expand` and first-class `Scope` lookups.
 Lexical_Scope :: struct {
-	parent:       Scope_Id, // enclosing Lexical_Scope index (NO_SCOPE = module root)
+	constants:    ^Captured_Constant,
+	parent:       Scope_Id, // Name lookup stops at the module root.
+	enclosing:    Scope_Id, // Scope to restore on exit, even across a lexical root.
 	file\ _index: File_Id, // file where this scope lives
 	module_index: Module_Id, // module where this scope lives
 }
@@ -348,19 +70,22 @@ Lexical_Scope :: struct {
 // Local scope tracking during procedure body checking.
 Scope_Binding :: struct {
 	name:     string,
-	local_id: u32,
+	order:    u64,
+	local_id: u32, // NO_INDEX_U32 for a scope parameter
 	depth:    u32,
 	scope_id: Scope_Id,
 	is_scope_param: bool,
 	// `BINDING_UNREAD` and `BINDING_PENDING`. The lookup has the binding in hand, so a read costs a test of this byte,
 	// where a mark in `Local_Info` cost a load of the local at each lookup; only a byte that is not 0 costs more.
 	marks: u8,
-	// A one-based index leaves zero for an empty bucket.
-	prev_in_bucket: u16,
 	bound_scope_id: Scope_Id,
-	// The pending writes of the variable, with `BINDING_PENDING` (src/checker/flow.fm): the last 4 bytes of the record,
-	// which were padding.
+	last_loop_read: u32,
+	// A one-based index leaves zero for an empty bucket.
+	prev_in_bucket: u32,
+	// The pending writes of the variable, with `BINDING_PENDING` (src/checker/flow.fm).
 	value: u32,
+	// Input of the innermost target whose address is being checked ahead of its sources.
+	target_input: u32,
 }
 
 // A variable that no expression has read yet (`body_add_variable`). The first read clears it; the pop of its scope
@@ -368,21 +93,26 @@ Scope_Binding :: struct {
 BINDING_UNREAD :: u8(1 << 0)
 // A write of the variable can be pending (src/checker/flow.fm): its next read reads it.
 BINDING_PENDING :: u8(1 << 1)
-// A `defer` reads the variable, after any write of it: the walk of the writes follows it no more.
+// Writes to this binding do not produce new A0002 candidates.
 BINDING_UNTRACKED :: u8(1 << 2)
 // The next read of the variable tells the walk of the writes, which marks it untracked in a `defer`.
 BINDING_PROBE :: u8(1 << 3)
 // A mark of the walk of the writes while it reads the journal, cleared before any read (`flow_snapshot`).
 BINDING_SEEN :: u8(1 << 4)
+// A committed use updates the pattern local so it outlives the guard scope.
+BINDING_PATTERN :: u8(1 << 5)
 
 Local_Const :: struct {
-	name:        string,
-	comptime_id: u32,
-	type\   _id: Type_Id,
-	depth:       u32,
-	proc_sym:    u32,
-	scope_id:    Scope_Id,
-	is_load:     bool,
+	name:         string,
+	order:        u64,
+	comptime_id:  u32,
+	type\   _id:  Type_Id,
+	depth:        u32,
+	proc_sym:     u32,
+	scope_id:     Scope_Id,
+	is_load:      bool,
+	deferred_run: u32 = parser.NO_NODE,
+	deferred_file: File_Id = NO_FILE,
 	// A constant with a value is also in the list of the program (`p.local_consts`), which `eval_const_int` reads;
 	// an alias, a `#bake_arguments` or a procedure literal is not. The end of its scope removes it from that list only
 	// when it is there, so it never removes a constant of an outer scope.
@@ -392,7 +122,7 @@ Local_Const :: struct {
 EXPAND_MAX_DEPTH :: u32(64)
 BODY_INLINE_BINDINGS :: 512
 BODY_INLINE_LEX_SCOPES :: 512
-BODY_INLINE_SCOPE_IDS :: 128
+BODY_ROOT_SCOPE :: Scope_Id(1)
 BODY_MAX_SCOPE_CTX :: 64
 ENUM_SWITCH_MAX_VARIANTS :: 256
 
@@ -402,8 +132,28 @@ Threaded_Switch_Context :: struct {
 	subject_type: Type_Id,
 }
 
+Case_Jump_Kind :: enum { None, Statement, Expression }
+
+Case_Jump_Site :: struct {
+	file:  File_Id,
+	token: u32,
+}
+
+Case_Jump_Target :: struct {
+	kind:  Case_Jump_Kind,
+	owner: ^Body_Checker,
+	jumps: ^collections.Stack(Case_Jump_Site),
+}
+
 body_local_const_room :: proc(bc: ^Body_Checker, token: u32, count := 1) -> bool {
 	return body_entry_room(bc, token, &bc.local_consts, bc.local_const_count, &bc.local_const_owner, count)
+}
+
+body_push_constant :: proc(bc: ^Body_Checker, constant: Local_Const) {
+	entry := constant
+	if entry.order == 0 do entry.order = next_local_binding_order(bc.program)
+	bc.local_consts[bc.local_const_count] = entry
+	bc.local_const_count += 1
 }
 
 body_constant_value_room :: proc(bc: ^Body_Checker, token: u32) -> bool {
@@ -456,7 +206,7 @@ body_scope_ctx_push :: proc(bc: ^Body_Checker, token: u32) -> bool #no_bounds_ch
 // A probe copies the checker by value. Its first write must detach even when the original has spare capacity.
 body_entry_room :: proc(bc: ^Body_Checker, token: u32, entries: ^[] $Entry, used: u32, owner: ^^Body_Checker, count := 1) -> bool {
 	if count == 0 do return true
-	if !binding_room(bc.program, bc.file_index, token, entries, used, count, owner^ != bc) do return false
+	if !binding_room(bc.program, bc.file_index, token, entries, used, count, owner^ != bc, bc) do return false
 	owner^ = bc
 	return true
 }
@@ -495,18 +245,28 @@ Call_Target :: struct {
 	node: u32,
 }
 
+Assignment_Target :: struct {
+	site:    Call_Target,
+	binding: u32,
+}
+
 Body_Scope_Storage :: struct {
 	bindings:   [BODY_INLINE_BINDINGS]Scope_Binding,
-	hash_heads: [BODY_HASH_BUCKETS]u16,
+	hash_heads: [BODY_HASH_BUCKETS]u32,
 	scopes:     [BODY_INLINE_LEX_SCOPES]Lexical_Scope,
-	scope_ids:  [BODY_INLINE_SCOPE_IDS]Scope_Id,
 }
 
 Body_Checker :: struct {
 	program:        ^Program,
 	repeated_call:  Repeated_Call,
 	argument_calls: ^Argument_Calls,
-	infer_call_result:         bool,
+	infer_call_result:    bool,
+	ordered_operand_type: ^Operand_Type_Query,
+	numeric_path:         Numeric_Path,
+	numeric_peers:        collections.Stack(Numeric_Peer),
+	numeric_scope:        ^Numeric_Peer_Scope,
+	ordered_nominals:     ^collections.Map(Local_Type_Site, Type_Id),
+	inquiry_run_initializer:   u32,
 	constant_probe\  _operand: u32,
 	constant_global\ _operand: bool,
 	file\ _index:    File_Id,
@@ -514,13 +274,14 @@ Body_Checker :: struct {
 	proc_symbol:     u32,
 	proc_type:       Type_Id,
 	default_returns: Default_Returns,
-	default_field_request:        ^u32,
+	default_field_request:        ^Default_Use,
 	reported_dependency_failures: u32,
 	borrowed_initializer_errors:  u32,
-	probe_failed_binding:         bool,
-	in_expand_default:     bool,
-	infer_lambda_result:   bool,
-	lambda_base_case:      u32,
+	literal_probe:       bool,
+	run_argument:        ^Run_Argument_Probe,
+	in_expand_default:   bool,
+	infer_lambda_result: bool,
+	lambda_base_case:    u32,
 	lambda_recursive_type: Type_Id,
 	in_yield_block:        bool,
 	// The declaration whose code the checker reads: the procedure of the body, or the variable, the constant or the
@@ -535,36 +296,39 @@ Body_Checker :: struct {
 	scope_count:      u32,
 	// Small scopes need no hash index. Activation initializes the buckets before the first lookup.
 	local_hash_active: bool,
-	// The lexical scopes, and the stack of the scopes that enclose the current one. The first ones live in the record;
-	// past them, all move to the arena of the program (`body_lex_scope_add`, `body_scope_id_push`), so a long body or a
-	// deep nest keeps each scope. Read them through `body_lex_scopes` and `body_scope_ids`.
-	spilled_lex_scopes:   [^]Lexical_Scope,
-	lex_scope_capacity:   u32,
-	lex_scope_count:      u32,
-	current_scope:        Scope_Id,
-	spilled_scope_ids:    [^]Scope_Id,
-	scope_id_capacity:    u32,
-	scope_id_stack_count: u32,
-	local_consts:         []Local_Const,
-	local_const_owner:    ^Body_Checker,
-	local_const_count:    u32,
-	// A local constant takes the name of a builtin type: a call of that name looks it up before it converts.
-	local_builtin_type_name: bool,
-	local_type_depths:       []u32,
-	local_type_owner:        ^Body_Checker,
-	local_type_count:        u32,
-	comptime_for_binds:      []Comptime_For_Binding,
-	comptime_for_owner:      ^Body_Checker,
-	comptime_for_count:      u32,
-	scope_depth: u32,
+	// A probe can borrow spilled scopes. It appends after the caller's live records,
+	// even when its active scope is an earlier record.
+	spilled_lex_scopes: [^]Lexical_Scope,
+	lex_scope_capacity: u32,
+	lex_scope_count:    u32,
+	current_scope:      Scope_Id,
+	constant_prefix:    ^Captured_Constant,
+	local_consts:       []Local_Const,
+	local_const_owner:  ^Body_Checker,
+	local_const_count:  u32,
+	local_type_depths:  []u32,
+	local_type_owner:   ^Body_Checker,
+	local_type_count:   u32,
+	comptime_for_binds: []Comptime_For_Binding,
+	comptime_for_owner: ^Body_Checker,
+	comptime_for_count: u32,
+	scope_depth:        u32,
 	// The loops and the switches around the statement, as `break` leaves either; `switch_depth` counts the switches
 	// alone, so a `continue` needs `loop_depth > switch_depth`.
-	loop\ _depth:    u32,
-	switch_depth:    u32,
-	threaded_switch: Threaded_Switch_Context,
-	expand_depth:    u32,
-	iterator:        ^Iterator_Expansion,
-	defer_depth:     u32,
+	loop\ _depth:     u32,
+	switch_depth:     u32,
+	threaded_switch:  Threaded_Switch_Context,
+	case_jump_target: Case_Jump_Target,
+	closure_owner:    ^Body_Checker,
+	closure_switch:   ^Closure_Switch,
+	closure_sequence: ^Closure_Sequence,
+	closure_dead:     bool,
+	closure_defer:    ^Closure_Defer,
+	closure_defer_recording: ^Closure_Defer_Recording,
+	closure_return: Closure_Return_Target,
+	expand_depth:   u32,
+	iterator:       ^Iterator_Expansion,
+	defer_depth:    u32,
 	push_context_depth: u32,
 	// The scope depth of each `context = value` in force. The first `BODY_MAX_SCOPE_CTX` live in the record; past them,
 	// all move to `scope_ctx_spilled` in the arena of the program. Read them through `body_scope_ctx_depths`.
@@ -580,20 +344,34 @@ Body_Checker :: struct {
 	// may not (`check_expr`).
 	statement_call: u32,
 	// A procedure value needs its selected callee, even when the arguments are unevaluated.
-	procedure_value_call: Call_Target,
+	procedure_value_call:      Call_Target,
+	procedure_value_signature: bool,
 	// The callee of the call that the checker reads: the name of a builtin is an operand only there, as a builtin gives
 	// no value of its own (`check_builtin_name`).
 	callee: Call_Target,
 	saw_context_read:    bool,
 	has_hygienic_scopes: bool,
-	in_modify_block:     bool,
-	in_pure_proc:        bool,
-	unevaluated_operand: bool,
-	length\    _operand: bool,
-	constant_check:      Constant_Check,
-	frame_input:         Frame_Input,
-	// The name that `check_expr` checks is the target of an assignment, which writes its variable and reads nothing.
-	assignment_target: bool,
+	modify_inputs:       ^Modify_Inputs,
+	in_note:      bool,
+	in_pure_proc: bool,
+	unevaluated_operand:  bool,
+	probe_constant_input: bool,
+	type_inquiry:         bool,
+	ordered_default:      ^Ordered_Default_Check,
+	// A nested fold must distinguish its own unavailable inputs from earlier ones.
+	deferred_reads:        u32,
+	value_key_input:       ^Run_Argument_Key,
+	length\    _operand:   bool,
+	where\ _predicate:     bool,
+	partial_predicate:     bool,
+	predicate_key_pending: bool,
+	predicate_reads_runtime: bool,
+	where_runs:        ^Where_Run,
+	constant_check:    Constant_Check,
+	skipped_choice:    ^Skipped_Choice,
+	computed_locals:   ^Computed_Locals,
+	frame_input:       Frame_Input,
+	assignment_target: Assignment_Target,
 	operator_place:    Operator_Place,
 	// The variables of the body that the pop of their scope found unread: the pass of the warnings reads the body only
 	// when there are some (`SYMBOL_MARK_UNREAD_VARIABLE`).
@@ -601,18 +379,27 @@ Body_Checker :: struct {
 	// The module of the body gets warnings: its variables carry the marks of the warnings (`variable_marks`).
 	warnings:       bool,
 	variable_marks: u8,
+	// Provisional checks cannot use borrowed pattern bindings, even in nested explicit queries.
+	pattern_bounds:         Local_Bounds,
 	quality_shadowed_local: bool,
 	// The walk of the writes of the body (src/checker/flow.fm).
 	flow: Body_Flow,
-	closure_branches: ^Closure_Branches,
-	closure_loop:     ^Closure_Loop,
-	saw_capture:      bool,
-	closure_journal:  collections.Stack(Closure_Change),
-	closure_storage:  collections.Map(u32, ^Closure_Copy),
+	closure_branches:   ^Closure_Branches,
+	closure_loop:       ^Closure_Loop,
+	closure_depth_base: u32,
+	closure_iteration:  ^Closure_Iteration_State,
+	saw_capture:        bool,
+	closure_journal:    collections.Stack(Closure_Change),
+	closure_storage:    collections.Map(u32, ^Closure_Copy),
+	closure_frame:      ^Closure_Frame,
+	closure_run:        ^Closure_Run,
+	closure_scratch:    ^memory.Growing_Arena,
+	closure_values:     collections.Map(u64, Closure_Value),
+	closure_snapshots:  collections.Map(Closure_Snapshot_Key, Closure_Value),
+	closure_targets:    collections.Map(u64, Closure_Target),
 	// The argument of `windows.available` is checked: a name of a weak import there is no use (`import_reference`).
-	in_import_available:  bool,
-	parallel_depth:       u32,
-	parallel_local_floor: u32,
+	in_import_available: bool,
+	parallel_loop:       ^Parallel_Loop,
 	// The procedure of the body has no context (`"c"`, `"contextless"`, `"win64"`): each call tests it first, so a body
 	// of the default form pays one test (`callee_needs_context`).
 	context_absent: bool,
@@ -620,8 +407,9 @@ Body_Checker :: struct {
 	// intrinsic under one needs no other proof (`check_x86_scope`). Statements that `#insert` writes are checked here
 	// too, so they keep the `#if` around the insert.
 	amd64_scope_depth: u32,
-	// The operators of chains that wait for their left operand (`check_expr`): one list for the body, in the arena of
-	// the program, which each chain uses above the levels of the chains that hold it.
+	// A borrowed body owns its expression stacks and writable bindings in this arena.
+	probe_work: ^memory.Growing_Arena,
+	// Each operator chain uses the list above the pending levels of its caller.
 	check_levels: collections.Stack(Check_Level),
 	// The compound literals of those chains, with the element of each one in check.
 	compound_states: collections.Stack(Compound_State),
@@ -640,6 +428,9 @@ Body_Checker :: struct {
 	untyped_answer_node: u32,
 	untyped_answer_file: File_Id,
 	untyped_answer:      Untyped_Answer,
+	constant_truth_node: u32,
+	constant_truth_file: File_Id,
+	constant_truth:      Completion_Truth,
 	// The operands of operators and literals that `check_expr` checks by recursion now (`CHECK_RECURSION_DEPTH`).
 	chain_depth: u32,
 	// Nesting depth inside `Expr_Switch` arm expressions (allows all-diverging nested switches).
@@ -648,6 +439,17 @@ Body_Checker :: struct {
 }
 
 #assert(offset_of(Body_Checker, storage) + size_of(Body_Scope_Storage) == size_of(Body_Checker))
+
+// A caller that owns a temporary checker also owns both pending expression walks.
+@(private)
+body_expression_stacks :: proc(body: ^Body_Checker, work: ^memory.Growing_Arena) {
+	allocator        := memory.growing_arena_allocator(work)
+	body.check_levels = {.allocator}
+	body.compound_states = {.allocator}
+	body.numeric_path    = {}
+	body.numeric_peers   = {.allocator}
+	body.numeric_scope   = nil
+}
 
 body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File_Id, module_index: Module_Id, proc_symbol: u32 = 0, proc_type: Type_Id = TYPE_INVALID) {
 	// Only the counted entries of the inline scope storage can be read.
@@ -663,78 +465,28 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.proc_type     = proc_type
 	bc.current_scope = NO_SCOPE
 	stacks := memory.arena_allocator(program.arena)
-	bc.check_levels.allocator    = stacks
-	bc.closure_journal.allocator = stacks
-	bc.closure_storage.allocator = stacks
-	bc.compound_states.allocator = stacks
+	bc.check_levels.allocator  = stacks
+	bc.numeric_peers.allocator = stacks
+	bc.closure_owner = bc
+	bc.closure_journal.allocator   = stacks
+	bc.closure_storage.allocator   = stacks
+	bc.closure_values.allocator    = stacks
+	bc.closure_snapshots.allocator = stacks
+	bc.compound_states.allocator   = stacks
 	bc.labels.allocator    = stacks
 	bc.untyped_answer_node = parser.NO_NODE
+	bc.flow.last_target    = FLOW_NO_BINDING
 	bc.flow.reachable      = true
 	bc.chain_depth         = CHECK_RECURSION_DEPTH if program.list_walks else 0
 	bc.statement_call      = parser.NO_NODE
-	bc.procedure_value_call = {file = NO_FILE, node = parser.NO_NODE}
+	bc.inquiry_run_initializer = parser.NO_NODE
+	bc.procedure_value_call    = {file = NO_FILE, node = parser.NO_NODE}
 	bc.callee         = {file = NO_FILE, node = parser.NO_NODE}
 	bc.context_absent = proc_symbol != 0 && proc_symbol < program.symbol_count && !abi_has_context(program, program.symbols[proc_symbol].abi_id)
 	if proc_symbol != 0 && proc_symbol < program.symbol_count && program.symbols[proc_symbol].is_pure {
 		bc.in_pure_proc = true
 	} else if proc_type != TYPE_INVALID && u32(proc_type) < program.type_count && program.types[proc_type].is_pure {
 		bc.in_pure_proc = true
-	}
-}
-
-check_parallel_lhs_write :: proc(bc: ^Body_Checker, lhs_node: u32) {
-	if bc.parallel_depth == 0 || lhs_node == parser.NO_NODE do return
-	p   := bc.program
-	f   := p.files[bc.file_index]
-	cur := lhs_node
-
-	for cur != parser.NO_NODE {
-		cn := f.ast.nodes[cur]
-		if cn.kind == .Expr_Selector && cn.a != parser.NO_NODE && f.node_types[cn.a] != TYPE_INVALID {
-			cur = cn.a
-			continue
-		}
-		if cn.kind == .Expr_Type_Assert && (cn.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0 && cn.a != parser.NO_NODE {
-			cur = cn.a
-			continue
-		}
-		break
-	}
-
-	if cur == parser.NO_NODE do return
-	cn := f.ast.nodes[cur]
-	if cn.kind == .Expr_Ident {
-		if node_tok_text(p, bc.file_index, cn.token) == "_" do return
-		sym := f.node_symbols[cur]
-		if sym >= LOCAL_SYMBOL_BASE {
-			lid := sym - LOCAL_SYMBOL_BASE
-			if lid < bc.parallel_local_floor || p.locals[lid].static_symbol != 0 {
-				program_error(p, bc.file_index, cn.token, "for #parallel cannot mutate outer variable", "E5005")
-			}
-		} else if sym > 0 && sym < p.symbol_count && p.symbols[sym].kind == .Global {
-			program_error(p, bc.file_index, cn.token, "for #parallel cannot mutate outer variable", "E5005")
-		}
-	} else if cn.kind == .Expr_Selector && cn.a != parser.NO_NODE && f.node_types[cn.a] == TYPE_INVALID {
-		sym := f.node_symbols[cur]
-		if sym > 0 && sym < p.symbol_count && p.symbols[sym].kind == .Global {
-			program_error(p, bc.file_index, cn.token, "for #parallel cannot mutate outer variable", "E5005")
-		}
-	} else if cn.kind == .Expr_Index {
-		base := cn.a
-
-		for base != parser.NO_NODE && f.ast.nodes[base].kind == .Expr_Index {
-			base = f.ast.nodes[base].a
-		}
-
-		if base != parser.NO_NODE {
-			bn := f.ast.nodes[base]
-			if bn.kind == .Expr_Ident || (bn.kind == .Expr_Selector && bn.a != parser.NO_NODE && f.node_types[bn.a] == TYPE_INVALID) {
-				bsym := f.node_symbols[base]
-				if bsym > 0 && bsym < p.symbol_count && p.symbols[bsym].kind == .Global {
-					program_error(p, bc.file_index, cn.token, "for #parallel cannot mutate outer variable", "E5005")
-				}
-			}
-		}
 	}
 }
 
@@ -753,13 +505,13 @@ body_ensure_root_scope :: proc(bc: ^Body_Checker) {
 	if bc.lex_scope_count == 0 {
 		scopes   := body_lex_scopes(bc)
 		scopes[0] = Lexical_Scope {}
-		scopes[1] = Lexical_Scope {
+		scopes[BODY_ROOT_SCOPE] = Lexical_Scope {
 			parent       = NO_SCOPE,
 			file_index   = bc.file_index,
 			module_index = bc.module_index,
 		}
 		bc.lex_scope_count = 2
-		bc.current_scope   = Scope_Id(1)
+		bc.current_scope   = BODY_ROOT_SCOPE
 	}
 }
 
@@ -768,133 +520,62 @@ body_lex_scopes :: proc(bc: ^Body_Checker) -> [^]Lexical_Scope #no_bounds_check 
 	return ([^]Lexical_Scope)(&bc.storage.scopes[0])
 }
 
-body_scope_ids :: proc(bc: ^Body_Checker) -> [^]Scope_Id #no_bounds_check {
-	if bc.spilled_scope_ids != nil do return bc.spilled_scope_ids
-	return ([^]Scope_Id)(&bc.storage.scope_ids[0])
-}
-
-// Adds a lexical scope. Past the scopes of the record, all move to the arena of the program.
-body_lex_scope_add :: proc(bc: ^Body_Checker, scope: Lexical_Scope) -> (id: Scope_Id, ok: bool) #no_bounds_check {
-	if bc.spilled_lex_scopes == nil && bc.lex_scope_count < BODY_INLINE_LEX_SCOPES {
-		bc.storage.scopes[bc.lex_scope_count] = scope
-		bc.lex_scope_count += 1
-		return Scope_Id(bc.lex_scope_count - 1), true
-	}
-	if bc.spilled_lex_scopes == nil || bc.lex_scope_count == bc.lex_scope_capacity {
-		capacity       := bc.lex_scope_capacity * 2 if bc.spilled_lex_scopes != nil else u32(BODY_INLINE_LEX_SCOPES * 2)
+@(private)
+body_enter_lexical_scope :: proc(bc: ^Body_Checker, parent: Scope_Id, file: File_Id, module: Module_Id) -> (Scope_Id, bool) #no_bounds_check {
+	if bc.program.table_full || bc.program.parallel_abort do return NO_SCOPE, false
+	body_ensure_root_scope(bc)
+	count    := bc.lex_scope_count
+	capacity := bc.lex_scope_capacity if bc.spilled_lex_scopes != nil else u32(BODY_INLINE_LEX_SCOPES)
+	scopes   := body_lex_scopes(bc)
+	if count == capacity {
+		if capacity > max(u32) / 2 {
+			storage_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
+			return NO_SCOPE, false
+		}
+		capacity       *= 2
 		raw, allocated := memory.arena_allocate_bytes_uninitialized(bc.program.arena, int(capacity) * size_of(Lexical_Scope), align_of(Lexical_Scope))
 		if !allocated {
 			storage_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
 			return NO_SCOPE, false
 		}
 		grown := ([^]Lexical_Scope)(raw_data(raw))
-		old   := body_lex_scopes(bc)
-
-		for index in u32(0)..<bc.lex_scope_count do grown[index] = old[index]
-
+		copy(grown[:count], scopes[:count])
+		scopes = grown
 		bc.spilled_lex_scopes = grown
 		bc.lex_scope_capacity = capacity
 	}
-	bc.spilled_lex_scopes[bc.lex_scope_count] = scope
-	bc.lex_scope_count += 1
-	return Scope_Id(bc.lex_scope_count - 1), true
+	scopes[count]      = {.parent, enclosing = bc.current_scope, file_index = file, module_index = module}
+	bc.lex_scope_count = count + 1
+	bc.current_scope   = Scope_Id(count)
+	bc.scope_depth    += 1
+	return bc.current_scope, true
 }
 
-// Saves the scope that a new scope encloses. Past the entries of the record, all move to the arena of the program.
-body_scope_id_push :: proc(bc: ^Body_Checker, scope: Scope_Id) #no_bounds_check {
-	if bc.spilled_scope_ids == nil && bc.scope_id_stack_count < BODY_INLINE_SCOPE_IDS {
-		bc.storage.scope_ids[bc.scope_id_stack_count] = scope
-		bc.scope_id_stack_count += 1
-		return
-	}
-	if bc.spilled_scope_ids == nil || bc.scope_id_stack_count == bc.scope_id_capacity {
-		capacity       := bc.scope_id_capacity * 2 if bc.spilled_scope_ids != nil else u32(BODY_INLINE_SCOPE_IDS * 2)
-		raw, allocated := memory.arena_allocate_bytes_uninitialized(bc.program.arena, int(capacity) * size_of(Scope_Id), align_of(Scope_Id))
-		if !allocated {
-			storage_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
-			return
-		}
-		grown := ([^]Scope_Id)(raw_data(raw))
-		old   := body_scope_ids(bc)
-
-		for index in u32(0)..<bc.scope_id_stack_count do grown[index] = old[index]
-
-		bc.spilled_scope_ids = grown
-		bc.scope_id_capacity = capacity
-	}
-	bc.spilled_scope_ids[bc.scope_id_stack_count] = scope
-	bc.scope_id_stack_count += 1
-}
-
-body_push_scope :: proc(bc: ^Body_Checker) {
-	body_ensure_root_scope(bc)
-	prev_scope := bc.current_scope
-	body_scope_id_push(bc, prev_scope)
-	bc.scope_depth += 1
+body_push_scope :: proc(bc: ^Body_Checker) -> bool {
 	// Share the root scope between procedure parameters (depth 0) and top-level body statements (depth 1).
-	// Nested blocks, ifs, loops, switches, and blocks inside #expand (depth >= 2) create child scopes.
-	if bc.scope_depth >= 2 {
-		if sid, added := body_lex_scope_add(bc, Lexical_Scope { parent = prev_scope, file_index = bc.file_index, module_index = bc.module_index }); added {
-			bc.current_scope = sid
-		}
+	if bc.scope_depth == 0 {
+		if bc.program.table_full || bc.program.parallel_abort do return false
+		body_ensure_root_scope(bc)
+		bc.scope_depth = 1
+		return true
 	}
+	_, entered := body_enter_lexical_scope(bc, bc.current_scope, bc.file_index, bc.module_index)
+	return entered
 }
 
-body_push_macro_scope :: proc(bc: ^Body_Checker, macro_file: File_Id, macro_module: Module_Id) -> Scope_Id {
-	body_ensure_root_scope(bc)
-	prev_scope := bc.current_scope
-	body_scope_id_push(bc, prev_scope)
-	bc.scope_depth += 1
-	sid := prev_scope
-	// Hygienic: parent is NO_SCOPE (macro's module root), never caller_scope.
-	if added_id, added := body_lex_scope_add(bc, Lexical_Scope { parent = NO_SCOPE, file_index = macro_file, module_index = macro_module }); added {
-		sid = added_id
-		bc.current_scope = sid
-	}
-	return sid
+body_push_macro_scope :: proc(bc: ^Body_Checker, macro_file: File_Id, macro_module: Module_Id) -> (Scope_Id, bool) {
+	return body_enter_lexical_scope(bc, NO_SCOPE, macro_file, macro_module)
 }
 
-// Checks the target of an assignment: a name that it writes is no read of its variable, for the warning of a variable
-// that nothing reads (src/md/features/diagnostics.md, "Warnings").
-check_assignment_target :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, single := false, statement := u32(0)) -> Type_Id {
+body_alloc_local_only :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false, declaration := false) -> (u32, bool) {
 	p := bc.program
-	f := p.files[bc.file_index]
-	bc.assignment_target = f.ast.nodes[node].kind == .Expr_Ident
-	previous := bc.operator_place
-	if p.operators != nil do bc.operator_place = { file = bc.file_index, root = node, .statement }
-	result := check_expr(bc, node, expected)
-	bc.operator_place    = previous
-	bc.assignment_target = false
-	if result == TYPE_INVALID do return result
-	target := &f.ast.nodes[node]
-	symbol := f.node_symbols[node]
-	// A type name has no storage. A variable of type typeid has its own binding.
-	if node_sym_is_type(symbol) && (target.kind == .Expr_Ident || target.kind == .Expr_Selector) {
-		program_error_named(p, bc.file_index, target.token, "cannot assign to the type ", node_tok_text(p, bc.file_index, target.token), "", "E5011")
-		f.node_types[node] = TYPE_INVALID
-		return TYPE_INVALID
-	}
-	qualified := target.kind == .Expr_Selector && target.a != parser.NO_NODE && f.node_types[target.a] == TYPE_INVALID
-	if (target.kind == .Expr_Ident || qualified) && symbol > 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Proc {
-		program_error_named(p, bc.file_index, target.token, "cannot assign to the procedure ", p.symbols[symbol].name, "", "E5011")
-	}
-	// A single assignment checks parameters and bulk slice writes after checking the target.
-	if !single && target.kind == .Expr_Ident && symbol >= LOCAL_SYMBOL_BASE {
-		wlid := symbol - LOCAL_SYMBOL_BASE
-		if p.locals[wlid].is_readonly {
-			tok := f.ast.nodes[node].token
-			program_error_named(p, bc.file_index, tok, "cannot assign to the read-only binding ", node_tok_text(p, bc.file_index, tok), "", "E5011")
-		}
-	}
-	return result
-}
-
-body_alloc_local_only :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false) -> (u32, bool) {
-	p        := bc.program
+	if p.table_full || p.parallel_abort do return 0, false
 	concrete := type_default_concrete(p, tid)
 	ensure_type_layout(p, concrete)
 
-	lid := local_add(p) or_return
+	lid: u32
+	if declaration do lid = ordered_variable_slot(bc) or_return
+	else do lid = local_add(p) or_return
 	p.locals[lid] = Local_Info {
 		.name,
 		type_id = concrete,
@@ -905,29 +586,13 @@ body_alloc_local_only :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_
 	return lid, true
 }
 
-// Adds the variable that the target `node` of an assignment names to the `written` ones: the binding that the check of
-// the name found, or none for a target that is no variable of the body. Past four, the walk of the writes stops.
-flow_assigned :: proc(bc: ^Body_Checker, node: u32, written: ^[4]u32, count: ^int) {
-	if !bc.flow.on do return
-	if count^ == len(written) {
-		flow_stop(bc)
-		return
-	}
-	f := bc.program.files[bc.file_index]
-	written[count^] = flow_binding_of(bc, f.node_symbols[node]) if f.ast.nodes[node].kind == .Expr_Ident else FLOW_NO_BINDING
-	count^         += 1
-}
-
 // Reports whether `node` has a direct memory address (mirrors codegen `is_lvalue`).
 expr_is_lvalue :: proc(p: ^Program, file_index: File_Id, node: u32, variable_only := false) -> bool {
 	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Insert {
-		enc := f.node_symbols[node]
-		if enc == 0 do return false
-		gen_fi   := File_Id(enc - 1)
-		gen_expr := p.files[gen_fi].ast.nodes[p.files[gen_fi].ast.root].a
-		return expr_is_lvalue(p, gen_fi, gen_expr, variable_only)
+		generated, expression, inserted := inserted_expression(p, file_index, node)
+		return inserted && expr_is_lvalue(p, generated, expression, variable_only)
 	}
 	if n.kind == .Expr_Context do return true
 	if n.kind == .Expr_Ident {
@@ -992,29 +657,52 @@ body_declare_failed_names :: proc(bc: ^Body_Checker, first_name: u32) {
 // Declares the local constant `name` with the invalid type, after an error of its value: a use of it gives no second
 // error, "undeclared identifier", as `body_declare_failed_names` does for a variable. It has no value, so it is not in
 // the list of the program that `eval_const_int` reads.
-body_declare_failed_constant :: proc(bc: ^Body_Checker, name: string, token: u32) {
+body_declare_failed_constant :: proc(bc: ^Body_Checker, name: string, token: u32, initializer := parser.NO_NODE) {
+	if initializer != parser.NO_NODE && ordered_initializer_pending(ordered_operand_request(bc, initializer), initializer) {
+		body_declare_constant_without_value(bc, name, token, TYPE_INVALID, initializer)
+		return
+	}
 	body_declare_constant_without_value(bc, name, token, TYPE_INVALID)
 }
 
 @(private = "file")
-body_declare_constant_without_value :: proc(bc: ^Body_Checker, name: string, token: u32, type: Type_Id) {
-	if !body_local_const_room(bc, token) do return
-	bc.local_consts[bc.local_const_count] = Local_Const {
-		.name,
-		type_id  = type,
-		depth    = bc.scope_depth,
-		scope_id = bc.current_scope,
-	}
-	bc.local_const_count += 1
+ordered_initializer_pending :: proc(query: ^Operand_Type_Query, initializer: u32) -> bool {
+	return query != nil && query.private_locals != nil && query.private_locals.count > 0 &&
+	query.private_locals.items[query.private_locals.count - 1].initializer == initializer
 }
 
 @(private = "file")
-body_keep_unevaluated_default_constant :: proc(bc: ^Body_Checker, name: string, token, value: u32, type: Type_Id) -> bool {
-	if !bc.in_expand_default || (!bc.unevaluated_operand && !bc.program.checking_probe) do return false
-	file := bc.program.files[bc.file_index]
-	if file.ast.nodes[value].kind != .Expr_Run do return false
+body_declare_constant_without_value :: proc(bc: ^Body_Checker, name: string, token: u32, type: Type_Id, deferred_run := parser.NO_NODE) {
+	if !body_local_const_room(bc, token) do return
+	body_push_constant(bc, {
+			.name,
+			type_id  = type,
+			depth    = bc.scope_depth,
+			scope_id = bc.current_scope,
+			.deferred_run,
+			deferred_file = bc.file_index if deferred_run != parser.NO_NODE else NO_FILE,
+		})
+}
+
+@(private = "file")
+body_keep_unevaluated_constant :: proc(bc: ^Body_Checker, name: string, token, value: u32, type: Type_Id) -> bool {
+	if !explicit_local_probe(bc) && bc.ordered_operand_type == nil && !bc.in_expand_default && bc.skipped_choice == nil && !bc.type_inquiry do return false
+	if !bc.unevaluated_operand && !bc.program.checking_probe do return false
+	file  := bc.program.files[bc.file_index]
+	query := ordered_operand_request(bc, value)
+	if file.ast.nodes[value].kind != .Expr_Run {
+		if !ordered_initializer_pending(query, value) do return false
+		body_declare_constant_without_value(bc, name, token, type, value)
+		return true
+	}
+	if saved_run_value(bc, value) != 0 do return false
+	// A provisional type does not bind the run's conversions or arguments for execution.
 	file.node_symbols[value] = UNEVALUATED_RUN_SYMBOL
-	body_declare_constant_without_value(bc, name, token, type)
+	if query != nil && ordered_key_at(bc, query, value) {
+		request_ordered_key(bc, query, query.replay.key, initializer_type = type)
+		return true
+	}
+	body_declare_constant_without_value(bc, name, token, type, value)
 	return true
 }
 
@@ -1026,9 +714,27 @@ Jump_Label_Kind :: enum u8 {
 
 // A label of a statement in a body: `break` names a loop or a switch, `continue` a loop.
 Jump_Label :: struct {
-	node: u32,
-	name: string,
-	kind: Jump_Label_Kind,
+	file:   File_Id,
+	node:   u32,
+	name:   string,
+	kind:   Jump_Label_Kind,
+	active: bool,
+}
+
+// A label belongs to its statement, even while nested statements in the header are checked.
+activate_jump_label :: proc(bc: ^Body_Checker, node: u32) {
+	if bc.labels.count == 0 do return
+	label := &bc.labels.items[bc.labels.count - 1]
+	if label.file == bc.file_index && label.node == node do label.active = true
+}
+
+active_jump_label :: proc(bc: ^Body_Checker, name: string) -> ^Jump_Label {
+	for index := bc.labels.count; index > 0; index -= 1 {
+		label := &bc.labels.items[index - 1]
+		if label.active && label.name == name do return label
+	}
+
+	return nil
 }
 
 // The target of `break` or `continue` at `node`, which a loop or a switch around it holds: its label names a loop or a
@@ -1046,9 +752,7 @@ jump_target_check :: proc(bc: ^Body_Checker, node: u32) {
 	}
 	label := node_tok_text(p, bc.file_index, n.a - 1)
 
-	for index := bc.labels.count; index > 0; index -= 1 {
-		item := bc.labels.items[index - 1]
-		if item.name != label do continue
+	if item := active_jump_label(bc, label); item != nil {
 		if item.kind == .Other {
 			program_error_named(p, bc.file_index, n.a - 1, "", label, " labels no loop and no switch: `break` and `continue` leave a loop or a switch", "E5013")
 		} else if is_continue && item.kind != .Loop {
@@ -1061,7 +765,7 @@ jump_target_check :: proc(bc: ^Body_Checker, node: u32) {
 }
 
 // Reports the case value `node` of the type `value_type` unless it has the type of the subject of its switch, as a value
-// of a pattern does (`check_pattern_switch`); a switch with no subject takes conditions (`condition_check`). Before
+// of a pattern does (`check_pattern_tests`); a switch with no subject takes conditions (`condition_check`). Before
 // 2026-12-11 the check read no type of a case of values: `case "x"` of a switch on an `int` stopped the lowering with an
 // internal error, and `case LIMIT` of an integer in a switch with no subject was true when not zero (`formulatool fuzz`,
 // seed 485000120).
@@ -1081,18 +785,23 @@ case_value_check :: proc(bc: ^Body_Checker, has_subject: bool, node: u32, subjec
 // Declares the local constant `name : declared : value_node`: the value is checked against `declared` as an initializer
 // is, then the interpreter gives it as a value of `declared` (src/md/features/language.md, "A constant has one rule").
 // A value of a procedure type is nil or the procedure that it names or that its literal makes.
-body_typed_constant :: proc(bc: ^Body_Checker, name: string, token: u32, value_node: u32, declared: Type_Id) {
-	p := bc.program
-	f := p.files[bc.file_index]
+body_typed_constant :: proc(bc: ^Body_Checker, name: string, declaration, value_node: u32, declared: Type_Id) {
+	p     := bc.program
+	f     := p.files[bc.file_index]
+	token := f.ast.nodes[declaration].token
 	ensure_type_layout(p, declared)
+	if f.ast.nodes[value_node].kind == .Expr_Proc_Lit && p.types[type_unwrap_distinct(p, declared)].kind == .Proc &&
+	ordered_signature_only(bc, value_node) {
+		body_declare_constant_without_value(bc, name, token, declared)
+		return
+	}
 	is_run := f.ast.nodes[value_node].kind == .Expr_Run
 	// A `#run` is checked through its expression, which the check does not run.
-	checked_node  := f.ast.nodes[value_node].a if is_run else value_node
 	errors_before := body_failure_count(bc)
 	locals: Run_Locals
-	value_type := check_run_input(bc, checked_node, declared, &locals) if is_run else check_constant_expression(bc, checked_node, declared)
+	value_type := check_local_constant_input(bc, value_node, declared, &locals)
 	if value_type == TYPE_INVALID || body_failure_count(bc) > errors_before {
-		body_declare_failed_constant(bc, name, token)
+		body_declare_failed_constant(bc, name, token, value_node)
 		return
 	}
 	if !types_assignable(p, declared, value_type) {
@@ -1104,20 +813,20 @@ body_typed_constant :: proc(bc: ^Body_Checker, name: string, token: u32, value_n
 	procedure := f.node_symbols[value_node]
 	if kind == .Proc && !is_run && procedure != 0 && procedure < p.symbol_count && (p.symbols[procedure].kind == .Proc || p.symbols[procedure].kind == .Proc_Group) {
 		if !body_local_const_room(bc, token) do return
-		bc.local_consts[bc.local_const_count] = Local_Const {
-			.name,
-			type_id  = declared,
-			depth    = bc.scope_depth,
-			proc_sym = resolve_symbol_alias(p, procedure),
-			scope_id = bc.current_scope,
-		}
-		bc.local_const_count += 1
+		body_push_constant(bc, {
+				.name,
+				type_id  = declared,
+				depth    = bc.scope_depth,
+				proc_sym = resolve_symbol_alias(p, procedure),
+				scope_id = bc.current_scope,
+			})
 		return
 	}
-	if body_keep_unevaluated_default_constant(bc, name, token, value_node, declared) do return
-	cid, rtid, rok := body_constant_eval(bc, value_node, declared, locals)
+	if body_keep_unevaluated_constant(bc, name, token, value_node, declared) do return
+	cid, rtid, rok := body_constant_eval(bc, value_node, declared, locals, declaration)
 	if !rok {
-		if !is_run && body_failure_count(bc) == errors_before &&
+		// A skipped initializer can return its binding type without a value.
+		if !is_run && rtid == TYPE_INVALID && body_failure_count(bc) == errors_before &&
 		!p.table_full && !p.parallel_abort && !(p.waiting_mode && p.waiting_hit) {
 			if kind == .Proc {
 				program_error_named(p, bc.file_index, error_place_node(value_node), "the value of the constant ", name, " of a procedure type names no procedure", "E5016")
@@ -1128,26 +837,80 @@ body_typed_constant :: proc(bc: ^Body_Checker, name: string, token: u32, value_n
 		if body_failure_count(bc) > errors_before do body_declare_failed_constant(bc, name, token)
 		return
 	}
-	run_value_record(p, bc.proc_symbol, rtid, cid)
+	run_value_record(p, bc, rtid, cid)
 	body_bind_constant(bc, token, name, declared, cid)
 }
 
 // A retry needs a new binding in the new scope, but the explicit #run has already produced its value.
 @(private = "file")
-body_constant_eval :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, locals: Run_Locals) -> (u32, Type_Id, bool) {
+body_constant_eval :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, locals: Run_Locals, declaration := parser.NO_NODE) -> (u32, Type_Id, bool) {
 	p := bc.program
 	f := p.files[bc.file_index]
 	if node == parser.NO_NODE || f.ast.nodes[node].kind != .Expr_Run {
+		if saved := published_local_value(bc, declaration); saved != 0 do return saved, p.comptime_values[saved].type_id, true
 		// Local constants have no module evaluation frame. Keep the checked initializer scope during folding.
 		previous := bc.constant_check
-		if previous == .None do bc.constant_check = .Initializer
+		if previous == .None || previous == .Directive_Condition do bc.constant_check = .Initializer
 		defer bc.constant_check = previous
-		return eval_comptime_run(p, bc.file_index, node, expected, bc, true)
+		inquiry := declaration != parser.NO_NODE && bc.type_inquiry && bc.unevaluated_operand
+		query   := ordered_operand_request(bc, node) if inquiry else nil
+		if query != nil && ordered_key_at(bc, query, node) && !ordered_operand_pending(query.input) {
+			// Check the selected initializer in written order before folding. Its nested runs can have effects.
+			query.input = query.replay^
+			saved      := begin_ordered_execution(bc)
+			defer end_ordered_execution(bc, saved)
+			if check_constant_expression(bc, node, expected) == TYPE_INVALID do return 0, TYPE_INVALID, false
+			value, result, ok := eval_comptime_run(p, bc.file_index, node, expected, bc, true)
+			if ok {
+				f.node_types[node] = result
+				f.node_symbols[declaration] = COMPTIME_SYMBOL_BASE + value
+				query.value_declaration     = declaration
+				if bc.file_index != query.file {
+					query.value      = COMPTIME_SYMBOL_BASE + value
+					query.result     = result
+					query.value_file = bc.file_index
+				}
+				query.completed = true
+			}
+			return value, result, ok
+		}
+		deferred := bc.deferred_reads
+		failures := body_failure_count(bc)
+		read     := false
+		if query != nil {
+			read = query.reading_input
+			query.reading_input = true
+		}
+		value, result, ok := eval_comptime_run(p, bc.file_index, node, expected, bc, true)
+		if query != nil {
+			query.reading_input = read
+			if query.replay == nil && ordered_operand_pending(query.input) do keep_ordered_initializer(p, query, node, f.ast.nodes[node].token)
+		}
+		if !ok && declaration != parser.NO_NODE && bc.deferred_reads != deferred && body_failure_count(bc) == failures &&
+		(inquiry || bc.skipped_choice != nil || explicit_local_probe(bc)) {
+			// The name still shadows outer declarations when its value is unavailable.
+			token := f.ast.nodes[declaration].token
+			type  := expected if expected != TYPE_INVALID else f.node_types[node]
+			body_declare_constant_without_value(bc, node_tok_text(p, bc.file_index, token), token, type, node)
+			return 0, type, false
+		}
+		if ok do probe_local_value(bc, value, declaration)
+		return value, result, ok
 	}
 	if saved := saved_run_value(bc, node); saved != 0 do return saved, f.node_types[node], true
 	value, result, ok := eval_comptime_run(p, bc.file_index, f.ast.nodes[node].a, expected, bc, run_locals = locals)
 	if ok do keep_declaration_run(p, bc.file_index, node, value, result)
 	return value, result, ok
+}
+
+@(private = "file")
+published_local_value :: proc(body: ^Body_Checker, declaration: u32) -> u32 {
+	p := body.program
+	if declaration == parser.NO_NODE || body.comptime_for_count != 0 || p.computed_binding != nil do return 0
+	symbol := p.files[body.file_index].node_symbols[declaration]
+	if !node_sym_is_comptime(symbol) || symbol - COMPTIME_SYMBOL_BASE >= p.comptime_value_count do return 0
+	if !run_has_fixed_bindings(p, body.file_index, body) do return 0
+	return symbol - COMPTIME_SYMBOL_BASE
 }
 
 @(private = "file")
@@ -1157,7 +920,7 @@ check_local_constant_initializer :: proc(bc: ^Body_Checker, node: u32) -> bool {
 	// Check operators before folding. Resolve bare names before folding can read an outer constant.
 	if p.files[bc.file_index].ast.nodes[node].kind != .Expr_Ident && constant_value_unchecked(p, bc.file_index, node) do return true
 	failures := body_failure_count(bc)
-	_         = check_constant_expression(bc, node, TYPE_INVALID)
+	_         = check_local_constant_input(bc, node, TYPE_INVALID)
 	return body_failure_count(bc) == failures
 }
 
@@ -1169,31 +932,21 @@ body_bind_constant :: proc(bc: ^Body_Checker, token: u32, name: string, declared
 	needs_data := p.comptime_values[cid].kind == .Object && declared != TYPE_INVALID if inferred else !type_is_register_kind(p, declared)
 	if needs_data {
 		if inferred do ensure_type_layout(p, declared)
-		allocated: bool
-		agg_sym, allocated = symbol_add(p)
-		if !allocated do return
-		p.symbols[agg_sym] = Symbol_Info {
-			kind = .Const,
+		agg_sym = run_value_data_add(p, declared, cid)
+		if agg_sym == 0 do return
+	}
+	order := next_local_binding_order(p)
+	body_push_constant(bc, {
 			.name,
-			module_index    = bc.module_index,
-			file_index      = bc.file_index,
-			type_id         = declared,
-			const_evaluated = true,
-			const_is_array  = true,
-			kind_data       = {constant = {comptime_id = cid}},
-		}
-	}
-	bc.local_consts[bc.local_const_count] = Local_Const {
-		.name,
-		comptime_id = cid,
-		type_id     = declared,
-		depth       = bc.scope_depth,
-		proc_sym    = agg_sym,
-		scope_id    = bc.current_scope,
-		in_program  = true,
-	}
-	bc.local_const_count += 1
-	push_program_constant(p, name, p.comptime_values[cid].int_val, cid)
+			.order,
+			comptime_id = cid,
+			type_id     = declared,
+			depth       = bc.scope_depth,
+			proc_sym    = agg_sym,
+			scope_id    = bc.current_scope,
+			in_program  = true,
+		})
+	push_program_constant(p, name, p.comptime_values[cid].int_val, cid, order, declared)
 }
 
 // Whether a value of `type_id` is one scalar in a register: no record, array, union, string or slice, whose constant
@@ -1206,27 +959,31 @@ type_is_register_kind :: proc(p: ^Program, type_id: Type_Id) -> bool {
 	return true
 }
 
-body_add_local :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false) -> (u32, bool) {
+body_add_local :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false, declaration := true) -> (u32, bool) {
 	body_ensure_root_scope(bc)
-	lid := body_alloc_local_only(bc, name, tid, is_param, param_index, is_ref) or_return
-	body_bind_local(bc, lid, name, is_param, is_ref)
+	if name != "_" && !body_binding_reserve(bc) do return 0, false
+	lid := body_alloc_local_only(bc, name, tid, is_param, param_index, is_ref, declaration) or_return
+	if name != "_" do body_publish_local(bc, lid, name, is_param, is_ref)
 	return lid, true
 }
 
 body_bind_local :: proc(bc: ^Body_Checker, lid: u32, name: string, is_param, is_ref: bool) {
-	if name != "_" {
-		if bc.quality_shadowed_local && !is_param {
-			quality_mark_shadowed_local(bc, lid, name)
-		}
-		body_binding_push(bc, Scope_Binding {
-				.name,
-				local_id = lid,
-				depth    = bc.scope_depth,
-				scope_id = bc.current_scope,
-				// A binding of a pattern by reference, in a body that the walk of the writes follows.
-				marks = BINDING_UNTRACKED if is_ref && bc.flow.on else 0,
-			})
+	if name != "_" && body_binding_reserve(bc) do body_publish_local(bc, lid, name, is_param, is_ref)
+}
+
+@(private = "file")
+body_publish_local :: proc(bc: ^Body_Checker, lid: u32, name: string, is_param, is_ref: bool) {
+	if bc.quality_shadowed_local && !is_param {
+		quality_mark_shadowed_local(bc, lid, name)
 	}
+	body_binding_publish(bc, Scope_Binding {
+			.name,
+			local_id = lid,
+			depth    = bc.scope_depth,
+			scope_id = bc.current_scope,
+			// A binding of a pattern by reference, in a body that the walk of the writes follows.
+			marks = BINDING_UNTRACKED if is_ref && bc.flow.on else 0,
+		})
 }
 
 // Adds a variable that the program declares (`x := 1`, `x: int`, the names of a `for`): the warning of a variable
@@ -1234,12 +991,13 @@ body_bind_local :: proc(bc: ^Body_Checker, lid: u32, name: string, is_param, is_
 // pattern and a local of the compiler are added by `body_add_local`. A name `_` binds nothing and gives no warning.
 body_add_variable :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_ref: bool = false) -> (u32, bool) {
 	body_ensure_root_scope(bc)
-	lid := body_alloc_local_only(bc, name, tid, false, 0, is_ref) or_return
+	if name != "_" && !body_binding_reserve(bc) do return 0, false
+	lid := body_alloc_local_only(bc, name, tid, false, 0, is_ref, declaration = true) or_return
 	if name != "_" {
 		if bc.quality_shadowed_local {
 			quality_mark_shadowed_local(bc, lid, name)
 		}
-		body_binding_push(bc, Scope_Binding {
+		body_binding_publish(bc, Scope_Binding {
 				.name,
 				local_id = lid,
 				depth    = bc.scope_depth,
@@ -1261,7 +1019,7 @@ body_bindings :: proc(bc: ^Body_Checker) -> [^]Scope_Binding #expand {
 BODY_HASH_BUCKETS :: 128
 BODY_HASH_ACTIVATE_AT :: u32(6)
 
-@(private = "file")
+@(private)
 body_name_bucket :: proc "contextless" (name: string) -> u32 #expand {
 	n := len(name)
 	if n == 0 do return 0
@@ -1279,45 +1037,42 @@ body_local_hash_activate :: proc(bc: ^Body_Checker) #no_bounds_check {
 	for i in u32(0)..<bc.scope_count {
 		bucket := body_name_bucket(bindings[i].name)
 		bindings[i].prev_in_bucket    = bc.storage.hash_heads[bucket]
-		bc.storage.hash_heads[bucket] = u16(i + 1)
+		bc.storage.hash_heads[bucket] = i + 1
 	}
 
 	bc.local_hash_active = true
 }
 
-body_binding_push :: proc(bc: ^Body_Checker, binding: Scope_Binding) #no_bounds_check {
+// Reserve before ordered_variable_slot can advance the replay cursor.
+@(private = "file")
+body_binding_reserve :: proc(bc: ^Body_Checker) -> bool {
 	idx := bc.scope_count
-	if bc.spilled_bindings == nil && idx < BODY_INLINE_BINDINGS {
-		bc.storage.bindings[idx] = binding
-		bc.scope_count = idx + 1
-	} else {
-		if bc.spilled_bindings == nil || idx == bc.binding_capacity {
-			capacity := bc.binding_capacity * 2 if bc.spilled_bindings != nil else u32(BODY_INLINE_BINDINGS * 2)
-			raw, ok  := memory.arena_allocate_bytes_uninitialized(bc.program.arena, int(capacity) * size_of(Scope_Binding), align_of(Scope_Binding))
-			if !ok {
-				storage_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
-				return
-			}
-			grown := ([^]Scope_Binding)(raw_data(raw))
-			old   := body_bindings(bc)
+	if bc.spilled_bindings == nil {
+		if idx < BODY_INLINE_BINDINGS do return true
+	} else if idx < bc.binding_capacity do return true
+	entries := body_bindings(bc)[:idx]
+	if !binding_room(bc.program, bc.file_index, 0, &entries, idx, body = bc) do return false
+	bc.spilled_bindings = raw_data(entries)
+	bc.binding_capacity = u32(len(entries))
+	return true
+}
 
-			for index in u32(0)..<idx do grown[index] = old[index]
+body_binding_push :: proc(bc: ^Body_Checker, binding: Scope_Binding) {
+	if body_binding_reserve(bc) do body_binding_publish(bc, binding)
+}
 
-			bc.spilled_bindings = grown
-			bc.binding_capacity = capacity
-		}
-		bc.spilled_bindings[idx] = binding
-		bc.scope_count = idx + 1
-	}
+@(private = "file")
+body_binding_publish :: proc(bc: ^Body_Checker, binding: Scope_Binding) #no_bounds_check {
+	idx   := bc.scope_count
+	entry := &body_bindings(bc)[idx]
+	entry^ = binding
+	if entry.is_scope_param do entry.local_id = NO_INDEX_U32
+	entry.order    = next_local_binding_order(bc.program)
+	bc.scope_count = idx + 1
 	if bc.local_hash_active {
-		if idx < 65534 {
-			bindings := body_bindings(bc)
-			bucket   := body_name_bucket(bindings[idx].name)
-			bindings[idx].prev_in_bucket  = bc.storage.hash_heads[bucket]
-			bc.storage.hash_heads[bucket] = u16(idx + 1)
-		} else {
-			bc.local_hash_active = false
-		}
+		bucket := body_name_bucket(entry.name)
+		entry.prev_in_bucket = bc.storage.hash_heads[bucket]
+		bc.storage.hash_heads[bucket] = idx + 1
 	} else if bc.scope_count == BODY_HASH_ACTIVATE_AT {
 		body_local_hash_activate(bc)
 	}
@@ -1337,7 +1092,7 @@ body_lookup_lexical_binding :: proc(bc: ^Body_Checker, start_scope: Scope_Id, na
 	bindings := body_bindings(bc)
 	scopes   := body_lex_scopes(bc)
 	s        := start_scope
-	head: u16
+	head: u32
 	if bc.local_hash_active {
 		head = bc.storage.hash_heads[body_name_bucket(name)]
 		if head == 0 do return -1, false
@@ -1405,57 +1160,82 @@ body_lookup_local :: proc(bc: ^Body_Checker, name: string) -> (local_id: u32, fo
 	if idx < 0 do return 0, false
 	binding := &body_bindings(bc)[idx]
 	if binding.is_scope_param do return 0, false
-	if binding.marks != 0 do body_binding_use(bc, binding)
+	body_binding_use(bc, u32(idx))
 	return binding.local_id, true
 }
 
-// A read of the variable of `binding`, whose marks are not 0: the first read clears `BINDING_UNREAD`, and a read reads
-// the pending writes. The target of an assignment reads nothing, but a write through a reference
-// (`for &v in values { v = 0 }`) is a use of the reference.
-body_binding_use :: proc(bc: ^Body_Checker, binding: ^Scope_Binding) #no_bounds_check {
-	if bc.assignment_target {
+// A target uses a reference but does not read the previous value of a plain variable.
+body_binding_use :: proc(bc: ^Body_Checker, index: u32, pattern_read := true, assignment := false) #no_bounds_check {
+	binding := &body_bindings(bc)[index]
+	if binding.is_scope_param do return
+	if assignment do bc.assignment_target.binding = index
+	track_read := bc.flow.on && (bc.flow.loop_start != 0 || bc.flow.address != nil || (binding.marks & (BINDING_PENDING | BINDING_PROBE)) != 0)
+	if binding.marks == 0 && !track_read do return
+	use_pattern := pattern_read && (binding.marks & BINDING_PATTERN) != 0 && !borrowed_local(bc.pattern_bounds, binding.local_id)
+	if assignment {
 		local := &bc.program.locals[binding.local_id]
-		if local.is_ref || local.is_soa_ref do binding.marks &= ~BINDING_UNREAD
+		if local.is_ref || local.is_soa_ref {
+			binding.marks &= ~BINDING_UNREAD
+			if use_pattern do local.flags -= { .Unread_Pattern }
+		}
 		return
 	}
 	binding.marks &= ~BINDING_UNREAD
-	if (binding.marks & (BINDING_PENDING | BINDING_PROBE)) != 0 do flow_read(bc, binding)
+	if use_pattern do bc.program.locals[binding.local_id].flags -= { .Unread_Pattern }
+	if track_read do flow_load(bc, index)
 }
 
 // The scope of the variable of `binding` ends: a variable that no expression read gets the warning of a variable that
 // nothing reads. Its pending writes stay unread.
 body_binding_end :: proc(bc: ^Body_Checker, binding: ^Scope_Binding) #no_bounds_check {
-	if (binding.marks & BINDING_UNREAD) != 0 {
+	if !binding.is_scope_param && (binding.marks & BINDING_UNREAD) != 0 {
+		// Nested calls can still read this local when the final check revisits the block.
+		if bc.argument_calls != nil && bc.argument_calls.inspection do return
 		bc.program.locals[binding.local_id].flags += {.Unread}
 		bc.unread_variables += 1
 	}
 }
 
-body_lookup_local_const_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_Id, name: string, local_only: bool) -> (idx: int, found: bool) {
-	if bc.local_const_count == 0 do return -1, false
+body_constant_root :: proc(bc: ^Body_Checker) -> Scope_Id {
+	if bc.lex_scope_count == 0 do return NO_SCOPE
+	if !bc.has_hygienic_scopes do return Scope_Id(1)
+	scopes := body_lex_scopes(bc)
+	root   := bc.current_scope
+
+	for scopes[root].parent != NO_SCOPE do root = scopes[root].parent
+
+	return root
+}
+
+body_inherited_constants :: proc(bc: ^Body_Checker) -> ^Captured_Constant {
+	root := body_constant_root(bc)
+	if root == NO_SCOPE do return nil
+	return body_lex_scopes(bc)[root].constants
+}
+
+body_lookup_local_const_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_Id, name: string, local_only: bool) -> ^Local_Const {
+	if bc.lex_scope_count == 0 && bc.local_const_count == 0 do return nil
 	body_ensure_root_scope(bc)
-	if !bc.has_hygienic_scopes && !local_only && start_scope == bc.current_scope {
+	scopes := body_lex_scopes(bc)
+	flat   := !bc.has_hygienic_scopes && !local_only && start_scope == bc.current_scope
+	first  := Scope_Id(1) if flat else start_scope
+
+	for s := first; s != NO_SCOPE; s = scopes[s].parent {
 		for i := int(bc.local_const_count) - 1; i >= 0; i -= 1 {
-			if bc.local_consts[i].name == name do return i, true
+			binding := &bc.local_consts[i]
+			if binding.name != name do continue
+			scope := binding.scope_id if binding.scope_id != NO_SCOPE else Scope_Id(1)
+			if flat || scope == s do return binding
 		}
 
-		return -1, false
-	}
-	scopes := body_lex_scopes(bc)
-	s      := start_scope
-
-	for s != NO_SCOPE {
-		for i := int(bc.local_const_count) - 1; i >= 0; i -= 1 {
-			lc_scope := bc.local_consts[i].scope_id
-			if lc_scope == NO_SCOPE do lc_scope = Scope_Id(1)
-			if lc_scope == s && bc.local_consts[i].name == name do return i, true
+		for item := scopes[s].constants; item != nil; item = item.previous {
+			if item.binding.name == name do return &item.binding
 		}
 
 		if local_only do break
-		s = scopes[s].parent
 	}
 
-	return -1, false
+	return nil
 }
 
 // Whether the call of `name` is a conversion, and to which type: a local is called; a type, a bound polymorphic type
@@ -1468,8 +1248,9 @@ call_names_parametric_type :: proc(p: ^Program, file_index: File_Id, module_inde
 	f      := p.files[file_index]
 	callee := f.ast.nodes[f.ast.nodes[node].a]
 	if callee.kind == .Expr_Ident {
-		name := node_tok_text(p, file_index, callee.token)
-		if bound, found := lookup_poly_binding(p, name); found && partial_record(p, bound) != nil do return true
+		name      := node_tok_text(p, file_index, callee.token)
+		reference := local_reference(p, local_scope_body(p, file_index), name)
+		if reference.kind != .None do return local_reference_names_type(p, reference) && partial_record(p, p.poly_bindings[reference.index].type_id) != nil
 		symbol := lookup_module_symbol_in_file(p, module_index, file_index, name)
 		if symbol == 0 do return name == "Maybe" || name == "Atomic"
 		return p.symbols[symbol].kind == .Type && p.symbols[symbol].is_polymorphic
@@ -1483,16 +1264,16 @@ call_names_parametric_type :: proc(p: ^Program, file_index: File_Id, module_inde
 }
 
 body_call_conversion :: proc(bc: ^Body_Checker, callee: u32, name: string) -> (conversion: Type_Id, is_conversion: bool, proc_sym: u32) {
-	p := bc.program
-	if _, is_local := body_lookup_local_binding(bc, name); is_local do return TYPE_INVALID, false, 0
-	if p.poly_binding_count > 0 {
-		if bound, is_bound := lookup_poly_binding(p, name); is_bound do return bound, true, 0
+	p         := bc.program
+	reference := local_reference(p, bc, name)
+	if reference.kind != .None {
+		if !local_reference_names_type(p, reference) do return TYPE_INVALID, false, 0
+		binding := &p.poly_bindings[reference.index]
+		record_poly_reference(p, bc.file_index, callee, binding)
+		return binding.type_id, true, 0
 	}
 	primitive := primitive_type_lookup(name)
 	if primitive != TYPE_INVALID {
-		if bc.local_builtin_type_name {
-			if local_const, is_local_const := body_lookup_local_const(bc, name); is_local_const && bc.local_consts[local_const].proc_sym != 0 do return TYPE_INVALID, false, 0
-		}
 		if p.declares_builtin_type_name && call_names_declaration(p, bc.module_index, bc.file_index, name) do return TYPE_INVALID, false, 0
 		return primitive, true, 0
 	}
@@ -1505,10 +1286,16 @@ body_call_conversion :: proc(bc: ^Body_Checker, callee: u32, name: string) -> (c
 	return TYPE_INVALID, false, 0
 }
 
-body_lookup_local_const :: proc(bc: ^Body_Checker, name: string) -> (idx: int, found: bool) {
-	if bc.local_const_count == 0 do return -1, false
+body_lookup_local_const :: proc(bc: ^Body_Checker, name: string) -> ^Local_Const {
+	if bc.lex_scope_count == 0 && bc.local_const_count == 0 do return nil
 	body_ensure_root_scope(bc)
 	return body_lookup_local_const_in_scope(bc, bc.current_scope, name, false)
+}
+
+@(private)
+body_constant_visible :: proc(bc: ^Body_Checker, scope: Scope_Id) -> bool {
+	if !bc.has_hygienic_scopes do return true
+	return body_scope_is_ancestor(bc, scope if scope != NO_SCOPE else Scope_Id(1), bc.current_scope)
 }
 
 body_scope_is_ancestor :: proc(bc: ^Body_Checker, candidate_scope: Scope_Id, from_scope: Scope_Id) -> bool {
@@ -1525,6 +1312,9 @@ body_scope_is_ancestor :: proc(bc: ^Body_Checker, candidate_scope: Scope_Id, fro
 }
 
 body_pop_scope :: proc(bc: ^Body_Checker) {
+	assert(bc.scope_depth > 0)
+	assert(bc.current_scope == BODY_ROOT_SCOPE || u32(bc.current_scope) + 1 == bc.lex_scope_count)
+	if bc.closure_defer != nil do closure_defer_pop(bc, bc.scope_depth)
 	bindings := body_bindings(bc)
 
 	for bc.scope_count > 0 && bindings[bc.scope_count - 1].depth == bc.scope_depth {
@@ -1541,6 +1331,11 @@ body_pop_scope :: proc(bc: ^Body_Checker) {
 		if bc.local_consts[bc.local_const_count].in_program && bc.program.local_const_count > 0 do bc.program.local_const_count -= 1
 	}
 
+	for bc.constant_prefix != nil && bc.constant_prefix.source_count > bc.local_const_count {
+		bc.constant_prefix = bc.constant_prefix.previous
+		if bc.constant_prefix == body_inherited_constants(bc) do bc.constant_prefix = nil
+	}
+
 	for bc.local_type_count > 0 && bc.local_type_depths[bc.local_type_count - 1] == bc.scope_depth {
 		bc.local_type_count -= 1
 		if bc.program.poly_binding_count > 0 do bc.program.poly_binding_count -= 1
@@ -1555,15 +1350,10 @@ body_pop_scope :: proc(bc: ^Body_Checker) {
 		bc.using_count -= 1
 	}
 
-	if bc.scope_depth > 0 do bc.scope_depth -= 1
-	if bc.scope_id_stack_count > 0 {
-		bc.scope_id_stack_count -= 1
-		prev_scope := body_scope_ids(bc)[bc.scope_id_stack_count]
-		if bc.current_scope != prev_scope && u32(bc.current_scope) + 1 == bc.lex_scope_count {
-			bc.lex_scope_count -= 1
-		}
-		bc.current_scope = prev_scope
-	}
+	bc.scope_depth -= 1
+	if bc.current_scope == BODY_ROOT_SCOPE do return
+	bc.current_scope    = body_lex_scopes(bc)[bc.current_scope].enclosing
+	bc.lex_scope_count -= 1
 }
 
 // Reports whether `tid` is a non-#soa slice of numeric (integer or float) elements.
@@ -1699,51 +1489,20 @@ slice_assignment :: proc(p: ^Program, file: File_Id, node: u32) -> (element: Typ
 	return element_type, .Assign, f.ast.nodes[n.a].kind == .Expr_Slice || (right.kind == .Expr_Binary && slice_elemwise_op_valid(p, element_type, f.ast.tokens[right.token].kind))
 }
 
-// Value blocks, conditionals and switches can reuse the closure bit of a procedure literal.
-NODE_FLAG_LOCAL_CLOSURE_VALUE :: parser.NODE_FLAG_CLOSURE
-
-record_local_closure_value :: proc(flags: ^u64, holds: bool) {
-	if ((flags^ & NODE_FLAG_LOCAL_CLOSURE_VALUE) != 0) != holds do flags^ ~= NODE_FLAG_LOCAL_CLOSURE_VALUE
-}
-
-// Read only the declaration. Another worker can still be checking its body.
-closure_returned_argument :: proc(p: ^Program, file_index: File_Id, node: u32) -> u32 {
-	f    := p.files[file_index]
-	call := f.ast.nodes[node]
-	if call.b == parser.NO_NODE do return parser.NO_NODE
-	symbol := f.node_symbols[node]
-	if symbol == 0 || symbol >= p.symbol_count do return parser.NO_NODE
-	callee := &p.symbols[symbol]
-	if callee.kind != .Proc || callee.is_foreign || callee.is_asm || callee.decl_node == parser.NO_NODE do return parser.NO_NODE
-	signature := &p.types[callee.type_id]
-	if signature.kind != .Proc || signature.field_count == 0 do return parser.NO_NODE
-	source := p.files[callee.file_index]
-	body   := source.ast.nodes[callee.decl_node].c
-	if body == parser.NO_NODE || source.ast.nodes[body].kind != .Stmt_Block do return parser.NO_NODE
-	first := source.ast.nodes[body].a
-	if first == parser.NO_NODE do return parser.NO_NODE
-	statement := source.ast.nodes[first]
-	if statement.kind != .Stmt_Return || statement.next != parser.NO_NODE || statement.a == parser.NO_NODE do return parser.NO_NODE
-	result := source.ast.nodes[statement.a]
-	if result.kind != .Expr_Ident || result.next != parser.NO_NODE do return parser.NO_NODE
-	name     := node_tok_text(p, callee.file_index, result.token)
-	position := u32(0)
-
-	for argument := call.b; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
-		item := f.ast.nodes[argument]
-		if item.kind == .Field_Init {
-			if node_tok_text(p, file_index, item.token) == name do return item.a
-		} else if position < signature.field_count && p.fields[signature.first_field + position].name == name {
-			return argument
-		}
-		position += 1
+// A later argument can already have overwritten the selected binding.
+closure_projection :: proc(bc: ^Body_Checker, root: u32) -> (u32, Closure_Value, bool) {
+	node         := closure_operand(bc, root)
+	value, saved := closure_saved_value(bc, node)
+	if !saved && node != parser.NO_NODE && bc.program.files[bc.file_index].ast.nodes[node].kind == .Expr_Insert {
+		return node, closure_read_value(bc, node), true
 	}
-
-	return parser.NO_NODE
+	return node, value, saved
 }
 
 // Follow only projections that select one expression without reading mutable storage.
-closure_projection :: proc(p: ^Program, file_index: File_Id, root: u32) -> u32 {
+closure_operand :: proc(bc: ^Body_Checker, root: u32) -> u32 {
+	p := bc.program
+	file_index := bc.file_index
 	f    := p.files[file_index]
 	node := root
 
@@ -1759,6 +1518,10 @@ closure_projection :: proc(p: ^Program, file_index: File_Id, root: u32) -> u32 {
 			if expression.a == parser.NO_NODE do return node
 			record := f.ast.nodes[expression.a]
 			if record.kind != .Expr_Compound do return node
+			// A later field can overwrite an earlier operand's local.
+			if p.types[type_unwrap_distinct(p, f.node_types[node])].kind != .Pointer {
+				if _, saved := closure_saved_value(bc, expression.a); saved do return node
+			}
 			layout := &p.types[type_unwrap_distinct(p, f.node_types[expression.a])]
 			if layout.kind != .Struct do return node
 			field := f.node_symbols[node]
@@ -1781,10 +1544,6 @@ closure_projection :: proc(p: ^Program, file_index: File_Id, root: u32) -> u32 {
 
 			if selected == parser.NO_NODE do return node
 			node = selected
-		case .Expr_Call:
-			argument := closure_returned_argument(p, file_index, node)
-			if argument == parser.NO_NODE do return node
-			node = argument
 		case:
 			return node
 		}
@@ -1793,41 +1552,29 @@ closure_projection :: proc(p: ^Program, file_index: File_Id, root: u32) -> u32 {
 	return node
 }
 
-expr_holds_local_closure :: proc(bc: ^Body_Checker, root: u32) -> bool {
+expr_holds_local_closure :: proc(bc: ^Body_Checker, root: u32, payload := TYPE_INVALID) -> bool {
 	p := bc.program
 	file_index := bc.file_index
 	if root == parser.NO_NODE do return false
 	f := p.files[file_index]
-	value_kind := p.types[type_unwrap_distinct(p, f.node_types[root])].kind
+	value_type := f.node_types[root] if payload == TYPE_INVALID else payload
+	value_kind := p.types[type_unwrap_distinct(p, value_type)].kind
 	if value_kind != .Closure && value_kind != .Any && value_kind != .Union do return false
 	node := root
 
 	for node != parser.NO_NODE && f.node_types[node] != TYPE_INVALID {
-		node = closure_projection(p, file_index, node)
+		projected, saved, found := closure_projection(bc, node)
+		if found do return saved.holds || (value_kind == .Union && closure_has_captures(saved.storage))
+		node = projected
 		if node == parser.NO_NODE do return false
 		expression := f.ast.nodes[node]
 		symbol     := f.node_symbols[node]
 		switch expression.kind {
-		case .Expr_Selector:
-			local, offset, found := closure_field_location(bc, node)
-			if !found do return false
-			fields, _ := collections.map_get(&bc.closure_storage, local)
-
-			for item := fields; item != nil; item = item.next {
-				if item.local == offset do return true
-			}
-
-			return false
-		case .Expr_Deref:
-			if expression.a == parser.NO_NODE || f.ast.nodes[expression.a].kind != .Expr_Ident do return false
-			storage := closure_storage_read(bc, expression.a)
-
-			for item := storage; item != nil; item = item.next {
-				if item.local < p.local_count && p.locals[item.local].holds_local_closure do return true
-			}
-
-			return false
+		case .Expr_Selector, .Expr_Index, .Expr_Deref:
+			size := p.types[f.node_types[node]].size if value_kind == .Union else u32(1)
+			return closure_has_captures(closure_read_selection(bc, node, size, false))
 		case .Expr_Proc_Lit:
+			if bc.closure_run != nil && !bc.closure_run.demand.owner do return false
 			if (expression.flags & parser.NODE_FLAG_CLOSURE) == 0 || symbol == 0 ||
 			symbol >= p.symbol_count || p.symbols[symbol].kind != .Proc do return false
 			closure := p.symbols[symbol].kind_data.procedure.closure_info_id
@@ -1835,9 +1582,15 @@ expr_holds_local_closure :: proc(bc: ^Body_Checker, root: u32) -> bool {
 		case .Expr_Ident:
 			if symbol < LOCAL_SYMBOL_BASE do return false
 			local := symbol - LOCAL_SYMBOL_BASE
-			return local < p.local_count && p.locals[local].holds_local_closure
-		case .Expr_Block, .Expr_Ternary, .Expr_Switch:
-			return (expression.flags & NODE_FLAG_LOCAL_CLOSURE_VALUE) != 0
+			if !closure_valid_local(bc, local) do return false
+			if .Capture_Reference in closure_local(bc, local).flags {
+				value := closure_reference_value(bc, local, 0, f.node_types[node])
+				return value.holds || (value_kind == .Union && closure_has_captures(value.storage))
+			}
+			if closure_local(bc, local).holds_local_closure do return true
+			if p.types[type_unwrap_distinct(p, f.node_types[node])].kind != .Union do return false
+			fields, _ := collections.map_get(&bc.closure_storage, local)
+			return closure_has_captures(fields)
 		case .Expr_Cast, .Expr_Call:
 			if expression.kind == .Expr_Call && !node_sym_is_type(symbol) do return false
 			target := p.types[type_unwrap_distinct(p, f.node_types[node])].kind
@@ -1845,6 +1598,9 @@ expr_holds_local_closure :: proc(bc: ^Body_Checker, root: u32) -> bool {
 			node = expression.b
 		case .Expr_Transmute:
 			node = expression.b
+		case .Expr_Type_Assert, .Expr_Maybe_Unwrap:
+			if (expression.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0 do return false
+			node = expression.a
 		case:
 			return false
 		}
@@ -1881,9 +1637,9 @@ comptime_for_descriptor :: proc(bc: ^Body_Checker, node: u32) -> (argument: u32,
 	member := node_tok_text(p, bc.file_index, selector.token)
 	if member != "fields" && member != "variants" do return 0, false
 	call := nodes[selector.a]
-	if call.kind != .Expr_Call || nodes[call.a].kind != .Expr_Ident || p.prelude_module == 0 do return 0, false
+	if call.kind != .Expr_Call || nodes[call.a].kind != .Expr_Ident do return 0, false
 	callee := p.files[bc.file_index].node_symbols[call.a]
-	if callee == 0 || callee != lookup_module_symbol(p, p.prelude_module, "type_info") do return 0, false
+	if !is_prelude_type_info(p, callee) do return 0, false
 	if call.b == parser.NO_NODE || nodes[call.b].next != parser.NO_NODE do return 0, false
 	return call.b, member == "variants"
 }
@@ -1911,15 +1667,6 @@ comptime_for_member :: proc(p: ^Program, element: Comptime_Value, binding: ^Comp
 	return true
 }
 
-comptime_for_member_notes :: proc(p: ^Program, binding: Comptime_For_Binding) {
-	base := type_unwrap_distinct(p, binding.owner_type)
-	if !p.types[binding.owner_type].notes_evaluated do ensure_type_notes(p, binding.owner_type, nil)
-	if !p.types[base].notes_evaluated do ensure_type_notes(p, base, nil)
-	if p.types[base].kind != .Bit_Field do return
-	field := &p.fields[p.types[base].first_field + binding.member_idx]
-	descriptor_field_notes(p, field)
-}
-
 comptime_for_constant :: proc(bc: ^Body_Checker, token: u32, name: string, value: Comptime_Value) {
 	if name == "_" do return
 	p := bc.program
@@ -1929,6 +1676,7 @@ comptime_for_constant :: proc(bc: ^Body_Checker, token: u32, name: string, value
 	}
 	constant := comptime_commit_value(p, value)
 	if constant == 0 do return
+	probe_local_value(bc, constant)
 	body_bind_constant(bc, token, name, value.type_id, constant)
 }
 
@@ -1945,8 +1693,9 @@ check_next_group :: proc(bc: ^Body_Checker, first: u32) {
 			if scratch == TYPE_INVALID || bc.hit_polymorphic_call || p.parallel_abort || p.table_full do return
 			scratch_type := &p.types[type_unwrap_distinct(p, scratch)]
 			scratch_element, valid := type_is_numeric_slice(p, scratch)
+			slice_scratch := valid
 			if scratch_type.kind == .Array && !scratch_type.is_soa {
-				if !expr_is_lvalue(p, file, item.a, variable_only = true) {
+				if assignment_place_access(p, file, item.a, .Address) != .Writable {
 					program_error(p, file, item.token, "commit requires a writable fixed array variable for scratch", "E5022")
 					return
 				}
@@ -1955,14 +1704,12 @@ check_next_group :: proc(bc: ^Body_Checker, first: u32) {
 			}
 			if !valid || element == TYPE_INVALID || scratch_element != element {
 				program_error(p, file, item.token, "commit requires a scratch slice or fixed array of the destination element type", "E5023")
+			} else if slice_scratch && assignment_place_access(p, file, item.a, .View) != .Writable {
+				program_error(p, file, item.token, "commit requires writable elements for scratch", "E5022")
+				return
 			}
-			check_parallel_lhs_write(bc, item.a)
+			check_parallel_lhs_write(bc, item.a, elements = true)
 			break
-		}
-		target := f.ast.nodes[item.a]
-		if target.kind == .Expr_Context {
-			program_error(p, file, item.token, "next cannot push a context", "E5024")
-			return
 		}
 		check_stmt(bc, current)
 		if bc.hit_polymorphic_call || p.parallel_abort || p.table_full do return
@@ -1974,12 +1721,6 @@ check_next_group :: proc(bc: ^Body_Checker, first: u32) {
 				program_error(p, file, item.token, "next slices require the same element type", "E5025")
 			}
 			element = member
-		} else {
-			info := p.types[type_unwrap_distinct(p, destination)]
-			if !expr_is_lvalue(p, file, item.a) || info.size > 8 || info.is_big_endian ||
-			!(type_is_integer(p, destination) || type_is_float(p, destination) || destination == TYPE_BOOL) {
-				program_error(p, file, item.token, "next requires a writable scalar or a numeric slice", "E5026")
-			}
 		}
 	}
 
@@ -1988,18 +1729,37 @@ check_next_group :: proc(bc: ^Body_Checker, first: u32) {
 
 	for current := first; current != parser.NO_NODE; current = f.ast.nodes[current].next {
 		item := f.ast.nodes[current]
-		if item.kind != .Stmt_Assign || f.ast.nodes[item.a].kind != .Expr_Ident do continue
+		if item.kind != .Stmt_Assign do continue
 		_, slice := type_is_numeric_slice(p, f.node_types[item.a])
-		if !slice do flow_write(bc, flow_binding_of(bc, f.node_symbols[item.a]), item.a)
+		if !slice do flow_store(bc, flow_target_binding(bc, item.a), item.a)
 	}
 }
 
 @(private)
 check_statement_list :: proc(bc: ^Body_Checker, first: u32) #expand {
-	file := bc.program.files[bc.file_index]
+	file     := bc.program.files[bc.file_index]
+	sequence := Closure_Sequence {declarations = parser.NO_NODE, previous = parser.NO_NODE}
+	outer    := flow_scope_begin(bc)
+	defer flow_scope_end(bc, outer)
+	saved_dead := bc.closure_dead
+	defer bc.closure_dead = saved_dead
 
 	for current := first; current != parser.NO_NODE && !bc.hit_polymorphic_call; current = file.ast.nodes[current].next {
-		check_stmt(bc, current)
+		check_sequence_statement(bc, current, &sequence)
+		if bc.hit_polymorphic_call || bc.program.parallel_abort || bc.program.table_full do continue
+		kind         := file.ast.nodes[current].kind
+		track_writes := flow_tracks_path(bc)
+		if kind == .Stmt_Return || kind == .Stmt_Break || kind == .Stmt_Continue || kind == .Stmt_Fallthrough ||
+		kind == .Stmt_Continue_Switch {
+			bc.closure_dead = true
+			continue
+		}
+		track_closures := file.ast.nodes[current].next != parser.NO_NODE && !bc.closure_dead &&
+		(bc.saw_capture || bc.closure_storage.count != 0 || bc.closure_loop != nil || closure_records_procedure(bc))
+		if (track_writes || track_closures) && !stmt_can_fallthrough(bc.program, bc.file_index, current) {
+			if track_closures do bc.closure_dead = true
+			if track_writes do bc.flow.reachable = false
+		}
 	}
 }
 
@@ -2040,18 +1800,94 @@ check_blank_results :: proc(bc: ^Body_Checker, left, right: u32) {
 	}
 }
 
-check_stmt :: proc(bc: ^Body_Checker, node: u32) {
+// A compile-time branch introduces its declarations in the enclosing scope.
+@(private = "file")
+operand_statement_binds :: proc(nodes: []parser.Ast_Node, node: u32, inline_block := false) -> bool {
+	if node == parser.NO_NODE do return false
+	statement := nodes[node]
+	#partial switch statement.kind {
+	case .Stmt_When:
+		return operand_statement_binds(nodes, statement.b, true) || operand_statement_binds(nodes, statement.c, true)
+	case .Stmt_Block:
+		if !inline_block do return false
+
+		for child := statement.a; child != parser.NO_NODE; child = nodes[child].next {
+			if operand_statement_binds(nodes, child) do return true
+		}
+
+		return false
+	case .Stmt_Expr:
+		return nodes[statement.a].kind == .Expr_Insert
+	case .Stmt_Assign, .Stmt_Return, .Stmt_If, .Stmt_Defer, .Decl_Assert:
+		return false
+	case:
+		return true
+	}
+}
+
+@(private = "file")
+statement_when_value :: proc(bc: ^Body_Checker, node: u32, query: ^Operand_Type_Query) -> (i64, bool) {
+	p         := bc.program
+	f         := p.files[bc.file_index]
+	statement := f.ast.nodes[node]
+	// A type inquiry keeps only the choice. The ordinary check still installs the branch's bindings.
+	if int(node) < len(f.expression_flags) {
+		flags := f.expression_flags[node]
+		if .Conditional_Then in flags do return 1, true
+		if .Conditional_Else in flags do return 0, true
+	}
+	if f.node_symbols[node] != 0 && bc.proc_symbol != 0 && .Body_Waited in p.symbols[bc.proc_symbol].delivery {
+		return 1 if f.node_symbols[node] == 1 else 0, true
+	}
+	if bc.comptime_for_count > 0 && check_expr(bc, statement.a, TYPE_INVALID) == TYPE_BOOL {
+		if value, known := iteration_equality(bc, statement.a); known do return value, true
+	}
+	if query != nil {
+		read := query.reading_input
+		query.reading_input = true
+		defer query.reading_input = read
+		return const_condition_eval(p, bc.file_index, .Static_If, statement.a)
+	}
+	errors       := p.error_count
+	cycles       := p.cycle_count
+	value, known := const_condition_eval(p, bc.file_index, .Static_If, statement.a)
+	if known || projection_interrupted(p, errors, cycles) do return value, known
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return 0, false
+	}
+	if check_directive_condition(p, bc.file_index, statement.a, .Static_If, bc) {
+		if result, _, ok := eval_comptime_run(p, bc.file_index, statement.a, TYPE_BOOL, bc); ok {
+			return p.comptime_values[result].int_val, true
+		}
+	}
+	return 0, false
+}
+
+check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = nil) {
 	if #unlikely(node == parser.NO_NODE || bc.hit_polymorphic_call) do return
 	p := bc.program
 	if #unlikely(p.parallel_abort || p.table_full) do return
+	checkpoint := closure_checkpoint(bc)
+	defer closure_finish_check(bc, node, checkpoint)
 	// A statement can bring a name in scope, which changes the answer of `expr_is_untyped_const_int`.
 	bc.untyped_chain_remaining = 0
 	bc.untyped_answer_node     = parser.NO_NODE
 	saved_active_bc := p.active_bc
 	p.active_bc      = bc
 	defer p.active_bc = saved_active_bc
+	// A statement has its own destinations, including statements in a value block or expansion.
+	width_owner := p.integer_width.owner if p.codegen_mode == .None else nil
+	if width_owner != nil do p.integer_width.owner = nil
+	defer if width_owner != nil do p.integer_width.owner = width_owner
 	f := p.files[bc.file_index]
 	n := &f.ast.nodes[node]
+
+	if query := ordered_operand_request(bc); query != nil {
+		// A type inquiry needs statement types even if no binding reaches the result.
+		check_type := bc.type_inquiry && n.kind != .Decl_Assert
+		if ordered_operand_pending(query.input) || (!check_type && !operand_statement_binds(f.ast.nodes, node)) do return
+	}
 
 	if bc.in_yield_block {
 		#partial switch n.kind {
@@ -2074,14 +1910,20 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 	}
 
+	recording := bc.closure_defer_recording
+	if recording != nil && recording.owner != bc do recording = nil
+
 	#partial switch n.kind {
 	case .Stmt_Block:
 		if (n.flags & parser.NODE_FLAG_NEXT) != 0 {
 			check_next_group(bc, n.a)
 			return
 		}
-		body_push_scope(bc)
+		if !body_push_scope(bc) do return
 		check_statement_list(bc, n.a)
+		if closure_defer_pending(bc, bc.scope_depth) && stmt_can_fallthrough(p, bc.file_index, node) {
+			closure_defer_apply(bc, bc.scope_depth)
+		}
 		body_pop_scope(bc)
 	case .Stmt_Replace:
 		check_replacement_binding(bc, node)
@@ -2091,30 +1933,16 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			return
 		}
 		tname := node_tok_text(p, bc.file_index, n.token)
-		tid, allocated := type_add(p)
-		if !allocated do return
-		tk := Type_Kind.Struct
-		if n.kind == .Decl_Enum do tk = .Enum
-		else if n.kind == .Decl_Union do tk = .Union
-		else if n.kind == .Decl_Bit_Field do tk = .Bit_Field
-		else if n.kind == .Decl_Distinct do tk = .Distinct
-		p.types[tid] = Type_Info {
-			kind = tk,
-			declaration = type_declaration_create(p, {
-					name = tname,
-					mangled_name_index = local_type_mangled_name(bc, n.token, tname),
-					module_index       = bc.module_index,
-					decl_file = bc.file_index,
-					decl_node = node,
-				}, n.token),
-		}
-		ensure_type_layout(p, tid)
+		tid   := check_local_nominal(bc, node, tname)
+		if tid == TYPE_INVALID do return
 		body_local_type_push(bc, n.token, tname, tid)
+		ensure_type_notes(p, tid, bc)
 	case .Stmt_Const_Decl:
 		check_statement_constant_declaration(bc, node)
 	case .Stmt_Var_Decl:
 		check_statement_variable_declaration(bc, node)
 		check_blank_results(bc, n.a, n.c)
+		if recording != nil && closure_check_failures(bc, checkpoint) == 0 do closure_defer_declaration(bc, node)
 	case .Stmt_Assign:
 		check_statement_assignment(bc, node)
 		check_blank_results(bc, n.a, n.b)
@@ -2142,100 +1970,185 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 		}
 	case .Stmt_Return:
-		check_statement_return(bc, node)
+		check_statement_return(bc, node, checkpoint)
 	case .Stmt_If:
 		// The clauses of a chain of `else if` in a loop, each one as the `if` in the `else` of the one before it: the
 		// scope of each initializer stays open to the end of the chain.
-		scopes := 0
-		clause := node
+		scopes      := 0
+		clause      := node
+		deferred_if := closure_defer_if_begin(bc, node)
 		closure_branches: Closure_Branches = ---
 		closure_begin_branches(bc, &closure_branches, n.token)
-		// The writes of each branch, which the path after the `if` joins (src/checker/flow.fm). A branch that writes
-		// nothing and goes on costs the comparisons here.
-		branches: Flow_Branches = ---
-		if bc.flow.on {
-			bc.flow.nesting += 1
-			branches         = Flow_Branches {journal = bc.flow.journal.count, reachable = bc.flow.reachable}
-		}
-		has_else := false
+		required := closure_defer_require(bc, &closure_branches) if deferred_if != 0 else nil
+		defer if deferred_if != 0 do _ = closure_defer_require(bc, required)
+		arm_buffer: [4]Closure_If_Arm = ---
+		arms := walk_stack_make(arm_buffer)
+		defer collections.stack_release(&arms)
+		// An `else if` condition runs only on the previous false path. Its writes belong to that arm.
+		flow_buffer: [4]Flow_Branches = ---
+		flow_arms := walk_stack_make(flow_buffer)
+		defer collections.stack_release(&flow_arms)
+		has_else         := false
+		incoming\  _dead := bc.closure_dead
+		remaining\ _dead := incoming_dead
+		defer bc.closure_dead = incoming_dead
+		ordered := checks_ordered_branches(bc)
+		incoming\  _inactive := bc.frame_input.inactive_value_reads
+		remaining\ _inactive := incoming_inactive
+		defer bc.frame_input.inactive_value_reads = incoming_inactive
+		fallback := false
 
 		for {
+			bc.closure_dead = remaining_dead
+			bc.frame_input.inactive_value_reads = remaining_inactive
 			cn := &f.ast.nodes[clause]
-			if cn.d != parser.NO_NODE {
-				body_push_scope(bc)
-				check_stmt(bc, cn.d)
-				scopes += 1
-			}
-			if condition_type := check_expr(bc, cn.a, TYPE_INVALID); condition_type != TYPE_BOOL do condition_check(bc, "if", cn.a, condition_type)
-			if bc.flow.on {
-				branches.journal = bc.flow.journal.count
+			failures_before_condition := body_failure_count(bc)
+			has_else = clause != node && cn.kind != .If_Clause
+			body    := clause if has_else else cn.b
+			if !has_else {
+				if !bc.unevaluated_operand && !p.checking_probe && int(clause) < len(f.expression_flags) {
+					f.expression_flags[clause] -= CONDITIONAL_BRANCH_FLAGS
+				}
+				if cn.d != parser.NO_NODE {
+					if !body_push_scope(bc) do break
+					check_stmt(bc, cn.d)
+					scopes       += 1
+					track_writes := bc.flow.on && bc.flow.reachable && bc.flow.defer_depth == 0
+					if (!remaining_dead || track_writes) && !p.parallel_abort && !p.table_full && !bc.hit_polymorphic_call {
+						path := semantic_completion(p, bc.file_index, cn.d)
+						if track_writes do bc.flow.reachable = path.normal
+						if !remaining_dead {
+							fallback       |= closure_if_transfers(path)
+							remaining_dead  = !path.normal
+							bc.closure_dead = remaining_dead
+						}
+					}
+				}
+				condition      := closure_checkpoint(bc)
+				condition_type := check_expr(bc, cn.a, TYPE_INVALID)
+				if condition_type != TYPE_BOOL do condition_check(bc, "if", cn.a, condition_type)
+				closure_finish_check(bc, cn.a, condition)
+				choice := Completion_Truth.Unknown
+				if ordered && !remaining_inactive {
+					choice = constant_condition_truth(bc, cn.a, condition_type)
+					bc.frame_input.inactive_value_reads = choice == .False
+					remaining_inactive = choice == .True
+					if choice != .Unknown && !bc.unevaluated_operand {
+						flag := Expression_Flag.Conditional_Then if choice == .True else .Conditional_Else
+						if !record_constant_choice(p, bc.file_index, clause, flag, CONDITIONAL_BRANCH_FLAGS) do break
+					}
+				}
+				track_writes := bc.flow.on && bc.flow.reachable && bc.flow.defer_depth == 0
+				flow_truth   := Completion_Truth.Unknown
+				if (!remaining_dead || track_writes) && condition_type != TYPE_INVALID && !p.parallel_abort && !p.table_full && !bc.hit_polymorphic_call {
+					path  := semantic_completion(p, bc.file_index, cn.a, test = .Condition)
+					truth := path.truth if choice == .Unknown else choice
+					if track_writes {
+						bc.flow.reachable = path.normal
+						flow_truth        = truth
+					}
+					if !remaining_dead {
+						fallback       |= closure_if_transfers(path)
+						bc.closure_dead = !path.normal || truth == .False
+						remaining_dead  = !path.normal || truth == .True
+					}
+				}
+				if bc.flow.on {
+					branch := Flow_Branches {journal = bc.flow.journal.count, reachable = bc.flow.reachable && flow_truth != .True}
+					if collections.stack_push(&flow_arms, branch) {
+						bc.flow.nesting += 1
+						if flow_truth == .False do bc.flow.reachable = false
+					} else {
+						flow_stop(bc)
+					}
+				}
 			}
 			closure_start := bc.closure_journal.count
-			check_stmt(bc, cn.b)
-			if bc.flow.on {
-				if bc.flow.journal.count != branches.journal do flow_branch_end(bc, &branches)
-				else if bc.flow.reachable do branches.quiet = true
-				else do bc.flow.reachable = branches.reachable
+			arm    := Closure_If_Arm {.body, taken = !bc.closure_dead}
+			marker := closure_defer_if_arm_begin(bc, clause) if deferred_if != 0 else 0
+			if clause == node && sequence != nil && arm.taken && cn.d == parser.NO_NODE &&
+			sequence.previous != parser.NO_NODE && failures_before_condition == body_failure_count(bc) &&
+			closure_start == closure_branches.start && !closure_transfer_refused(bc) {
+				unchanged := switch_unchanged(bc, cn.a, preceding = sequence.previous)
+				if unchanged == .Match || unchanged == .Both {
+					if sequence.start < closure_start do closure_restore_arm(bc, sequence.start, false)
+					if marker != 0 do bc.closure_defer_recording.steps.items[deferred_if - 1].restore_previous = true
+				}
 			}
+			check_closure_defer_scope(bc, body)
+			if marker != 0 && arm.taken && !p.parallel_abort && !p.table_full && !bc.hit_polymorphic_call {
+				path       := semantic_completion(p, bc.file_index, body)
+				fallback   |= closure_if_transfers(path)
+				arm.checked = true
+				arm.exits   = path.normal
+			}
+			closure_defer_if_end(bc, marker, arm.exits, false)
+			if !collections.stack_push(&arms, arm) {
+				storage_error(p, bc.file_index, cn.token, "the checker cannot store the arms of an if", "E5004")
+				break
+			}
+			bc.closure_dead = remaining_dead
+			if bc.flow.on {
+				if bc.flow.reachable && bc.flow.defer_depth == 0 && !bc.hit_polymorphic_call && !p.parallel_abort && !p.table_full {
+					if f.ast.nodes[body].kind != .Stmt_Block {
+						bc.flow.reachable = stmt_can_fallthrough(p, bc.file_index, body)
+					}
+				}
+				if !has_else do flow_branch_end(bc, &flow_arms.items[flow_arms.count - 1])
+			}
+			if has_else do break
 			clause = cn.c if clause == node else cn.next
 			closure_next_arm(bc, closure_start)
 			if clause == parser.NO_NODE || bc.hit_polymorphic_call || p.parallel_abort do break
-			if f.ast.nodes[clause].kind != .If_Clause {
-				has_else = true
-				if bc.flow.on {
-					branches.journal = bc.flow.journal.count
-				}
-				check_stmt(bc, clause)
-				if bc.flow.on {
-					if bc.flow.journal.count != branches.journal do flow_branch_end(bc, &branches)
-					else if bc.flow.reachable do branches.quiet = true
-					else do bc.flow.reachable = branches.reachable
-				}
-				break
+			if f.ast.nodes[clause].kind == .If_Clause {
+				bc.untyped_chain_remaining = 0
+				bc.untyped_answer_node     = parser.NO_NODE
 			}
-			bc.untyped_chain_remaining = 0
-			bc.untyped_answer_node     = parser.NO_NODE
 		}
 
 		if bc.flow.on {
-			if branches.written > 0 {
-				flow_branches_end(bc, &branches, has_else)
-			} else {
-				bc.flow.nesting  -= 1
-				bc.flow.reachable = branches.quiet || (!has_else && branches.reachable)
+			exhaustive := has_else
+
+			for index := flow_arms.count; index > 0; index -= 1 {
+				branch := &flow_arms.items[index - 1]
+				if exhaustive do flow_branch_end(bc, branch)
+				flow_branches_end(bc, branch, exhaustive)
+				exhaustive = true
 			}
 		}
 
-		closure_join_if(bc, &closure_branches, node)
+		implicit_else := !has_else && !remaining_dead
+		closure_defer_if_end(bc, deferred_if, implicit_else, fallback)
+		closure_join_if(bc, &closure_branches, arms.items[:arms.count], implicit_else)
 
 		for _ in 0..<scopes do body_pop_scope(bc)
 	case .Stmt_When:
-		cv: i64
-		cok: bool
-		// A later statement can suspend the body after the condition has run.
-		if f.node_symbols[node] != 0 && bc.proc_symbol != 0 && .Body_Waited in p.symbols[bc.proc_symbol].delivery {
-			cv, cok = 1 if f.node_symbols[node] == 1 else 0, true
-		} else if bc.comptime_for_count > 0 {
-			if check_expr(bc, n.a, TYPE_INVALID) == TYPE_BOOL do cv, cok = iteration_equality(bc, n.a)
-		}
 		errors_before := p.error_count
-		if !cok do cv, cok = const_condition_eval(p, bc.file_index, .Static_If, n.a)
-		if !cok && p.error_count > errors_before do return
-		if !cok {
-			if p.parallel_mode {
-				p.parallel_abort = true
-				return
-			}
-			if check_directive_condition(p, bc.file_index, n.a, .Static_If, bc) {
-				cid, _, rok := eval_comptime_run(p, bc.file_index, n.a, TYPE_BOOL, bc)
-				if rok {
-					cv  = p.comptime_values[cid].int_val
-					cok = true
+		cycles_before := p.cycle_count
+		query         := ordered_operand_request(bc, node)
+		if query != nil && query.replay != nil && query.replay.condition == node && ordered_source_at(bc, query, query.replay.source) {
+			request_ordered_condition(query, node)
+			saved := begin_ordered_execution(bc)
+			defer end_ordered_execution(bc, saved)
+			value, known := statement_when_value(bc, node, nil)
+			if known {
+				flag := Expression_Flag.Conditional_Then if value != 0 else .Conditional_Else
+				query.completed = record_expression_flag(p, bc.file_index, node, flag, CONDITIONAL_BRANCH_FLAGS)
+				if query.completed && bc.file_index != query.file {
+					query.branch     = {flag}
+					query.value_file = bc.file_index
 				}
 			}
-			if p.error_count != errors_before || (p.waiting_mode && p.waiting_hit) do return
+			return
 		}
+		cv, cok := statement_when_value(bc, node, query)
+		if projection_interrupted(p, errors_before, cycles_before) || p.parallel_abort do return
 		if !cok {
+			if query != nil {
+				inspect_ordered_input(query, n.a)
+				request_ordered_condition(query, node)
+				return
+			}
 			program_error(p, bc.file_index, n.token, "#if condition must be a compile-time constant boolean", "E5052")
 			return
 		}
@@ -2243,38 +2156,25 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		amd64_only := condition_proves_amd64(p, bc.file_index, n.a, cv != 0)
 		if amd64_only do bc.amd64_scope_depth += 1
 		if cv == 0 || n.c != parser.NO_NODE do body_mark_skipped_branch(bc)
-		if cv != 0 {
-			f.node_symbols[node] = 1
-			if n.b != parser.NO_NODE && f.ast.nodes[n.b].kind == .Stmt_Block {
-				cur := f.ast.nodes[n.b].a
-
-				for cur != parser.NO_NODE {
-					check_stmt(bc, cur)
-					cur = f.ast.nodes[cur].next
-				}
-			} else {
-				check_stmt(bc, n.b)
-			}
+		f.node_symbols[node] = 1 if cv != 0 else 2
+		selected := n.b if cv != 0 else n.c
+		if selected != parser.NO_NODE && f.ast.nodes[selected].kind == .Stmt_Block {
+			// Declarations enter the enclosing scope. Cleanups belong to the selected block.
+			saved_defer := bc.closure_defer
+			check_statement_list(bc, f.ast.nodes[selected].a)
+			closure_defer_leave(bc, saved_defer, selected)
 		} else {
-			f.node_symbols[node] = 2
-			if n.c != parser.NO_NODE {
-				if f.ast.nodes[n.c].kind == .Stmt_Block {
-					cur := f.ast.nodes[n.c].a
-
-					for cur != parser.NO_NODE {
-						check_stmt(bc, cur)
-						cur = f.ast.nodes[cur].next
-					}
-				} else {
-					check_stmt(bc, n.c)
-				}
-			}
+			check_stmt(bc, selected)
 		}
 		if amd64_only do bc.amd64_scope_depth -= 1
 	case .Stmt_For_Range:
-		body_push_scope(bc)
+		if !body_push_scope(bc) do return
+		incoming_dead := bc.closure_dead
+		defer bc.closure_dead = incoming_dead
 		st := check_expr(bc, n.a, TYPE_INVALID)
+		finish_loop_operand(bc, n.a)
 		et := check_expr(bc, n.b, st)
+		finish_loop_operand(bc, n.b)
 		// The variable of a range with a refused bound is an `int`, so its body gives no error of its own. The end takes
 		// the type of the start, so a refused start is the one error (`u128(0) ..< 3`).
 		// Most bounds have a builtin integer type or are untyped, which the test of the id answers with no call.
@@ -2287,23 +2187,17 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		iter_type := TYPE_INT
 		if st != TYPE_INVALID && st != TYPE_UNTYPED_INT do iter_type = st
 		else if et != TYPE_INVALID && et != TYPE_UNTYPED_INT do iter_type = et
-		is_parallel    := (n.flags & parser.NODE_FLAG_PARALLEL) != 0
-		prev_par_depth := bc.parallel_depth
-		prev_par_floor := bc.parallel_local_floor
-		if is_parallel {
-			bc.parallel_local_floor = p.local_count
-			bc.parallel_depth      += 1
-		}
+		parallel: Parallel_Loop
+		parallel_loop_begin(bc, &parallel, n.flags)
 		defer {
-			if is_parallel {
-				bc.parallel_depth       = prev_par_depth
-				bc.parallel_local_floor = prev_par_floor
-			}
+			parallel_loop_end(bc, &parallel)
 			body_pop_scope(bc)
 		}
 		idx_name       := node_tok_text(p, bc.file_index, n.token)
 		lid, allocated := body_add_variable(bc, idx_name, iter_type)
 		if !allocated do return
+		p.locals[lid].flags += {.Stable_Range_Index}
+		parallel_index(bc, &parallel, lid)
 		f.node_symbols[node] = LOCAL_SYMBOL_BASE + lid
 		f.node_types[node]   = iter_type
 		bc.loop_depth       += 1
@@ -2319,7 +2213,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 	case .Stmt_For_Zip:
 		check_statement_zip_loop(bc, node)
 	case .Stmt_Switch:
-		check_statement_switch(bc, node)
+		_ = check_switch(bc, node, declarations = sequence.declarations if sequence != nil else parser.NO_NODE)
 	case .Stmt_Push_Context:
 		if bc.in_pure_proc {
 			program_error(p, bc.file_index, n.token, "#pure procedure cannot access context", "E5006")
@@ -2358,7 +2252,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		if bc.proc_symbol != 0 do p.symbols[bc.proc_symbol].has_push_context = true
 		bc.push_context_depth += 1
-		check_stmt(bc, n.b)
+		check_closure_defer_scope(bc, n.b)
 		bc.push_context_depth -= 1
 	case .Stmt_Using:
 		ut := check_expr(bc, n.a, TYPE_INVALID)
@@ -2366,23 +2260,22 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			sym := f.node_symbols[n.a]
 			if sym >= LOCAL_SYMBOL_BASE {
 				body_using_push(bc, n.token, sym - LOCAL_SYMBOL_BASE)
+				flow_expose_local(bc, sym - LOCAL_SYMBOL_BASE)
 			} else if sym != 0 && sym < p.symbol_count && p.symbols[sym].is_static_local {
 				// The lowered name uses its global storage. A using field still needs the lexical binding.
 				if local, found := body_lookup_local(bc, p.symbols[sym].name); found do body_using_push(bc, n.token, local)
 			}
 		}
 	case .Stmt_Labeled:
-		label        := node_tok_text(p, bc.file_index, n.token)
-		bc.flow.label = label
-		target       := f.ast.nodes[n.a].kind
-		kind         := Jump_Label_Kind.Other
+		label  := node_tok_text(p, bc.file_index, n.token)
+		target := f.ast.nodes[n.a].kind
+		kind   := Jump_Label_Kind.Other
 		if target == .Stmt_For || target == .Stmt_For_Range || target == .Stmt_For_In || target == .Stmt_For_Zip do kind = .Loop
 		else if target == .Stmt_Switch do kind = .Switch
-		pushed := collections.stack_push(&bc.labels, Jump_Label {node = n.a, name = label, .kind})
+		pushed := collections.stack_push(&bc.labels, Jump_Label {file = bc.file_index, node = n.a, name = label, .kind, active = kind == .Other})
 		if !pushed do storage_error(p, bc.file_index, n.token, "the arena of the checker is exhausted", "E5004")
 		check_stmt(bc, n.a)
 		if pushed do bc.labels.count -= 1
-		bc.flow.label = ""
 	case .Stmt_Break, .Stmt_Continue:
 		if n.next != parser.NO_NODE do body_mark_statement_after_end(bc)
 		if bc.flow.on do flow_jump(bc, n.kind == .Stmt_Continue, n.a, true)
@@ -2393,11 +2286,24 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			closure_jump(bc, node)
 		}
 	case .Stmt_Fallthrough:
-		if bc.switch_depth == 0 && report_static_jump(bc, n.token) do return
-		// The walk of the writes does not follow a case that runs into the next.
-		flow_stop(bc)
+		target := bc.case_jump_target
+		if target.kind == .None {
+			if !report_static_jump(bc, n.token) do program_error(p, bc.file_index, n.token, "`fallthrough` needs a switch statement case around it", "E5222")
+			return
+		}
+		if target.kind == .Expression {
+			program_error(p, bc.file_index, n.token, "`fallthrough` is not allowed in a `switch` expression", "E5212")
+			return
+		}
+		// A probe borrows the target for checking but cannot add a jump to the caller's case.
+		if target.jumps != nil && target.owner == bc {
+			if !collections.stack_push(target.jumps, Case_Jump_Site { file = bc.file_index, token = n.token }) {
+				storage_error(p, bc.file_index, n.token, "the arena of the checker is exhausted", "E5004")
+			}
+		}
+		if target.owner == bc do closure_switch_jump(bc, bc.closure_switch, true, n.token)
+		flow_case_jump(bc, threaded = false)
 	case .Stmt_Continue_Switch:
-		flow_stop(bc)
 		if !bc.threaded_switch.active {
 			if !report_static_jump(bc, n.token) do program_error(p, bc.file_index, n.token, "continue switch requires an enclosing #threaded switch", "E5069")
 		} else {
@@ -2407,9 +2313,10 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				program_error(p, bc.file_index, n.token, "continue switch expression type does not match #threaded switch scrutinee type", "E5070")
 			}
 		}
+		flow_case_jump(bc, threaded = true)
 	case .Stmt_Defer:
 		if (n.flags & parser.NODE_FLAG_DEFER_ON_ERROR) != 0 {
-			if bc.in_modify_block || bc.proc_type == TYPE_INVALID {
+			if bc.modify_inputs != nil || bc.proc_type == TYPE_INVALID {
 				program_error(p, bc.file_index, n.token, "`defer #on_error` requires an enclosing procedure with a fallible last return type", "E5071")
 			} else {
 				procedure_type := &p.types[bc.proc_type]
@@ -2423,20 +2330,8 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				}
 			}
 		}
-		saved_ld       := bc.loop_depth
-		saved_sd       := bc.switch_depth
-		saved_lbl      := bc.labels.count
-		bc.loop_depth   = 0
-		bc.switch_depth = 0
-		bc.labels.count = 0
-		bc.defer_depth += 1
-		if bc.flow.on do flow_defer_enter(bc)
-		check_stmt(bc, n.a)
-		if bc.flow.on do flow_defer_exit(bc)
-		bc.defer_depth -= 1
-		bc.loop_depth   = saved_ld
-		bc.switch_depth = saved_sd
-		bc.labels.count = saved_lbl
+		check_closure_defer(bc, n.a, n.token, (n.flags & parser.NODE_FLAG_DEFER_ON_ERROR) != 0)
+		if n.flags & parser.NODE_FLAG_DEFER_ON_ERROR == 0 do flow_register_cleanup(bc, n.a)
 	case .Stmt_Comptime_For:
 		check_statement_comptime_for(bc, node)
 	case .Stmt_Insert:
@@ -2468,11 +2363,15 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 			gok: bool
 			gen_fi, gok = make_generated_file(p, bc.module_index, orig_file, ast, bc.file_index, n.token, code_off)
-			if !gok {
-				storage_error(p, bc.file_index, n.token, "file table exhausted during #insert", "E3206")
-				return
-			}
+			if !gok do return
 		}
+		query    := ordered_operand_request(bc, node)
+		fragment := NO_FILE
+		if query != nil && query.result_body {
+			fragment       = query.fragment
+			query.fragment = gen_fi
+		}
+		defer if query != nil && query.result_body do query.fragment = fragment
 		f.node_symbols[node] = u32(gen_fi) + 1
 		saved_fi     := bc.file_index
 		bc.file_index = gen_fi
@@ -2480,7 +2379,11 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		cur := gen_ast.nodes[gen_ast.root].a
 
 		for cur != parser.NO_NODE && !bc.hit_polymorphic_call {
+			if query != nil && query.result_body && !probe_insert_save(p, gen_fi, cur) do break
 			check_stmt(bc, cur)
+			// The generated statements share the caller's cleanup scope.
+			if flow_tracks_path(bc) && !bc.hit_polymorphic_call && !p.parallel_abort && !p.table_full &&
+			!stmt_can_fallthrough(p, gen_fi, cur) do bc.flow.reachable = false
 			cur = gen_ast.nodes[cur].next
 		}
 
@@ -2516,7 +2419,7 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 			vname := node_tok_text(p, bc.file_index, f.ast.nodes[ncur].token)
 			if n.c != parser.NO_NODE {
 				if declared == TYPE_INVALID do body_declare_failed_constant(bc, vname, f.ast.nodes[ncur].token)
-				else do body_typed_constant(bc, vname, f.ast.nodes[ncur].token, vcur, declared)
+				else do body_typed_constant(bc, vname, ncur, vcur, declared)
 				ncur = f.ast.nodes[ncur].next
 				vcur = f.ast.nodes[vcur].next
 				continue
@@ -2530,17 +2433,17 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 			errors_before := body_failure_count(bc)
 			locals: Run_Locals
 			if (constant_value && !check_local_constant_initializer(bc, expr_node)) ||
-			(!constant_value && check_run_input(bc, expr_node, TYPE_INVALID, &locals) == TYPE_INVALID) {
-				body_declare_failed_constant(bc, vname, f.ast.nodes[ncur].token)
+			(!constant_value && check_local_constant_input(bc, vcur, TYPE_INVALID, &locals) == TYPE_INVALID) {
+				body_declare_failed_constant(bc, vname, f.ast.nodes[ncur].token, vcur)
 				ncur = f.ast.nodes[ncur].next
 				vcur = f.ast.nodes[vcur].next
 				continue
 			}
 			token := f.ast.nodes[ncur].token
-			if constant_value || !body_keep_unevaluated_default_constant(bc, vname, token, vcur, f.node_types[expr_node]) {
-				cid, rtid, rok := body_constant_eval(bc, vcur, TYPE_INVALID, locals)
+			if !body_keep_unevaluated_constant(bc, vname, token, vcur, f.node_types[expr_node]) {
+				cid, rtid, rok := body_constant_eval(bc, vcur, TYPE_INVALID, locals, ncur)
 				if !rok && body_failure_count(bc) > errors_before do body_declare_failed_constant(bc, vname, token)
-				if rok do run_value_record(p, bc.proc_symbol, rtid, cid)
+				if rok do run_value_record(p, bc, rtid, cid)
 				if rok do body_bind_constant(bc, token, vname, rtid, cid, inferred = true)
 			}
 			ncur = f.ast.nodes[ncur].next
@@ -2550,10 +2453,9 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 		return
 	}
 	vname := node_tok_text(p, bc.file_index, n.token)
-	if builtin_type_name(vname) do bc.local_builtin_type_name = true
 	if n.c != parser.NO_NODE {
 		if declared == TYPE_INVALID do body_declare_failed_constant(bc, vname, n.token)
-		else do body_typed_constant(bc, vname, n.token, n.b, declared)
+		else do body_typed_constant(bc, vname, node, n.b, declared)
 		return
 	}
 	expr_node := n.b
@@ -2562,18 +2464,20 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 		// Local type alias (`Check :: proc(...) -> ...`, `Record :: [3]u32`, `Directory :: [N]Entry`, `Alias :: Other_Type`).
 		is_local_type := en.kind >= .Type_Named && en.kind <= .Type_Of
 		if !is_local_type && en.kind == .Expr_Ident {
-			tname := node_tok_text(p, bc.file_index, en.token)
-			if primitive_type_lookup(tname) != TYPE_INVALID || prelude_type_lookup(p, tname) != TYPE_INVALID {
-				is_local_type = true
-			} else if bound, is_pb := lookup_poly_binding(p, tname); is_pb {
+			tname     := node_tok_text(p, bc.file_index, en.token)
+			reference := local_reference(p, bc, tname)
+			if local_reference_names_type(p, reference) {
+				bound := p.poly_bindings[reference.index].type_id
 				if partial_record(p, bound) != nil {
+					record_poly_reference(p, bc.file_index, expr_node, &p.poly_bindings[reference.index])
 					body_local_type_push(bc, n.token, vname, bound)
 					return
 				}
 				is_local_type = true
-			} else {
-				tsym := lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, tname)
-				if tsym != 0 && p.symbols[tsym].kind == .Type do is_local_type = true
+			} else if reference.kind == .None {
+				tsym         := lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, tname)
+				is_local_type = p.symbols[tsym].kind == .Type if tsym != 0 else
+				primitive_type_lookup(tname) != TYPE_INVALID || prelude_type_lookup(p, tname) != TYPE_INVALID
 			}
 		} else if !is_local_type && en.kind == .Expr_Selector && en.a != parser.NO_NODE && f.ast.nodes[en.a].kind == .Expr_Ident {
 			tmod, is_imp := lookup_import(p, bc.file_index, node_tok_text(p, bc.file_index, f.ast.nodes[en.a].token))
@@ -2584,14 +2488,15 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 		} else if !is_local_type && en.kind == .Expr_Call && en.a != parser.NO_NODE {
 			callee := f.ast.nodes[en.a]
 			if callee.kind == .Expr_Ident {
-				cname := node_tok_text(p, bc.file_index, callee.token)
-				if bound, found := lookup_poly_binding(p, cname); found && partial_record(p, bound) != nil {
-					is_local_type = true
-				} else if cname == "Atomic" || cname == "Maybe" {
-					is_local_type = true
-				} else {
-					csym := lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, cname)
-					if csym != 0 && p.symbols[csym].kind == .Type && p.symbols[csym].is_polymorphic do is_local_type = true
+				cname     := node_tok_text(p, bc.file_index, callee.token)
+				reference := local_reference(p, bc, cname)
+				if local_reference_names_type(p, reference) {
+					bound        := p.poly_bindings[reference.index].type_id
+					is_local_type = bound == TYPE_INVALID || partial_record(p, bound) != nil
+				} else if reference.kind == .None {
+					csym         := lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, cname)
+					is_local_type = cname == "Atomic" || cname == "Maybe" ||
+					(csym != 0 && p.symbols[csym].kind == .Type && p.symbols[csym].is_polymorphic)
 				}
 			} else if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.ast.nodes[callee.a].kind == .Expr_Ident {
 				tmod, is_imp := lookup_import(p, bc.file_index, node_tok_text(p, bc.file_index, f.ast.nodes[callee.a].token))
@@ -2608,8 +2513,18 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 			}
 		}
 		if is_local_type {
-			tid := resolve_type_node(p, bc.file_index, expr_node)
+			failures := body_failure_count(bc)
+			tid      := resolve_type_node(p, bc.file_index, expr_node)
 			ensure_type_layout(p, tid)
+			if p.table_full || p.parallel_abort || declaration_type_blocked(p) ||
+			(p.waiting_mode && p.waiting_hit) do return
+			// A refused alias owns its name until this scope ends.
+			if body_failure_count(bc) != failures {
+				f.node_symbols[expr_node] = 0
+				f.node_types[expr_node]   = TYPE_INVALID
+				body_local_type_push(bc, n.token, vname, TYPE_INVALID)
+				return
+			}
 			if !bind_type_symbol(p, &f.node_symbols[expr_node], tid) do return
 			f.node_types[expr_node] = tid
 			body_local_type_push(bc, n.token, vname, tid)
@@ -2622,40 +2537,65 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 			return
 		}
 		baked_sid, bok := resolve_bake_arguments(p, bc, bc.file_index, expr_node, true)
-		if bok && body_local_const_room(bc, n.token) {
+		if !bok {
+			// A pending key does not let a read select an outer homonym.
+			body_declare_failed_constant(bc, vname, n.token)
+			return
+		}
+		if body_local_const_room(bc, n.token) {
 			f.node_symbols[expr_node] = baked_sid
 			f.node_types[expr_node]   = p.symbols[baked_sid].type_id
-			bc.local_consts[bc.local_const_count] = Local_Const {
-				name        = vname,
-				comptime_id = 0,
-				type_id     = p.symbols[baked_sid].type_id,
-				depth       = bc.scope_depth,
-				proc_sym    = baked_sid,
-				scope_id    = bc.current_scope,
-			}
-			bc.local_const_count += 1
+			body_push_constant(bc, {
+					name        = vname,
+					comptime_id = 0,
+					type_id     = p.symbols[baked_sid].type_id,
+					depth       = bc.scope_depth,
+					proc_sym    = baked_sid,
+					scope_id    = bc.current_scope,
+				})
 		}
 		return
 	}
-	if expr_node != parser.NO_NODE && f.ast.nodes[expr_node].kind == .Expr_Proc_Lit {
-		ptype := check_expr_body(bc, expr_node, TYPE_INVALID, template_declaration = true)
-		asid  := f.node_symbols[expr_node]
-		if asid > 0 && asid < p.symbol_count && body_local_const_room(bc, n.token) {
-			bc.local_consts[bc.local_const_count] = Local_Const {
-				name        = vname,
-				comptime_id = 0,
-				type_id     = ptype,
-				depth       = bc.scope_depth,
-				proc_sym    = asid,
-				scope_id    = bc.current_scope,
+	if expr_node != parser.NO_NODE && f.ast.nodes[expr_node].kind == .Expr_Proc_Lit && f.ast.nodes[expr_node].flags & parser.NODE_FLAG_CLOSURE == 0 {
+		if ordered_signature_only(bc, expr_node) {
+			if signature := infer_procedure_literal_type(p, bc.file_index, expr_node); signature != TYPE_INVALID {
+				body_declare_constant_without_value(bc, vname, n.token, signature)
+				return
 			}
-			bc.local_const_count += 1
-			scope := capture_nested_scope(p, bc)
+		}
+		failures := body_failure_count(bc)
+		ptype    := check_expr_body(bc, expr_node, TYPE_INVALID, template_declaration = true)
+		failed   := body_failure_count(bc) != failures
+		if p.table_full || p.parallel_abort || p.waiting_hit do return
+		asid := f.node_symbols[expr_node]
+		if asid > 0 && asid < p.symbol_count {
+			if !body_local_const_room(bc, n.token) do return
+			body_push_constant(bc, {
+					name        = vname,
+					comptime_id = 0,
+					type_id     = TYPE_INVALID if failed else ptype,
+					depth       = bc.scope_depth,
+					proc_sym    = 0 if failed else asid,
+					scope_id    = bc.current_scope,
+				})
+			previous  := bc.constant_prefix
+			retained  := p.symbols[asid].procedure_inquiry != .None && p.checking_probe && p.expression_probe != nil && asid < p.expression_probe.entry.symbols
+			old_scope := p.symbols[asid].kind_data.procedure.nested_scope
+			scope     := capture_nested_scope(p, bc, previous = old_scope if retained else nil)
 			if p.table_full || p.parallel_abort {
+				bc.constant_prefix    = previous
 				bc.local_const_count -= 1
 				return
 			}
+			if retained && !probe_declaration_save(p, asid) do return
+			// A failed inquiry body can have read a capture before its initializer was ready.
+			if retained && bc.type_inquiry && old_scope != scope && p.symbols[asid].body_check_failed {
+				p.symbols[asid].checked = false
+				p.symbols[asid].body_check_failed = false
+			}
 			p.symbols[asid].kind_data.procedure.nested_scope = scope
+		} else if failed {
+			body_declare_failed_constant(bc, vname, n.token)
 		}
 		return
 	}
@@ -2676,15 +2616,17 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 			}
 		}
 		if en.kind == .Expr_Ident {
-			pname := node_tok_text(p, bc.file_index, en.token)
-			if _, is_loc := body_lookup_local(bc, pname); !is_loc {
-				if lci, is_lc := body_lookup_local_const(bc, pname); is_lc {
-					ps := bc.local_consts[lci].proc_sym
+			pname     := node_tok_text(p, bc.file_index, en.token)
+			reference := local_reference(p, bc, pname)
+			if reference.kind != .Variable {
+				if reference.kind == .Constant {
+					entry := reference.constant
+					ps    := entry.proc_sym
 					if ps != 0 && (p.symbols[ps].kind == .Proc || p.symbols[ps].kind == .Proc_Group) {
-						syntax_record_local_binding(p, bc.file_index, expr_node, bc.local_consts[lci].name)
+						syntax_record_local_binding(p, bc.file_index, expr_node, entry.name)
 						alias_proc = ps
 					}
-				} else {
+				} else if reference.kind == .None {
 					msym := lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, pname)
 					if msym != 0 {
 						rsym := resolve_symbol_alias(p, msym)
@@ -2711,15 +2653,14 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 		if alias_proc != 0 {
 			alias_type := procedure_reference_type(bc, alias_proc)
 			if !body_local_const_room(bc, n.token) do return
-			bc.local_consts[bc.local_const_count] = Local_Const {
-				name        = vname,
-				comptime_id = 0,
-				type_id     = alias_type,
-				depth       = bc.scope_depth,
-				proc_sym    = alias_proc,
-				scope_id    = bc.current_scope,
-			}
-			bc.local_const_count += 1
+			body_push_constant(bc, {
+					name        = vname,
+					comptime_id = 0,
+					type_id     = alias_type,
+					depth       = bc.scope_depth,
+					proc_sym    = alias_proc,
+					scope_id    = bc.current_scope,
+				})
 			return
 		}
 	}
@@ -2728,13 +2669,13 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 	locals: Run_Locals
 	if !constant_value {
 		expr_node = f.ast.nodes[expr_node].a
-		if check_run_input(bc, expr_node, TYPE_INVALID, &locals) == TYPE_INVALID {
-			body_declare_failed_constant(bc, vname, n.token)
+		if check_local_constant_input(bc, n.b, TYPE_INVALID, &locals) == TYPE_INVALID {
+			body_declare_failed_constant(bc, vname, n.token, n.b)
 			return
 		}
-		if body_keep_unevaluated_default_constant(bc, vname, n.token, n.b, f.node_types[expr_node]) do return
+		if body_keep_unevaluated_constant(bc, vname, n.token, n.b, f.node_types[expr_node]) do return
 	}
-	if bc.comptime_for_count > 0 && expr_node != parser.NO_NODE {
+	if bc.comptime_for_count > 0 && expr_node != parser.NO_NODE && (constant_value || saved_run_value(bc, n.b) == 0) {
 		et := check_constant_expression(bc, expr_node, TYPE_INVALID) if constant_value else f.node_types[expr_node]
 		if et == TYPE_INVALID do return
 		ensym := f.node_symbols[expr_node]
@@ -2751,9 +2692,10 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 		}
 	}
 	if constant_value && !check_local_constant_initializer(bc, expr_node) {
-		body_declare_failed_constant(bc, vname, n.token)
+		body_declare_failed_constant(bc, vname, n.token, expr_node)
 		return
 	}
+	if constant_value && expr_node != parser.NO_NODE && body_keep_unevaluated_constant(bc, vname, n.token, expr_node, f.node_types[expr_node]) do return
 	// A value whose evaluation as a string gives an error is not evaluated again by the interpreter, which would
 	// give the same error (src/md/features/diagnostics.md, "One fault gives one error").
 	string_errors_before := p.error_count
@@ -2769,38 +2711,55 @@ check_statement_constant_declaration :: proc(bc: ^Body_Checker, node: u32) {
 			target   := string_conversion_target(p, bc.file_index, expr_node)
 			text_type = target if p.types[type_unwrap_distinct(p, target)].kind == .String else TYPE_UNTYPED_STRING
 		}
-		cid := comptime_value_add(p)
-		if cid == 0 do return
-		p.comptime_values[cid] = constant_text_value(cs, text_type)
+		declaration := node if constant_value else parser.NO_NODE
+		cid         := published_local_value(bc, declaration) if constant_value else saved_run_value(bc, n.b)
+		if cid == 0 {
+			cid = comptime_value_add(p)
+			if cid == 0 do return
+			p.comptime_values[cid] = constant_text_value(cs, text_type)
+			probe_local_value(bc, cid, declaration)
+		}
 		if body_constant_value_room(bc, n.token) {
-			bc.local_consts[bc.local_const_count] = Local_Const {
-				name        = vname,
-				comptime_id = cid,
-				type_id     = text_type,
-				depth       = bc.scope_depth,
-				scope_id    = bc.current_scope,
-				is_load     = is_load_const,
-				in_program  = true,
-			}
-			bc.local_const_count += 1
-			push_program_constant(p, vname, 0, cid)
+			order := next_local_binding_order(p)
+			body_push_constant(bc, {
+					name = vname,
+					.order,
+					comptime_id = cid,
+					type_id     = text_type,
+					depth       = bc.scope_depth,
+					scope_id    = bc.current_scope,
+					is_load     = is_load_const,
+					in_program  = true,
+				})
+			push_program_constant(p, vname, 0, cid, order, text_type)
 		}
 		return
 	}
 	errors_before  := body_failure_count(bc)
-	cid, rtid, rok := body_constant_eval(bc, n.b, TYPE_INVALID, locals)
+	cid, rtid, rok := body_constant_eval(bc, n.b, TYPE_INVALID, locals, node)
 	if !rok {
 		if body_failure_count(bc) > errors_before do body_declare_failed_constant(bc, vname, n.token)
 		return
 	}
-	run_value_record(p, bc.proc_symbol, rtid, cid)
+	run_value_record(p, bc, rtid, cid)
 	body_bind_constant(bc, n.token, vname, rtid, cid, inferred = true)
+	if constant_value && f.ast.nodes[expr_node].kind == .Expr_Proc_Lit && f.ast.nodes[expr_node].flags & parser.NODE_FLAG_CLOSURE != 0 && !p.table_full {
+		// A named literal can refer to its own declaration in its body.
+		symbol := f.node_symbols[expr_node]
+		p.symbols[symbol].kind_data.procedure.nested_scope = capture_nested_scope(p, bc)
+	}
 }
 
 // Recover the names of a failed declaration even if its dependency already reported the error.
 @(private)
 body_failure_count :: proc(bc: ^Body_Checker) -> u64 {
 	return u64(bc.program.error_count) + u64(bc.reported_dependency_failures)
+}
+
+@(private)
+body_read_failed_binding :: proc(bc: ^Body_Checker) {
+	bc.reported_dependency_failures += 1
+	if bc.program.checking_probe do bc.program.probe_failed_binding = true
 }
 
 @(private = "file")
@@ -2844,7 +2803,7 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 		if n.b != parser.NO_NODE {
 			var_type = resolve_type_node(p, bc.file_index, n.b)
 			if n.c != parser.NO_NODE {
-				init_t := check_static_input(bc, n.c, var_type) if has_static else check_expr(bc, n.c, var_type)
+				init_t := check_static_input(bc, n.c, var_type) if has_static else check_destination(bc, n.c, var_type)
 				if has_static && init_t == TYPE_INVALID {
 					if body_failure_count(bc) > errors_before do body_declare_failed_names(bc, n.a)
 					return
@@ -2857,6 +2816,7 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 			}
 		} else {
 			var_type = check_static_input(bc, n.c, TYPE_INVALID) if has_static else check_expr(bc, n.c, TYPE_INVALID)
+			if body_failure_count(bc) == errors_before do check_default_integer(p, bc.file_index, n.c, var_type)
 			var_type = type_default_concrete(p, var_type)
 			if var_type != TYPE_INVALID {
 				if p.types[var_type].kind == .Rel_Pointer {
@@ -2886,7 +2846,7 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 		allocated: bool
 		if is_static {
 			if !program_table_reserve(p, .Symbols, p.symbol_count, 1) do return
-			lid, allocated = body_add_local(bc, vname, var_type, false, 0)
+			lid, allocated = body_add_local(bc, vname, var_type, false, 0, declaration = false)
 		} else {
 			lid, allocated = body_add_variable(bc, vname, var_type)
 		}
@@ -2895,9 +2855,8 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 		if is_static && bc.scope_count > 0 && body_bindings(bc)[bc.scope_count - 1].local_id == lid do body_bindings(bc)[bc.scope_count - 1].marks |= BINDING_UNTRACKED
 		if bc.flow.on && !is_static do flow_declare(bc, lid, n.a, n.c)
 		if n.c != parser.NO_NODE {
-			holds   := expr_holds_local_closure(bc, n.c)
-			storage := closure_storage_read(bc, n.c)
-			if holds || storage != nil || bc.closure_loop != nil do closure_write(bc, lid, holds, closure_sources(bc, n.c), storage)
+			value := closure_assignment_value(bc, n.c, var_type)
+			if closure_has_value(value) || bc.closure_loop != nil do closure_write(bc, lid, value.holds, value.sources, value.storage)
 		}
 		if is_static {
 			gsid, ready := symbol_add(p)
@@ -2912,6 +2871,7 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 				is_static_local = true,
 				is_thread_local = (n.flags & parser.NODE_FLAG_THREAD_LOCAL) != 0,
 				checked         = true,
+				kind_data       = {global = {position_owner = bc.proc_symbol}},
 			}
 			p.locals[lid].static_symbol = gsid
 		}
@@ -2926,14 +2886,16 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 		rhs_cur := n.c
 
 		for lhs_cur != parser.NO_NODE && rhs_cur != parser.NO_NODE {
-			fn    := &f.ast.nodes[lhs_cur]
-			vname := node_tok_text(p, bc.file_index, fn.token)
-			rt    := check_expr(bc, rhs_cur, explicit_t)
+			fn     := &f.ast.nodes[lhs_cur]
+			vname  := node_tok_text(p, bc.file_index, fn.token)
+			before := body_failure_count(bc)
+			rt     := check_expr(bc, rhs_cur, explicit_t)
 			if bc.hit_polymorphic_call do return
 			if rt == TYPE_INVALID {
 				if body_failure_count(bc) > errors_before do body_declare_failed_names(bc, lhs_cur)
 				return
 			}
+			if explicit_t == TYPE_INVALID && body_failure_count(bc) == before do check_default_integer(p, bc.file_index, rhs_cur, rt)
 			vt := explicit_t if explicit_t != TYPE_INVALID else type_default_concrete(p, rt)
 			if explicit_t == TYPE_INVALID && vt != TYPE_INVALID {
 				if p.types[vt].kind == .Rel_Pointer {
@@ -2954,7 +2916,8 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 			lid, allocated := body_add_variable(bc, vname, vt)
 			if !allocated do return
 			if bc.flow.on do flow_declare(bc, lid, lhs_cur, rhs_cur)
-			closure_write(bc, lid, expr_holds_local_closure(bc, rhs_cur), closure_sources(bc, rhs_cur), closure_storage_read(bc, rhs_cur))
+			value := closure_assignment_value(bc, rhs_cur, vt)
+			closure_write(bc, lid, value.holds, value.sources, value.storage)
 			f.node_symbols[lhs_cur] = LOCAL_SYMBOL_BASE + lid
 			f.node_types[lhs_cur]   = p.locals[lid].type_id
 			lhs_cur = fn.next
@@ -2989,7 +2952,15 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 
 		f.node_types[node] = vt
 	} else {
-		// Multi-return declaration `a, b := call()` or comma-ok `v, ok := u.(T)` / `v, ok := m.?` / `p, ok := &m.?`.
+		// Multi-return and comma-ok declarations check the source before applying the annotation to each field.
+		explicit_type := TYPE_INVALID
+		if n.b != parser.NO_NODE {
+			explicit_type = resolve_type_node(p, bc.file_index, n.b)
+			if explicit_type == TYPE_INVALID {
+				if body_failure_count(bc) > errors_before do body_declare_failed_names(bc, n.a)
+				return
+			}
+		}
 		rhs_type := TYPE_INVALID
 		if !has_rest && name_count == 2 && n.c != parser.NO_NODE && is_ok_assert_expr(f, n.c) {
 			val_type := check_expr(bc, n.c, TYPE_INVALID)
@@ -3025,21 +2996,40 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 			body_declare_failed_names(bc, n.a)
 			return
 		}
+		if explicit_type != TYPE_INVALID && type_contains_scope(p, explicit_type) {
+			program_error(p, bc.file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters", "E5008")
+			body_declare_failed_names(bc, n.a)
+			return
+		}
 		idx := u32(0)
 		cur  = n.a
+		array_value := closure_read_value(bc, n.c) if rt.kind == .Array else Closure_Value {}
 
 		for cur != parser.NO_NODE {
-			fn    := &f.ast.nodes[cur]
-			vname := node_tok_text(p, bc.file_index, fn.token)
-			ft    := rt.element_type
+			fn         := &f.ast.nodes[cur]
+			vname      := node_tok_text(p, bc.file_index, fn.token)
+			field_type := rt.element_type
 			if rt.kind == .Tuple {
-				ft = p.fields[rt.first_field + idx].type_id
+				field_type = p.fields[rt.first_field + idx].type_id
 			} else if has_rest && fn.next == parser.NO_NODE {
-				ft = type_array(p, ft, rt.array_length - idx)
+				field_type = type_array(p, field_type, rt.array_length - idx)
 			}
-			lid, allocated := body_add_variable(bc, vname, ft)
+			variable_type := explicit_type if explicit_type != TYPE_INVALID else field_type
+			if explicit_type != TYPE_INVALID && !types_assignable(p, explicit_type, field_type) {
+				program_error_type(p, bc.file_index, fn.token, "value", field_type, explicit_type)
+			} else if explicit_type != TYPE_INVALID {
+				record_result_conversion(bc, n.c, explicit_type, field_type)
+			}
+			lid, allocated := body_add_variable(bc, vname, variable_type)
 			if !allocated do return
 			if bc.flow.on do flow_declare(bc, lid, cur, n.c)
+			if vname != "_" && closure_value_type(p, variable_type) {
+				value: Closure_Value
+				if rt.kind == .Tuple do value = closure_read_value(bc, n.c, idx)
+				else do value = closure_project_value(bc, array_value, field_type, idx * p.types[rt.element_type].size)
+				value = closure_convert_result(bc, value, variable_type, field_type)
+				closure_write(bc, lid, value.holds, value.sources, value.storage)
+			}
 			f.node_symbols[cur] = LOCAL_SYMBOL_BASE + lid
 			f.node_types[cur]   = p.locals[lid].type_id
 			idx += 1
@@ -3063,38 +3053,14 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 		cur        = f.ast.nodes[cur].next
 	}
 
-	// The variables that the assignment writes, which the walk of the writes records after the values that it reads
-	// (src/checker/flow.fm): `x = x + 1` reads the old value first.
-	written: [4]u32 = ---
-	written_count  := 0
-	compound       := false
+	compound := false
+	bulk     := false
 	if lhs_count == 1 {
 		if n.b != parser.NO_NODE && f.ast.nodes[n.b].next != parser.NO_NODE {
 			program_error(p, bc.file_index, error_place_node(f.ast.nodes[n.b].next), "the assignment has more values than targets", "E5034")
 			return
 		}
 		lhs_n := &f.ast.nodes[n.a]
-		if lhs_n.kind == .Expr_Context {
-			if bc.in_pure_proc {
-				program_error(p, bc.file_index, lhs_n.token, "#pure procedure cannot access context", "E5006")
-			}
-			// `context = value`: check value outside push, then push for rest of block.
-			p.has_context_use = true
-			rt := check_expr(bc, n.b, p.context_type)
-			if !bc.hit_polymorphic_call && rt != TYPE_INVALID && !types_assignable(p, p.context_type, rt) {
-				program_error_type(p, bc.file_index, f.ast.nodes[n.b].token, "value", rt, p.context_type)
-			}
-			f.node_types[n.a] = p.context_type
-			if bc.proc_symbol != 0 do p.symbols[bc.proc_symbol].has_push_context = true
-			// The pop of the scope ends the push only for a recorded depth, so the record never drops one.
-			if body_scope_ctx_push(bc, n.token) do bc.push_context_depth += 1
-			return
-		}
-		if lhs_n.kind == .Expr_Selector && lhs_n.a != parser.NO_NODE && f.ast.nodes[lhs_n.a].kind == .Expr_Context {
-			program_error(p, bc.file_index, lhs_n.token, "cannot assign to a field of `context`", "E5035")
-			program_note(p, .Help, "use `push_context` or `context = value`")
-			return
-		}
 		// A compound assignment reads its target, and `_` gives no value: `_ &~= 0` passed the check and stopped
 		// the lowering (src/md/features/language.md, "`_` gives no value"; `formulatool fuzz`, seed 482000243).
 		if lhs_n.kind == .Expr_Ident && f.ast.tokens[n.token].kind != .Assign && node_tok_text(p, bc.file_index, lhs_n.token) == "_" {
@@ -3102,43 +3068,103 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 			_ = check_expr(bc, n.b, TYPE_INVALID)
 			return
 		}
-		lt := check_assignment_target(bc, n.a, TYPE_INVALID, single = true, statement = node)
-		if p.operators != nil && lt == TYPE_INVALID && lhs_n.kind == .Expr_Index do return
-		if bc.flow.on && lhs_n.kind == .Expr_Ident {
-			written[0]    = flow_binding_of(bc, f.node_symbols[n.a])
-			written_count = 1
+		lt, _ := check_assignment_target(bc, n.a, TYPE_INVALID, single = true, statement = node)
+		descriptor_binding := bc.flow.last_target
+		binding := flow_target_binding(bc, n.a)
+		if p.operators != nil && lt == TYPE_INVALID {
+			source, target := expression_source(p, bc.file_index, n.a)
+			if target != parser.NO_NODE && p.files[source].ast.nodes[target].kind == .Expr_Index do return
 		}
-		check_parallel_lhs_write(bc, n.a)
-		lhs_n    = &f.ast.nodes[n.a]
-		op_tk   := f.ast.tokens[n.token].kind
-		compound = op_tk != .Assign
-		indexed_store := p.operators != nil && lhs_n.kind == .Expr_Index && f.node_symbols[node] != 0
-		if indexed_store && !compound do return
-		slice_elem_t, _, is_slice_elemwise := slice_assignment(p, bc.file_index, node)
-		// A bulk write reads the slice descriptor without rebinding it.
-		if is_slice_elemwise && lhs_n.kind == .Expr_Ident {
-			_, _ = body_lookup_local(bc, node_tok_text(p, bc.file_index, lhs_n.token))
-			written_count = 0
-		}
-		if !is_slice_elemwise && lhs_n.kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE && bc.proc_symbol != 0 {
-			wlid := f.node_symbols[n.a] - LOCAL_SYMBOL_BASE
-			psym := &p.symbols[bc.proc_symbol]
-			pt   := &p.types[psym.type_id]
-			if wlid >= psym.kind_data.procedure.first_local && wlid < psym.kind_data.procedure.first_local + pt.field_count {
-				program_error_named(p, bc.file_index, lhs_n.token, "cannot assign to the parameter ", node_tok_text(p, bc.file_index, lhs_n.token), "", "E5037")
-			} else if p.locals[wlid].is_readonly {
-				program_error_named(p, bc.file_index, lhs_n.token, "cannot assign to the read-only binding ", node_tok_text(p, bc.file_index, lhs_n.token), "", "E5011")
+		op_tk := f.ast.tokens[n.token].kind
+		next_destination := (n.flags & parser.NODE_FLAG_NEXT) != 0
+		if lt != TYPE_INVALID && (lhs_n.kind == .Expr_Context || lhs_n.kind == .Expr_Insert) {
+			source, operand := expression_source(p, bc.file_index, n.a)
+			if operand != parser.NO_NODE && p.files[source].ast.nodes[operand].kind == .Expr_Context {
+				if next_destination {
+					program_error(p, bc.file_index, n.token, "next cannot push a context", "E5024")
+					f.node_types[n.a] = TYPE_INVALID
+					return
+				}
+				if (n.flags & parser.NODE_FLAG_SECURE) != 0 {
+					program_error(p, bc.file_index, lhs_n.token, "#secure cannot push a context", "E5011")
+					return
+				}
+				if op_tk != .Assign {
+					program_error(p, bc.file_index, n.token, "a compound assignment cannot push a context", "E5011")
+					return
+				}
+				if bc.in_pure_proc {
+					program_error(p, bc.file_index, lhs_n.token, "#pure procedure cannot access context", "E5006")
+				}
+				// The value still uses the context in force before the push.
+				p.has_context_use = true
+				rt := check_expr(bc, n.b, p.context_type)
+				if !bc.hit_polymorphic_call && rt != TYPE_INVALID && !types_assignable(p, p.context_type, rt) {
+					program_error_type(p, bc.file_index, f.ast.nodes[n.b].token, "value", rt, p.context_type)
+				}
+				if bc.proc_symbol != 0 do p.symbols[bc.proc_symbol].has_push_context = true
+				if body_scope_ctx_push(bc, n.token) do bc.push_context_depth += 1
+				return
 			}
 		}
-		if p.operators != nil && compound && p.types[lt].kind == .Struct && parser.update_operator(op_tk) {
+		lhs_n    = &f.ast.nodes[n.a]
+		compound = op_tk != .Assign
+		logical := op_tk == .Logical_And_Assign || op_tk == .Logical_Or_Assign
+		secure  := n.flags & parser.NODE_FLAG_SECURE != 0
+		if logical do flow_load(bc, binding)
+		indexed_store := p.operators != nil && index_operator_kind(p, f, node) == INDEX_WRITE
+		slice_elem_t, _, is_slice_elemwise := slice_assignment(p, bc.file_index, node)
+		check_parallel_lhs_write(bc, n.a, elements = is_slice_elemwise)
+		record_update := p.operators != nil && compound && p.types[lt].kind == .Struct && parser.update_operator(op_tk)
+		discard       := next_destination && lhs_n.kind == .Expr_Ident && node_tok_text(p, bc.file_index, lhs_n.token) == "_"
+		if (lt != TYPE_INVALID || discard) && (!record_update || next_destination) {
+			if !check_assignment_place(bc, n.a, lt, bulk = is_slice_elemwise, next_destination = next_destination, indexed_store = indexed_store) {
+				f.node_types[n.a] = TYPE_INVALID
+				return
+			}
+		}
+		if indexed_store && !compound do return
+		// A bulk write reads the slice descriptor without rebinding it.
+		bulk = is_slice_elemwise
+		if bulk && descriptor_binding < bc.scope_count do body_binding_use(bc, descriptor_binding)
+		if record_update {
 			check_record_update(bc, node, lt, indexed_store)
 		} else if is_slice_elemwise {
 			check_slice_expression(bc, n.b, lt, slice_elem_t, op_tk == .Assign && lhs_n.kind != .Expr_Slice && (n.flags & parser.NODE_FLAG_NEXT) == 0)
 		} else {
+			track_target := op_tk == .Assign && closure_value_type(p, lt)
+			target       := Closure_Target {local = NO_INDEX_U32}
+			if track_target {
+				target = closure_write_target(bc, n.a)
+				closure_defer_record(bc, .Resolve_Target, n.a)
+			}
 			is_shift  := op_tk == .Shift_Left_Assign || op_tk == .Shift_Right_Assign
 			left      := &p.types[type_unwrap_distinct(p, lt)]
 			left_kind := left.kind
-			rt        := check_shift_count(bc, n.b, lt, n.token) if is_shift && left_kind != .Simd else check_expr(bc, n.b, lt)
+			rt: Type_Id
+			if is_shift && left_kind != .Simd {
+				rt = check_shift_count(bc, n.b, lt, n.token)
+			} else if logical {
+				branch: Flow_Branches = ---
+				if bc.flow.on {
+					bc.flow.nesting += 1
+					branch = {journal = bc.flow.journal.count, reachable = bc.flow.reachable}
+				}
+				rt = check_conditional_operand(bc, n.b, lt, .Unknown)
+				if bc.flow.on {
+					if bc.flow.reachable && bc.flow.defer_depth == 0 && rt != TYPE_INVALID &&
+					!bc.hit_polymorphic_call && !p.parallel_abort && !p.table_full {
+						bc.flow.reachable = stmt_can_fallthrough(p, bc.file_index, n.b)
+					}
+					if !next_destination do flow_store(bc, binding, n.a, secure)
+					flow_branch_end(bc, &branch)
+					flow_branches_end(bc, &branch, false)
+				}
+			} else if !compound {
+				rt = check_destination(bc, n.b, lt)
+			} else {
+				rt = check_expr(bc, n.b, lt)
+			}
 			// The lowering checks a divisor that is not a constant; a constant 0 always traps, so it is an error here.
 			if (op_tk == .Slash_Assign || op_tk == .Percent_Assign || op_tk == .Percent_Percent_Assign) && lt != TYPE_INVALID && type_is_integer(p, lt) {
 				if divisor, constant := eval_const_int(p, bc.file_index, n.b); constant && divisor == 0 {
@@ -3166,7 +3192,7 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 					if !types_assignable(p, left.element_type, rt) {
 						program_error_type(p, bc.file_index, f.ast.nodes[n.b].token, "value", rt, left.element_type)
 					}
-				} else if op_tk == .Logical_And_Assign || op_tk == .Logical_Or_Assign {
+				} else if logical {
 					if !type_is_boolean(p, lt) || !type_is_boolean(p, rt) {
 						program_error(p, bc.file_index, n.token, "logical compound assignment requires boolean operands", "E5042")
 					}
@@ -3182,56 +3208,89 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 				} else if op_tk == .Assign {
 					checker_record_any_coercion(bc, n.b, lt, rt)
 					maybe_register_closure_coercion(p, lt, rt, bc.file_index, n.b, bc.module_index)
-					if f.ast.nodes[n.a].kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE {
-						alid := f.node_symbols[n.a] - LOCAL_SYMBOL_BASE
-						if alid < p.local_count {
-							closure_write(bc, alid, expr_holds_local_closure(bc, n.b), closure_sources(bc, n.b), closure_storage_read(bc, n.b))
-						}
-					} else {
-						closure_storage_write(bc, n.a, n.b)
+					if closure_has_target(target) {
+						closure_write_value(bc, target, closure_assignment_value(bc, n.b, lt))
 					}
+					if track_target do closure_defer_record(bc, .Write_Single, n.a, n.b)
 				}
 			}
+		}
+		if indexed_store && compound do closure_record_call(bc, node, f.node_symbols[node])
+		if bc.flow.on && binding != FLOW_NO_BINDING && !bulk && !next_destination && !logical {
+			if compound do flow_load(bc, binding)
+			flow_store(bc, binding, n.a, secure)
 		}
 	} else if f.ast.tokens[n.token].kind != .Assign {
 		program_error_named(p, bc.file_index, n.token, "the compound assignment ", node_tok_text(p, bc.file_index, n.token), " takes one target, not a list", "E5044")
 		return
 	} else if n.b != parser.NO_NODE && f.ast.nodes[n.b].next != parser.NO_NODE {
-		// Parallel multi-assignment `p, q = q, p`.
+		// Check each source with its target type, then replay the target effects and writes.
 		lhs_cur := n.a
 		rhs_cur := n.b
-		Closure_Write :: struct {
-			local: u32,
-			holds_local_closure: bool,
-			sources: ^Closure_Copy,
-			storage: ^Closure_Copy,
+		Target_Effects :: struct {
+			node, source, first, end: u32,
+			value:   Closure_Value,
+			binding: u32,
+			address: Flow_Operand,
 		}
-		inline_writes: [4]Closure_Write = ---
-		closure_writes := collections.stack_make(inline_writes, memory.arena_allocator(p.arena))
-		defer collections.stack_release(&closure_writes)
+		inline_targets: [4]Target_Effects = ---
+		targets := collections.stack_make(inline_targets, context.temp_allocator)
+		defer collections.stack_release(&targets)
+		address := Flow_Address {
+			inputs  = {allocator = context.temp_allocator},
+			jumps   = {allocator = context.temp_allocator},
+			changes = {allocator = context.temp_allocator},
+		}
+		defer collections.stack_release(&address.inputs)
+		defer collections.stack_release(&address.jumps)
+		defer collections.stack_release(&address.changes)
+		recording := Closure_Defer_Recording {
+			owner      = bc,
+			outer_loop = bc.closure_loop,
+			outer_threaded_switch = bc.threaded_switch.active,
+			steps = {allocator = memory.arena_allocator(p.arena)},
+		}
+		defer collections.stack_release(&recording.steps)
 
 		for lhs_cur != parser.NO_NODE && rhs_cur != parser.NO_NODE {
-			lt := check_assignment_target(bc, lhs_cur, TYPE_INVALID)
-			flow_assigned(bc, lhs_cur, &written, &written_count)
+			effects   := Target_Effects {node = lhs_cur, source = parser.NO_NODE, first = recording.steps.count}
+			lt, valid := flow_check_list_target(bc, lhs_cur, &recording, &address, &effects.address)
+			if closure_transfer_refused(bc) do return
+			effects.end     = recording.steps.count
+			effects.binding = flow_target_binding(bc, lhs_cur)
 			check_parallel_lhs_write(bc, lhs_cur)
-			rt := check_expr(bc, rhs_cur, lt)
-			if !bc.hit_polymorphic_call && lt != TYPE_INVALID && rt != TYPE_INVALID && !types_assignable(p, lt, rt) {
+			rt := check_destination(bc, rhs_cur, lt)
+			if closure_transfer_refused(bc) do return
+			if !bc.hit_polymorphic_call && valid && rt != TYPE_INVALID && !types_assignable(p, lt, rt) {
 				program_error_type(p, bc.file_index, error_place_node(rhs_cur), "value", rt, lt)
-			} else if !bc.hit_polymorphic_call && lt != TYPE_INVALID && rt != TYPE_INVALID {
+			} else if !bc.hit_polymorphic_call && valid && rt != TYPE_INVALID {
 				checker_record_any_coercion(bc, rhs_cur, lt, rt)
 				maybe_register_closure_coercion(p, lt, rt, bc.file_index, rhs_cur, bc.module_index)
-				if f.ast.nodes[lhs_cur].kind == .Expr_Ident && f.node_symbols[lhs_cur] >= LOCAL_SYMBOL_BASE {
-					alid := f.node_symbols[lhs_cur] - LOCAL_SYMBOL_BASE
-					if alid < p.local_count {
-						holds   := expr_holds_local_closure(bc, rhs_cur)
-						sources := closure_sources(bc, rhs_cur)
-						storage := closure_storage_read(bc, rhs_cur)
-						if !collections.stack_push(&closure_writes, Closure_Write { local = alid, holds_local_closure = holds, .sources, .storage }) {
-							storage_error(p, bc.file_index, n.token, "the arena of the checker is exhausted", "E5004")
-							return
-						}
-					}
+				if closure_value_type(p, lt) {
+					effects.source = rhs_cur
+					effects.value  = closure_convert_result(bc, closure_read_value(bc, rhs_cur), lt, f.node_types[rhs_cur])
+					closure_defer_snapshot(bc, rhs_cur)
 				}
+			}
+			if closure_transfer_refused(bc) do return
+			required := effects.source != parser.NO_NODE || effects.first != effects.end
+			if (bc.flow.on || required) && !collections.stack_push(&targets, effects) {
+				flow_stop(bc)
+				// Earlier records for A0002 cannot take the slots needed by closures.
+				retained := u32(0)
+
+				for stored in targets.items[:targets.count] {
+					if stored.source == parser.NO_NODE && stored.first == stored.end do continue
+					targets.items[retained] = stored
+					retained += 1
+				}
+
+				targets.count = retained
+				if required && targets.count == targets.capacity {
+					storage_error(p, bc.file_index, n.token, "the arena of the checker is exhausted", "E5004")
+					return
+				}
+				if required do _ = collections.stack_push(&targets, effects)
 			}
 			lhs_cur = f.ast.nodes[lhs_cur].next
 			rhs_cur = f.ast.nodes[rhs_cur].next
@@ -3242,9 +3301,13 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 			return
 		}
 
-		// Each source in a swap reads the state before any target changes.
-		for write in closure_writes.items[:closure_writes.count] {
-			closure_write(bc, write.local, write.holds_local_closure, write.sources, write.storage)
+		if bc.hit_polymorphic_call || closure_transfer_refused(bc) do return
+
+		for effects in targets.items[:targets.count] {
+			closure_apply_list_target(bc, recording.steps.items[effects.first:effects.end], effects.node, effects.source, effects.value)
+			if closure_transfer_refused(bc) do return
+			flow_apply_list_target(bc, &address, effects.address)
+			flow_store(bc, effects.binding, effects.node)
 		}
 	} else {
 		rhs_type := TYPE_INVALID
@@ -3263,23 +3326,53 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 			program_error(p, bc.file_index, n.token, "multi-assignment count does not match return count", "E5034")
 			return
 		}
+		// The tuple is saved before the first assignment evaluates its destination.
+		inline_values: [4]Closure_Value = ---
+		values := collections.stack_make(inline_values, context.temp_allocator)
+		defer collections.stack_release(&values)
+		result_node := n.a
+
+		for index in 0..<lhs_count {
+			value := closure_read_value(bc, n.b, index)
+			if closure_transfer_refused(bc) do return
+			if !collections.stack_push(&values, value) {
+				storage_error(p, bc.file_index, n.token, "the arena of the checker is exhausted", "E5004")
+				return
+			}
+			closure_defer_snapshot(bc, n.b, result_node, index)
+			if closure_transfer_refused(bc) do return
+			result_node = f.ast.nodes[result_node].next
+		}
+
 		idx := u32(0)
 		cur  = n.a
 
 		for cur != parser.NO_NODE {
-			result_type := p.fields[rt.first_field + idx].type_id
-			target_type := check_assignment_target(bc, cur, result_type)
-			if !bc.hit_polymorphic_call && !types_assignable(p, target_type, result_type) {
+			result_type        := p.fields[rt.first_field + idx].type_id
+			target_type, valid := check_assignment_target(bc, cur, result_type)
+			if closure_transfer_refused(bc) do return
+			if !bc.hit_polymorphic_call && valid && !types_assignable(p, target_type, result_type) {
 				program_error_type(p, bc.file_index, f.ast.nodes[cur].token, "value", result_type, target_type)
+			} else if !bc.hit_polymorphic_call && valid {
+				record_result_conversion(bc, n.b, target_type, result_type)
+				if closure_transfer_refused(bc) do return
+				if closure_value_type(p, target_type) {
+					value := closure_convert_result(bc, values.items[idx], target_type, result_type)
+					if closure_transfer_refused(bc) do return
+					target := closure_write_target(bc, cur)
+					if closure_transfer_refused(bc) do return
+					closure_write_value(bc, target, value)
+					if closure_transfer_refused(bc) do return
+					closure_defer_record(bc, .Write_Target, cur, n.b, idx)
+				}
 			}
-			flow_assigned(bc, cur, &written, &written_count)
+			if closure_transfer_refused(bc) do return
 			check_parallel_lhs_write(bc, cur)
+			if bc.flow.on do flow_store(bc, flow_target_binding(bc, cur), cur)
 			idx += 1
 			cur  = f.ast.nodes[cur].next
 		}
 	}
-	// `#secure` writes a value that no read wants: it wipes a secret.
-	if bc.flow.on && written_count > 0 && (n.flags & (parser.NODE_FLAG_SECURE | parser.NODE_FLAG_NEXT)) == 0 do flow_assignment(bc, n.a, &written, written_count, compound)
 }
 
 @(private = "file")
@@ -3307,9 +3400,12 @@ infer_lambda_results :: proc(bc: ^Body_Checker, node: u32) {
 	if operand.kind == .Expr_Ternary && operand.next == parser.NO_NODE {
 		bc.lambda_base_case = operand.b
 	}
-	count := return_values_check(bc, statement.a)
+	count := return_values_check(bc, statement.a, inferred_return = node)
 	bc.lambda_base_case = parser.NO_NODE
-	if count == 0 || p.table_full || p.parallel_abort || bc.hit_polymorphic_call do return
+	if count == 0 do return
+	// A failed value return cannot leave the initial void result in the signature.
+	p.types[bc.proc_type].kind_data.procedure_returns.type_id = TYPE_INVALID
+	if p.table_full || p.parallel_abort || bc.hit_polymorphic_call do return
 
 	for value := statement.a; value != parser.NO_NODE; value = f.ast.nodes[value].next {
 		result := f.node_types[value]
@@ -3353,7 +3449,7 @@ infer_lambda_results :: proc(bc: ^Body_Checker, node: u32) {
 }
 
 @(private = "file")
-check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
+check_statement_return :: proc(bc: ^Body_Checker, node: u32, checkpoint: Closure_Checkpoint) {
 	p := bc.program
 	f := p.files[bc.file_index]
 	n := &f.ast.nodes[node]
@@ -3365,7 +3461,7 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 	if n.next != parser.NO_NODE do body_mark_statement_after_end(bc)
 	// The values of `return` are read before the path ends (src/checker/flow.fm).
 	defer bc.flow.reachable = false
-	if bc.in_modify_block && bc.expand_depth == 0 {
+	if bc.modify_inputs != nil && bc.expand_depth == 0 {
 		if n.a == parser.NO_NODE {
 			program_error(p, bc.file_index, n.token, "a `#modify` return needs a boolean decision", "E6314")
 		} else {
@@ -3398,6 +3494,11 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 		program_error(p, bc.file_index, n.token, "`return` requires an enclosing procedure", "E5160")
 		return
 	}
+	first_pending := bc.closure_return.pending
+	defer {
+		if closure_records_procedure(bc) && closure_check_failures(bc, checkpoint) == 0 do closure_record_return_end(bc, node, n.token, first_pending)
+		else do bc.closure_return.pending = first_pending
+	}
 	if bc.infer_lambda_result {
 		bc.infer_lambda_result = false
 		infer_lambda_results(bc, node)
@@ -3405,22 +3506,22 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 	}
 	pt := &p.types[bc.proc_type]
 	if pt.kind_data.procedure_returns.count == 0 {
-		if n.a != parser.NO_NODE do return_count_error(bc, node, return_values_check(bc, n.a))
+		if n.a != parser.NO_NODE {
+			count := return_values_check(bc, n.a)
+			if pt.kind_data.procedure_returns.type_id != TYPE_INVALID do return_count_error(bc, node, count)
+		}
 	} else if pt.kind_data.procedure_returns.count == 1 {
 		if n.a == parser.NO_NODE {
 			if len(p.fields[pt.kind_data.procedure_returns.first_field].name) == 0 {
 				program_error(p, bc.file_index, n.token, "bare return requires named return parameter", "E5050")
 			} else {
-				rlid, rfound := body_lookup_local(bc, p.fields[pt.kind_data.procedure_returns.first_field].name)
-				if rfound && p.locals[rlid].holds_local_closure {
-					program_error(p, bc.file_index, n.token, "cannot return closure that captures local variables", "E5051")
-				}
+				check_named_return_captures(bc, pt.kind_data.procedure_returns, 1, n.token, node)
 			}
 		} else if f.ast.nodes[n.a].next != parser.NO_NODE {
 			return_count_error(bc, node, return_values_check(bc, n.a))
 		} else {
 			expected := pt.kind_data.procedure_returns.type_id
-			rt       := check_expr(bc, n.a, expected)
+			rt       := check_destination(bc, n.a, expected)
 			if !bc.hit_polymorphic_call && rt != TYPE_INVALID && !types_assignable(p, pt.kind_data.procedure_returns.type_id, rt) {
 				// A call of several results is a count, not a type.
 				if p.types[rt].kind == .Tuple do return_count_error(bc, node, p.types[rt].field_count)
@@ -3428,11 +3529,7 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 			} else if !bc.hit_polymorphic_call {
 				checker_record_any_coercion(bc, n.a, pt.kind_data.procedure_returns.type_id, rt)
 				maybe_register_closure_coercion(p, pt.kind_data.procedure_returns.type_id, rt, bc.file_index, n.a, bc.module_index)
-				if expr_holds_local_closure(bc, n.a) {
-					program_error(p, bc.file_index, f.ast.nodes[n.a].token, "cannot return closure that captures local variables", "E5051")
-				} else if bc.closure_loop != nil {
-					closure_save_exit(bc, {token = f.ast.nodes[n.a].token, sources = closure_sources(bc, n.a)})
-				}
+				check_return_value_captures(bc, n.a, f.ast.nodes[n.a].token, return_token = n.token)
 			}
 		}
 	} else {
@@ -3445,6 +3542,8 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 
 			if !all_named {
 				program_error(p, bc.file_index, n.token, "bare return requires all return parameters to be named", "E5050")
+			} else {
+				check_named_return_captures(bc, pt.kind_data.procedure_returns, pt.kind_data.procedure_returns.count, n.token, node)
 			}
 			return
 		}
@@ -3467,7 +3566,7 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 
 		for cur != parser.NO_NODE {
 			et := p.fields[pt.kind_data.procedure_returns.first_field + idx].type_id if idx < pt.kind_data.procedure_returns.count else TYPE_INVALID
-			rt := forwarded if forwarded != TYPE_INVALID else f.node_types[cur] if counted else check_expr(bc, cur, et)
+			rt := forwarded if forwarded != TYPE_INVALID else f.node_types[cur] if counted else check_destination(bc, cur, et)
 			if !bc.hit_polymorphic_call && rt != TYPE_INVALID && p.types[rt].kind == .Tuple && (et == TYPE_INVALID || p.types[et].kind != .Tuple) {
 				rtup := &p.types[rt]
 
@@ -3485,6 +3584,7 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 					}
 				}
 
+				check_return_value_captures(bc, cur, error_place_node(cur), idx, n.token)
 				idx += rtup.field_count
 			} else {
 				if !bc.hit_polymorphic_call && et != TYPE_INVALID && rt != TYPE_INVALID && !types_assignable(p, et, rt) {
@@ -3494,9 +3594,7 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 				} else if !bc.hit_polymorphic_call {
 					checker_record_any_coercion(bc, cur, et, rt)
 					maybe_register_closure_coercion(p, et, rt, bc.file_index, cur, bc.module_index)
-					if expr_holds_local_closure(bc, cur) {
-						program_error(p, bc.file_index, error_place_node(cur), "cannot return closure that captures local variables", "E5051")
-					}
+					check_return_value_captures(bc, cur, error_place_node(cur), idx, n.token)
 				}
 				idx += 1
 			}
@@ -3505,7 +3603,22 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 
 		// Record the expected tuple. A migration must not remove an error constant returned as data.
 		f.node_types[node] = pt.kind_data.procedure_returns.type_id
-		if idx != pt.kind_data.procedure_returns.count && !return_allows_omission(bc, idx) do return_count_error(bc, node, idx)
+		if idx != pt.kind_data.procedure_returns.count {
+			if !return_allows_omission(bc, idx) do return_count_error(bc, node, idx)
+			else if closure_records_procedure(bc) {
+				check_named_return_captures(bc, pt.kind_data.procedure_returns, pt.kind_data.procedure_returns.count, n.token, node, idx)
+			}
+		}
+	}
+}
+
+// A later operand still needs its type when an earlier operand leaves the loop header.
+@(private)
+finish_loop_operand :: proc(bc: ^Body_Checker, node: u32) {
+	if node == parser.NO_NODE || bc.closure_dead || bc.unevaluated_operand || bc.hit_polymorphic_call || closure_transfer_refused(bc) do return
+	if !stmt_can_fallthrough(bc.program, bc.file_index, node) {
+		bc.closure_dead   = true
+		bc.flow.reachable = false
 	}
 }
 
@@ -3514,13 +3627,16 @@ check_statement_for_loop :: proc(bc: ^Body_Checker, node: u32) {
 	p := bc.program
 	f := p.files[bc.file_index]
 	n := &f.ast.nodes[node]
-	body_push_scope(bc)
-	implicit := n.kind == .Stmt_For
-	by_ref   := (n.flags & parser.NODE_FLAG_BY_REF) != 0
-	iter_t   := TYPE_INVALID
+	if !body_push_scope(bc) do return
+	implicit      := n.kind == .Stmt_For
+	incoming_dead := bc.closure_dead
+	defer bc.closure_dead = incoming_dead
+	by_ref := (n.flags & parser.NODE_FLAG_BY_REF) != 0
+	iter_t := TYPE_INVALID
 	if implicit {
 		if n.a != parser.NO_NODE do check_stmt(bc, n.a)
-		if bc.flow.on do flow_target_begin(bc, node, .Loop)
+		finish_loop_operand(bc, n.a)
+		if bc.flow.on do flow_target_begin(bc, node, .Loop, header = true)
 		expression_loop := (n.flags & parser.NODE_FLAG_FOR_EXPRESSION) != 0
 		if n.b != parser.NO_NODE do iter_t = check_iterable_place(bc, n.b, by_ref)
 		if !expression_loop || iter_t == TYPE_INVALID || (!by_ref && type_is_boolean(p, iter_t)) {
@@ -3529,14 +3645,26 @@ check_statement_for_loop :: proc(bc: ^Body_Checker, node: u32) {
 			if (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 && stmt_contains_simd_forbidden(p, bc.file_index, n.d) {
 				program_error(p, bc.file_index, n.token, "for #simd refuses branches", "E5053")
 			}
+			parallel: Parallel_Loop
+			parallel_loop_begin(bc, &parallel, n.flags)
 			check_loop_part(bc, node, n.d, .Condition_Body)
+			parallel_loop_end(bc, &parallel)
 			if bc.flow.on do flow_loop_end(bc)
 			bc.loop_depth -= 1
 			body_pop_scope(bc)
 			return
 		}
+		finish_loop_operand(bc, n.b)
+		if bc.flow.on do flow_loop_start(bc)
 	} else {
+		// A named iterator can supply the width before the receiver runs.
+		if n.d != parser.NO_NODE && f.ast.nodes[n.b].kind == .Expr_Run {
+			_ = check_iterator(bc, node, TYPE_INVALID)
+			body_pop_scope(bc)
+			return
+		}
 		iter_t = check_iterable_place(bc, n.b, by_ref)
+		finish_loop_operand(bc, n.b)
 	}
 	if iter_t == TYPE_INVALID {
 		body_pop_scope(bc)
@@ -3569,6 +3697,7 @@ check_statement_for_loop :: proc(bc: ^Body_Checker, node: u32) {
 			body_pop_scope(bc)
 			return
 		}
+		if !is_ptr_arr && t.kind == .Array do flow_expose_place(bc, n.b)
 	}
 	if elements {
 		elem_type = t.element_type
@@ -3609,35 +3738,36 @@ check_statement_for_loop :: proc(bc: ^Body_Checker, node: u32) {
 		body_pop_scope(bc)
 		return
 	}
-	is_parallel    := (n.flags & parser.NODE_FLAG_PARALLEL) != 0
-	prev_par_depth := bc.parallel_depth
-	prev_par_floor := bc.parallel_local_floor
-	if is_parallel {
-		bc.parallel_local_floor = p.local_count
-		bc.parallel_depth      += 1
-	}
+	parallel: Parallel_Loop
+	parallel_loop_begin(bc, &parallel, n.flags, binds_references = by_ref)
 	defer {
 		if implicit && bc.flow.on do flow_loop_end(bc)
-		if is_parallel {
-			bc.parallel_depth       = prev_par_depth
-			bc.parallel_local_floor = prev_par_floor
-		}
+		parallel_loop_end(bc, &parallel)
 		body_pop_scope(bc)
 	}
-	vlid: u32
+	vlid, index_local: u32
 	allocated: bool
+	if query := operand_type_probe(bc); query != nil && query.replay != nil {
+		if !reserve_replay_slots(bc, 3 if elements || t.kind == .String else 2) do return
+	}
 	if implicit {
 		// Implicit names need no unused-variable warnings.
 		vlid, allocated = body_add_local(bc, "it", elem_type, false, 0, by_ref)
 		if !allocated do return
-		if _, slot_ready := body_add_local(bc, "it_index", TYPE_INT, false, 0); !slot_ready do return
+		index_local, allocated = body_add_local(bc, "it_index", TYPE_INT, false, 0)
 	} else {
 		val_name       := node_tok_text(p, bc.file_index, n.token)
 		vlid, allocated = body_add_variable(bc, val_name, elem_type, by_ref)
 		if !allocated do return
 		idx_name := "_"
 		if n.a != 0 do idx_name = node_tok_text(p, bc.file_index, n.a - 1)
-		if _, slot_ready := body_add_variable(bc, idx_name, idx_type); !slot_ready do return
+		index_local, allocated = body_add_variable(bc, idx_name, idx_type)
+	}
+	if !allocated do return
+	if elements || t.kind == .String do parallel_index(bc, &parallel, index_local)
+	parallel_reference(bc, &parallel, vlid, n.b)
+	if t.kind == .Array && idx_type == TYPE_INT && closure_callable_kind(p.types[type_unwrap_distinct(p, elem_type)].kind) {
+		p.locals[index_local].flags += {.Stable_Range_Index}
 	}
 	if t.is_soa && by_ref do p.locals[vlid].is_soa_ref = true
 	// The index local follows `vlid`. Arrays, slices, columns, strings, and relative slices
@@ -3658,8 +3788,10 @@ check_statement_for_loop :: proc(bc: ^Body_Checker, node: u32) {
 	if (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 && stmt_contains_simd_forbidden(p, bc.file_index, body) {
 		program_error(p, bc.file_index, n.token, "for #simd refuses branches", "E5053")
 	}
-	if t.kind == .Array && t.array_length > 0 {
-		check_loop_part(bc, node, body, .Required, u64(t.array_length))
+	if t.kind == .Array {
+		// A deferred target can see a different slice on replay. A fixed array keeps its length.
+		part := Closure_Loop_Part.Required if t.array_length > 0 else Closure_Loop_Part.Optional
+		check_loop_part(bc, node, body, part, u64(t.array_length))
 	} else {
 		check_loop_part(bc, node, body, .Optional)
 	}
@@ -3676,14 +3808,18 @@ check_statement_zip_loop :: proc(bc: ^Body_Checker, node: u32) {
 		program_error(p, bc.file_index, n.token, "zip loops do not support `#reverse`", "E5088")
 		return
 	}
-	body_push_scope(bc)
+	if !body_push_scope(bc) do return
 	defer body_pop_scope(bc)
 	binding_count := 0
-	last_binding  := parser.NO_NODE
+	incoming_dead := bc.closure_dead
+	defer bc.closure_dead = incoming_dead
+	last_binding     := parser.NO_NODE
+	binds_references := n.a == parser.NO_NODE
 
 	for binding := n.a; binding != parser.NO_NODE; binding = f.ast.nodes[binding].next {
-		binding_count += 1
-		last_binding   = binding
+		binding_count   += 1
+		last_binding     = binding
+		binds_references = binds_references || (f.ast.nodes[binding].flags & parser.NODE_FLAG_BY_REF) != 0
 	}
 
 	iter_count := 0
@@ -3712,6 +3848,7 @@ check_statement_zip_loop :: proc(bc: ^Body_Checker, node: u32) {
 
 	for iterable := n.b; iterable != parser.NO_NODE; iterable = f.ast.nodes[iterable].next {
 		it_t := check_expr(bc, iterable, TYPE_INVALID)
+		finish_loop_operand(bc, iterable)
 		if it_t == TYPE_INVALID {
 			all_ok = false
 			continue
@@ -3727,6 +3864,11 @@ check_statement_zip_loop :: proc(bc: ^Body_Checker, node: u32) {
 			all_ok = false
 			continue
 		}
+		if ti.kind == .Slice {
+			if !closure_save_view_operand(bc, iterable, false) do return
+		} else if p.types[ut].kind == .Pointer && closure_element_type(p, ti.element_type) {
+			if !closure_save_operand(bc, iterable) do return
+		}
 		if ti.kind != .Array || ti.array_length == 0 do nonempty_arrays = false
 		if ti.kind == .Array do iteration_limit = min(iteration_limit, u64(ti.array_length))
 		if ti.kind == .Slice && ti.index_enum != 0 {
@@ -3739,20 +3881,10 @@ check_statement_zip_loop :: proc(bc: ^Body_Checker, node: u32) {
 
 	if !all_ok do return
 	program_set_place(p, bc.file_index, n.token)
-	if !program_table_reserve(p, .Locals, p.local_count, local_slots) do return
-	is_parallel    := (n.flags & parser.NODE_FLAG_PARALLEL) != 0
-	prev_par_depth := bc.parallel_depth
-	prev_par_floor := bc.parallel_local_floor
-	if is_parallel {
-		bc.parallel_local_floor = p.local_count
-		bc.parallel_depth      += 1
-	}
-	defer {
-		if is_parallel {
-			bc.parallel_depth       = prev_par_depth
-			bc.parallel_local_floor = prev_par_floor
-		}
-	}
+	parallel: Parallel_Loop
+	parallel_loop_begin(bc, &parallel, n.flags, binds_references)
+	defer parallel_loop_end(bc, &parallel)
+	if !reserve_replay_slots(bc, local_slots) do return
 	first_vlid := u32(0)
 	binding    := n.a
 
@@ -3764,20 +3896,19 @@ check_statement_zip_loop :: proc(bc: ^Body_Checker, node: u32) {
 		element_type := p.types[iterable_type].element_type
 		if implicit {
 			// One lexical binding hides the entire outer zip, even when it has more elements.
-			if iterable == n.b {
-				local, allocated := body_add_local(bc, "it", element_type, false, 0, true)
-				if !allocated do return
-				first_vlid = local
-			} else {
-				if _, allocated := body_add_local(bc, "_", element_type, false, 0, true); !allocated do return
-			}
+			local, allocated := body_add_local(bc, "it" if iterable == n.b else "_", element_type, false, 0, true)
+			if !allocated do return
+			if iterable == n.b do first_vlid = local
+			parallel_reference(bc, &parallel, local, iterable)
 			continue
 		}
 		bn     := f.ast.nodes[binding]
 		bname  := node_tok_text(p, bc.file_index, bn.token)
 		by_ref := (bn.flags & parser.NODE_FLAG_BY_REF) != 0
+		if by_ref && p.types[type_unwrap_distinct(p, f.node_types[iterable])].kind == .Array do flow_expose_place(bc, iterable)
 		vlid, allocated := body_add_variable(bc, bname, element_type, by_ref)
 		if !allocated do return
+		parallel_reference(bc, &parallel, vlid, iterable)
 		f.node_symbols[binding] = LOCAL_SYMBOL_BASE + vlid
 		f.node_types[binding]   = element_type
 		if iterable == n.b do first_vlid = vlid
@@ -3797,6 +3928,7 @@ check_statement_zip_loop :: proc(bc: ^Body_Checker, node: u32) {
 		ilid, allocated = body_add_local(bc, idx_name, zip_idx_type, false, 0)
 	}
 	if !allocated do return
+	parallel_index(bc, &parallel, ilid)
 	if has_trailing_index {
 		f.node_symbols[last_binding] = LOCAL_SYMBOL_BASE + ilid
 		f.node_types[last_binding]   = zip_idx_type
@@ -3826,284 +3958,6 @@ check_statement_zip_loop :: proc(bc: ^Body_Checker, node: u32) {
 	}
 	if bc.flow.on do flow_loop_end(bc)
 	bc.loop_depth -= 1
-}
-
-@(private = "file")
-check_statement_switch :: proc(bc: ^Body_Checker, node: u32) {
-	p := bc.program
-	f := p.files[bc.file_index]
-	n := &f.ast.nodes[node]
-	if n.c != parser.NO_NODE {
-		body_push_scope(bc)
-		check_stmt(bc, n.c)
-	}
-	cases: Flow_Branches = ---
-	if bc.flow.on {
-		flow_target_begin(bc, node, .Switch)
-		bc.flow.nesting += 1
-		cases = Flow_Branches {journal = bc.flow.journal.count, reachable = bc.flow.reachable}
-	}
-	case_default := false
-	closure_cases: Closure_Branches = ---
-	complete    := false
-	is_threaded := (n.flags & parser.NODE_FLAG_THREADED) != 0
-	type_switch := (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0
-	if type_switch && is_threaded {
-		program_error(p, bc.file_index, n.token, "#threaded switch requires an integer or enum scrutinee", "E5059")
-	}
-	subj_type := TYPE_BOOL
-	if n.a != parser.NO_NODE do subj_type = check_expr(bc, n.a, TYPE_INVALID)
-	bc.loop_depth   += 1
-	bc.switch_depth += 1
-	defer {
-		if bc.flow.on {
-			if cases.written > 0 {
-				flow_branches_end(bc, &cases, case_default)
-			} else {
-				bc.flow.nesting  -= 1
-				bc.flow.reachable = cases.quiet || (!case_default && cases.reachable)
-			}
-			flow_switch_end(bc)
-		}
-		if n.c != parser.NO_NODE do body_pop_scope(bc)
-		bc.loop_depth   -= 1
-		bc.switch_depth -= 1
-	}
-	if type_switch && subj_type == TYPE_INVALID do return
-	if switch_needs_pattern_engine(bc, node, subj_type) {
-		// The walk of the writes does not follow the cases of a pattern.
-		flow_stop(bc)
-		_ = check_pattern_switch(bc, node, subj_type)
-		return
-	}
-	if type_switch {
-		union_type := subj_type
-		if p.types[union_type].kind == .Pointer {
-			union_type = p.types[union_type].element_type
-		}
-		ensure_type_layout(p, union_type)
-		if p.types[union_type].kind != .Union {
-			program_error(p, bc.file_index, n.token, "type switch subject must be a union or pointer to union", "E5060")
-			return
-		}
-		by_ref := (n.flags & parser.NODE_FLAG_BY_REF) != 0
-		// Allocate hidden local holding the union value (or pointer to union for by-ref / ^Union).
-		subj_slot_type := union_type
-		if by_ref || p.types[subj_type].kind == .Pointer {
-			subj_slot_type = type_pointer(p, union_type, false)
-		}
-		subj_lid, allocated := body_add_local(bc, "_", subj_slot_type, false, 0)
-		if !allocated do return
-		f.node_symbols[node] = LOCAL_SYMBOL_BASE + subj_lid
-		f.node_types[node]   = union_type
-
-		bind_name := node_tok_text(p, bc.file_index, n.token)
-		// The variants that a case names, for the check that each one has a case: 64 in a word, more from the arena.
-		variant_count := p.types[union_type].field_count
-		covered_word  := u64(0)
-		covered_marks: [^]bool
-		if variant_count > 64 do covered_marks = parameter_marks(p, bc.file_index, variant_count)
-		closure_begin_branches(bc, &closure_cases, n.token)
-		case_start  := closure_cases.start
-		covered_nil := p.types[union_type].is_no_nil
-		c := n.b
-
-		for c != parser.NO_NODE {
-			cn := f.ast.nodes[c]
-			if cn.a == parser.NO_NODE do case_default = true
-			if bc.flow.on do cases.journal = bc.flow.journal.count
-			match_count := u32(0)
-			single_type := TYPE_INVALID
-			is_nil_case := false
-			m := cn.a
-
-			for m != parser.NO_NODE {
-				mn := f.ast.nodes[m]
-				if mn.kind == .Expr_Nil {
-					f.node_symbols[m] = 0 // tag 0 = nil
-					f.node_types[m]   = TYPE_NIL
-					is_nil_case       = true
-					covered_nil       = true
-				} else {
-					mt := resolve_type_node(p, bc.file_index, m)
-					vidx, _, found := union_find_variant(p, union_type, mt)
-					if !found {
-						program_error_typed_two(p, bc.file_index, mn.token, "", union_type, " has no variant ", mt, "", "E5010")
-					} else {
-						f.node_symbols[m] = union_variant_tag(p, union_type, vidx)
-						f.node_types[m]   = mt
-						single_type       = mt
-						if vidx < 64 do covered_word |= u64(1) << vidx
-						else if covered_marks != nil do covered_marks[vidx] = true
-					}
-				}
-				match_count += 1
-				m = mn.next
-			}
-
-			body_push_scope(bc)
-			bind_type := union_type
-			if match_count == 1 && !is_nil_case && single_type != TYPE_INVALID {
-				bind_type = single_type
-			}
-			bind_lid, bound := body_add_local(bc, bind_name, bind_type, false, 0, by_ref)
-			if !bound {
-				body_pop_scope(bc)
-				bc.closure_branches = closure_cases.parent
-				return
-			}
-			f.node_symbols[c] = LOCAL_SYMBOL_BASE + bind_lid
-			f.node_types[c]   = bind_type
-			s := cn.b
-
-			for s != parser.NO_NODE {
-				check_stmt(bc, s)
-				s = f.ast.nodes[s].next
-			}
-
-			closure_case_end(bc, &case_start, cn.b, false)
-			if bc.flow.on {
-				if bc.flow.journal.count != cases.journal do flow_branch_end(bc, &cases)
-				else if bc.flow.reachable do cases.quiet = true
-				else do bc.flow.reachable = cases.reachable
-			}
-			body_pop_scope(bc)
-			c = cn.next
-		}
-
-		complete = (n.flags & parser.NODE_FLAG_PARTIAL) == 0 && covered_nil
-		// Each variant has a case, as for `switch s` (`union_switch_misses`), unless `#partial` or `case:`; `nil` needs
-		// none. Until 2026-12-11 a type switch checked no variant (`tests/error_type_switch_cases.fm`).
-		if (n.flags & parser.NODE_FLAG_PARTIAL) == 0 && !case_default {
-			for variant in u32(0)..<variant_count {
-				covered := (covered_word & (u64(1) << variant)) != 0 if variant < 64 else (covered_marks == nil || covered_marks[variant])
-				if covered do continue
-				union_switch_misses(p, bc.file_index, n.token, union_type, variant + 1, TYPE_INVALID, 0)
-				break
-			}
-		}
-	} else {
-		subj_lid, allocated := body_add_local(bc, "_", type_default_concrete(p, subj_type), false, 0)
-		if !allocated do return
-		f.node_symbols[node] = LOCAL_SYMBOL_BASE + subj_lid
-		f.node_types[node]   = subj_type
-		has_default         := false
-		seen_wildcard       := false
-		// The case of the first `_`, which a later case cannot reach.
-		wildcard_token := NO_COVERING_CASE
-		subj_ut        := type_unwrap_distinct(p, subj_type) if subj_type != TYPE_INVALID else TYPE_INVALID
-		is_enum_sw     := n.a != parser.NO_NODE && subj_ut != TYPE_INVALID && p.types[subj_ut].kind == .Enum
-		is_bool_sw     := n.a != parser.NO_NODE && subj_ut != TYPE_INVALID && p.types[subj_ut].kind == .Bool
-		covered_true   := false
-		covered_false  := false
-		enclosing_threaded := bc.threaded_switch
-		defer bc.threaded_switch = enclosing_threaded
-		if is_threaded {
-			if n.a == parser.NO_NODE || subj_ut == TYPE_INVALID || (p.types[subj_ut].kind != .Int && p.types[subj_ut].kind != .Enum) || p.types[subj_ut].size > 8 {
-				program_error(p, bc.file_index, n.token, "#threaded switch requires an integer or enum scrutinee", "E5059")
-			}
-			bc.threaded_switch = {active = true, subject_type = subj_type}
-		}
-		// One mark for each member of an enumeration: the frame holds 256, the arena more.
-		covered_storage: [ENUM_SWITCH_MAX_VARIANTS]bool = ---
-		covered_enum: []bool = nil
-		if is_enum_sw {
-			fc := p.types[subj_ut].field_count
-			if fc > ENUM_SWITCH_MAX_VARIANTS {
-				marks       := parameter_marks(p, bc.file_index, fc)
-				covered_enum = marks[:fc] if marks != nil else nil
-			} else {
-				for ei in u32(0)..<fc do covered_storage[ei] = false
-
-				covered_enum = covered_storage[:fc]
-			}
-		}
-		closure_begin_branches(bc, &closure_cases, n.token)
-		case_start := closure_cases.start
-		complete    = is_enum_sw && (n.flags & parser.NODE_FLAG_PARTIAL) == 0
-		c := n.b
-
-		for c != parser.NO_NODE {
-			cn := &f.ast.nodes[c]
-			if cn.a == parser.NO_NODE do case_default = true
-			if bc.flow.on do cases.journal = bc.flow.journal.count
-			if cn.a == parser.NO_NODE {
-				has_default = true
-			} else if seen_wildcard {
-				case_never_reached(p, bc.file_index, cn.a, wildcard_token)
-			}
-			m := cn.a
-
-			for m != parser.NO_NODE {
-				mn := &f.ast.nodes[m]
-				if mn.kind == .Expr_Ident && node_tok_text(p, bc.file_index, mn.token) == "_" {
-					// A switch of values with `_` takes the rules of patterns (`check_pattern_switch`), so only a
-					// switch with no subject comes here: its cases are conditions, and `case:` is its default.
-					program_error(p, bc.file_index, mn.token, "`_` is no condition: a switch with no subject takes booleans, and `case:` is its default", "E5062")
-					if !seen_wildcard do wildcard_token = cn.token
-					seen_wildcard = true
-				} else if mn.kind == .Switch_Range {
-					case_value_check(bc, n.a != parser.NO_NODE, mn.a, subj_type)
-					case_value_check(bc, n.a != parser.NO_NODE, mn.b, subj_type)
-					if subj_ut != TYPE_INVALID && (p.types[subj_ut].is_big_endian || (!type_is_integer(p, subj_type) && !is_enum_sw && !type_is_float(p, subj_type))) {
-						program_error_typed(p, bc.file_index, error_place_node(m), "a range case needs a host-endian number or enumeration subject, not ", subj_type, "", "E5063")
-					}
-				} else {
-					case_value_check(bc, n.a != parser.NO_NODE, m, subj_type)
-				}
-				known := true
-				if is_enum_sw {
-					known = enum_pattern_cover(p, bc.file_index, subj_ut, m, covered_enum)
-				} else if is_threaded && mn.kind == .Switch_Range {
-					_, low_known  := eval_const_int(p, bc.file_index, mn.a)
-					_, high_known := eval_const_int(p, bc.file_index, mn.b)
-					known = low_known && high_known
-				} else if (is_bool_sw || is_threaded) && mn.kind != .Switch_Range {
-					value, found := eval_const_int(p, bc.file_index, m)
-					known         = found
-					if is_bool_sw && found {
-						if value != 0 do covered_true = true
-						else do covered_false = true
-					}
-				}
-				if is_threaded && !known {
-					program_error(p, bc.file_index, mn.token, "#threaded switch requires constant case values", "E5064")
-				}
-				m = mn.next
-			}
-
-			body_push_scope(bc)
-			s := cn.b
-
-			for s != parser.NO_NODE {
-				check_stmt(bc, s)
-				s = f.ast.nodes[s].next
-			}
-
-			closure_case_end(bc, &case_start, cn.b, false)
-			if bc.flow.on {
-				if bc.flow.journal.count != cases.journal do flow_branch_end(bc, &cases)
-				else if bc.flow.reachable do cases.quiet = true
-				else do bc.flow.reachable = cases.reachable
-			}
-			body_pop_scope(bc)
-			c = cn.next
-		}
-
-		if covered_true && covered_false do complete = true
-		if is_enum_sw && !has_default && !seen_wildcard && (n.flags & parser.NODE_FLAG_PARTIAL) == 0 {
-			et := &p.types[subj_ut]
-			if int(et.field_count) <= len(covered_enum) {
-				for ei in 0..<et.field_count {
-					if !covered_enum[ei] {
-						enum_switch_misses(p, bc.file_index, n.token, subj_ut, ei)
-						break
-					}
-				}
-			}
-		}
-	}
-	closure_join_switch(bc, &closure_cases, complete || case_default)
 }
 
 Iteration_Error :: enum { None, Length, Product, Header }
@@ -4329,8 +4183,7 @@ check_statement_comptime_for :: proc(bc: ^Body_Checker, node: u32) {
 				break
 			}
 		}
-		if binding.kind != .Element do comptime_for_member_notes(p, binding)
-		body_push_scope(bc)
+		if !body_push_scope(bc) do break
 		bc.comptime_for_binds[outer_count] = binding
 		bc.comptime_for_count = outer_count + 1
 		if binding.kind == .Element do comptime_for_constant(bc, n.token, val_name, element)
@@ -4386,7 +4239,7 @@ return_count_wrong :: proc(bc: ^Body_Checker, node: u32, value: u32, given: u32)
 
 // Checks the values of a `return` from `first`, which is at the place `start` among the results of the procedure, each
 // with the type of its place, and gives their count: a call of several results counts each one.
-return_values_check :: proc(bc: ^Body_Checker, first: u32, start: u32 = 0) -> u32 {
+return_values_check :: proc(bc: ^Body_Checker, first: u32, start: u32 = 0, inferred_return := parser.NO_NODE) -> u32 {
 	p     := bc.program
 	f     := p.files[bc.file_index]
 	pt    := &p.types[bc.proc_type]
@@ -4394,7 +4247,10 @@ return_values_check :: proc(bc: ^Body_Checker, first: u32, start: u32 = 0) -> u3
 
 	for value := first; value != parser.NO_NODE; value = f.ast.nodes[value].next {
 		expected   := p.fields[pt.kind_data.procedure_returns.first_field + place].type_id if place < pt.kind_data.procedure_returns.count else TYPE_INVALID
-		value_type := check_expr(bc, value, expected)
+		value_type := check_destination(bc, value, expected)
+		if inferred_return != parser.NO_NODE && closure_records_procedure(bc) {
+			closure_record_return_values(bc, value, f.ast.nodes[inferred_return].token, place, value_type)
+		}
 		if !bc.hit_polymorphic_call && value_type != TYPE_INVALID && p.types[value_type].kind == .Tuple && (expected == TYPE_INVALID || p.types[expected].kind != .Tuple) {
 			place += p.types[value_type].field_count
 		} else {
@@ -4422,10 +4278,19 @@ return_count_error :: proc(bc: ^Body_Checker, node: u32, given: u32) {
 	program_error_message(p, bc.file_index, token, message_three("", subject_name("return"), " gives ", subject_value(i64(given)), values, subject_type(pt.kind_data.procedure_returns.type_id), ""), "E5082")
 }
 
-run_value_record :: proc(p: ^Program, owner: u32, type_id: Type_Id, comptime_id: u32) {
+run_value_record :: proc(p: ^Program, body: ^Body_Checker, type_id: Type_Id, comptime_id: u32) {
 	if comptime_id == 0 || type_id == TYPE_INVALID do return
 	value := p.comptime_values[comptime_id]
 	if value.kind != .Object && !(value.kind == .Int && p.types[type_unwrap_distinct(p, type_id)].kind == .Proc) do return
+	data := u32(0)
+	if value.kind == .Object {
+		data = run_value_data_add(p, type_id, comptime_id)
+		if data == 0 do return
+	}
+	// The interpreter can need the data before any code in the image reads it.
+	if body != nil && (body.in_note || body.unevaluated_operand) do return
+	if probe := p.expression_probe; p.checking_probe && probe != nil && body == &probe.body do return
+	owner := body.proc_symbol if body != nil else u32(0)
 	if int(p.run_value_count) >= len(p.run_values) {
 		capacity := max(2 * len(p.run_values), 64)
 		raw, ok  := memory.arena_allocate_bytes_uninitialized(p.arena, capacity * size_of(Run_Value), align_of(Run_Value))
@@ -4439,8 +4304,6 @@ run_value_record :: proc(p: ^Program, owner: u32, type_id: Type_Id, comptime_id:
 
 		p.run_values = grown
 	}
-	data := u32(0)
-	if value.kind == .Object do data = run_value_data_add(p, type_id, comptime_id)
 	p.run_values[p.run_value_count] = Run_Value {.owner, .type_id, .comptime_id, .data}
 	p.run_value_count += 1
 }
@@ -4505,7 +4368,7 @@ propagate_context :: proc(p: ^Program) -> bool {
 		edge := &p.context_calls[index]
 		// A self-call neither propagates context nor adds a distinct caller.
 		if initial && edge.caller_sym != edge.callee_sym {
-			if p.release_mode && first[edge.callee_sym] != 0 {
+			if first[edge.callee_sym] != 0 {
 				previous := p.context_calls[first[edge.callee_sym] - 1].caller_sym
 				if previous != edge.caller_sym do p.symbols[edge.callee_sym].marks |= SYMBOL_MARK_SHARED_CALLEE
 			}
@@ -4578,259 +4441,4 @@ check_context_closure :: proc(p: ^Program) {
 			program_error(p, sym.kind_data.procedure.context_use_file, sym.kind_data.procedure.context_use_tok, "#pure procedure cannot access context", "E5006")
 		}
 	}
-}
-
-// Type-checks a value-producing `Expr_Switch` expression, enforcing exhaustiveness and arm type unification.
-switch_expr_check :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
-	p := bc.program
-	f := p.files[bc.file_index]
-	n := f.ast.nodes[node]
-	if (n.flags & parser.NODE_FLAG_PARTIAL) != 0 {
-		program_error(p, bc.file_index, n.token, "`#partial` is not allowed on a `switch` expression", "E5084")
-	}
-	if n.c != parser.NO_NODE {
-		body_push_scope(bc)
-		check_stmt(bc, n.c)
-	}
-	if n.b == parser.NO_NODE {
-		if n.a != parser.NO_NODE do _ = check_expr(bc, n.a, TYPE_INVALID)
-		program_error(p, bc.file_index, n.token, "a `switch` expression must have at least one case", "E5085")
-		if n.c != parser.NO_NODE do body_pop_scope(bc)
-		return TYPE_INVALID
-	}
-
-	expr_result := switch_expr_result_init(p, expected)
-	closure_cases: Closure_Branches = ---
-	cases: Flow_Branches = ---
-	if bc.flow.on {
-		bc.flow.nesting += 1
-		cases = Flow_Branches {journal = bc.flow.journal.count, reachable = bc.flow.reachable}
-	}
-	if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0 {
-		case_default := false
-		subj_type    := check_expr(bc, n.a, TYPE_INVALID)
-		if subj_type == TYPE_INVALID {
-			if bc.flow.on do bc.flow.nesting -= 1
-			if n.c != parser.NO_NODE do body_pop_scope(bc)
-			return TYPE_INVALID
-		}
-		if switch_needs_pattern_engine(bc, node, subj_type) {
-			flow_stop(bc)
-			result := check_pattern_switch(bc, node, subj_type, expected)
-			if n.c != parser.NO_NODE do body_pop_scope(bc)
-			return result
-		}
-		union_type := subj_type
-		if p.types[union_type].kind == .Pointer {
-			union_type = p.types[union_type].element_type
-		}
-		ensure_type_layout(p, union_type)
-		if p.types[union_type].kind != .Union {
-			program_error(p, bc.file_index, n.token, "type `switch` subject must be a union or pointer to union", "E5060")
-			if bc.flow.on do bc.flow.nesting -= 1
-			if n.c != parser.NO_NODE do body_pop_scope(bc)
-			return TYPE_INVALID
-		}
-		by_ref        := (n.flags & parser.NODE_FLAG_BY_REF) != 0
-		bind_name     := node_tok_text(p, bc.file_index, n.token)
-		variant_count := p.types[union_type].field_count
-		covered_word  := u64(0)
-		covered_marks: [^]bool
-		if variant_count > 64 do covered_marks = parameter_marks(p, bc.file_index, variant_count)
-		covered_nil := false
-		closure_begin_branches(bc, &closure_cases, n.token)
-		case_start := closure_cases.start
-		c := n.b
-
-		for c != parser.NO_NODE {
-			cn := f.ast.nodes[c]
-			if cn.a == parser.NO_NODE do case_default = true
-			if bc.flow.on do cases.journal = bc.flow.journal.count
-			match_count := u32(0)
-			single_type := TYPE_INVALID
-			is_nil_case := false
-			m := cn.a
-
-			for m != parser.NO_NODE {
-				mn := f.ast.nodes[m]
-				if mn.kind == .Expr_Nil {
-					f.node_symbols[m] = 0
-					f.node_types[m]   = TYPE_NIL
-					is_nil_case       = true
-					covered_nil       = true
-				} else {
-					mt := resolve_type_node(p, bc.file_index, m)
-					vidx, _, found := union_find_variant(p, union_type, mt)
-					if !found {
-						program_error_typed_two(p, bc.file_index, mn.token, "", union_type, " has no variant ", mt, "", "E5010")
-					} else {
-						f.node_symbols[m] = union_variant_tag(p, union_type, vidx)
-						f.node_types[m]   = mt
-						single_type       = mt
-						if vidx < 64 do covered_word |= u64(1) << vidx
-						else if covered_marks != nil do covered_marks[vidx] = true
-					}
-				}
-				match_count += 1
-				m = mn.next
-			}
-
-			body_push_scope(bc)
-			bind_type := union_type
-			if match_count == 1 && !is_nil_case && single_type != TYPE_INVALID {
-				bind_type = single_type
-			}
-			bind_lid, bound := body_add_local(bc, bind_name, bind_type, false, 0, by_ref)
-			if !bound {
-				body_pop_scope(bc)
-				bc.closure_branches = closure_cases.parent
-				if bc.flow.on do bc.flow.nesting -= 1
-				if n.c != parser.NO_NODE do body_pop_scope(bc)
-				return TYPE_INVALID
-			}
-			f.node_symbols[c] = LOCAL_SYMBOL_BASE + bind_lid
-			f.node_types[c]   = bind_type
-			check_switch_expr_arm(bc, &expr_result, c, cn.b)
-			closure_case_end(bc, &case_start, cn.b, true)
-			if bc.flow.on {
-				if bc.flow.journal.count != cases.journal do flow_branch_end(bc, &cases)
-				else if bc.flow.reachable do cases.quiet = true
-				else do bc.flow.reachable = cases.reachable
-			}
-			body_pop_scope(bc)
-			c = cn.next
-		}
-
-		if !case_default {
-			missing_variant := false
-
-			for variant in u32(0)..<variant_count {
-				covered := (covered_word & (u64(1) << variant)) != 0 if variant < 64 else (covered_marks == nil || covered_marks[variant])
-				if covered do continue
-				union_switch_misses(p, bc.file_index, n.token, union_type, variant + 1, TYPE_INVALID, 0, true)
-				missing_variant = true
-				break
-			}
-
-			if !missing_variant && !p.types[union_type].is_no_nil && !covered_nil {
-				union_switch_misses_nil(p, bc.file_index, n.token, union_type)
-			}
-		}
-	} else {
-		subj_type := TYPE_BOOL
-		if n.a != parser.NO_NODE do subj_type = check_expr(bc, n.a, TYPE_INVALID)
-		if switch_needs_pattern_engine(bc, node, subj_type) {
-			flow_stop(bc)
-			result := check_pattern_switch(bc, node, subj_type, expected)
-			if n.c != parser.NO_NODE do body_pop_scope(bc)
-			return result
-		}
-		has_default    := false
-		seen_wildcard  := false
-		wildcard_token := NO_COVERING_CASE
-		subj_ut        := type_unwrap_distinct(p, subj_type) if subj_type != TYPE_INVALID else TYPE_INVALID
-		is_enum_sw     := n.a != parser.NO_NODE && subj_ut != TYPE_INVALID && p.types[subj_ut].kind == .Enum
-		is_bool_sw     := n.a != parser.NO_NODE && subj_ut != TYPE_INVALID && p.types[subj_ut].kind == .Bool
-		covered_true   := false
-		covered_false  := false
-		covered_storage: [ENUM_SWITCH_MAX_VARIANTS]bool = ---
-		covered_enum: []bool = nil
-		if is_enum_sw {
-			fc := p.types[subj_ut].field_count
-			if fc > ENUM_SWITCH_MAX_VARIANTS {
-				marks       := parameter_marks(p, bc.file_index, fc)
-				covered_enum = marks[:fc] if marks != nil else nil
-			} else {
-				for ei in u32(0)..<fc do covered_storage[ei] = false
-
-				covered_enum = covered_storage[:fc]
-			}
-		}
-		closure_begin_branches(bc, &closure_cases, n.token)
-		case_start := closure_cases.start
-		c := n.b
-
-		for c != parser.NO_NODE {
-			cn := &f.ast.nodes[c]
-			if bc.flow.on do cases.journal = bc.flow.journal.count
-			if cn.a == parser.NO_NODE {
-				has_default = true
-			} else if seen_wildcard {
-				case_never_reached(p, bc.file_index, cn.a, wildcard_token)
-			}
-			m := cn.a
-
-			for m != parser.NO_NODE {
-				mn := &f.ast.nodes[m]
-				if mn.kind == .Expr_Ident && node_tok_text(p, bc.file_index, mn.token) == "_" {
-					program_error(p, bc.file_index, mn.token, "`_` is no condition: a switch with no subject takes booleans, and `case:` is its default", "E5062")
-					if !seen_wildcard do wildcard_token = cn.token
-					seen_wildcard = true
-				} else if mn.kind == .Switch_Range {
-					case_value_check(bc, n.a != parser.NO_NODE, mn.a, subj_type)
-					case_value_check(bc, n.a != parser.NO_NODE, mn.b, subj_type)
-					if subj_ut != TYPE_INVALID && (p.types[subj_ut].is_big_endian || (!type_is_integer(p, subj_type) && !is_enum_sw && !type_is_float(p, subj_type))) {
-						program_error_typed(p, bc.file_index, error_place_node(m), "a range case needs a host-endian number or enumeration subject, not ", subj_type, "", "E5063")
-					}
-				} else {
-					case_value_check(bc, n.a != parser.NO_NODE, m, subj_type)
-				}
-				if is_enum_sw {
-					_ = enum_pattern_cover(p, bc.file_index, subj_ut, m, covered_enum)
-				} else if is_bool_sw && mn.kind != .Switch_Range {
-					if value, found := eval_const_int(p, bc.file_index, m); found {
-						if value != 0 do covered_true = true
-						else do covered_false = true
-					}
-				}
-				m = mn.next
-			}
-
-			body_push_scope(bc)
-			check_switch_expr_arm(bc, &expr_result, c, cn.b)
-			closure_case_end(bc, &case_start, cn.b, true)
-			if bc.flow.on {
-				if bc.flow.journal.count != cases.journal do flow_branch_end(bc, &cases)
-				else if bc.flow.reachable do cases.quiet = true
-				else do bc.flow.reachable = cases.reachable
-			}
-			body_pop_scope(bc)
-			c = cn.next
-		}
-
-		if !has_default && !seen_wildcard {
-			if n.a == parser.NO_NODE {
-				program_error(p, bc.file_index, n.token, "a `switch` expression with no subject must have a `case:` default", "E5086")
-			} else if is_enum_sw {
-				et := &p.types[subj_ut]
-				if int(et.field_count) <= len(covered_enum) {
-					for ei in 0..<et.field_count {
-						if !covered_enum[ei] {
-							enum_switch_misses(p, bc.file_index, n.token, subj_ut, ei, true)
-							break
-						}
-					}
-				}
-			} else if is_bool_sw {
-				if !covered_true {
-					bool_switch_misses(p, bc.file_index, n.token, subj_type, true)
-				} else if !covered_false {
-					bool_switch_misses(p, bc.file_index, n.token, subj_type, false)
-				}
-			} else if subj_type != TYPE_INVALID {
-				program_error_typed(p, bc.file_index, n.token, "the `switch` expression on ", subj_type, " must have a `case:` default", "E5086")
-			}
-		}
-	}
-	closure_join_switch(bc, &closure_cases, true)
-	if bc.flow.on {
-		if cases.written > 0 {
-			flow_branches_end(bc, &cases, true)
-		} else {
-			bc.flow.nesting  -= 1
-			bc.flow.reachable = cases.quiet
-		}
-	}
-	if n.c != parser.NO_NODE do body_pop_scope(bc)
-	return switch_expr_finalize_result(bc, &expr_result, node)
 }

@@ -1,15 +1,17 @@
 #module seed
 
-// Demand-driven procedure body checker, scope resolution, builtin/intrinsic typing, and call normalization.
-
-SCOPE_CAPACITY :: 4096
+// Demand-driven procedure body checker, scope resolution, builtin/intrinsic typing, and call binding.
 
 Scope_Bind :: struct {
-	name:      string,
-	depth:     u32,
-	is_local:  bool,
-	local_idx: u32, // relative to proc's first_local
-	sym_id:    u32, // for local type/proc/const symbols
+	name:     string,
+	depth:    u32,
+	is_local: bool,
+	id:       u32, // Local IDs are relative to the procedure. Symbol IDs are global.
+}
+
+Scope_Storage :: struct {
+	items:    [^]Scope_Bind,
+	capacity: u32,
 }
 
 Body_Ctx :: struct {
@@ -18,26 +20,36 @@ Body_Ctx :: struct {
 	file_id:  u32,
 	mod_id:   u32,
 	ret_type: u32,
-	first_local:  u32,
-	local_count:  u32,
-	scope_depth:  u32,
-	scopes:       [^]Scope_Bind,
-	scope_count:  u32,
-	scope_cap:    u32,
-	switch_types: [16]u32,
-	switch_depth: u32,
-	loop_depth:   u32,
+	first_local:    u32,
+	local_count:    u32,
+	scope_depth:    u32,
+	scopes:         Scope_Storage,
+	scope_count:    u32,
+	jump_scope:     ^Check_Jump_Scope,
+	case_switch:    u32,
+	in_defer:       bool,
+	in_pure_proc:   bool,
+	or_block_depth: u32,
+	enum_backing:   u32,
+	enum_first_field:  u32,
+	enum_member_count: u32,
+}
+
+Check_Jump_Scope :: struct {
+	parent:    ^Check_Jump_Scope,
+	statement: u32,
+	is_loop:   bool,
 }
 
 queue_proc :: proc(c: ^Compiler, sym_id: u32) {
 	if sym_id == 0 do return
 	resolve_sym(c, sym_id)
-	s := &c.syms[sym_id]
+	s := c.syms[sym_id]
 	if s.kind != .Proc || s.is_poly || s.queued do return
 	s.queued = true
 	if s.is_foreign do return
 	if c.work_tail >= c.work_cap {
-		fatal_error("proc worklist overflow")
+		c.work_procs = ([^]u32)(grow_table(&c.arena, rawptr(c.work_procs), &c.work_cap, size_of(u32), int(c.work_tail) + 1))
 	}
 	c.work_procs[c.work_tail] = sym_id
 	c.work_tail += 1
@@ -46,7 +58,7 @@ queue_proc :: proc(c: ^Compiler, sym_id: u32) {
 queue_global :: proc(c: ^Compiler, sym_id: u32) {
 	if sym_id == 0 do return
 	resolve_sym(c, sym_id)
-	s := &c.syms[sym_id]
+	s := c.syms[sym_id]
 	if s.kind != .Global || s.queued do return
 	s.queued = true
 	ensure_type_layout(c, s.type_id)
@@ -54,36 +66,41 @@ queue_global :: proc(c: ^Compiler, sym_id: u32) {
 	init_node := dn.b
 	if s.is_static_loc do init_node = dn.c
 	if init_node != NO_NODE && c.nodes[init_node].type_id == T_INVALID {
-		_ = check_module_initializer(c, s.file_id, init_node, s.type_id)
+		_ = check_module_initializer(c, s.file_id, init_node, s.type_id, dn.a == NO_NODE && !s.is_static_loc)
 	}
 }
 
 queue_const_agg :: proc(c: ^Compiler, sym_id: u32) {
 	if sym_id == 0 do return
 	resolve_sym(c, sym_id)
-	s := &c.syms[sym_id]
+	s := c.syms[sym_id]
 	if !s.is_const_agg || s.queued do return
 	s.queued = true
 	ensure_type_layout(c, s.type_id)
 	dn := c.nodes[s.decl_node]
 	if dn.b != NO_NODE && c.nodes[dn.b].type_id == T_INVALID {
-		_ = check_module_initializer(c, s.file_id, dn.b, s.type_id)
+		_ = check_module_initializer(c, s.file_id, dn.b, s.type_id, false)
 	}
 }
 
-check_module_initializer :: proc(c: ^Compiler, file_id: u32, node_id: u32, expected: u32) -> u32 {
+check_module_initializer :: proc(c: ^Compiler, file_id, node_id, expected: u32, inferred: bool) -> u32 {
 	bc: Body_Ctx
 	bc.c       = c
 	bc.file_id = file_id
 	bc.mod_id  = c.files[file_id].module_id
 	bc.first_local = c.local_count
-	return check_expr(&bc, node_id, expected)
+	context_type  := expected
+	if inferred do context_type = T_INVALID
+	actual := check_expr(&bc, node_id, context_type)
+	check_assignment_layout(&bc, c.nodes[node_id].tok, node_id, expected, actual)
+	return actual
 }
 
 bc_add_local :: proc(bc: ^Body_Ctx, name: string, tid: u32, is_param: bool, param_idx: u32) -> u32 {
 	c := bc.c
+	if bc.local_count >= SYM_LOCAL_BASE do fatal_error("local index exceeds the seed tag range")
 	if c.local_count >= c.local_cap {
-		fatal_error("local table overflow")
+		c.locals = ([^]Local_Info)(grow_table(&c.arena, rawptr(c.locals), &c.local_cap, size_of(Local_Info), int(c.local_count) + 1))
 	}
 	rel := bc.local_count
 	bc.local_count += 1
@@ -95,28 +112,17 @@ bc_add_local :: proc(bc: ^Body_Ctx, name: string, tid: u32, is_param: bool, para
 		type_id   = tid,
 		is_param  = is_param,
 		param_idx = param_idx,
-		reg_slot  = -1,
 	}
-	if len(name) > 0 && name != "_" && bc.scope_count < bc.scope_cap {
-		bc.scopes[bc.scope_count] = Scope_Bind {
-			name      = name,
-			depth     = bc.scope_depth,
-			is_local  = true,
-			local_idx = rel,
-		}
-		bc.scope_count += 1
-	}
+	bc_bind(bc, name, rel, true)
 	return rel
 }
 
-bc_bind_sym :: proc(bc: ^Body_Ctx, name: string, sym_id: u32) {
-	if len(name) == 0 || name == "_" || bc.scope_count >= bc.scope_cap do return
-	bc.scopes[bc.scope_count] = Scope_Bind {
-		name     = name,
-		depth    = bc.scope_depth,
-		is_local = false,
-		sym_id   = sym_id,
+bc_bind :: proc(bc: ^Body_Ctx, name: string, id: u32, is_local: bool) {
+	if len(name) == 0 || name == "_" do return
+	if bc.scope_count == bc.scopes.capacity {
+		bc.scopes.items = ([^]Scope_Bind)(grow_table(&bc.c.arena, rawptr(bc.scopes.items), &bc.scopes.capacity, size_of(Scope_Bind), int(bc.scope_count) + 1))
 	}
+	bc.scopes.items[bc.scope_count] = Scope_Bind {name = name, depth = bc.scope_depth, is_local = is_local, id = id}
 	bc.scope_count += 1
 }
 
@@ -124,10 +130,9 @@ bc_lookup_scope :: proc(bc: ^Body_Ctx, name: string, out_is_local: ^bool, out_id
 	i := int(bc.scope_count) - 1
 
 	for i >= 0 {
-		if bc.scopes[i].name == name {
-			out_is_local^ = bc.scopes[i].is_local
-			if bc.scopes[i].is_local do out_id^ = bc.scopes[i].local_idx
-			else do out_id^ = bc.scopes[i].sym_id
+		if bc.scopes.items[i].name == name {
+			out_is_local^ = bc.scopes.items[i].is_local
+			out_id^       = bc.scopes.items[i].id
 			return true
 		}
 		i -= 1
@@ -137,7 +142,7 @@ bc_lookup_scope :: proc(bc: ^Body_Ctx, name: string, out_is_local: ^bool, out_id
 }
 
 bc_pop_scope :: proc(bc: ^Body_Ctx, target_depth: u32) {
-	for bc.scope_count > 0 && bc.scopes[bc.scope_count - 1].depth > target_depth {
+	for bc.scope_count > 0 && bc.scopes.items[bc.scope_count - 1].depth > target_depth {
 		bc.scope_count -= 1
 	}
 }
@@ -193,7 +198,6 @@ lookup_intrinsic :: proc(name: string) -> u32 {
 	if name == "overflow_sub" do return BI_OVERFLOW_SUB
 	if name == "overflow_mul" do return BI_OVERFLOW_MUL
 	if name == "x86_rep_movsb" do return BI_X86_REP_MOVSB
-	if str_starts_with(name, "simd_") do return BI_SIMD_STUB
 	return 0
 }
 
@@ -227,18 +231,12 @@ bc_resolve_type :: proc(bc: ^Body_Ctx, node_id: u32) -> u32 {
 		et := bc_resolve_type(bc, n.a)
 		return type_slice(c, et)
 	}
-	if n.kind == .Type_Array {
-		et  := bc_resolve_type(bc, n.b)
-		cnt := u32(0)
-		if n.a != NO_NODE {
-			cv: Const_Val
-			if bc_eval_const(bc, n.a, T_INT, &cv) {
-				cnt = u32(cv.u)
-			} else {
-				cnt = enum_array_length(c, bc.file_id, n.a)
-			}
-		}
-		return type_array(c, et, cnt)
+	if n.kind == .Type_Array || n.kind == .Type_Simd {
+		et := bc_resolve_type(bc, n.b)
+		return resolve_sequence_type(c, bc.file_id, n, et, bc)
+	}
+	if n.kind == .Type_Struct || n.kind == .Type_Union {
+		return resolve_anonymous_aggregate(c, bc.file_id, n, bc)
 	}
 	if n.kind == .Type_Of {
 		return check_expr(bc, n.a, T_INVALID)
@@ -247,34 +245,27 @@ bc_resolve_type :: proc(bc: ^Body_Ctx, node_id: u32) -> u32 {
 }
 
 bc_eval_const :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32, out: ^Const_Val) -> bool {
-	c := bc.c
-	n := c.nodes[node_id]
-	if n.kind == .Expr_Ident {
-		name   := tok_text(c, bc.file_id, n.tok)
-		is_loc := false
-		id     := u32(0)
-		if bc_lookup_scope(bc, name, &is_loc, &id) && is_loc {
-			loc := c.locals[bc.first_local + id]
-			if loc.is_const {
-				out^ = Const_Val {
-					type_id  = loc.type_id,
-					i        = loc.const_i64,
-					u        = loc.const_u64,
-					is_str   = loc.const_is_str,
-					str      = loc.const_str,
-					is_f64   = loc.const_is_f64,
-					f64_bits = loc.const_f64_bits,
-				}
-				return true
-			}
-		}
-	}
-	return eval_const(c, bc.file_id, node_id, expected, out)
+	return eval_const_in_body(bc.c, bc.file_id, node_id, expected, out, bc)
+}
+
+constant_name_is_local :: proc(body: ^Body_Ctx, file_id: u32, name: string) -> bool {
+	if body == nil || body.file_id != file_id do return false
+	is_local: bool
+	binding: u32
+	return bc_lookup_scope(body, name, &is_local, &binding)
+}
+
+read_local_constant :: proc(bc: ^Body_Ctx, index: u32, out: ^Const_Val) -> bool {
+	loc := bc.c.locals[bc.first_local + index]
+	if !loc.is_const do return false
+	out^ = loc.constant
+	return true
 }
 
 check_program :: proc(c: ^Compiler, root_mod: u32) -> bool {
 	init_builtin_types(c)
-	ensure_module_ready(c, root_mod)
+	c.root_module = root_mod
+	if !ensure_module_ready(c, root_mod) do return false
 
 	c.entry_sym = lookup_mod_sym(c, root_mod, "main")
 	if c.entry_sym == 0 {
@@ -284,25 +275,44 @@ check_program :: proc(c: ^Compiler, root_mod: u32) -> bool {
 	}
 	queue_proc(c, c.entry_sym)
 
+	// Imported modules can contain unused declarations outside the seed subset.
+	root_symbols := c.sym_count
+
+	for index := u32(1); index < root_symbols; index += 1 {
+		symbol := c.syms[index]
+		if symbol.module_id != root_mod do continue
+		if symbol.kind == .Const do queue_const_agg(c, index)
+		if symbol.kind == .Global do queue_global(c, index)
+		if symbol.kind != .Proc || symbol.is_poly do continue
+		queue_proc(c, index)
+	}
+
+	for c.pending_assertions != NO_NODE {
+		assertion := c.pending_assertions
+		c.pending_assertions = c.nodes[assertion].extra
+		_ = compile_condition(c, assertion, nil)
+	}
+
 	// The queue processes one body at a time. Only its local symbols survive the check.
-	scopes := ([^]Scope_Bind)(arena_alloc(&c.arena, SCOPE_CAPACITY * size_of(Scope_Bind), 8))
+	scopes: Scope_Storage
 
 	for c.work_head < c.work_tail {
 		sid         := c.work_procs[c.work_head]
 		c.work_head += 1
-		check_proc_body(c, sid, scopes)
+		check_proc_body(c, sid, &scopes)
 	}
 
 	return c.error_count == 0
 }
 
-check_proc_body :: proc(c: ^Compiler, sym_id: u32, scopes: [^]Scope_Bind) {
-	s := &c.syms[sym_id]
+check_proc_body :: proc(c: ^Compiler, sym_id: u32, scopes: ^Scope_Storage) {
+	s := c.syms[sym_id]
 	if s.body_checked || s.is_foreign || s.is_poly do return
 	s.body_checked = true
 	dn := c.nodes[s.decl_node]
 	if dn.c == NO_NODE do return
 
+	check_parameter_defaults(c, s.type_id)
 	pt := c.types[s.type_id]
 	bc: Body_Ctx
 	bc.c        = c
@@ -310,17 +320,15 @@ check_proc_body :: proc(c: ^Compiler, sym_id: u32, scopes: [^]Scope_Bind) {
 	bc.file_id  = s.file_id
 	bc.mod_id   = s.module_id
 	bc.ret_type = pt.ret_type
-	bc.first_local = c.local_count
-	bc.scope_cap   = SCOPE_CAPACITY
-	bc.scopes      = scopes
+	bc.first_local  = c.local_count
+	bc.in_pure_proc = s.is_pure
+	bc.scopes       = scopes^
 
 	// Register parameters as locals 0 ..< field_count
 	for index := u32(0); index < s.mono.count; index += 1 {
-		binding     := s.mono.items[index]
-		tsym        := c.sym_count
-		c.sym_count += 1
-		c.syms[tsym] = Symbol {kind = .Type, state = .Resolved, type_id = binding.type_id, name = binding.name}
-		bc_bind_sym(&bc, binding.name, tsym)
+		binding := s.mono.items[index]
+		tsym    := symbol_new(c, Symbol {kind = .Type, state = .Resolved, type_id = binding.type_id, name = binding.name})
+		bc_bind(&bc, binding.name, tsym, false)
 	}
 
 	for i := u32(0); i < pt.field_count; i += 1 {
@@ -370,6 +378,849 @@ check_proc_body :: proc(c: ^Compiler, sym_id: u32, scopes: [^]Scope_Bind) {
 
 	s.first_local = bc.first_local
 	s.local_count = bc.local_count
+	scopes^       = bc.scopes
+}
+
+// Jump statements keep their label token in val_i64. The checker records the destination in extra.
+check_jump_target :: proc(bc: ^Body_Ctx, node_id: u32, is_continue: bool, is_fallible: bool) {
+	c := bc.c
+	n := c.nodes[node_id]
+	label_token := u32(n.val_i64)
+	c.nodes[node_id].extra = NO_NODE
+
+	for scope := bc.jump_scope; scope != nil; scope = scope.parent {
+		if label_token != 0 {
+			target_token := u32(c.nodes[scope.statement].val_i64)
+			if target_token == 0 || tok_text(c, bc.file_id, target_token) != tok_text(c, bc.file_id, label_token) do continue
+			if is_continue && !scope.is_loop {
+				err_at(c, bc.file_id, label_token, "continue label must name a loop")
+				return
+			}
+		} else if is_continue && !scope.is_loop {
+			continue
+		}
+		c.nodes[node_id].extra = scope.statement
+		return
+	}
+
+	if label_token != 0 {
+		err_at(c, bc.file_id, label_token, "jump label has no enclosing target")
+	} else if is_fallible {
+		err_at(c, bc.file_id, n.tok, "fallible loop exit has no enclosing target")
+	} else if bc.or_block_depth != 0 {
+		err_at(c, bc.file_id, n.tok, "or block exit has no enclosing target")
+	} else {
+		err_at(c, bc.file_id, n.tok, "jump has no enclosing target")
+	}
+}
+
+check_continue_switch :: proc(bc: ^Body_Ctx, node_id: u32) {
+	c := bc.c
+	n := c.nodes[node_id]
+
+	for scope := bc.jump_scope; scope != nil; scope = scope.parent {
+		target := c.nodes[scope.statement]
+		if scope.is_loop || (target.flags & NF_THREADED) == 0 do continue
+		c.nodes[node_id].extra = scope.statement
+		actual := check_expr(bc, n.a, target.type_id)
+		if actual != T_INVALID && actual != target.type_id {
+			err_at(c, bc.file_id, n.tok, "continue switch expression type does not match the subject type")
+		}
+		return
+	}
+
+	err_at(c, bc.file_id, n.tok, "continue switch requires an enclosing #threaded switch")
+}
+
+Or_Jump_Flow :: struct {
+	parent:       ^Or_Jump_Flow,
+	statement:    u32,
+	last_case:    bool,
+	reaches_exit: bool,
+	reaches_continue:    bool,
+	reaches_fallthrough: bool,
+}
+
+or_flow_transfer :: proc(enclosing: ^Or_Jump_Flow, target: u32, kind: Node_Kind) {
+	scope := enclosing
+
+	for scope != nil && scope.statement != target {
+		scope = scope.parent
+	}
+
+	if scope == nil do return
+	if kind == .Stmt_Continue {
+		scope.reaches_continue = true
+	} else if kind == .Stmt_Fallthrough && !scope.last_case {
+		scope.reaches_fallthrough = true
+	} else {
+		scope.reaches_exit = true
+	}
+}
+
+Or_Truth :: enum u8 {
+	Unknown,
+	False,
+	True,
+}
+
+or_truth :: proc(value: bool) -> Or_Truth {
+	if value do return .True
+	return .False
+}
+
+// Read the bits that emission uses, without resolving names again after a scope closes.
+checked_scalar_bits :: proc(bc: ^Body_Ctx, node_id: u32, bits: ^u64) -> bool {
+	c := bc.c
+	n := c.nodes[node_id]
+
+	for n.kind == .Expr_Paren do n = c.nodes[n.a]
+
+	kind := c.types[type_unwrap(c, n.type_id)].kind
+	if kind != .Bool && kind != .Untyped_Bool && kind != .Int && kind != .Untyped_Int && kind != .Enum do return false
+	if n.kind == .Expr_Bool || n.kind == .Expr_Int || n.kind == .Expr_Char || n.kind == .Expr_Enum_Short {
+		bits^ = u64(n.val_i64)
+		return true
+	}
+	if n.kind != .Expr_Ident && n.kind != .Expr_Selector do return false
+	if n.sym_id >= SYM_LOCAL_BASE {
+		local := c.locals[bc.first_local + n.sym_id - SYM_LOCAL_BASE]
+		if !local.is_const do return false
+		bits^ = local.constant.u
+		return true
+	}
+	if n.sym_id == 0 || n.sym_id >= SYM_BUILTIN_BASE do return false
+	symbol := c.syms[n.sym_id]
+	if symbol.kind != .Const || symbol.is_const_agg do return false
+	bits^ = symbol.constant.u
+	return true
+}
+
+or_comparison_truth :: proc(bc: ^Body_Ctx, node_id: u32, op: Tok_Kind, left, right: Or_Truth) -> Or_Truth {
+	c       := bc.c
+	n       := c.nodes[node_id]
+	operand := c.types[type_unwrap(c, binary_operand_type(c, node_id, n.type_id))]
+	if operand.size > 8 do return .Unknown
+	if operand.kind != .Bool && operand.kind != .Int && operand.kind != .Enum do return .Unknown
+
+	left_bits: u64
+	right_bits: u64
+	if left != .Unknown do left_bits = u64(left == .True)
+	else if !checked_scalar_bits(bc, n.a, &left_bits) do return .Unknown
+	if right != .Unknown do right_bits = u64(right == .True)
+	else if !checked_scalar_bits(bc, n.b, &right_bits) do return .Unknown
+	return or_truth(compare_const_bits(op, left_bits, right_bits, !operand.is_signed))
+}
+
+or_call_ends :: proc(c: ^Compiler, node_id: u32) -> bool {
+	n := c.nodes[node_id]
+
+	for n.kind == .Expr_Paren do n = c.nodes[n.a]
+
+	return n.kind == .Expr_Call && (n.sym_id == SYM_BUILTIN_BASE + BI_PANIC || n.sym_id == SYM_BUILTIN_BASE + BI_TRAP)
+}
+
+or_expr_list_transfers :: proc(bc: ^Body_Ctx, first: u32, scope: ^Or_Jump_Flow) {
+	if scope == nil do return
+
+	for node := first; node != NO_NODE; node = bc.c.nodes[node].next {
+		_ = or_expr_transfers(bc, node, scope)
+	}
+}
+
+// Truth describes paths that produce a value. Record local jumps only on evaluated paths.
+or_expr_transfers :: proc(bc: ^Body_Ctx, node_id: u32, scope: ^Or_Jump_Flow) -> Or_Truth {
+	if node_id == NO_NODE do return .Unknown
+	c := bc.c
+	n := c.nodes[node_id]
+	if n.kind == .Expr_Binary {
+		base  := c.binary_count
+		first := push_binary_left_spine(c, node_id)
+		truth := or_expr_transfers(bc, first, scope)
+
+		for c.binary_count > base {
+			c.binary_count -= 1
+			binary         := c.binary_work[c.binary_count].node
+			step := c.nodes[binary]
+			op   := c.tokens[step.tok].kind
+			if (op == .And_And && truth == .False) || (op == .Or_Or && truth == .True) do continue
+			right := or_expr_transfers(bc, step.b, scope)
+			if op == .And_And {
+				if truth == .True || right == .False do truth = right
+				else do truth = .Unknown
+			} else if op == .Or_Or {
+				if truth == .False || right == .True do truth = right
+				else do truth = .Unknown
+			} else if binary_is_comparison(op) {
+				truth = or_comparison_truth(bc, binary, op, truth, right)
+			} else {
+				truth = .Unknown
+			}
+		}
+
+		return truth
+	}
+	if n.kind == .Expr_Paren do return or_expr_transfers(bc, n.a, scope)
+	if n.kind == .Expr_Unary {
+		truth := or_expr_transfers(bc, n.a, scope)
+		op    := c.tokens[n.tok].kind
+		if truth != .Unknown && (op == .Bang || (op == .Tilde && type_is_bool(c, n.type_id))) do return or_truth(truth == .False)
+	}
+	if n.kind == .Expr_Ternary {
+		condition := or_expr_transfers(bc, n.a, scope)
+		if condition == .True do return or_expr_transfers(bc, n.b, scope)
+		if condition == .False do return or_expr_transfers(bc, n.c, scope)
+		then_value := or_expr_transfers(bc, n.b, scope)
+		else_value := or_expr_transfers(bc, n.c, scope)
+		if then_value == else_value do return then_value
+	}
+	if n.kind == .Expr_Or_Block || n.kind == .Expr_Or_Return || n.kind == .Expr_Or_Break ||
+	n.kind == .Expr_Or_Continue || n.kind == .Expr_Or_Else {
+		status := or_expr_transfers(bc, n.a, scope)
+		if status != .True {
+			if n.kind == .Expr_Or_Block && scope != nil do _ = or_stmt_reaches_next(bc, n.b, scope)
+			if n.kind == .Expr_Or_Break do or_flow_transfer(scope, n.extra, .Stmt_Break)
+			if n.kind == .Expr_Or_Continue do or_flow_transfer(scope, n.extra, .Stmt_Continue)
+			if n.kind == .Expr_Or_Else {
+				fallback := or_expr_transfers(bc, n.b, scope)
+				if status == .False do return fallback
+			}
+		}
+		if type_is_bool(c, n.type_id) do return status
+		return .Unknown
+	}
+	if n.kind == .Expr_Call {
+		if or_call_ends(c, node_id) do return .Unknown
+		if n.sym_id == SYM_BUILTIN_BASE + BI_ASSERT {
+			_ = or_expr_transfers(bc, n.b, scope)
+			return .Unknown
+		}
+		if n.sym_id == SYM_BUILTIN_BASE + BI_SIZE_OF || n.sym_id == SYM_BUILTIN_BASE + BI_ALIGN_OF ||
+		n.sym_id == SYM_BUILTIN_BASE + BI_OFFSET_OF || n.sym_id == SYM_BUILTIN_BASE + BI_TYPEID_OF ||
+		n.sym_id == SYM_BUILTIN_BASE + BI_HAS_TARGET_FEATURE ||
+		n.sym_id == SYM_BUILTIN_BASE + BI_ATOMIC_FENCE || n.sym_id == SYM_BUILTIN_BASE + BI_CPU_RELAX {
+			return .Unknown
+		}
+		if n.sym_id == SYM_BUILTIN_BASE + BI_LEN && n.b != NO_NODE && fixed_array_type(c, c.nodes[n.b].type_id) != T_INVALID do return .Unknown
+		_ = or_expr_transfers(bc, n.a, scope)
+		or_expr_list_transfers(bc, n.b, scope)
+	}
+	if n.kind == .Expr_Directive {
+		directive := tok_text(c, n.file_id, n.tok)
+		if directive == "#config" {
+			if n.a != NO_NODE && c.nodes[n.a].next != NO_NODE do return or_expr_transfers(bc, c.nodes[n.a].next, scope)
+			return .False
+		}
+	}
+	if n.kind == .Expr_Compound {
+		or_expr_list_transfers(bc, n.b, scope)
+	} else if n.kind == .Expr_Field_Init || n.kind == .Expr_Cast || n.kind == .Expr_Transmute {
+		_ = or_expr_transfers(bc, n.b, scope)
+	} else if n.kind == .Expr_Index || n.kind == .Expr_Slice || n.kind == .Switch_Range {
+		_ = or_expr_transfers(bc, n.a, scope)
+		_ = or_expr_transfers(bc, n.b, scope)
+		_ = or_expr_transfers(bc, n.c, scope)
+	} else if n.kind == .Expr_Selector || n.kind == .Expr_Deref || n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap {
+		_ = or_expr_transfers(bc, n.a, scope)
+	}
+	bits: u64
+	if type_is_bool(c, n.type_id) && checked_scalar_bits(bc, node_id, &bits) do return or_truth(bits != 0)
+	return .Unknown
+}
+
+or_stmt_list_reaches_next :: proc(bc: ^Body_Ctx, first: u32, scope: ^Or_Jump_Flow) -> bool {
+	for statement := first; statement != NO_NODE; statement = bc.c.nodes[statement].next {
+		if !or_stmt_reaches_next(bc, statement, scope) do return false
+	}
+
+	return true
+}
+
+or_switch_reaches_next :: proc(bc: ^Body_Ctx, node_id: u32, scope: ^Or_Jump_Flow) -> bool {
+	c := bc.c
+	n := c.nodes[node_id]
+	if !or_stmt_reaches_next(bc, n.c, scope) do return false
+	subject        := or_expr_transfers(bc, n.a, scope)
+	boolean_switch := type_is_bool(c, n.type_id)
+	remaining      := u32(3) // false and true
+	if n.a == NO_NODE || subject == .True do remaining = 2
+	else if subject == .False do remaining = 1
+
+	switch_flow  := Or_Jump_Flow {parent = scope, statement = node_id}
+	default_case := NO_NODE
+
+	// Search and body order differ: a default does not stop comparisons, and fallthrough starts at a body.
+	for case_node := n.b; case_node != NO_NODE; case_node = c.nodes[case_node].next {
+		c.nodes[case_node].flags &= ~NF_OR_CASE_MATCH
+		if c.nodes[case_node].a == NO_NODE {
+			default_case = case_node
+			continue
+		}
+
+		for match := c.nodes[case_node].a; match != NO_NODE && remaining != 0; match = c.nodes[match].next {
+			truth := or_expr_transfers(bc, match, &switch_flow)
+			if !boolean_switch || truth == .Unknown {
+				c.nodes[case_node].flags |= NF_OR_CASE_MATCH
+			} else {
+				bit := u32(1)
+				if truth == .True do bit = 2
+				if (remaining & bit) != 0 do c.nodes[case_node].flags |= NF_OR_CASE_MATCH
+				remaining &= ~bit
+			}
+		}
+	}
+
+	for case_node := n.b; case_node != NO_NODE; case_node = c.nodes[case_node].next {
+		cn := c.nodes[case_node]
+		if !switch_flow.reaches_fallthrough && (cn.flags & NF_OR_CASE_MATCH) == 0 &&
+		!(case_node == default_case && remaining != 0) do continue
+		switch_flow.reaches_fallthrough = false
+		switch_flow.last_case = cn.next == NO_NODE
+		if or_stmt_list_reaches_next(bc, cn.b, &switch_flow) do switch_flow.reaches_exit = true
+	}
+
+	return switch_flow.reaches_exit || (remaining != 0 && default_case == NO_NODE)
+}
+
+or_stmt_reaches_next :: proc(bc: ^Body_Ctx, node_id: u32, scope: ^Or_Jump_Flow) -> bool {
+	if node_id == NO_NODE do return true
+	n := bc.c.nodes[node_id]
+	if n.kind == .Stmt_Return || n.kind == .Stmt_Continue {
+		if n.kind == .Stmt_Continue && n.a == NO_NODE do or_flow_transfer(scope, n.extra, n.kind)
+		or_expr_list_transfers(bc, n.a, scope)
+		return false
+	}
+	if n.kind == .Stmt_Break || n.kind == .Stmt_Fallthrough {
+		or_flow_transfer(scope, n.extra, n.kind)
+		return false
+	}
+	if n.kind == .Stmt_Block do return or_stmt_list_reaches_next(bc, n.a, scope)
+	if n.kind == .Stmt_If {
+		if !or_stmt_reaches_next(bc, n.d, scope) do return false
+		condition := or_expr_transfers(bc, n.a, scope)
+		if condition == .True do return or_stmt_reaches_next(bc, n.b, scope)
+		if condition == .False do return or_stmt_reaches_next(bc, n.c, scope)
+		then_reaches := or_stmt_reaches_next(bc, n.b, scope)
+		else_reaches := or_stmt_reaches_next(bc, n.c, scope)
+		return then_reaches || else_reaches
+	}
+	if n.kind == .Stmt_When {
+		if n.extra == 1 do return or_stmt_reaches_next(bc, n.b, scope)
+		if n.extra == 2 do return or_stmt_reaches_next(bc, n.c, scope)
+	}
+	if n.kind == .Stmt_Switch do return or_switch_reaches_next(bc, node_id, scope)
+	if n.kind == .Stmt_For {
+		if !or_stmt_reaches_next(bc, n.a, scope) do return false
+		loop_flow := Or_Jump_Flow {parent = scope, statement = node_id}
+		condition := or_expr_transfers(bc, n.b, &loop_flow)
+		if condition == .False do return true
+		body_reaches := or_stmt_reaches_next(bc, n.d, &loop_flow)
+		if body_reaches || loop_flow.reaches_continue do _ = or_stmt_reaches_next(bc, n.c, &loop_flow)
+		return loop_flow.reaches_exit || (n.b != NO_NODE && condition != .True)
+	} else if n.kind == .Stmt_For_Range || n.kind == .Stmt_For_In {
+		if n.kind == .Stmt_For_Range do or_expr_list_transfers(bc, n.a, scope)
+		or_expr_list_transfers(bc, n.b, scope)
+		_ = or_stmt_reaches_next(bc, n.c, scope)
+	} else if n.kind == .Stmt_Push_Context {
+		or_expr_list_transfers(bc, n.a, scope)
+		return or_stmt_reaches_next(bc, n.b, scope)
+	} else if n.kind == .Stmt_Var {
+		if (n.flags & NF_STATIC_LOCAL) == 0 do or_expr_list_transfers(bc, n.c, scope)
+	} else if n.kind == .Stmt_Assign {
+		or_expr_list_transfers(bc, n.a, scope)
+		or_expr_list_transfers(bc, n.b, scope)
+	} else if n.kind == .Stmt_Expr {
+		or_expr_list_transfers(bc, n.a, scope)
+		if or_call_ends(bc.c, n.a) do return false
+	} else if n.kind == .Stmt_Const {
+		local := bc.c.locals[bc.first_local + n.sym_id - SYM_LOCAL_BASE]
+		if !local.is_const do or_expr_list_transfers(bc, n.a, scope)
+	}
+	return true
+}
+
+statement_operand_count :: proc(c: ^Compiler, node: u32) -> u32 {
+	count := u32(0)
+
+	for operand := node; operand != NO_NODE; operand = c.nodes[operand].next {
+		count += 1
+	}
+
+	return count
+}
+
+check_tuple_result :: proc(bc: ^Body_Ctx, token, target_type, result_type: u32) {
+	if target_type == T_INVALID || result_type == T_INVALID do return
+	if !matching_types(bc.c, target_type, result_type) {
+		err_at(bc.c, bc.file_id, token, "seed cannot convert a tuple result to the target type")
+	}
+}
+
+// A pair joins two classes. Even a signature that repeats every parameter can add at most one link per type.
+Type_Comparison :: struct {
+	first:      u32,
+	last:       u32,
+	invalid:    bool,
+	conversion: bool,
+	comparison: bool,
+}
+
+comparison_root :: proc(c: ^Compiler, type_id: u32) -> u32 {
+	index := type_id
+
+	for c.types[index].match_parent != T_INVALID {
+		parent := c.types[index].match_parent
+		if c.types[parent].match_parent != T_INVALID do c.types[index].match_parent = c.types[parent].match_parent
+		index = c.types[index].match_parent
+	}
+
+	return index
+}
+
+compare_pair :: proc(c: ^Compiler, work: ^Type_Comparison, first, second: u32) {
+	if first == second do return
+	if first == T_INVALID || second == T_INVALID {
+		work.invalid = true
+		return
+	}
+	left  := comparison_root(c, first)
+	right := comparison_root(c, second)
+	if left == right do return
+	c.types[left].match_parent = right
+	if work.last == T_INVALID do work.first = left
+	else do c.types[work.last].match_next = left
+	work.last = left
+}
+
+compare_shape :: proc(c: ^Compiler, work: ^Type_Comparison, left, right: ^Type_Info, allow_root_pure: bool) -> bool {
+	if left.kind != right.kind do return false
+	kind := left.kind
+	if kind == .Struct && work.comparison {
+		if left.sym_id != 0 || right.sym_id != 0 || left.name != "" || right.name != "" do return false
+		if left.is_packed != right.is_packed || left.size != right.size || left.align != right.align do return false
+		if left.field_count != right.field_count do return false
+
+		for index := u32(0); index < left.field_count; index += 1 {
+			first  := c.fields[left.first_field + index]
+			second := c.fields[right.first_field + index]
+			if first.name != second.name || first.offset != second.offset do return false
+			compare_pair(c, work, first.type_id, second.type_id)
+		}
+
+		return true
+	}
+	if kind == .Tuple || kind == .Proc || kind == .Closure {
+		if left.field_count != right.field_count || left.conv != right.conv do return false
+		if kind != .Tuple && !allow_root_pure && left.is_pure != right.is_pure do return false
+		if kind != .Tuple do compare_pair(c, work, left.ret_type, right.ret_type)
+
+		for index := u32(0); index < left.field_count; index += 1 {
+			left_field  := c.fields[left.first_field + index]
+			right_field := c.fields[right.first_field + index]
+			if left_field.is_c_var != right_field.is_c_var do return false
+			if !work.conversion && left_field.is_variadic != right_field.is_variadic do return false
+			compare_pair(c, work, left_field.type_id, right_field.type_id)
+		}
+
+		return true
+	}
+	if kind == .Array || kind == .Simd {
+		if left.count != right.count || left.index_type != right.index_type do return false
+	} else if kind == .Bit_Set {
+		if left.count != right.count || left.set_low != right.set_low || left.backing != right.backing do return false
+	} else if kind != .Pointer && kind != .Multi_Pointer && kind != .Slice && kind != .Atomic && kind != .Maybe {
+		return false
+	}
+	compare_pair(c, work, left.elem, right.elem)
+	return true
+}
+
+matching_types_shape :: proc(c: ^Compiler, first, second: u32, conversion, comparison: bool) -> bool {
+	if first == second do return true
+	if first == T_INVALID || second == T_INVALID do return false
+	work := Type_Comparison {conversion = conversion, comparison = comparison}
+	compare_pair(c, &work, first, second)
+	match      := true
+	first_link := true
+
+	for index := work.first; index != T_INVALID; index = c.types[index].match_next {
+		if !compare_shape(c, &work, &c.types[index], &c.types[c.types[index].match_parent], conversion && first_link) {
+			match = false
+			break
+		}
+		first_link = false
+	}
+
+	for work.first != T_INVALID {
+		index     := work.first
+		work.first = c.types[index].match_next
+		c.types[index].match_parent = T_INVALID
+		c.types[index].match_next   = T_INVALID
+	}
+
+	return match && !work.invalid
+}
+
+matching_types :: proc(c: ^Compiler, first, second: u32) -> bool {
+	return matching_types_shape(c, first, second, false, false)
+}
+
+copy_allowed :: proc(c: ^Compiler, target_type, source_type: u32) -> bool {
+	if target_type == source_type do return true
+	if target_type == T_INVALID || source_type == T_INVALID do return false
+	target := c.types[target_type]
+	source := c.types[source_type]
+	if source.kind == .Nil {
+		base := c.types[type_unwrap(c, target_type)]
+		return base.kind == .Pointer || base.kind == .Multi_Pointer || base.kind == .Rawptr || base.kind == .Slice ||
+		base.kind == .Bit_Set || base.kind == .Array || base.kind == .Struct || base.kind == .String ||
+		base.kind == .Proc || base.kind == .Closure || base.kind == .Maybe || (base.kind == .Union && !base.is_no_nil)
+	}
+	if source.kind == .Untyped_Int {
+		kind := c.types[type_unwrap(c, target_type)].kind
+		return kind == .Int || kind == .Float || kind == .Enum
+	}
+	if source.kind == .Untyped_Float do return type_is_float(c, target_type)
+	if source.kind == .Untyped_Bool do return type_is_bool(c, target_type)
+	if source.kind == .Untyped_String do return target_type == T_STRING || target_type == T_CSTRING
+	if (target.kind == .Atomic || target.kind == .Maybe) && source.kind != target.kind {
+		return matching_types(c, target.elem, source_type)
+	}
+	target_pointer := target.kind == .Pointer || target.kind == .Multi_Pointer
+	source_pointer := source.kind == .Pointer || source.kind == .Multi_Pointer
+	if target.kind == .Rawptr && source_pointer do return true
+	if source.kind == .Rawptr && target_pointer do return true
+	if target_pointer && source_pointer do return matching_types(c, target.elem, source.elem)
+	if (target.kind == .Proc || target.kind == .Closure) && (source.kind == .Proc || source.kind == .Closure) {
+		if target.kind != source.kind do return false
+		if target.is_pure && !source.is_pure do return false
+		return matching_types_shape(c, target_type, source_type, true, false)
+	}
+	return matching_types(c, target_type, source_type)
+}
+
+// The source classes of an explicit conversion follow the driver's conversion_shape_allowed.
+conversion_allowed :: proc(c: ^Compiler, source_tid, target_tid: u32) -> bool {
+	if source_tid == T_INVALID || target_tid == T_INVALID do return true
+	source_u := type_unwrap(c, source_tid)
+	target_u := type_unwrap(c, target_tid)
+	if source_u == target_u do return true
+	if matching_types(c, source_u, target_u) do return true
+	source := c.types[source_u]
+	target := c.types[target_u]
+	if source.kind == .Nil {
+		if target.kind == .Int || target.kind == .Enum || target.kind == .Float do return true
+		return copy_allowed(c, target_tid, source_tid)
+	}
+	if type_is_wide_int(c, source_tid) || type_is_wide_int(c, target_tid) {
+		return (type_is_int(c, source_tid) || source.kind == .Enum) && (type_is_int(c, target_tid) || target.kind == .Enum)
+	}
+
+	if target.kind == .Bool do return type_is_bool(c, source_u)
+	if target_u == T_CSTRING && type_is_string(c, source_u) do return true
+	if type_is_scalar(c, target_u) do return type_is_scalar(c, source_u)
+
+	if target.kind == .String {
+		if source_u == T_CSTRING do return true
+		if source.kind == .String || source.kind == .Untyped_String do return true
+		if source.kind == .Slice {
+			element := type_unwrap(c, source.elem)
+			ensure_type_layout(c, element)
+			if c.types[element].size == 1 do return true
+		}
+		return false
+	}
+
+	if target.kind == .Slice {
+		if source.kind == .Slice && source.elem == target.elem do return true
+		if source.kind == .String || source.kind == .Untyped_String {
+			element := type_unwrap(c, target.elem)
+			ensure_type_layout(c, element)
+			if c.types[element].size == 1 do return true
+		}
+		return false
+	}
+
+	// Scalar fills and union injection need dedicated lowering. A source-sized copy loses data.
+	return false
+}
+
+Copy_Status :: enum u8 {
+	Ok,
+	Wrong_Type,
+	Out_Of_Range,
+}
+
+wide_binary_operator :: proc(k: Tok_Kind) -> bool {
+	return k == .Plus || k == .Minus || k == .Star || k == .Slash || k == .Percent ||
+	k == .Amp || k == .Pipe || k == .Tilde || k == .Amp_Tilde || k == .Shl || k == .Shr
+}
+
+untyped_int_binary_operator :: proc(k: Tok_Kind) -> bool {
+	return wide_binary_operator(k) || k == .Percent_Percent
+}
+
+untyped_int_leaf :: proc(c: ^Compiler, body: ^Body_Ctx, node: Node) -> Untyped_Int_Tree {
+	if node.kind == .Expr_Int || node.kind == .Expr_Char {
+		if node.type_id == T_TYPEID do return Untyped_Int_Tree {}
+		return Untyped_Int_Tree {valid = true}
+	}
+	if node.kind == .Expr_Ident {
+		if node.sym_id >= SYM_LOCAL_BASE {
+			if body == nil do return Untyped_Int_Tree {}
+			loc := c.locals[body.first_local + (node.sym_id - SYM_LOCAL_BASE)]
+			if !loc.is_const || loc.type_id != T_UNTYPED_INT do return Untyped_Int_Tree {}
+			return Untyped_Int_Tree {valid = true}
+		}
+		if node.sym_id > 0 && node.sym_id < SYM_BUILTIN_BASE {
+			s := c.syms[node.sym_id]
+			if s.kind != .Const || s.is_const_agg || s.type_id != T_UNTYPED_INT do return Untyped_Int_Tree {}
+			return Untyped_Int_Tree {valid = true}
+		}
+		return Untyped_Int_Tree {}
+	}
+	if node.kind == .Expr_Selector {
+		if node.sym_id > 0 && node.sym_id < SYM_BUILTIN_BASE {
+			s := c.syms[node.sym_id]
+			if s.kind == .Const && !s.is_const_agg && s.type_id == T_UNTYPED_INT do return Untyped_Int_Tree { valid = true }
+		}
+	}
+	return Untyped_Int_Tree {}
+}
+
+untyped_int_combine :: proc(op: Tok_Kind, left, right: Untyped_Int_Tree) -> Untyped_Int_Tree {
+	if !untyped_int_binary_operator(op) do return Untyped_Int_Tree {}
+	return Untyped_Int_Tree {valid = left.valid && right.valid}
+}
+
+// Classify a tree of untyped integer constants with the shared work stack.
+untyped_int_tree :: proc(c: ^Compiler, body: ^Body_Ctx, root: u32) -> Untyped_Int_Tree {
+	result := Untyped_Int_Tree {valid = true}
+	if root == NO_NODE do return Untyped_Int_Tree {}
+	base := c.binary_count
+	push_binary_work(c, root, T_INVALID)
+
+	for c.binary_count > base {
+		c.binary_count -= 1
+		node := c.nodes[c.binary_work[c.binary_count].node]
+		if node.kind == .Expr_Paren {
+			if node.a == NO_NODE do result.valid = false
+			else do push_binary_work(c, node.a, T_INVALID)
+		} else if node.kind == .Expr_Int || node.kind == .Expr_Char || node.kind == .Expr_Ident || node.kind == .Expr_Selector {
+			leaf := untyped_int_leaf(c, body, node)
+			if !leaf.valid do result.valid = false
+		} else if node.kind == .Expr_Unary {
+			op := c.tokens[node.tok].kind
+			if op != .Plus && op != .Minus && op != .Tilde do result.valid = false
+			else if node.a != NO_NODE do push_binary_work(c, node.a, T_INVALID)
+		} else if node.kind == .Expr_Binary {
+			op := c.tokens[node.tok].kind
+			if !untyped_int_binary_operator(op) {
+				result.valid = false
+			} else {
+				if node.a != NO_NODE do push_binary_work(c, node.a, T_INVALID)
+				if node.b != NO_NODE do push_binary_work(c, node.b, T_INVALID)
+			}
+		} else {
+			result.valid = false
+		}
+	}
+
+	c.binary_count = base
+	return result
+}
+
+untyped_int_fits :: proc(c: ^Compiler, value: Const_Val, target_type: u32) -> bool {
+	tu := type_unwrap(c, target_type)
+	if tu == T_INVALID do return true
+	info := c.types[tu]
+	if info.kind != .Int || info.size == 0 do return true
+	if info.size == 16 {
+		if value.mask do return true
+		if info.is_signed do return !value.extended
+		return !untyped_negative(value)
+	}
+	if value.extended do return false
+	bits := u64(info.size) * 8
+	if value.high != 0 {
+		if !info.is_signed || value.high != ~u64(0) do return false
+		return value.u >= u64(0) - (u64(1) << (bits - 1))
+	}
+	if info.is_signed do return value.u <= (u64(1) << (bits - 1)) - 1
+	if bits == 64 do return true
+	return value.u <= (u64(1) << bits) - 1
+}
+
+untyped_float_fits :: proc(c: ^Compiler, value: Const_Val, target_type: u32) -> bool {
+	tu := type_unwrap(c, target_type)
+	if tu == T_INVALID || c.types[tu].kind != .Float do return true
+	if c.types[tu].size != 4 do return true
+	if value.type_id == T_UNTYPED_INT {
+		// max(f32) + 1 and max(f32) round to the same binary64 value.
+		magnitude := Wide_Integer {low = value.u, high = value.high}
+		if untyped_negative(value) do magnitude = wide_negate(magnitude)
+		limit := u64(0xFFFF_FF00_0000_0000)
+		return magnitude.high < limit || (magnitude.high == limit && magnitude.low == 0)
+	}
+	if value.type_id != T_UNTYPED_FLOAT do return true
+	magnitude := value.f64_bits & 0x7FFF_FFFF_FFFF_FFFF
+	return magnitude >= FLOAT_INFINITY || magnitude <= 0x47EF_FFFF_E000_0000
+}
+
+copy_value_fits :: proc(c: ^Compiler, file_id: u32, value_node: u32, target_type: u32, body: ^Body_Ctx) -> bool {
+	return copy_value_fits_in_context(c, file_id, value_node, target_type, body, false)
+}
+
+copy_value_fits_in_context :: proc(c: ^Compiler, file_id, value_node, target_type: u32, body: ^Body_Ctx, contextual: bool) -> bool {
+	if target_type == T_INVALID || value_node == NO_NODE do return true
+	tu := type_unwrap(c, target_type)
+	if tu == T_INVALID do return true
+	kind := c.types[tu].kind
+	if kind != .Int && kind != .Float do return true
+	cv: Const_Val
+	expected := T_INVALID
+	// An inferred destination must not replace the operation's original type.
+	node := c.nodes[value_node]
+	if contextual || kind == .Float || (body != nil && node.type_id == target_type && !node.integer_tree.valid) do expected = target_type
+	known := eval_const_in_body(c, file_id, value_node, expected, &cv, body)
+	if kind == .Int {
+		if known {
+			if cv.type_id != T_UNTYPED_INT do return true
+			if body != nil && c.nodes[value_node].integer_tree.valid do record_integer_constant(c, value_node, cv)
+			return untyped_int_fits(c, cv, target_type)
+		}
+		if untyped_int_tree(c, body, value_node).valid do return false
+		return true
+	}
+	if known do return untyped_float_fits(c, cv, target_type)
+	return true
+}
+
+copy_status :: proc(c: ^Compiler, target_type, source_type, file_id, value_node: u32, body: ^Body_Ctx) -> Copy_Status {
+	if !copy_allowed(c, target_type, source_type) do return .Wrong_Type
+	if !copy_value_fits(c, file_id, value_node, target_type, body) do return .Out_Of_Range
+	return .Ok
+}
+
+copy_range_message :: proc(c: ^Compiler, target_type: u32) -> string {
+	name := c.types[target_type].name
+	tu   := type_unwrap(c, target_type)
+	if len(name) == 0 && tu != T_INVALID do name = c.types[tu].name
+	if len(name) == 0 do name = "the target type"
+	if tu != T_INVALID && c.types[tu].kind == .Float {
+		return str_concat3(&c.arena, "the constant does not fit in `", name, "`")
+	}
+	return str_concat3(&c.arena, "the value does not fit in `", name, "`")
+}
+
+// A typed operand fixes the type of an untyped constant sibling. Check that sibling once,
+// not each leaf of an untyped expression whose complete value the copy checks.
+untyped_numeric_operand :: proc(bc: ^Body_Ctx, node, operand_type: u32) -> bool {
+	n := bc.c.nodes[node]
+	if n.integer_tree.valid || operand_type == T_UNTYPED_FLOAT do return true
+	if !type_is_float(bc.c, operand_type) do return false
+	if n.kind == .Expr_Binary do return n.untyped_pair
+	if n.kind == .Expr_Float do return true
+	// A floating destination can give an untyped expression a concrete node type.
+	value: Const_Val
+	return bc_eval_const(bc, node, T_INVALID, &value) && value.type_id == T_UNTYPED_FLOAT
+}
+
+check_typed_untyped_operand :: proc(bc: ^Body_Ctx, node, left_type, right_type: u32) -> bool {
+	c := bc.c
+	if left_type == T_INVALID || right_type == T_INVALID do return true
+	left_node   := c.nodes[node].a
+	right_node  := c.nodes[node].b
+	left_float  := type_is_float(c, left_type)
+	right_float := type_is_float(c, right_type)
+	if left_float != right_float && left_type != T_UNTYPED_INT && right_type != T_UNTYPED_INT {
+		err_at(c, bc.file_id, c.nodes[right_node].tok, "the numeric operand types do not match")
+		return false
+	}
+	left_untyped  := untyped_numeric_operand(bc, left_node, left_type)
+	right_untyped := untyped_numeric_operand(bc, right_node, right_type)
+	c.nodes[node].untyped_pair = left_untyped && right_untyped
+	if left_float || right_float {
+		token := c.nodes[node].tok
+		op    := c.tokens[token].kind
+		if left_float && right_float && !left_untyped && !right_untyped && left_type != right_type {
+			err_at(c, bc.file_id, token, "the float operand types do not match")
+			return false
+		}
+		// An integer expression can acquire its destination type before emission.
+		if !binary_is_comparison(op) && !float_arithmetic_operator(op) &&
+		((left_float && !c.nodes[left_node].integer_tree.valid) || (right_float && !c.nodes[right_node].integer_tree.valid)) {
+			err_at(c, bc.file_id, token, "the operator does not apply to a float")
+			return false
+		}
+	}
+	if left_untyped == right_untyped do return true
+	target     := left_type
+	value_node := right_node
+	if left_untyped {
+		target     = right_type
+		value_node = left_node
+	}
+	errors := c.error_count
+	if copy_value_fits_in_context(c, bc.file_id, value_node, target, bc, true) do return c.error_count == errors
+	if c.error_count == errors do err_at(c, bc.file_id, c.nodes[value_node].tok, copy_range_message(c, target))
+	return false
+}
+
+comparison_nil :: proc(c: ^Compiler, node: u32) -> bool {
+	if c.nodes[node].type_id == T_NIL do return true
+	inner := node
+
+	for c.nodes[inner].kind == .Expr_Paren do inner = c.nodes[inner].a
+
+	return c.nodes[inner].kind == .Expr_Nil
+}
+
+comparison_types_match :: proc(c: ^Compiler, left, right: u32) -> bool {
+	if left == right || left == T_INVALID || right == T_INVALID do return true
+	if left == T_NIL do return right != T_UNTYPED_INT && right != T_UNTYPED_BOOL
+	if right == T_NIL do return left != T_UNTYPED_INT && left != T_UNTYPED_BOOL
+	if left == T_UNTYPED_INT && right == T_UNTYPED_FLOAT do return true
+	if right == T_UNTYPED_INT && left == T_UNTYPED_FLOAT do return true
+	if left >= T_UNTYPED_INT && left <= T_UNTYPED_STRING do return copy_allowed(c, right, left)
+	if right >= T_UNTYPED_INT && right <= T_UNTYPED_STRING do return copy_allowed(c, left, right)
+	first         := c.types[left]
+	second        := c.types[right]
+	left_pointer  := first.kind == .Pointer || first.kind == .Multi_Pointer
+	right_pointer := second.kind == .Pointer || second.kind == .Multi_Pointer
+	if left == T_RAWPTR && right_pointer || right == T_RAWPTR && left_pointer do return true
+	if left_pointer && right_pointer do return matching_types_shape(c, first.elem, second.elem, false, true)
+	return matching_types_shape(c, left, right, false, true)
+}
+
+check_comparison_types :: proc(bc: ^Body_Ctx, node: Node, left, right: u32) -> bool {
+	c := bc.c
+	// Body checking gives boolean literals the concrete bool type before it knows the peer.
+	literal_nil := (left == T_NIL && or_boolean_literal(c, node.b)) ||
+	(right == T_NIL && or_boolean_literal(c, node.a))
+	if !literal_nil {
+		if left == T_NIL && right == T_UNTYPED_BOOL || right == T_NIL && left == T_UNTYPED_BOOL do return true
+		if comparison_types_match(c, left, right) do return true
+		if type_is_bool(c, right) && or_boolean_literal(c, node.a) do return true
+	}
+	err_at(c, bc.file_id, node.tok, "the comparison types do not match")
+	return false
+}
+
+check_assignment_layout :: proc(bc: ^Body_Ctx, token, value_node, target_type, source_type: u32) {
+	c := bc.c
+	if target_type == T_INVALID || source_type == T_INVALID do return
+	kind := c.types[target_type].kind
+	if (kind == .Array || kind == .Simd) && c.types[source_type].kind != kind {
+		err_at(c, bc.file_id, token, "seed does not support scalar fills of arrays or vectors")
+		return
+	}
+	status := copy_status(c, target_type, source_type, bc.file_id, value_node, bc)
+	if status == .Out_Of_Range {
+		err_at(c, bc.file_id, c.nodes[value_node].tok, copy_range_message(c, target_type))
+	} else if status == .Wrong_Type {
+		err_at(c, bc.file_id, token, "seed assignment types do not match")
+	}
 }
 
 check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
@@ -377,21 +1228,27 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 	c := bc.c
 	n := c.nodes[node_id]
 
-	if n.kind == .Stmt_Empty || n.kind == .Stmt_Break || n.kind == .Stmt_Fallthrough {
-		return
-	}
+	if n.kind == .Stmt_Empty do return
 
 	if n.kind == .Stmt_Comptime_For {
 		err_unsupported(c, bc.file_id, n.tok, "does not compile #for")
 		return
 	}
 
-	if n.kind == .Stmt_Continue {
-		if n.a != NO_NODE {
-			exp := T_INVALID
-			if bc.switch_depth > 0 do exp = bc.switch_types[bc.switch_depth - 1]
-			_ = check_expr(bc, n.a, exp)
+	if n.kind == .Stmt_Break || n.kind == .Stmt_Continue {
+		if n.kind == .Stmt_Continue && n.a != NO_NODE {
+			check_continue_switch(bc, node_id)
+		} else {
+			check_jump_target(bc, node_id, n.kind == .Stmt_Continue, false)
 		}
+		return
+	}
+
+	if n.kind == .Stmt_Fallthrough {
+		if bc.case_switch == NO_NODE {
+			err_at(c, bc.file_id, n.tok, "fallthrough requires an enclosing switch case")
+		}
+		c.nodes[node_id].extra = bc.case_switch
 		return
 	}
 
@@ -409,15 +1266,17 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 		return
 	}
 
+	if n.kind == .Unsupported_Comptime {
+		err_unsupported(c, bc.file_id, n.tok, "does not execute #run or #insert")
+		return
+	}
 	if n.kind == .Stmt_Assert {
-		// #assert(...) — skip or check const
+		_ = compile_condition(c, node_id, bc)
 		return
 	}
 
 	if n.kind == .Stmt_When {
-		cv: Const_Val
-		ok := bc_eval_const(bc, n.a, T_BOOL, &cv)
-		if ok && cv.i != 0 {
+		if compile_condition(c, node_id, bc) {
 			c.nodes[node_id].extra = 1
 			check_stmt(bc, n.b)
 		} else {
@@ -433,28 +1292,40 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 	}
 
 	if n.kind == .Stmt_Defer {
+		enclosing_scope := bc.jump_scope
+		enclosing_case  := bc.case_switch
+		enclosing_defer := bc.in_defer
+		bc.jump_scope    = nil
+		bc.case_switch   = NO_NODE
+		bc.in_defer      = true
 		check_stmt(bc, n.a)
+		bc.jump_scope  = enclosing_scope
+		bc.case_switch = enclosing_case
+		bc.in_defer    = enclosing_defer
 		return
 	}
 
 	if n.kind == .Stmt_Const {
 		name := tok_text(c, bc.file_id, n.tok)
-		// Check if RHS is a type alias
 		cv: Const_Val
-		if bc_eval_const(bc, n.a, T_INVALID, &cv) {
+		folded := bc_eval_const(bc, n.a, T_INVALID, &cv)
+		if folded && !type_is_aggregate_container(c, cv.type_id) {
+			if c.types[type_unwrap(c, cv.type_id)].kind == .Enum do normalize_integer_constant(c, &cv)
 			rel         := bc_add_local(bc, name, cv.type_id, false, 0)
 			loc         := &c.locals[bc.first_local + rel]
 			loc.is_const = true
-			loc.const_i64      = cv.i
-			loc.const_u64      = cv.u
-			loc.const_is_str   = cv.is_str
-			loc.const_str      = cv.str
-			loc.const_is_f64   = cv.is_f64
-			loc.const_f64_bits = cv.f64_bits
+			loc.constant = cv
 			c.nodes[node_id].sym_id = SYM_LOCAL_BASE + rel
 		} else {
-			// Local const aggregate or runtime value
-			et  := check_expr(bc, n.a, T_INVALID)
+			// A zero aggregate still needs a stack slot and a full initializer.
+			et    := check_expr(bc, n.a, T_INVALID)
+			value := c.nodes[n.a]
+
+			for value.kind == .Expr_Paren do value = c.nodes[value.a]
+
+			if !folded && (value.kind == .Expr_Cast || (value.kind == .Expr_Call && value.extra == 1)) {
+				err_unsupported(c, bc.file_id, value.tok, "cannot evaluate this local constant conversion")
+			}
 			et   = type_default_concrete(c, et)
 			rel := bc_add_local(bc, name, et, false, 0)
 			c.nodes[node_id].sym_id  = SYM_LOCAL_BASE + rel
@@ -467,18 +1338,19 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 		name := tok_text(c, bc.file_id, n.tok)
 		sk   := Sym_Kind.Type
 		if n.kind == .Decl_Proc do sk = .Proc
-		// Create a non-module-indexed local symbol
-		sid         := c.sym_count
-		c.sym_count += 1
-		c.syms[sid] = Symbol {
-			kind      = sk,
-			module_id = bc.mod_id,
-			file_id   = bc.file_id,
-			decl_node = node_id,
-			name      = name,
-		}
+		sid := symbol_new(c, Symbol {
+				kind      = sk,
+				is_pure   = (n.flags & NF_PURE) != 0,
+				module_id = bc.mod_id,
+				file_id   = bc.file_id,
+				decl_node = node_id,
+				name      = name,
+			})
 		resolve_sym(c, sid)
-		bc_bind_sym(bc, name, sid)
+		bc_bind(bc, name, sid, false)
+		if n.kind == .Decl_Struct || n.kind == .Decl_Union {
+			populate_aggregate_fields(c, bc.file_id, c.syms[sid].type_id, n, bc)
+		}
 		c.nodes[node_id].sym_id = sid
 		if sk == .Proc do queue_proc(c, sid)
 		return
@@ -490,46 +1362,36 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 			explicit_t = bc_resolve_type(bc, n.b)
 			ensure_type_layout(c, explicit_t)
 		}
-		// Count LHS names and RHS exprs
-		lcount := u32(0)
-		cur    := n.a
-
-		for cur != NO_NODE {
-			lcount += 1
-			cur     = c.nodes[cur].next
-		}
-
-		rcount := u32(0)
-		cur     = n.c
-
-		for cur != NO_NODE {
-			rcount += 1
-			cur     = c.nodes[cur].next
+		lcount := statement_operand_count(c, n.a)
+		rcount := statement_operand_count(c, n.c)
+		if rcount != 0 && rcount != lcount && (rcount != 1 || lcount < 2) {
+			err_at(c, bc.file_id, n.tok, "the number of initializers does not match the number of names")
+			return
 		}
 
 		// Handle @(static) local variable: back it with a global symbol!
 		if (n.flags & NF_STATIC_LOCAL) != 0 && lcount == 1 {
+			if bc.in_pure_proc do err_at(c, bc.file_id, n.tok, "#pure procedure cannot access mutable global")
 			vname := tok_text(c, bc.file_id, c.nodes[n.a].tok)
 			vt    := explicit_t
 			if n.c != NO_NODE {
 				rt := check_expr(bc, n.c, vt)
 				if vt == T_INVALID do vt = type_default_concrete(c, rt)
+				check_assignment_layout(bc, n.tok, n.c, vt, rt)
 			}
 			if vt == T_INVALID do vt = T_INT
 			ensure_type_layout(c, vt)
-			sid         := c.sym_count
-			c.sym_count += 1
-			c.syms[sid] = Symbol {
-				kind   = .Global,
-				state  = .Resolved,
-				queued = true,
-				is_static_loc = true,
-				module_id     = bc.mod_id,
-				file_id       = bc.file_id,
-				decl_node     = node_id,
-				type_id       = vt,
-				name = vname,
-			}
+			sid := symbol_new(c, Symbol {
+					kind   = .Global,
+					state  = .Resolved,
+					queued = true,
+					is_static_loc = true,
+					module_id     = bc.mod_id,
+					file_id       = bc.file_id,
+					decl_node     = node_id,
+					type_id       = vt,
+					name = vname,
+				})
 			rel := bc_add_local(bc, vname, vt, false, 0)
 			c.locals[bc.first_local + rel].static_sym = sid
 			c.nodes[n.a].sym_id      = SYM_LOCAL_BASE + rel
@@ -538,23 +1400,32 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 			return
 		}
 
-		// Multi-return unpacking: `a, b := call()`
+		// Infer each binding from its tuple field or fixed array element.
 		if lcount > 1 && rcount == 1 {
-			rt    := check_expr(bc, n.c, T_INVALID)
+			rt := check_expr(bc, n.c, T_INVALID)
+			if rt == T_INVALID do return
+			info := c.types[type_unwrap(c, rt)]
+			if info.kind == .Array && explicit_t == T_INVALID {
+				if info.count != lcount {
+					err_at(c, bc.file_id, n.tok, "the number of names does not match the fixed array length")
+					return
+				}
+			} else if info.kind != .Tuple || info.field_count != lcount {
+				err_at(c, bc.file_id, n.tok, "the number of results does not match the number of names")
+				return
+			}
+
 			cur_l := n.a
 			idx   := u32(0)
 
 			for cur_l != NO_NODE {
 				vname := tok_text(c, bc.file_id, c.nodes[cur_l].tok)
-				vt    := explicit_t
-				if vt == T_INVALID {
-					if c.types[rt].kind == .Tuple && idx < c.types[rt].field_count {
-						vt = c.fields[c.types[rt].first_field + idx].type_id
-					} else {
-						vt = rt
-					}
+				vt    := info.elem
+				if info.kind == .Tuple do vt = c.fields[info.first_field + idx].type_id
+				if explicit_t != T_INVALID {
+					check_tuple_result(bc, c.nodes[cur_l].tok, explicit_t, vt)
+					vt = explicit_t
 				}
-				vt   = type_default_concrete(c, vt)
 				rel := bc_add_local(bc, vname, vt, false, 0)
 				c.nodes[cur_l].sym_id  = SYM_LOCAL_BASE + rel
 				c.nodes[cur_l].type_id = vt
@@ -576,6 +1447,7 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 			if cur_r != NO_NODE {
 				rt := check_expr(bc, cur_r, vt)
 				if vt == T_INVALID do vt = type_default_concrete(c, rt)
+				check_assignment_layout(bc, c.nodes[cur_l].tok, cur_r, vt, rt)
 			}
 			if vt == T_INVALID do vt = T_INT
 			rel := bc_add_local(bc, vname, vt, false, 0)
@@ -589,33 +1461,34 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 	}
 
 	if n.kind == .Stmt_Assign {
-		lcount := u32(0)
-		cur    := n.a
-
-		for cur != NO_NODE {
-			lcount += 1
-			cur     = c.nodes[cur].next
+		lcount := statement_operand_count(c, n.a)
+		rcount := statement_operand_count(c, n.b)
+		if lcount > 1 && c.tokens[n.tok].kind != .Assign {
+			err_at(c, bc.file_id, n.tok, "a compound assignment takes one target")
+			return
 		}
-
-		rcount := u32(0)
-		cur     = n.b
-
-		for cur != NO_NODE {
-			rcount += 1
-			cur     = c.nodes[cur].next
+		if rcount != lcount && (rcount != 1 || lcount < 2) {
+			err_at(c, bc.file_id, n.tok, "the number of values does not match the number of targets")
+			return
 		}
 
 		if lcount > 1 && rcount == 1 {
-			rt    := check_expr(bc, n.b, T_INVALID)
-			cur_l := n.a
-			idx   := u32(0)
+			rt := check_expr(bc, n.b, T_INVALID)
+			if rt == T_INVALID do return
+			if c.types[rt].kind != .Tuple || c.types[rt].field_count != lcount {
+				err_at(c, bc.file_id, n.tok, "the number of results does not match the number of targets")
+				return
+			}
 
-			for cur_l != NO_NODE {
+			index := u32(0)
+
+			for cur_l := n.a; cur_l != NO_NODE; cur_l = c.nodes[cur_l].next {
 				if !(c.nodes[cur_l].kind == .Expr_Ident && tok_text(c, bc.file_id, c.nodes[cur_l].tok) == "_") {
-					_ = check_expr(bc, cur_l, T_INVALID)
+					lt         := check_expr(bc, cur_l, T_INVALID)
+					field_type := c.fields[c.types[rt].first_field + index].type_id
+					check_tuple_result(bc, c.nodes[cur_l].tok, lt, field_type)
 				}
-				idx  += 1
-				cur_l = c.nodes[cur_l].next
+				index += 1
 			}
 
 			c.nodes[node_id].type_id = rt
@@ -629,7 +1502,17 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 			if !(c.nodes[cur_l].kind == .Expr_Ident && tok_text(c, bc.file_id, c.nodes[cur_l].tok) == "_") {
 				lt = check_expr(bc, cur_l, T_INVALID)
 			}
-			_     = check_expr(bc, cur_r, lt)
+			op := c.tokens[n.tok].kind
+			if op == .Percent_Percent_Assign && type_is_wide_int(c, lt) do err_unsupported(c, bc.file_id, n.tok, "does not support this operator on 128-bit integers")
+			if type_is_bit_set(c, lt) && op != .Assign && !bit_set_operation(op) {
+				err_at(c, bc.file_id, n.tok, "the operator does not apply to a bit_set")
+			}
+			if op == .Shl_Assign || op == .Shr_Assign {
+				check_shift_count(bc, cur_r, false)
+			} else {
+				rt := check_expr(bc, cur_r, lt)
+				check_assignment_layout(bc, n.tok, cur_r, lt, rt)
+			}
 			cur_l = c.nodes[cur_l].next
 			cur_r = c.nodes[cur_r].next
 		}
@@ -638,46 +1521,73 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 	}
 
 	if n.kind == .Stmt_Return {
-		if n.a == NO_NODE {
-			c.nodes[node_id].type_id = bc.ret_type
+		if bc.in_defer {
+			err_at(c, bc.file_id, n.tok, "return cannot leave a deferred statement")
 			return
 		}
-		// Count return exprs
-		ec  := u32(0)
-		cur := n.a
+		c.nodes[node_id].type_id = bc.ret_type
+		if bc.ret_type == T_VOID {
+			if n.a != NO_NODE do err_at(c, bc.file_id, n.tok, "the number of return values does not match the procedure results")
+			return
+		}
+		if n.a == NO_NODE {
+			declaration := c.nodes[c.syms[bc.proc_sym].decl_node]
 
-		for cur != NO_NODE {
-			ec += 1
-			cur = c.nodes[cur].next
+			for field := declaration.b; field != NO_NODE; field = c.nodes[field].next {
+				if (c.nodes[field].flags & NF_KEYED) == 0 {
+					err_at(c, bc.file_id, n.tok, "bare return requires named results")
+					return
+				}
+			}
+
+			return
 		}
 
-		results := c.types[bc.ret_type]
-		short   := false
-		if results.kind == .Tuple && ec + 1 == results.field_count {
-			status := c.fields[results.first_field + ec].type_id
+		count        := statement_operand_count(c, n.a)
+		results      := c.types[bc.ret_type]
+		result_count := u32(1)
+		if results.kind == .Tuple do result_count = results.field_count
+		short := false
+		if results.kind == .Tuple && count + 1 == result_count {
+			status := c.fields[results.first_field + count].type_id
 			info   := c.types[type_unwrap(c, status)]
 			short   = info.kind == .Enum && info.sym_id != 0 && (c.nodes[c.syms[info.sym_id].decl_node].flags & NF_ERROR) != 0
 		}
-		if ec == 1 && !short {
-			_ = check_expr(bc, n.a, bc.ret_type)
-		} else if c.types[bc.ret_type].kind == .Tuple {
-			ff  := c.types[bc.ret_type].first_field
-			fc  := c.types[bc.ret_type].field_count
-			idx := u32(0)
-			cur  = n.a
-
-			for cur != NO_NODE {
-				exp := T_INVALID
-				if idx < fc do exp = c.fields[ff + idx].type_id
-				actual := check_expr(bc, cur, exp)
-				if c.types[actual].kind == .Tuple do short = false
-				idx += 1
-				cur  = c.nodes[cur].next
-			}
-
-			if short do c.nodes[node_id].flags |= NF_ERROR
+		if count > 1 && count != result_count && !short {
+			err_at(c, bc.file_id, n.tok, "the number of return values does not match the procedure results")
+			return
 		}
-		c.nodes[node_id].type_id = bc.ret_type
+		index := u32(0)
+
+		for value := n.a; value != NO_NODE; value = c.nodes[value].next {
+			expected := bc.ret_type
+			if results.kind == .Tuple && (count > 1 || short) do expected = c.fields[results.first_field + index].type_id
+			actual := check_expr(bc, value, expected)
+			if actual == T_INVALID do return
+			if count == 1 {
+				// Forwarding a tuple supplies its own status even when a short return is possible.
+				if c.types[actual].kind == .Tuple {
+					if c.types[actual].field_count != result_count {
+						err_at(c, bc.file_id, n.tok, "the number of return values does not match the procedure results")
+						return
+					}
+					expected = bc.ret_type
+					short    = false
+				} else if result_count != 1 && !short {
+					err_at(c, bc.file_id, n.tok, "the number of return values does not match the procedure results")
+					return
+				}
+			}
+			status := copy_status(c, expected, actual, bc.file_id, value, bc)
+			if status != .Ok {
+				if status == .Out_Of_Range do err_at(c, bc.file_id, c.nodes[value].tok, copy_range_message(c, expected))
+				else do err_at(c, bc.file_id, c.nodes[value].tok, "the return value does not match the result type")
+				return
+			}
+			index += 1
+		}
+
+		if short do c.nodes[node_id].flags |= NF_ERROR
 		return
 	}
 
@@ -695,11 +1605,12 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 	if n.kind == .Stmt_For {
 		bc.scope_depth += 1
 		if n.a != NO_NODE do check_stmt(bc, n.a)
-		bc.loop_depth += 1
+		scope        := Check_Jump_Scope {parent = bc.jump_scope, statement = node_id, is_loop = true}
+		bc.jump_scope = &scope
 		if n.b != NO_NODE do _ = check_expr(bc, n.b, T_BOOL)
 		if n.c != NO_NODE do check_stmt(bc, n.c)
 		check_stmt(bc, n.d)
-		bc.loop_depth  -= 1
+		bc.jump_scope   = scope.parent
 		bc.scope_depth -= 1
 		bc_pop_scope(bc, bc.scope_depth)
 		return
@@ -709,6 +1620,7 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 		bc.scope_depth += 1
 		t1 := check_expr(bc, n.a, T_INVALID)
 		t2 := check_expr(bc, n.b, t1)
+		if type_is_wide_int(c, t1) || type_is_wide_int(c, t2) do err_unsupported(c, bc.file_id, n.tok, "does not support a 128-bit range bound")
 		it := t1
 		if it == T_UNTYPED_INT || it == T_INVALID do it = t2
 		it = type_default_concrete(c, it)
@@ -720,9 +1632,10 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 		rel   := bc_add_local(bc, vname, it, false, 0)
 		c.nodes[node_id].sym_id  = SYM_LOCAL_BASE + rel
 		c.nodes[node_id].type_id = it
-		bc.loop_depth += 1
+		scope        := Check_Jump_Scope {parent = bc.jump_scope, statement = node_id, is_loop = true}
+		bc.jump_scope = &scope
 		check_stmt(bc, n.c)
-		bc.loop_depth  -= 1
+		bc.jump_scope   = scope.parent
 		bc.scope_depth -= 1
 		bc_pop_scope(bc, bc.scope_depth)
 		return
@@ -730,8 +1643,9 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 
 	if n.kind == .Stmt_For_In {
 		bc.scope_depth += 1
-		it     := check_expr(bc, n.b, T_INVALID)
-		iu     := type_unwrap(c, it)
+		it := check_expr(bc, n.b, T_INVALID)
+		iu := type_unwrap(c, it)
+		if type_is_wide_int(c, it) do err_unsupported(c, bc.file_id, n.tok, "cannot iterate over a 128-bit integer")
 		elem_t := T_U8
 		if c.types[iu].kind == .Slice || c.types[iu].kind == .Array {
 			elem_t = c.types[iu].elem
@@ -739,7 +1653,9 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 			pe := type_unwrap(c, c.types[iu].elem)
 			if c.types[pe].kind == .Array do elem_t = c.types[pe].elem
 		} else if c.types[iu].kind == .String {
-			elem_t = T_U8
+			elem_t = T_RUNE
+			if (n.flags & NF_BY_REF) != 0 do err_at(c, bc.file_id, n.tok, "a loop reference needs writable elements")
+			if (n.flags & NF_REVERSE) != 0 do err_at(c, bc.file_id, n.tok, "seed does not reverse a string loop")
 		}
 		vname := tok_text(c, bc.file_id, n.tok)
 		vrel  := bc_add_local(bc, vname, elem_t, false, 0)
@@ -751,56 +1667,50 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 			irel  := bc_add_local(bc, iname, T_INT, false, 0)
 			c.nodes[node_id].extra = SYM_LOCAL_BASE + irel
 		}
-		bc.loop_depth += 1
+		scope        := Check_Jump_Scope {parent = bc.jump_scope, statement = node_id, is_loop = true}
+		bc.jump_scope = &scope
 		check_stmt(bc, n.c)
-		bc.loop_depth  -= 1
+		bc.jump_scope   = scope.parent
 		bc.scope_depth -= 1
 		bc_pop_scope(bc, bc.scope_depth)
 		return
 	}
 
 	if n.kind == .Stmt_Switch {
+		if n.extra != 0 {
+			err_unsupported(c, bc.file_id, n.tok, "does not emit type switches")
+			return
+		}
+		enclosing_case := bc.case_switch
+		bc.case_switch  = NO_NODE
 		bc.scope_depth += 1
 		if n.c != NO_NODE do check_stmt(bc, n.c)
 		st := T_BOOL
 		if n.a != NO_NODE {
 			st = check_expr(bc, n.a, T_INVALID)
 			st = type_default_concrete(c, st)
+			if type_is_wide_int(c, st) do err_unsupported(c, bc.file_id, n.tok, "does not support a 128-bit switch subject")
+		}
+		if (n.flags & NF_THREADED) != 0 {
+			subject := c.types[type_unwrap(c, st)]
+			if n.a == NO_NODE || (subject.kind != .Int && subject.kind != .Enum) {
+				err_at(c, bc.file_id, n.tok, "#threaded switch requires an integer or enum subject")
+			}
 		}
 		c.nodes[node_id].type_id = st
-		if bc.switch_depth < 16 {
-			bc.switch_types[bc.switch_depth] = st
-			bc.switch_depth += 1
-		}
+		scope        := Check_Jump_Scope {parent = bc.jump_scope, statement = node_id}
+		bc.jump_scope = &scope
+		has_default  := false
 		cc := n.b
 
 		for cc != NO_NODE {
 			cn := c.nodes[cc]
-			if n.extra != 0 {
-				// Type switch `switch v in expr`: resolve case type and bind `v`.
-				vt := st
-				if cn.a != NO_NODE && c.nodes[cn.a].kind != .Expr_Nil {
-					rt := bc_resolve_type(bc, cn.a)
-					if rt != T_INVALID do vt = rt
-				}
-				bc.scope_depth += 1
-				bname := tok_text(c, bc.file_id, n.extra)
-				_      = bc_add_local(bc, bname, vt, false, 0)
-				sb    := cn.b
-
-				for sb != NO_NODE {
-					check_stmt(bc, sb)
-					sb = c.nodes[sb].next
-				}
-
-				bc.scope_depth -= 1
-				bc_pop_scope(bc, bc.scope_depth)
-				cc = cn.next
-				continue
+			if cn.a == NO_NODE {
+				if has_default do err_at(c, bc.file_id, cn.tok, "switch has more than one default case")
+				has_default = true
 			}
-			m := cn.a
 
-			for m != NO_NODE {
+			for m := cn.a; m != NO_NODE; m = c.nodes[m].next {
 				if c.nodes[m].kind == .Switch_Range {
 					_ = check_expr(bc, c.nodes[m].a, st)
 					_ = check_expr(bc, c.nodes[m].b, st)
@@ -808,9 +1718,9 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 				} else {
 					_ = check_expr(bc, m, st)
 				}
-				m = c.nodes[m].next
 			}
 
+			bc.case_switch  = node_id
 			bc.scope_depth += 1
 			sb := cn.b
 
@@ -821,16 +1731,19 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 
 			bc.scope_depth -= 1
 			bc_pop_scope(bc, bc.scope_depth)
+			bc.case_switch = NO_NODE
 			cc = cn.next
 		}
 
-		if bc.switch_depth > 0 do bc.switch_depth -= 1
+		bc.jump_scope   = scope.parent
+		bc.case_switch  = enclosing_case
 		bc.scope_depth -= 1
 		bc_pop_scope(bc, bc.scope_depth)
 		return
 	}
 
 	if n.kind == .Stmt_Push_Context {
+		if bc.in_pure_proc do err_at(c, bc.file_id, n.tok, "#pure procedure cannot access context")
 		if n.a != NO_NODE {
 			if (n.flags & NF_KEYED) != 0 {
 				cur := n.a
@@ -855,18 +1768,6 @@ check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
 }
 
 // ---- Expression Checking ----
-
-matching_array_element_types :: proc(c: ^Compiler, first: u32, second: u32) -> bool {
-	for first != second {
-		left  := c.types[first]
-		right := c.types[second]
-		if left.kind != .Array || right.kind != .Array || left.count != right.count do return false
-		first  = left.elem
-		second = right.elem
-	}
-
-	return true
-}
 
 infer_bracket_array_type :: proc(bc: ^Body_Ctx, node_id: u32) -> u32 {
 	c        := bc.c
@@ -895,7 +1796,7 @@ infer_bracket_array_type :: proc(bc: ^Body_Ctx, node_id: u32) -> u32 {
 		if t == T_NIL do continue
 		default_type := type_default_concrete(c, t)
 		if t == default_type {
-			if concrete != T_INVALID && !matching_array_element_types(c, t, concrete) {
+			if concrete != T_INVALID && !matching_types(c, t, concrete) {
 				err_at(c, bc.file_id, value.tok, "array literal elements have different types")
 				return T_INVALID
 			}
@@ -914,9 +1815,9 @@ infer_bracket_array_type :: proc(bc: ^Body_Ctx, node_id: u32) -> u32 {
 }
 
 lower_record_field_shorthand :: proc(bc: ^Body_Ctx, node_id: u32, record_type: u32, position: u32) -> bool {
-	c    := bc.c
-	node := &c.nodes[node_id]
-	name := tok_text(c, bc.file_id, node.tok)
+	c     := bc.c
+	token := c.nodes[node_id].tok
+	name  := tok_text(c, bc.file_id, token)
 	field: u32
 	named      := lookup_struct_field(c, record_type, name, &field)
 	record     := c.types[record_type]
@@ -929,14 +1830,15 @@ lower_record_field_shorthand :: proc(bc: ^Body_Ctx, node_id: u32, record_type: u
 		}
 	}
 	if named && positional {
-		err_at(c, bc.file_id, node.tok, "field shorthand also names a positional enum member")
+		err_at(c, bc.file_id, token, "field shorthand also names a positional enum member")
 		return false
 	}
 	if positional do return true
 	if !named {
-		err_at(c, bc.file_id, node.tok, "unknown field in record literal")
+		err_at(c, bc.file_id, token, "unknown field in record literal")
 		return false
 	}
+	node       := &c.nodes[node_id]
 	node.kind   = .Expr_Field_Init
 	node.flags |= NF_FIELD_SHORTHAND
 	node.a      = node.c
@@ -968,8 +1870,151 @@ check_record_shorthand_duplicates :: proc(bc: ^Body_Ctx, first: u32, first_field
 	}
 }
 
+last_type_binding :: proc(c: ^Compiler) -> ^Mono_Binding {
+	// Each append extends an immutable prefix in the compiler arena.
+	if c.cur_mono.count == 0 do return nil
+	return &c.cur_mono.items[c.cur_mono.count - 1]
+}
+
+conditional_type :: proc(c: ^Compiler, node_id, expected: u32) -> ^Conditional_Type {
+	for entry := c.nodes[node_id].conditional_types; entry != nil; entry = entry.next {
+		if entry.expected == expected do return entry
+	}
+
+	return nil
+}
+
+check_conditional :: proc(bc: ^Body_Ctx, node_id, expected, condition: u32) -> u32 {
+	c      := bc.c
+	n      := c.nodes[node_id]
+	errors := c.error_count
+	if condition != T_INVALID && !type_is_bool(c, condition) {
+		err_at(c, bc.file_id, c.nodes[n.a].tok, "a conditional expression needs a boolean condition")
+	}
+	first        := check_expr(bc, n.b, expected)
+	context_type := expected
+	if type_default_concrete(c, first) == first do context_type = first
+	second := check_expr(bc, n.c, context_type)
+	if first == T_INVALID || second == T_INVALID do return T_INVALID
+	result := first
+	if type_default_concrete(c, first) != first && (type_default_concrete(c, second) == second || first == T_NIL || second == T_UNTYPED_FLOAT) {
+		result = second
+	}
+	target        := type_default_concrete(c, result)
+	first_status  := copy_status(c, target, first, bc.file_id, n.b, bc)
+	second_status := copy_status(c, target, second, bc.file_id, n.c, bc)
+	if first_status != .Ok || second_status != .Ok {
+		bad_status := first_status
+		bad_node   := n.b
+		if first_status == .Ok {
+			bad_status = second_status
+			bad_node   = n.c
+		}
+		if bad_status == .Out_Of_Range do err_at(c, bc.file_id, c.nodes[bad_node].tok, copy_range_message(c, target))
+		else do err_at(c, bc.file_id, n.tok, "conditional branches have incompatible types")
+		return T_INVALID
+	}
+	if result != first do _ = check_expr(bc, n.b, result)
+	c.nodes[node_id].type_id = result
+	if c.error_count == errors && condition != T_INVALID {
+		entry := conditional_type(c, node_id, expected)
+		if entry == nil {
+			entry  = (^Conditional_Type)(arena_alloc(&c.arena, size_of(Conditional_Type), 8))
+			entry^ = Conditional_Type {expected = expected, next = c.nodes[node_id].conditional_types}
+			c.nodes[node_id].conditional_types = entry
+		}
+		entry.last_binding = last_type_binding(c)
+		entry.result       = result
+	}
+	return result
+}
+
+check_literal_value :: proc(bc: ^Body_Ctx, value, expected: u32, message: string) {
+	actual := check_expr(bc, value, expected)
+	if actual == T_INVALID do return
+	if actual == T_NIL && type_is_float(bc.c, expected) do return
+	status := copy_status(bc.c, expected, actual, bc.file_id, value, bc)
+	if status == .Out_Of_Range {
+		err_at(bc.c, bc.file_id, bc.c.nodes[value].tok, copy_range_message(bc.c, expected))
+	} else if status == .Wrong_Type {
+		err_at(bc.c, bc.file_id, bc.c.nodes[value].tok, message)
+	}
+}
+
+record_integer_constant :: proc(c: ^Compiler, node_id: u32, value: Const_Val) {
+	c.nodes[node_id].fold       = .Integer
+	c.nodes[node_id].fold_u64   = value.u
+	c.nodes[node_id].value_high = value.high
+}
+
+record_float_constant :: proc(c: ^Compiler, node_id: u32, cv: Const_Val) {
+	if cv.type_id != T_UNTYPED_FLOAT && cv.type_id != T_UNTYPED_INT do return
+	c.nodes[node_id].fold     = .Float
+	c.nodes[node_id].fold_u64 = integer_float_bits(cv)
+}
+
+// The destination selects floating division for an implicit copy. An explicit
+// conversion takes the integer result of its argument, including division.
+mark_float_constant :: proc(bc: ^Body_Ctx, node_id, expected: u32) {
+	c := bc.c
+	n := c.nodes[node_id]
+	if n.kind == .Expr_Float || n.kind == .Expr_Ternary || (n.kind == .Expr_Call && n.fold != .Integer) do return
+	cv: Const_Val
+	if n.kind == .Expr_Binary {
+		if eval_const_binary(c, bc.file_id, node_id, expected, &cv, bc, true) do return
+	} else if bc_eval_const(bc, node_id, expected, &cv) {
+		record_float_constant(c, node_id, cv)
+		return
+	}
+	if !n.integer_tree.valid do return
+	err_unsupported(c, bc.file_id, n.tok, "cannot convert this untyped integer constant to a float")
+}
+
+mark_float_conversion :: proc(bc: ^Body_Ctx, argument: u32) {
+	value: Const_Val
+	if bc_eval_const(bc, argument, T_INVALID, &value) {
+		record_float_constant(bc.c, argument, value)
+	} else if bc.c.nodes[argument].integer_tree.valid {
+		err_unsupported(bc.c, bc.file_id, bc.c.nodes[argument].tok, "cannot convert this untyped integer constant to a float")
+	}
+}
+
+or_boolean_literal :: proc(c: ^Compiler, node_id: u32) -> bool {
+	node := node_id
+
+	for node != NO_NODE && c.nodes[node].kind == .Expr_Paren do node = c.nodes[node].a
+
+	return node != NO_NODE && c.nodes[node].kind == .Expr_Bool
+}
+
 check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 	if node_id == NO_NODE do return T_VOID
+	c := bc.c
+	c.nodes[node_id].fold = .None
+	result := check_expr_inner(bc, node_id, expected)
+	n      := c.nodes[node_id]
+	if n.kind != .Expr_Binary {
+		tree := untyped_int_leaf(c, bc, n)
+		if n.kind == .Expr_Call && n.fold == .Integer && result == T_UNTYPED_INT do tree.valid = true
+		if n.kind == .Expr_Paren && n.a != NO_NODE do tree = c.nodes[n.a].integer_tree
+		if n.kind == .Expr_Unary && n.a != NO_NODE {
+			op := c.tokens[n.tok].kind
+			if op == .Plus || op == .Minus || op == .Tilde do tree = c.nodes[n.a].integer_tree
+		}
+		c.nodes[node_id].integer_tree = tree
+	}
+	if result != T_INVALID && expected != T_INVALID && expected != T_UNTYPED_FLOAT && type_is_float(bc.c, expected) {
+		mark_float_constant(bc, node_id, expected)
+	} else if result != T_INVALID && n.kind == .Expr_Binary && n.integer_tree.valid {
+		value: Const_Val
+		if bc_eval_const(bc, node_id, T_INVALID, &value) && value.type_id == T_UNTYPED_INT {
+			record_integer_constant(c, node_id, value)
+		}
+	}
+	return result
+}
+
+check_expr_inner :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 	c := bc.c
 	n := c.nodes[node_id]
 
@@ -981,13 +2026,11 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 	if n.kind == .Expr_Int {
 		if n.type_id == T_TYPEID do return T_TYPEID
-		v := parse_int_lit(tok_text(c, bc.file_id, n.tok))
-		c.nodes[node_id].val_i64 = i64(v)
 		t := T_UNTYPED_INT
 		if expected != T_INVALID && expected != T_UNTYPED_INT {
 			eu := type_unwrap(c, expected)
 			ek := c.types[eu].kind
-			if ek == .Int || ek == .Enum || ek == .Bit_Set || ek == .Float || ek == .Pointer || ek == .Multi_Pointer || ek == .Rawptr {
+			if ek == .Int || ek == .Enum || ek == .Float {
 				t = expected
 			}
 		}
@@ -997,6 +2040,7 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 	if n.kind == .Expr_Float {
 		bits := parse_float_f64_bits(tok_text(c, bc.file_id, n.tok))
+		if bits == FLOAT_INFINITY do err_at(c, bc.file_id, n.tok, copy_range_message(c, T_F64))
 		c.nodes[node_id].val_i64 = i64(bits)
 		t := T_UNTYPED_FLOAT
 		if expected != T_INVALID && type_is_float(c, expected) do t = expected
@@ -1015,7 +2059,7 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 	if n.kind == .Expr_String {
 		t := T_STRING
-		if expected != T_INVALID && type_is_string(c, expected) do t = expected
+		if expected == T_CSTRING do t = expected
 		c.nodes[node_id].type_id = t
 		return t
 	}
@@ -1032,12 +2076,13 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 	if n.kind == .Expr_Nil {
 		t := T_NIL
-		if expected != T_INVALID do t = expected
+		if c.tokens[n.tok].kind == .Dash_Dash_Dash || copy_allowed(c, expected, t) do t = expected
 		c.nodes[node_id].type_id = t
 		return t
 	}
 
 	if n.kind == .Expr_Context {
+		if bc.in_pure_proc do err_at(c, bc.file_id, n.tok, "#pure procedure cannot access context")
 		c.nodes[node_id].type_id = c.t_context
 		return c.t_context
 	}
@@ -1066,11 +2111,6 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 			c.nodes[node_id].type_id = T_BOOL
 			return T_BOOL
 		}
-		if d == "#defined" {
-			c.nodes[node_id].val_i64 = 0
-			c.nodes[node_id].type_id = T_BOOL
-			return T_BOOL
-		}
 		// Another directive has no value that seed computes: refuse it rather than compile a 0 in its place.
 		err_unsupported(c, bc.file_id, n.tok, "does not compile this directive here")
 		return T_INVALID
@@ -1093,10 +2133,19 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 			for i := u32(0); i < fc; i += 1 {
 				if c.fields[ff + i].name == mname {
-					c.nodes[node_id].val_i64 = c.fields[ff + i].val_i64
+					value := enum_member_constant(c, et, c.fields[ff + i].val_i64)
+					normalize_integer_constant(c, &value)
+					c.nodes[node_id].val_i64 = value.i
 					c.nodes[node_id].type_id = et
 					return et
 				}
+			}
+		} else {
+			value: Const_Val
+			if enum_initializer_member(bc, bc.file_id, mname, &value) {
+				c.nodes[node_id].val_i64 = value.i
+				c.nodes[node_id].type_id = value.type_id
+				return value.type_id
 			}
 		}
 		err_at(c, bc.file_id, n.tok, "unresolved enum shorthand")
@@ -1115,33 +2164,55 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 		if bc_lookup_scope(bc, name, &is_loc, &id) {
 			if is_loc {
 				loc := c.locals[bc.first_local + id]
+				if loc.static_sym != 0 && bc.in_pure_proc do err_at(c, bc.file_id, n.tok, "#pure procedure cannot access mutable global")
 				c.nodes[node_id].sym_id = SYM_LOCAL_BASE + id
 				t := loc.type_id
 				if loc.is_const && t == T_UNTYPED_INT && expected != T_INVALID && type_is_int(c, expected) {
 					t = expected
+				} else if loc.is_const && t == T_UNTYPED_STRING {
+					t = constant_string_use_type(expected)
 				}
 				c.nodes[node_id].type_id = t
 				return t
 			}
 			// Local symbol (type or proc)
 			resolve_sym(c, id)
-			c.nodes[node_id].sym_id  = id
+			c.nodes[node_id].sym_id = id
+			if c.syms[id].kind == .Type && c.syms[id].type_id != T_INVALID && expected == T_TYPEID {
+				c.nodes[node_id].type_id = T_TYPEID
+				c.nodes[node_id].val_i64 = i64(c.syms[id].type_id)
+				return T_TYPEID
+			}
 			c.nodes[node_id].type_id = c.syms[id].type_id
 			if c.syms[id].kind == .Proc do queue_proc(c, id)
 			return c.syms[id].type_id
 		}
+		member: Const_Val
+		if enum_initializer_member(bc, bc.file_id, name, &member) {
+			c.nodes[node_id].val_i64 = member.i
+			c.nodes[node_id].type_id = member.type_id
+			return member.type_id
+		}
 		// 2. Module symbol
-		sid := lookup_mod_sym(c, bc.mod_id, name)
+		sid := lookup_visible_sym(c, bc.mod_id, bc.file_id, name)
 		if sid != 0 {
 			resolve_sym(c, sid)
 			s := c.syms[sid]
 			c.nodes[node_id].sym_id = sid
+			if s.kind == .Global && bc.in_pure_proc do err_at(c, bc.file_id, n.tok, "#pure procedure cannot access mutable global")
 			if s.kind == .Proc do queue_proc(c, sid)
 			else if s.kind == .Global do queue_global(c, sid)
 			else if s.kind == .Const && s.is_const_agg do queue_const_agg(c, sid)
+			if s.kind == .Type && s.type_id != T_INVALID && expected == T_TYPEID {
+				c.nodes[node_id].type_id = T_TYPEID
+				c.nodes[node_id].val_i64 = i64(s.type_id)
+				return T_TYPEID
+			}
 			t := s.type_id
 			if s.kind == .Const && !s.is_const_agg && t == T_UNTYPED_INT && expected != T_INVALID && type_is_int(c, expected) {
 				t = expected
+			} else if s.kind == .Const && !s.is_const_agg && t == T_UNTYPED_STRING {
+				t = constant_string_use_type(expected)
 			}
 			c.nodes[node_id].type_id = t
 			return t
@@ -1174,11 +2245,15 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 			if !bc_lookup_scope(bc, alias, &is_loc, &lid) {
 				tmod := u32(0)
 				if lookup_file_import(c, bc.file_id, alias, &tmod) {
-					ensure_module_ready(c, tmod)
+					if !ensure_module_ready(c, tmod) do return T_INVALID
 					if c.modules[tmod].is_intrinsics {
 						bi := lookup_intrinsic(member)
 						if bi == 0 {
-							err_at(c, bc.file_id, n.tok, "unknown intrinsic")
+							if str_starts_with(member, "simd_") {
+								err_unsupported(c, bc.file_id, n.tok, "cannot emit a SIMD intrinsic")
+							} else {
+								err_at(c, bc.file_id, n.tok, "unknown intrinsic")
+							}
 							return T_INVALID
 						}
 						c.nodes[node_id].sym_id  = SYM_BUILTIN_BASE + bi
@@ -1193,12 +2268,15 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 					resolve_sym(c, sid)
 					s := c.syms[sid]
 					c.nodes[node_id].sym_id = sid
+					if s.kind == .Global && bc.in_pure_proc do err_at(c, bc.file_id, n.tok, "#pure procedure cannot access mutable global")
 					if s.kind == .Proc do queue_proc(c, sid)
 					else if s.kind == .Global do queue_global(c, sid)
 					else if s.kind == .Const && s.is_const_agg do queue_const_agg(c, sid)
 					t := s.type_id
 					if s.kind == .Const && !s.is_const_agg && t == T_UNTYPED_INT && expected != T_INVALID && type_is_int(c, expected) {
 						t = expected
+					} else if s.kind == .Const && !s.is_const_agg && t == T_UNTYPED_STRING {
+						t = constant_string_use_type(expected)
 					}
 					c.nodes[node_id].type_id = t
 					return t
@@ -1218,7 +2296,9 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 			for i := u32(0); i < fc; i += 1 {
 				if c.fields[ff + i].name == member {
-					c.nodes[node_id].val_i64 = c.fields[ff + i].val_i64
+					value := enum_member_constant(c, bt, c.fields[ff + i].val_i64)
+					normalize_integer_constant(c, &value)
+					c.nodes[node_id].val_i64 = value.i
 					c.nodes[node_id].extra   = 1 // mark as enum constant value
 					c.nodes[node_id].type_id = bt
 					return bt
@@ -1278,112 +2358,97 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 	}
 
 	if n.kind == .Expr_Unary {
-		op := c.tokens[n.tok].kind
+		op   := c.tokens[n.tok].kind
+		hint := expected
+		if op == .Amp do hint = T_INVALID
+		if op == .Bang do hint = T_BOOL
+		operand := check_expr(bc, n.a, hint)
+		if operand == T_INVALID do return T_INVALID
+		if operand_is_type(c, n.a) {
+			err_at(c, bc.file_id, n.tok, "a unary operator requires a value")
+			return T_INVALID
+		}
+		result := operand
 		if op == .Amp {
-			sub_t := check_expr(bc, n.a, T_INVALID)
-			rt    := type_ptr(c, sub_t, false)
-			c.nodes[node_id].type_id = rt
-			return rt
+			result = type_ptr(c, operand, false)
+		} else if op == .Bang {
+			if !type_is_bool(c, operand) do err_at(c, bc.file_id, n.tok, "logical negation requires a boolean")
+			result = T_BOOL
+			if expected != T_INVALID && type_is_bool(c, expected) do result = expected
+		} else {
+			element := type_unwrap(c, operand)
+			kind    := c.types[element].kind
+			if kind == .Array || kind == .Simd {
+				if op != .Plus {
+					err_at(c, bc.file_id, n.tok, "seed cannot negate or complement an array or vector")
+					return T_INVALID
+				}
+				element = c.types[element].elem
+			}
+			if op == .Tilde {
+				if !type_is_int(c, operand) && !type_is_bool(c, operand) && kind != .Bit_Set {
+					err_at(c, bc.file_id, n.tok, "complement requires an integer, boolean or bit set")
+				}
+			} else if !type_is_int(c, element) && !type_is_float(c, element) {
+				err_at(c, bc.file_id, n.tok, "unary plus and minus require a number")
+			}
 		}
-		if op == .Bang {
-			_  = check_expr(bc, n.a, T_BOOL)
-			t := T_BOOL
-			if expected != T_INVALID && type_is_bool(c, expected) do t = expected
-			c.nodes[node_id].type_id = t
-			return t
-		}
-		st := check_expr(bc, n.a, expected)
-		c.nodes[node_id].type_id = st
-		return st
+		c.nodes[node_id].type_id = result
+		return result
 	}
 
 	if n.kind == .Expr_Binary {
-		op := c.tokens[n.tok].kind
-		if op == .And_And || op == .Or_Or {
-			_ = check_expr(bc, n.a, T_BOOL)
-			_ = check_expr(bc, n.b, T_BOOL)
-			c.nodes[node_id].type_id = T_BOOL
-			return T_BOOL
-		}
-		if op == .Kw_In || op == .Kw_Not_In {
-			rt     := check_expr(bc, n.b, T_INVALID)
-			ru     := type_unwrap(c, rt)
-			elem_t := T_INVALID
-			if c.types[ru].kind == .Bit_Set do elem_t = c.types[ru].elem
-			_ = check_expr(bc, n.a, elem_t)
-			c.nodes[node_id].type_id = T_BOOL
-			return T_BOOL
-		}
-		if op == .Eq || op == .Neq || op == .Lt || op == .Le || op == .Gt || op == .Ge {
-			lt := check_expr(bc, n.a, T_INVALID)
-			rt := check_expr(bc, n.b, lt)
-			if (lt == T_UNTYPED_INT || lt == T_UNTYPED_FLOAT || lt == T_NIL) && rt != T_INVALID && rt != T_UNTYPED_INT && rt != T_NIL {
-				_ = check_expr(bc, n.a, rt)
-			}
-			// seed compares two strings for equality only: an order between them compiled to a compare of their first
-			// words, and the writer of Windows in stage1.exe grouped its DLLs wrong (2026-12-10).
-			if op != .Eq && op != .Neq && (type_is_string(c, lt) || type_is_string(c, rt)) {
-				err_unsupported(c, bc.file_id, n.tok, "does not order strings: compare their bytes (strings.compare)")
-				return T_INVALID
-			}
-			c.nodes[node_id].type_id = T_BOOL
-			return T_BOOL
-		}
-		// Arithmetic / bitwise / shifts
-		if op == .Shl || op == .Shr {
-			lt := check_expr(bc, n.a, expected)
-			_   = check_expr(bc, n.b, T_U64)
-			c.nodes[node_id].type_id = lt
-			return lt
-		}
-		lt   := check_expr(bc, n.a, expected)
-		rexp := expected
-		if lt != T_INVALID && lt != T_UNTYPED_INT && lt != T_UNTYPED_FLOAT do rexp = lt
-		rt  := check_expr(bc, n.b, rexp)
-		res := lt
-		if (res == T_UNTYPED_INT || res == T_UNTYPED_FLOAT) && rt != T_INVALID && rt != T_UNTYPED_INT && rt != T_UNTYPED_FLOAT {
-			res = rt
-			_   = check_expr(bc, n.a, res)
-		}
-		c.nodes[node_id].type_id = res
-		return res
+		return check_binary(bc, node_id, expected)
 	}
 
 	if n.kind == .Expr_Ternary {
-		_     = check_expr(bc, n.a, T_BOOL)
-		t1   := check_expr(bc, n.b, expected)
-		rexp := expected
-		if t1 != T_INVALID && t1 != T_UNTYPED_INT && t1 != T_UNTYPED_FLOAT && t1 != T_NIL do rexp = t1
-		t2  := check_expr(bc, n.c, rexp)
-		res := t1
-		if (res == T_UNTYPED_INT || res == T_UNTYPED_FLOAT || res == T_NIL) && t2 != T_INVALID && t2 != T_UNTYPED_INT && t2 != T_NIL {
-			res = t2
-			_   = check_expr(bc, n.b, res)
-		}
-		c.nodes[node_id].type_id = res
-		return res
+		return check_conditional(bc, node_id, expected, check_expr(bc, n.a, T_BOOL))
 	}
 
 	if n.kind == .Expr_Cast || n.kind == .Expr_Transmute {
 		ty := bc_resolve_type(bc, n.a)
 		ensure_type_layout(c, ty)
-		_ = check_expr(bc, n.b, T_INVALID)
+		src := check_expr(bc, n.b, T_INVALID)
+		if n.kind == .Expr_Cast && src == T_UNTYPED_INT && type_is_float(c, ty) do mark_float_conversion(bc, n.b)
+		if n.kind == .Expr_Transmute && src != T_INVALID && ty != T_INVALID {
+			source := type_default_concrete(c, src)
+			ensure_type_layout(c, source)
+			if c.types[source].size != c.types[ty].size do err_unsupported(c, bc.file_id, n.tok, "requires equal sizes for transmute")
+		}
+		if n.kind == .Expr_Cast && src != T_INVALID && !conversion_allowed(c, src, ty) {
+			err_at(c, bc.file_id, n.tok, "seed cannot convert this value to the target type")
+		}
 		c.nodes[node_id].type_id = ty
 		return ty
 	}
 
 	if n.kind == .Expr_Index {
 		bt := check_expr(bc, n.a, T_INVALID)
-		_   = check_expr(bc, n.b, T_INT)
 		bu := type_unwrap(c, bt)
-		et := T_INVALID
+		if c.types[bu].kind == .Pointer {
+			pointed := type_unwrap(c, c.types[bu].elem)
+			if c.types[pointed].kind == .Array do bu = pointed
+		}
+		et         := T_INVALID
+		index_type := T_INT
 		if c.types[bu].kind == .Slice || c.types[bu].kind == .Array || c.types[bu].kind == .Multi_Pointer {
 			et = c.types[bu].elem
+			if c.types[bu].index_type != T_INVALID {
+				index := c.nodes[n.b]
+
+				for index.kind == .Expr_Paren do index = c.nodes[index.a]
+
+				if index.kind == .Expr_Enum_Short do index_type = c.types[bu].index_type
+			}
 		} else if c.types[bu].kind == .String {
 			et = T_U8
-		} else if c.types[bu].kind == .Pointer {
-			pe := type_unwrap(c, c.types[bu].elem)
-			if c.types[pe].kind == .Array do et = c.types[pe].elem
+		}
+		index_actual := check_index_operand(bc, n.b, index_type)
+		if index_actual != T_INVALID {
+			index_kind := c.types[type_unwrap(c, index_actual)].kind
+			if !type_is_int(c, index_actual) && index_kind != .Enum {
+				err_at(c, bc.file_id, c.nodes[n.b].tok, "array index must be an integer or enumeration")
+			}
 		}
 		ensure_type_layout(c, et)
 		c.nodes[node_id].type_id = et
@@ -1392,8 +2457,8 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 	if n.kind == .Expr_Slice {
 		bt := check_expr(bc, n.a, T_INVALID)
-		if n.b != NO_NODE do _ = check_expr(bc, n.b, T_INT)
-		if n.c != NO_NODE do _ = check_expr(bc, n.c, T_INT)
+		if n.b != NO_NODE do _ = check_index_operand(bc, n.b, T_INT)
+		if n.c != NO_NODE do _ = check_index_operand(bc, n.c, T_INT)
 		bu := type_unwrap(c, bt)
 		rt := T_INVALID
 		if c.types[bu].kind == .String {
@@ -1415,6 +2480,7 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 		ct       := expected
 		bracket  := bare_bracket_literal(c, node_id)
 		inferred := bracket && expected == T_INVALID
+		inferred_length := false
 		if inferred {
 			ct = infer_bracket_array_type(bc, node_id)
 			if ct == T_INVALID do return T_INVALID
@@ -1422,30 +2488,22 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 		if n.a != NO_NODE {
 			tn := n.a
 			if c.nodes[tn].kind == .Type_Array && c.nodes[tn].a == NO_NODE {
-				// Keyed elements can leave gaps in the inferred length.
-				et   := bc_resolve_type(bc, c.nodes[tn].b)
-				ecnt := u32(0)
-				cur  := n.b
-
-				for cur != NO_NODE {
-					if c.nodes[cur].kind == .Expr_Field_Init {
-						kv: Const_Val
-						if bc_eval_const(bc, c.nodes[cur].a, T_INT, &kv) {
-							if u32(kv.i) + 1 > ecnt do ecnt = u32(kv.i) + 1
-						}
-					} else {
-						ecnt += 1
-					}
-					cur = c.nodes[cur].next
-				}
-
-				ct = type_array(c, et, ecnt)
+				et := bc_resolve_type(bc, c.nodes[tn].b)
+				ct  = inferred_keyed_array(c, bc.file_id, node_id, et, bc)
+				if ct == T_INVALID do return T_INVALID
+				inferred_length = true
 			} else {
 				ct = bc_resolve_type(bc, tn)
 			}
 		}
 		ensure_type_layout(c, ct)
 		cu := type_unwrap(c, ct)
+		if ct != T_INVALID && cu != T_INVALID &&
+		c.types[cu].kind != .Struct && c.types[cu].kind != .Array &&
+		c.types[cu].kind != .Slice && c.types[cu].kind != .Bit_Set {
+			err_at(c, bc.file_id, n.tok, "a compound literal needs a record, array, slice or bit set type")
+			return T_INVALID
+		}
 		if bracket && !inferred {
 			if c.types[cu].kind != .Array && c.types[cu].kind != .Slice {
 				err_at(c, bc.file_id, n.tok, "bracket literal needs an array or slice type")
@@ -1467,6 +2525,8 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 			}
 		}
 		if c.types[cu].kind == .Struct {
+			// Retain the record type after a bad initializer to avoid selector errors later.
+			c.nodes[node_id].type_id = ct
 			ff  := c.types[cu].first_field
 			fc  := c.types[cu].field_count
 			idx := u32(0)
@@ -1478,21 +2538,27 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 					if !lower_record_field_shorthand(bc, cur, cu, idx) do return T_INVALID
 				}
 				if c.nodes[cur].kind == .Expr_Field_Init {
-					fname := tok_text(c, bc.file_id, c.nodes[c.nodes[cur].a].tok)
-					fidx  := u32(0)
-					if lookup_struct_field(c, cu, fname, &fidx) {
-						c.nodes[cur].extra = fidx
-						ft  := c.fields[fidx].type_id
-						got := check_expr(bc, c.nodes[cur].b, ft)
-						if (c.nodes[cur].flags & NF_FIELD_SHORTHAND) != 0 {
-							has_shorthand = true
-							if got != T_INVALID && !matching_array_element_types(c, ft, got) && ft != type_default_concrete(c, got) {
-								err_at(c, bc.file_id, c.nodes[cur].tok, "field shorthand value has the wrong type")
-							}
-						}
+					field_token := c.nodes[c.nodes[cur].a].tok
+					fname       := tok_text(c, bc.file_id, field_token)
+					fidx        := u32(0)
+					if !lookup_struct_field(c, cu, fname, &fidx) {
+						err_at(c, bc.file_id, field_token, "unknown field in record literal")
+						return ct
 					}
-				} else if idx < fc {
-					_    = check_expr(bc, cur, c.fields[ff + idx].type_id)
+					c.nodes[cur].extra = fidx
+					ft      := c.fields[fidx].type_id
+					message := "record field value has the wrong type"
+					if (c.nodes[cur].flags & NF_FIELD_SHORTHAND) != 0 {
+						has_shorthand = true
+						message       = "field shorthand value has the wrong type"
+					}
+					check_literal_value(bc, c.nodes[cur].b, ft, message)
+				} else {
+					if idx >= fc {
+						err_at(c, bc.file_id, c.nodes[cur].tok, "too many positional values in record literal")
+						return ct
+					}
+					check_literal_value(bc, cur, c.fields[ff + idx].type_id, "record field value has the wrong type")
 					idx += 1
 				}
 				cur = c.nodes[cur].next
@@ -1500,26 +2566,26 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 			if has_shorthand do check_record_shorthand_duplicates(bc, n.b, ff)
 		} else if c.types[cu].kind == .Array || c.types[cu].kind == .Slice {
+			if c.types[cu].kind == .Array && !bracket && !inferred_length {
+				length: u32
+				if !check_array_literal_indices(c, bc.file_id, n.b, c.types[cu].count, c.types[cu].index_type, bc, &length) do return T_INVALID
+			}
 			et    := c.types[cu].elem
 			cur   := n.b
 			count := u32(0)
 
 			for cur != NO_NODE {
+				value := cur
 				if c.nodes[cur].kind == .Expr_Field_Init {
 					if c.types[cu].kind == .Slice {
 						err_at(c, bc.file_id, c.nodes[cur].tok, "seed requires positional elements in a slice literal")
 						return T_INVALID
 					}
-					_ = check_expr(bc, c.nodes[cur].a, T_INT)
-					_ = check_expr(bc, c.nodes[cur].b, et)
-				} else {
-					previous := c.nodes[cur].type_id
-					if !inferred || previous == T_INVALID || previous == T_NIL || type_default_concrete(c, previous) != previous {
-						got := check_expr(bc, cur, et)
-						if inferred && got != T_INVALID && !matching_array_element_types(c, et, got) && et != type_default_concrete(c, got) {
-							err_at(c, bc.file_id, c.nodes[cur].tok, "array literal element has the wrong type")
-						}
-					}
+					value = c.nodes[cur].b
+				}
+				previous := c.nodes[value].type_id
+				if !inferred || previous == T_INVALID || type_default_concrete(c, previous) != previous {
+					check_literal_value(bc, value, et, "array literal element has the wrong type")
 				}
 				count += 1
 				cur    = c.nodes[cur].next
@@ -1534,11 +2600,15 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 				c.nodes[node_id].extra = type_array(c, et, count)
 			}
 		} else if c.types[cu].kind == .Bit_Set {
-			et  := c.types[cu].elem
-			cur := n.b
+			info := c.types[cu]
+			cur  := n.b
 
 			for cur != NO_NODE {
-				_   = check_expr(bc, cur, et)
+				actual := check_expr(bc, cur, info.elem)
+				value: Const_Val
+				constant: ^Const_Val
+				if actual != T_INVALID && bc_eval_const(bc, cur, info.elem, &value) do constant = &value
+				_   = check_set_member(c, bc.file_id, cur, &info, actual, constant)
 				cur = c.nodes[cur].next
 			}
 		}
@@ -1576,7 +2646,7 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 						vt = c.syms[cid].type_id
 					}
 				} else {
-					gsid := lookup_mod_sym(c, bc.mod_id, cname)
+					gsid := lookup_visible_sym(c, bc.mod_id, bc.file_id, cname)
 					if gsid != 0 {
 						resolve_sym(c, gsid)
 						c.nodes[cur_cap].sym_id = gsid
@@ -1600,6 +2670,7 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 					c.nodes[cur_cap].val_i64 = i64(env_off)
 					env_off += sz
 				}
+				if env_off > 0x7FFF_FFFF do fatal_error("closure exceeds the signed offset range")
 				cur_cap = cn.next
 			}
 
@@ -1607,9 +2678,8 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 			// Synthesize hidden proc type with `__env: rawptr` as parameter 0.
 			ct_info := c.types[pt]
-			nff     := c.field_count
-			c.field_count += ct_info.field_count + 1
-			c.fields[nff]  = Field_Info {name = "__env", type_id = T_RAWPTR}
+			nff     := reserve_fields(c, int(ct_info.field_count) + 1)
+			c.fields[nff] = Field_Info {name = "__env", type_id = T_RAWPTR}
 
 			for i := u32(0); i < ct_info.field_count; i += 1 {
 				c.fields[nff + 1 + i] = c.fields[ct_info.first_field + i]
@@ -1618,6 +2688,7 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 			fn_pt = type_new(c, Type_Info {
 					kind        = .Proc,
 					conv        = ct_info.conv,
+					is_pure     = ct_info.is_pure,
 					size        = 8,
 					align       = 8,
 					first_field = nff,
@@ -1626,18 +2697,16 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 					layout_done = true,
 				})
 		}
-		// Create an anonymous proc symbol so codegen emits it!
-		sid         := c.sym_count
-		c.sym_count += 1
-		c.syms[sid] = Symbol {
-			kind      = .Proc,
-			state     = .Resolved,
-			module_id = bc.mod_id,
-			file_id   = bc.file_id,
-			decl_node = node_id,
-			type_id   = fn_pt,
-			name      = proc_name,
-		}
+		sid := symbol_new(c, Symbol {
+				kind      = .Proc,
+				state     = .Resolved,
+				is_pure   = (n.flags & NF_PURE) != 0,
+				module_id = bc.mod_id,
+				file_id   = bc.file_id,
+				decl_node = node_id,
+				type_id   = fn_pt,
+				name      = proc_name,
+			})
 		c.nodes[node_id].sym_id  = sid
 		c.nodes[node_id].type_id = pt
 		queue_proc(c, sid)
@@ -1657,20 +2726,18 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 	}
 
 	if n.kind == .Expr_Type_Assert {
-		_   = check_expr(bc, n.a, T_INVALID)
-		ty := bc_resolve_type(bc, n.b)
-		if ty == T_INVALID do ty = T_INT
-		ensure_type_layout(c, ty)
-		rt := type_tuple2(c, ty, T_BOOL)
-		c.nodes[node_id].type_id = rt
-		return rt
+		err_at(c, bc.file_id, n.tok, "seed does not support type assertions")
+		return T_INVALID
 	}
 
-	if n.kind == .Expr_Or_Return || n.kind == .Expr_Or_Break || n.kind == .Expr_Or_Continue {
-		if (n.kind == .Expr_Or_Continue && bc.loop_depth == 0) ||
-		(n.kind == .Expr_Or_Break && bc.loop_depth == 0 && bc.switch_depth == 0) {
-			err_at(c, bc.file_id, n.tok, "fallible loop exit has no enclosing target")
+	if n.kind == .Expr_Or_Return || n.kind == .Expr_Or_Break || n.kind == .Expr_Or_Continue || n.kind == .Expr_Or_Block {
+		if n.kind == .Expr_Or_Return && bc.in_defer {
+			err_at(c, bc.file_id, n.tok, "or_return cannot leave a deferred statement")
 			return T_INVALID
+		}
+		if n.kind == .Expr_Or_Break || n.kind == .Expr_Or_Continue {
+			check_jump_target(bc, node_id, n.kind == .Expr_Or_Continue, true)
+			if c.nodes[node_id].extra == NO_NODE do return T_INVALID
 		}
 		lt := check_expr(bc, n.a, T_INVALID)
 		if lt == T_INVALID do return T_INVALID
@@ -1683,45 +2750,60 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 				rt = c.fields[c.types[lu].first_field].type_id
 			} else {
 				fc := c.types[lu].field_count - 1
-				ff := c.field_count
-				c.field_count += fc
-				off := u32(0)
-				ma  := u32(1)
+				ff := reserve_fields(c, int(fc))
 
 				for i := u32(0); i < fc; i += 1 {
 					ft := c.fields[c.types[lu].first_field + i].type_id
-					ensure_type_layout(c, ft)
-					al := c.types[ft].align
-					if al == 0 do al = 1
-					if al > ma do ma = al
-					off = u32(align_up(int(off), int(al)))
-					c.fields[ff + i] = Field_Info {type_id = ft, offset = off}
-					off += c.types[ft].size
+					c.fields[ff + i] = Field_Info {type_id = ft}
 				}
 
-				rt = type_new(c, Type_Info {kind = .Tuple, size = u32(align_up(int(off), int(ma))), align = ma, first_field = ff, field_count = fc, layout_done = true})
+				rt = type_tuple(c, ff, fc)
 			}
-		} else if c.types[lu].kind == .Maybe {
-			rt     = c.types[lu].elem
-			status = T_BOOL
-		}
-		status_kind := c.types[type_unwrap(c, status)].kind
-		if !type_is_bool(c, status) && status_kind != .Int && status_kind != .Untyped_Int &&
-		status_kind != .Enum && status_kind != .Pointer && status_kind != .Rawptr {
-			err_unsupported(c, bc.file_id, n.tok, "fallible exit requires a boolean, integer, enumeration, or pointer status")
-			return T_INVALID
 		}
 		if n.kind == .Expr_Or_Return {
+			status_kind := c.types[type_unwrap(c, status)].kind
+			if status_kind == .Enum {
+				if !type_is_error_enum(c, status) {
+					err_at(c, bc.file_id, n.tok, "an or_return status enumeration must declare @(error)")
+					return T_INVALID
+				}
+			} else if type_is_bool(c, status) {
+				if or_boolean_literal(c, n.a) {
+					err_at(c, bc.file_id, n.tok, "or_return cannot propagate a boolean literal status")
+					return T_INVALID
+				}
+			} else {
+				err_unsupported(c, bc.file_id, n.tok, "or_return requires a boolean or an @(error) enumeration status")
+				return T_INVALID
+			}
 			return_status := bc.ret_type
 			return_type   := c.types[bc.ret_type]
 			if return_type.kind == .Tuple {
 				return_status = c.fields[return_type.first_field + return_type.field_count - 1].type_id
 			}
-			if return_status != status && !(type_is_bool(c, return_status) && type_is_bool(c, status)) &&
-			!(type_is_ptr(c, return_status) && type_is_ptr(c, status)) &&
-			!(status == T_UNTYPED_INT && c.types[type_unwrap(c, return_status)].kind == .Int) {
+			compatible := (type_is_bool(c, status) && type_is_bool(c, return_status)) ||
+			(!type_is_bool(c, status) && copy_allowed(c, return_status, status))
+			if !compatible {
 				err_at(c, bc.file_id, n.tok, "or_return status does not match the last procedure result")
 				return T_INVALID
+			}
+		} else {
+			status_kind := c.types[type_unwrap(c, status)].kind
+			if !type_is_bool(c, status) && status_kind != .Int && status_kind != .Untyped_Int &&
+			status_kind != .Enum && status_kind != .Pointer && status_kind != .Rawptr {
+				err_unsupported(c, bc.file_id, n.tok, "fallible exit requires a boolean, integer, enumeration, or pointer status")
+				return T_INVALID
+			}
+			if n.kind == .Expr_Or_Block {
+				error_count       := c.error_count
+				bc.or_block_depth += 1
+				check_stmt(bc, n.b)
+				bc.or_block_depth -= 1
+				if c.error_count != error_count do return T_INVALID
+				if or_stmt_reaches_next(bc, n.b, nil) {
+					err_unsupported(c, bc.file_id, n.tok, "or block must exit with return, break, or continue")
+					return T_INVALID
+				}
 			}
 		}
 		c.nodes[node_id].type_id = rt
@@ -1730,19 +2812,237 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 	if n.kind == .Expr_Or_Else {
 		lt := check_expr(bc, n.a, T_INVALID)
+		if lt == T_INVALID do return T_INVALID
 		lu := type_unwrap(c, lt)
-		rt := lt
-		if c.types[lu].kind == .Tuple && c.types[lu].field_count == 2 {
-			rt = c.fields[c.types[lu].first_field].type_id
-		} else if c.types[lu].kind == .Maybe {
-			rt = c.types[lu].elem
+		if c.types[lu].kind != .Tuple || c.types[lu].field_count < 2 {
+			err_at(c, bc.file_id, n.tok, "or_else requires a fallible expression with two results")
+			return T_INVALID
 		}
-		_ = check_expr(bc, n.b, rt)
+		if c.types[lu].field_count != 2 {
+			err_at(c, bc.file_id, n.tok, "or_else requires an expression with exactly two results")
+			return T_INVALID
+		}
+		rt     := c.fields[c.types[lu].first_field].type_id
+		status := c.fields[c.types[lu].first_field + 1].type_id
+		status_kind := c.types[type_unwrap(c, status)].kind
+		if !type_is_bool(c, status) && status_kind != .Int && status_kind != .Untyped_Int &&
+		status_kind != .Enum && status_kind != .Pointer && status_kind != .Multi_Pointer &&
+		status_kind != .Rawptr {
+			err_unsupported(c, bc.file_id, n.tok, "or_else status must be a boolean, integer, enumeration, or pointer")
+			return T_INVALID
+		}
+		fallback := check_expr(bc, n.b, rt)
+		if fallback == T_INVALID do return T_INVALID
+		if !copy_allowed(c, rt, fallback) {
+			err_at(c, bc.file_id, c.nodes[n.b].tok, "or_else fallback type does not match value type")
+			return T_INVALID
+		}
 		c.nodes[node_id].type_id = rt
 		return rt
 	}
 
 	return T_INVALID
+}
+
+check_index_operand :: proc(bc: ^Body_Ctx, node, expected: u32) -> u32 {
+	actual := check_expr(bc, node, expected)
+	if type_is_wide_int(bc.c, actual) do err_unsupported(bc.c, bc.file_id, bc.c.nodes[node].tok, "does not support a 128-bit index or slice bound")
+	return actual
+}
+
+check_shift_count :: proc(bc: ^Body_Ctx, node: u32, untyped_left: bool) {
+	c     := bc.c
+	count := Const_Val {type_id = check_expr(bc, node, T_INVALID)}
+	if count.type_id == T_INVALID do return
+	if count.type_id == T_UNTYPED_INT && !bc_eval_const(bc, node, T_INVALID, &count) {
+		err_at(c, bc.file_id, c.nodes[node].tok, "the seed cannot evaluate the shift count")
+		return
+	}
+	if !shift_count_valid(c, count, untyped_left) {
+		if count.type_id == T_UNTYPED_INT && !untyped_negative(count) {
+			err_at(c, bc.file_id, c.nodes[node].tok, "shift count does not fit in `uint`")
+		} else {
+			err_at(c, bc.file_id, c.nodes[node].tok, "shift count must be an unsigned integer")
+		}
+	}
+}
+
+check_set_operands :: proc(bc: ^Body_Ctx, token, left, right: u32) -> bool {
+	c := bc.c
+	if left == T_INVALID || right == T_INVALID do return true
+	if !type_is_bit_set(c, left) && !type_is_bit_set(c, right) do return true
+	op := c.tokens[token].kind
+	if !set_types_match(c, op, left, right) {
+		err_at(c, bc.file_id, token, "the bit_set operands have different types")
+		return false
+	}
+	if !binary_is_comparison(op) && !bit_set_operation(op) {
+		err_at(c, bc.file_id, token, "the operator does not apply to a bit_set")
+		return false
+	}
+	return true
+}
+
+check_binary :: proc(bc: ^Body_Ctx, root, expected: u32) -> u32 {
+	c      := bc.c
+	base   := c.binary_count
+	node   := root
+	want   := expected
+	result := T_INVALID
+	descending := true
+
+	for {
+		if descending {
+			n := c.nodes[node]
+			if n.kind != .Expr_Binary {
+				result     = check_expr(bc, node, want)
+				descending = false
+				continue
+			}
+
+			c.nodes[node].fold         = .None
+			c.nodes[node].untyped_pair = false
+			push_binary_work(c, node, want)
+			op := c.tokens[n.tok].kind
+			if op == .And_And || op == .Or_Or {
+				want = T_BOOL
+			} else if op == .Kw_In || op == .Kw_Not_In {
+				right := type_unwrap(c, check_expr(bc, n.b, T_INVALID))
+				want   = T_INVALID
+				if c.types[right].kind == .Bit_Set do want = c.types[right].elem
+				else if right != T_INVALID do err_at(c, bc.file_id, n.tok, "membership requires a bit_set")
+			} else if binary_is_comparison(op) {
+				want = T_INVALID
+				if enum_initializer_shorthand(c, bc, n.a) {
+					descending = false
+					continue
+				}
+			}
+			node = n.a
+			continue
+		}
+
+		if c.binary_count == base do return result
+		index := c.binary_count - 1
+		work  := c.binary_work[index]
+		if work.recheck {
+			parent := c.nodes[work.node]
+			target := c.nodes[parent.b].type_id
+			if target != T_INVALID && type_is_float(c, target) && c.nodes[parent.a].kind == .Expr_Binary {
+				mark_float_constant(bc, parent.a, target)
+			}
+			result = c.nodes[work.node].type_id
+			c.binary_count -= 1
+			continue
+		}
+
+		n    := c.nodes[work.node]
+		op   := c.tokens[n.tok].kind
+		left := result
+		recheck_type := T_INVALID
+		if op == .And_And || op == .Or_Or {
+			right := check_expr(bc, n.b, T_BOOL)
+			_      = check_set_operands(bc, n.tok, left, right)
+			result = T_BOOL
+		} else if op == .Kw_In || op == .Kw_Not_In {
+			info := c.types[type_unwrap(c, c.nodes[n.b].type_id)]
+			if info.kind == .Bit_Set && check_set_member(c, bc.file_id, n.a, &info, left, nil) {
+				if !copy_value_fits(c, bc.file_id, n.a, info.elem, bc) {
+					err_at(c, bc.file_id, c.nodes[n.a].tok, copy_range_message(c, info.elem))
+				}
+			}
+			result = T_BOOL
+		} else if binary_is_comparison(op) {
+			right := T_INVALID
+			if enum_initializer_shorthand(c, bc, n.a) {
+				right = check_expr(bc, n.b, T_INVALID)
+				left  = check_expr(bc, n.a, enum_comparison_context(c, right))
+			} else {
+				right = check_expr(bc, n.b, left)
+			}
+			if !check_comparison_types(bc, n, left, right) || !check_set_operands(bc, n.tok, left, right) ||
+			(left != T_NIL && right != T_NIL && !check_typed_untyped_operand(bc, work.node, left, right)) {
+				result = T_INVALID
+			} else {
+				if (left == T_UNTYPED_INT || left == T_UNTYPED_FLOAT || left == T_NIL) &&
+				right != T_INVALID && right != T_UNTYPED_INT && right != T_NIL {
+					recheck_type = right
+				}
+				result = T_BOOL
+			}
+			// The seed compares strings for equality only.
+			if op != .Eq && op != .Neq && (type_is_string(c, left) || type_is_string(c, right)) {
+				err_unsupported(c, bc.file_id, n.tok, "does not order strings: compare their bytes (strings.compare)")
+				result = T_INVALID
+			}
+			if result != T_INVALID && left != T_INVALID && right != T_INVALID && (type_is_aggregate_container(c, left) || type_is_aggregate_container(c, right)) {
+				has_nil    := comparison_nil(c, n.a) || comparison_nil(c, n.b)
+				value_type := left
+				if left == T_NIL do value_type = right
+				kind  := c.types[type_unwrap(c, value_type)].kind
+				valid := has_nil && (kind == .Slice || kind == .Closure)
+				if !has_nil do valid = aggregate_equality_supported(c, left)
+				if !valid || (op != .Eq && op != .Neq) {
+					err_unsupported(c, bc.file_id, n.tok, "cannot compare aggregates of this type")
+					result = T_INVALID
+				}
+			}
+		} else if op == .Shl || op == .Shr {
+			if type_is_bit_set(c, left) do err_at(c, bc.file_id, n.tok, "the operator does not apply to a bit_set")
+			if type_is_float(c, left) && !c.nodes[n.a].integer_tree.valid {
+				err_at(c, bc.file_id, n.tok, "the operator does not apply to a float")
+			}
+			left_const := c.nodes[n.a].integer_tree.valid
+			check_shift_count(bc, n.b, left_const)
+			right_const := c.nodes[n.b].integer_tree.valid
+			if left_const && !right_const && result != T_INVALID {
+				tu := type_unwrap(c, result)
+				if tu != T_INVALID && c.types[tu].kind == .Int && !copy_value_fits(c, bc.file_id, n.a, result, bc) {
+					err_at(c, bc.file_id, c.nodes[n.a].tok, copy_range_message(c, result))
+					result = T_INVALID
+				}
+			}
+		} else {
+			right_want := work.type_id
+			if left != T_INVALID && left != T_UNTYPED_INT && left != T_UNTYPED_FLOAT do right_want = left
+			right := check_expr(bc, n.b, right_want)
+			if !wide_binary_operator(op) && (type_is_wide_int(c, left) || type_is_wide_int(c, right)) {
+				err_unsupported(c, bc.file_id, n.tok, "does not support this operator on 128-bit integers")
+			}
+			if !check_set_operands(bc, n.tok, left, right) || !check_typed_untyped_operand(bc, work.node, left, right) {
+				result = T_INVALID
+			} else if (left == T_UNTYPED_INT || left == T_UNTYPED_FLOAT) &&
+			right != T_INVALID && right != T_UNTYPED_INT && right != T_UNTYPED_FLOAT {
+				result       = right
+				recheck_type = right
+			}
+		}
+
+		c.nodes[work.node].integer_tree = untyped_int_combine(op, c.nodes[n.a].integer_tree, c.nodes[n.b].integer_tree)
+		if binary_is_comparison(op) && c.nodes[n.a].integer_tree.valid && c.nodes[n.b].integer_tree.valid {
+			value: Const_Val
+			if bc_eval_const(bc, work.node, T_INVALID, &value) && value.type_id == T_UNTYPED_BOOL {
+				record_integer_constant(c, work.node, value)
+			}
+		}
+		if (op == .Slash || op == .Percent) && c.nodes[work.node].integer_tree.valid {
+			divisor: Const_Val
+			if bc_eval_const(bc, n.b, T_INVALID, &divisor) && divisor.u == 0 && divisor.high == 0 {
+				err_at(c, bc.file_id, n.tok, "integer division by zero")
+				result = T_INVALID
+			}
+		}
+		c.nodes[work.node].type_id = result
+		if recheck_type != T_INVALID {
+			// A typed right operand can require another pass over the left prefix.
+			c.binary_work[index].recheck = true
+			node       = n.a
+			want       = recheck_type
+			descending = true
+		} else {
+			c.binary_count -= 1
+		}
+	}
 }
 
 clone_node_list :: proc(c: ^Compiler, head: u32) -> u32 {
@@ -1762,30 +3062,63 @@ clone_node_list :: proc(c: ^Compiler, head: u32) -> u32 {
 
 clone_node_single :: proc(c: ^Compiler, nid: u32) -> u32 {
 	if nid == NO_NODE do return NO_NODE
-	src        := c.nodes[nid]
+	if c.nodes[nid].kind == .Expr_Binary {
+		source := nid
+		root   := clone_node_head(c, source)
+		copy   := root
+
+		for {
+			n     := c.nodes[source]
+			right := clone_node_list(c, n.b)
+			c.nodes[copy].b = right
+			if c.nodes[n.a].kind != .Expr_Binary {
+				left := clone_node_list(c, n.a)
+				c.nodes[copy].a = left
+				break
+			}
+			next := clone_node_head(c, n.a)
+			c.nodes[copy].a = next
+			copy   = next
+			source = n.a
+		}
+
+		return root
+	}
+
+	src := c.nodes[nid]
+	id  := clone_node_head(c, nid)
+	// Cloning a child can move the table. Preserve token IDs and publish
+	// the completed value only after all children have their final IDs.
+	copy := c.nodes[id]
+	if src.kind == .Type_Named || src.kind == .Stmt_For_In {
+		copy.b = clone_node_list(c, src.b)
+		copy.c = clone_node_list(c, src.c)
+	} else if src.kind == .Decl_Proc {
+		copy.a = clone_node_list(c, src.a)
+		copy.b = clone_node_list(c, src.b)
+		copy.c = clone_node_single(c, src.c)
+	} else if src.kind == .Expr_Call {
+		copy.a     = clone_node_list(c, src.a)
+		copy.b     = clone_node_list(c, src.b)
+		copy.c     = NO_NODE
+		copy.extra = 0
+	} else {
+		copy.a = clone_node_list(c, src.a)
+		copy.b = clone_node_list(c, src.b)
+		copy.c = clone_node_list(c, src.c)
+		copy.d = clone_node_list(c, src.d)
+	}
+	c.nodes[id] = copy
+	return id
+}
+
+clone_node_head :: proc(c: ^Compiler, source: u32) -> u32 {
 	id         := checked_node_slot(c)
-	c.nodes[id] = src
+	c.nodes[id] = c.nodes[source]
 	c.nodes[id].next    = NO_NODE
 	c.nodes[id].type_id = T_INVALID
 	c.nodes[id].sym_id  = 0
-	// Nodes whose a/b/c/d fields hold token IDs rather than child node IDs:
-	k := src.kind
-	if k == .Type_Named || k == .Stmt_For_In {
-		// a is a token id!
-		c.nodes[id].b = clone_node_list(c, src.b)
-		c.nodes[id].c = clone_node_list(c, src.c)
-		return id
-	}
-	if k == .Decl_Proc {
-		c.nodes[id].a = clone_node_list(c, src.a)
-		c.nodes[id].b = clone_node_list(c, src.b)
-		c.nodes[id].c = clone_node_single(c, src.c)
-		return id
-	}
-	c.nodes[id].a = clone_node_list(c, src.a)
-	c.nodes[id].b = clone_node_list(c, src.b)
-	c.nodes[id].c = clone_node_list(c, src.c)
-	c.nodes[id].d = clone_node_list(c, src.d)
+	c.nodes[id].conditional_types = nil
 	return id
 }
 
@@ -1814,14 +3147,56 @@ argument_is_variable :: proc(bc: ^Body_Ctx, node: u32) -> bool {
 	return n.kind == .Expr_Deref || n.kind == .Expr_Context
 }
 
+check_parameter_defaults :: proc(c: ^Compiler, signature: u32) {
+	info := c.types[signature]
+
+	for index := u32(0); index < info.field_count; index += 1 {
+		field := info.first_field + index
+		if c.fields[field].def_node != NO_NODE do _ = check_parameter_default(c, field)
+	}
+}
+
+check_parameter_default :: proc(c: ^Compiler, index: u32) -> u32 {
+	field := c.fields[index]
+	if field.default_state == .Resolved do return field.def_node
+	if field.default_state == .Resolving {
+		err_at(c, field.def_file, c.nodes[field.def_node].tok, "a parameter default depends on itself")
+		return NO_NODE
+	}
+	if c.resolution_depth >= SEED_NEST_LIMIT {
+		err_unsupported(c, field.def_file, c.nodes[field.def_node].tok, "default argument nesting exceeds the seed stack limit")
+		return NO_NODE
+	}
+	c.fields[index].default_state = .Resolving
+	c.resolution_depth += 1
+	body: Body_Ctx
+	body.c       = c
+	body.file_id = field.def_file
+	body.mod_id  = c.files[field.def_file].module_id
+	body.first_local = c.local_count
+	value := check_call_argument(&body, field.def_node, field.type_id)
+	c.resolution_depth      -= 1
+	c.fields[index].def_node = value
+	c.fields[index].default_state = .Resolved
+	return value
+}
+
 check_call_argument :: proc(bc: ^Body_Ctx, argument: u32, parameter_type: u32) -> u32 {
 	c := bc.c
 	argument_type := check_expr(bc, argument, parameter_type)
 	if c.types[type_unwrap(c, parameter_type)].kind != .Slice || c.types[type_unwrap(c, argument_type)].kind != .Array {
+		if argument_type != T_INVALID {
+			status := copy_status(c, parameter_type, argument_type, bc.file_id, argument, bc)
+			if status == .Out_Of_Range {
+				err_at(c, bc.file_id, c.nodes[argument].tok, copy_range_message(c, parameter_type))
+			} else if status == .Wrong_Type {
+				err_at(c, bc.file_id, c.nodes[argument].tok, "the argument does not match the parameter type")
+			}
+		}
 		return argument
 	}
 	if c.types[parameter_type].kind != .Slice || c.types[argument_type].kind != .Array ||
-	c.types[parameter_type].elem != c.types[argument_type].elem || !argument_is_variable(bc, argument) {
+	!matching_types(c, c.types[parameter_type].elem, c.types[argument_type].elem) || !argument_is_variable(bc, argument) {
 		err_at(c, bc.file_id, c.nodes[argument].tok, "slice argument needs a variable array with the same element type")
 		return argument
 	}
@@ -1834,51 +3209,93 @@ check_call_argument :: proc(bc: ^Body_Ctx, argument: u32, parameter_type: u32) -
 		a       = argument,
 		type_id = parameter_type,
 	}
-	c.nodes[argument].next = NO_NODE
 	return slice
 }
 
-mono_pattern_has_binding :: proc(c: ^Compiler, node_id: u32) -> bool {
+pattern_node_declares_poly_name :: proc(c: ^Compiler, file_id: u32, node_id: u32, name: string) -> bool {
 	if node_id == NO_NODE do return false
 	node := c.nodes[node_id]
-	if node.kind == .Type_Named do return (node.flags & NF_POLY) != 0
-	if node.kind == .Type_Pointer || node.kind == .Type_Slice do return mono_pattern_has_binding(c, node.a)
+	if node.kind == .Type_Named {
+		return node.a == 0 && (node.flags & NF_POLY) != 0 && tok_text(c, file_id, node.tok) == name
+	}
+	if node.kind == .Type_Pointer || node.kind == .Type_Slice {
+		return pattern_node_declares_poly_name(c, file_id, node.a, name)
+	}
 	if node.kind == .Type_Call {
 		for argument := node.b; argument != NO_NODE; argument = c.nodes[argument].next {
-			if mono_pattern_has_binding(c, argument) do return true
+			if pattern_node_declares_poly_name(c, file_id, argument, name) do return true
 		}
 	}
 	return false
 }
 
-mono_infer_pattern :: proc(c: ^Compiler, file_id: u32, node_id: u32, type_id: u32, bindings: ^Mono_Bindings) -> bool {
+order_declares_poly_name :: proc(c: ^Compiler, order: ^Call_Argument_Order, file_id: u32, name: string) -> bool {
+	if order.declarations == nil do return false
+
+	for index := u32(0); index < order.count; index += 1 {
+		field := c.nodes[order.declarations[index]]
+		if (field.flags & NF_POLY) == 0 || field.a == NO_NODE do continue
+		pattern := c.nodes[field.a]
+		if pattern.kind == .Type_Named {
+			declared := tok_text(c, file_id, pattern.tok)
+			if declared == "typeid" do declared = tok_text(c, file_id, field.tok)
+			if declared == name do return true
+		}
+		if pattern_node_declares_poly_name(c, file_id, field.a, name) do return true
+	}
+
+	return false
+}
+
+mono_pattern_needs_binding :: proc(c: ^Compiler, order: ^Call_Argument_Order, file_id, node_id: u32, bindings: ^Mono_Bindings) -> bool {
+	if node_id == NO_NODE do return false
+	node := c.nodes[node_id]
+	if node.kind == .Type_Named {
+		name    := tok_text(c, file_id, node.tok)
+		is_poly := node.a == 0 && ((node.flags & NF_POLY) != 0 || order_declares_poly_name(c, order, file_id, name))
+		return is_poly && (bindings == nil || mono_lookup(bindings^, name) == T_INVALID)
+	}
+	if node.kind == .Type_Pointer || node.kind == .Type_Slice {
+		return mono_pattern_needs_binding(c, order, file_id, node.a, bindings)
+	}
+	if node.kind == .Type_Call {
+		for argument := node.b; argument != NO_NODE; argument = c.nodes[argument].next {
+			if mono_pattern_needs_binding(c, order, file_id, argument, bindings) do return true
+		}
+	}
+	return false
+}
+
+mono_infer_pattern :: proc(c: ^Compiler, order: ^Call_Argument_Order, file_id: u32, node_id: u32, type_id: u32, bindings: ^Mono_Bindings) -> bool {
 	if type_id == T_INVALID do return false
 	node := c.nodes[node_id]
 	if node.kind == .Type_Named {
-		if (node.flags & NF_POLY) == 0 do return true
-		return mono_bind(bindings, tok_text(c, file_id, node.tok), type_default_concrete(c, type_id))
+		name    := tok_text(c, file_id, node.tok)
+		is_poly := node.a == 0 && ((node.flags & NF_POLY) != 0 || order_declares_poly_name(c, order, file_id, name))
+		if !is_poly do return true
+		return mono_bind(c, bindings, name, type_default_concrete(c, type_id))
 	}
 
 	info := c.types[type_unwrap(c, type_id)]
 	if node.kind == .Type_Pointer {
 		if info.kind != .Pointer && info.kind != .Multi_Pointer do return false
-		return mono_infer_pattern(c, file_id, node.a, info.elem, bindings)
+		return mono_infer_pattern(c, order, file_id, node.a, info.elem, bindings)
 	}
 	if node.kind == .Type_Slice {
 		if info.kind != .Slice do return false
-		return mono_infer_pattern(c, file_id, node.a, info.elem, bindings)
+		return mono_infer_pattern(c, order, file_id, node.a, info.elem, bindings)
 	}
 	if node.kind == .Type_Call {
 		if info.kind != .Struct || info.mono.count == 0 do return false
 		base      := c.nodes[node.a]
 		module_id := c.files[file_id].module_id
 		if base.a != 0 && !lookup_file_import(c, file_id, tok_text(c, file_id, base.a), &module_id) do return false
-		if lookup_mod_sym(c, module_id, tok_text(c, file_id, base.tok)) != info.sym_id do return false
+		if lookup_visible_sym(c, module_id, file_id, tok_text(c, file_id, base.tok)) != info.sym_id do return false
 		index := u32(0)
 
 		for argument := node.b; argument != NO_NODE; argument = c.nodes[argument].next {
 			if index >= info.mono.count do return false
-			if !mono_infer_pattern(c, file_id, argument, info.mono.items[index].type_id, bindings) do return false
+			if !mono_infer_pattern(c, order, file_id, argument, info.mono.items[index].type_id, bindings) do return false
 			index += 1
 		}
 
@@ -1887,76 +3304,50 @@ mono_infer_pattern :: proc(c: ^Compiler, file_id: u32, node_id: u32, type_id: u3
 	return true
 }
 
-instantiate_poly_proc :: proc(bc: ^Body_Ctx, call_node: u32, poly_sym: u32) -> u32 {
+instantiate_poly_proc :: proc(bc: ^Body_Ctx, call_node, poly_sym, arguments: u32, order: ^Call_Argument_Order) -> u32 {
 	c  := bc.c
 	ps := c.syms[poly_sym]
-	dn := c.nodes[ps.decl_node]
-	if dn.kind != .Decl_Proc do return 0
 
-	storage: [MONO_BINDING_CAPACITY]Mono_Binding
-	bindings  := Mono_Bindings {items = ([^]Mono_Binding)(&storage[0])}
-	parameter := dn.a
-	argument  := c.nodes[call_node].b
+	bindings := order.bindings
 
-	for parameter != NO_NODE && argument != NO_NODE {
-		field := c.nodes[parameter]
-		if field.a != NO_NODE {
-			pattern := c.nodes[field.a]
-			if (field.flags & NF_POLY) != 0 && pattern.kind == .Type_Named {
-				name := tok_text(c, ps.file_id, pattern.tok)
-				if name == "typeid" {
-					type_id := T_INVALID
-					if c.nodes[argument].kind == .Expr_Int && c.nodes[argument].type_id == T_TYPEID {
-						type_id = u32(c.nodes[argument].val_i64)
-					} else {
-						type_id = bc_resolve_type(bc, argument)
-					}
-					if !mono_bind(&bindings, tok_text(c, ps.file_id, field.tok), type_id) do return 0
-				} else {
-					type_id := type_default_concrete(c, check_expr(bc, argument, T_INVALID))
-					if !mono_bind(&bindings, name, type_id) do return 0
-				}
-			} else if mono_pattern_has_binding(c, field.a) {
-				type_id := check_expr(bc, argument, T_INVALID)
-				info    := c.types[type_id]
-				if pattern.kind == .Type_Slice && info.kind == .Array && argument_is_variable(bc, argument) {
-					type_id = type_slice(c, info.elem)
-				}
-				if !mono_infer_pattern(c, ps.file_id, field.a, type_id, &bindings) do return 0
+	for entry := arguments; entry != NO_NODE; entry = c.nodes[entry].next {
+		argument  := c.nodes[entry].a
+		parameter := c.nodes[entry].extra
+		field     := c.nodes[order.declarations[parameter]]
+		if field.a == NO_NODE do continue
+		// A literal waits for the bindings from the other arguments. Final argument checking gives it its type.
+		if is_deferred_literal_node(c, argument) do continue
+		if !pattern_needs_binding(c, order, ps.file_id, field, nil) do continue
+		type_id := check_expr(bc, argument, T_INVALID)
+		if type_id == T_VOID || type_id == T_INVALID do return 0
+		// Nil can use a type from another argument, but cannot supply that type.
+		if type_id == T_NIL do continue
+		written := c.nodes[entry].b
+		element := parameter == order.variadic && written != NO_NODE &&
+		c.nodes[written].kind != .Expr_Field_Init && (c.nodes[written].flags & NF_ARGUMENT_SPREAD) == 0
+		result := match_generic_typed(bc, order, ps.file_id, field, argument, type_id, element, &bindings)
+		if result == .None do return 0
+	}
+
+	for parameter := u32(0); parameter < order.count; parameter += 1 {
+		field   := c.nodes[order.declarations[parameter]]
+		present := order.filled[parameter]
+		if !present && field.b == NO_NODE && parameter != order.variadic {
+			err_at(c, bc.file_id, c.nodes[call_node].tok, "missing required argument in call")
+			return 0
+		}
+		if field.a != NO_NODE && (field.flags & NF_POLY) != 0 && c.nodes[field.a].kind == .Type_Named {
+			pattern_name := tok_text(c, ps.file_id, c.nodes[field.a].tok)
+			if pattern_name == "typeid" {
+				if !present do return 0
+			} else if mono_lookup(bindings, pattern_name) == T_INVALID {
+				return 0
 			}
 		}
-		parameter = field.next
-		argument  = c.nodes[argument].next
+		if mono_pattern_needs_binding(c, order, ps.file_id, field.a, &bindings) do return 0
 	}
 
 	if bindings.count == 0 do return 0
-
-	// Lower explicit type arguments only after inference has succeeded.
-	parameter = dn.a
-	argument  = c.nodes[call_node].b
-	previous := NO_NODE
-
-	for parameter != NO_NODE && argument != NO_NODE {
-		field := c.nodes[parameter]
-		if c.nodes[argument].type_id != T_TYPEID && field.a != NO_NODE && (field.flags & NF_POLY) != 0 &&
-		c.nodes[field.a].kind == .Type_Named && tok_text(c, ps.file_id, c.nodes[field.a].tok) == "typeid" {
-			replacement := checked_node_slot(c)
-			c.nodes[replacement] = Node {
-				kind    = .Expr_Int,
-				file_id = bc.file_id,
-				tok     = c.nodes[argument].tok,
-				next    = c.nodes[argument].next,
-				type_id = T_TYPEID,
-				val_i64 = i64(mono_lookup(bindings, tok_text(c, ps.file_id, field.tok))),
-			}
-			if previous == NO_NODE do c.nodes[call_node].b = replacement
-			else do c.nodes[previous].next = replacement
-			argument = replacement
-		}
-		previous  = argument
-		parameter = field.next
-		argument  = c.nodes[argument].next
-	}
 
 	for index := u32(0); index < c.mono_count; index += 1 {
 		entry := c.monos[index]
@@ -1966,25 +3357,27 @@ instantiate_poly_proc :: proc(bc: ^Body_Ctx, call_node: u32, poly_sym: u32) -> u
 	cloned := clone_node_single(c, ps.decl_node)
 	c.nodes[cloned].flags = c.nodes[cloned].flags &~ NF_POLY
 
-	saved := mono_save(c, bindings)
 	previous_bindings := c.cur_mono
-	c.cur_mono         = saved
+	c.cur_mono         = bindings
+	error_count       := c.error_count
 	proc_type         := resolve_proc_type(c, ps.file_id, c.nodes[cloned].a, c.nodes[cloned].b, c.nodes[cloned].flags)
 	c.cur_mono         = previous_bindings
+	if c.error_count != error_count do return 0
 
-	inst_sym    := c.sym_count
-	c.sym_count += 1
-	c.syms[inst_sym] = Symbol {
-		kind      = .Proc,
-		state     = .Resolved,
-		module_id = ps.module_id,
-		file_id   = ps.file_id,
-		decl_node = cloned,
-		type_id   = proc_type,
-		name      = ps.name,
-		mono      = saved,
+	if c.mono_count == c.mono_cap {
+		c.monos = ([^]Mono_Entry)(grow_table(&c.arena, rawptr(c.monos), &c.mono_cap, size_of(Mono_Entry), int(c.mono_count) + 1))
 	}
-	if c.mono_count >= c.work_cap do fatal_error("procedure instance table overflow")
+	inst_sym := symbol_new(c, Symbol {
+			kind      = .Proc,
+			state     = .Resolved,
+			is_pure   = (c.nodes[cloned].flags & NF_PURE) != 0,
+			module_id = ps.module_id,
+			file_id   = ps.file_id,
+			decl_node = cloned,
+			type_id   = proc_type,
+			name      = ps.name,
+			mono      = bindings,
+		})
 	c.monos[c.mono_count] = Mono_Entry {poly_sym = poly_sym, inst_sym = inst_sym}
 	c.mono_count         += 1
 	queue_proc(c, inst_sym)
@@ -1992,65 +3385,662 @@ instantiate_poly_proc :: proc(bc: ^Body_Ctx, call_node: u32, poly_sym: u32) -> u
 }
 
 resolve_proc_group :: proc(bc: ^Body_Ctx, call_node: u32, group_sym: u32) -> u32 {
-	c  := bc.c
-	gs := c.syms[group_sym]
-	dn := c.nodes[gs.decl_node]
-	if dn.kind != .Decl_Proc_Group do return 0
+	c         := bc.c
+	group     := c.syms[group_sym]
+	chosen    := u32(0)
+	best      := 0
+	ambiguous := false
 
-	// Check first argument type to pick overload
-	a0 := c.nodes[call_node].b
-	if a0 == NO_NODE do return 0
-	a0_t        := check_expr(bc, a0, T_INVALID)
-	a0_u        := type_unwrap(c, a0_t)
-	a0_k        := c.types[a0_u].kind
-	borrowed    := u32(0)
-	array_place := c.types[a0_t].kind == .Array && argument_is_variable(bc, a0)
-
-	cur := dn.a
-
-	for cur != NO_NODE {
-		mname := tok_text(c, gs.file_id, c.nodes[cur].tok)
-		msym  := lookup_mod_sym(c, gs.module_id, mname)
-		if msym != 0 {
-			resolve_sym(c, msym)
-			ms := c.syms[msym]
-			if !ms.is_poly && ms.type_id != T_INVALID {
-				mt := c.types[type_unwrap(c, ms.type_id)]
-				if mt.kind == .Proc && mt.field_count > 0 {
-					p0_t := c.fields[mt.first_field].type_id
-					if type_unwrap(c, p0_t) == a0_u do return msym
-					if borrowed == 0 && array_place && c.types[p0_t].kind == .Slice && c.types[p0_t].elem == c.types[a0_t].elem {
-						borrowed = msym
-					}
-				}
-			}
-			mdn := c.nodes[ms.decl_node]
-			if mdn.kind == .Decl_Proc && mdn.a != NO_NODE {
-				p0 := c.nodes[mdn.a]
-				if p0.a != NO_NODE {
-					pk := c.nodes[p0.a].kind
-					if pk == .Type_Pointer && (a0_k == .Pointer || a0_k == .Multi_Pointer) do return msym
-					if pk == .Type_Slice && a0_k == .Slice && ms.is_poly do return msym
-					if borrowed == 0 && pk == .Type_Slice && array_place && ms.is_poly {
-						element := c.nodes[p0.a].a
-						if element != NO_NODE && (c.nodes[element].flags & NF_POLY) != 0 do borrowed = msym
-					}
-					if pk == .Type_Named {
-						ptname := tok_text(c, ms.file_id, c.nodes[p0.a].tok)
-						if ptname == "string" && (a0_k == .String || a0_k == .Untyped_String) do return msym
-					}
-				}
-			}
+	for member := c.nodes[group.decl_node].a; member != NO_NODE; member = c.nodes[member].next {
+		name   := tok_text(c, group.file_id, c.nodes[member].tok)
+		symbol := lookup_visible_sym(c, group.module_id, group.file_id, name)
+		if symbol == 0 do continue
+		resolve_sym(c, symbol)
+		candidate := c.syms[symbol]
+		if c.nodes[candidate.decl_node].kind != .Decl_Proc do continue
+		template := u32(0)
+		if candidate.is_poly do template = symbol
+		order := Call_Argument_Order {trial = true}
+		if !prepare_call_arguments(bc, call_node, template, candidate.type_id, &order, nil) do continue
+		rank := 1
+		if order.converted do rank = 2
+		// Among compatible generic members only list order and borrowing matter.
+		if candidate.is_poly do rank = 3
+		if order.borrowed do rank += 3
+		if chosen == 0 || rank < best {
+			chosen    = symbol
+			best      = rank
+			ambiguous = false
+		} else if rank == best && !candidate.is_poly {
+			ambiguous = true
 		}
-		cur = c.nodes[cur].next
 	}
 
-	return borrowed
+	if ambiguous {
+		err_at(c, bc.file_id, c.nodes[call_node].tok, "ambiguous call to procedure group")
+		return 0
+	}
+	if chosen == 0 do err_at(c, bc.file_id, c.nodes[call_node].tok, "no procedure of the group takes these arguments")
+	return chosen
+}
+
+CALL_ARGUMENTS_CHECKED :: u32(2)
+
+check_variadic_elements :: proc(bc: ^Body_Ctx, arguments: ^u32, slice_type: u32, token: u32) -> u32 {
+	c    := bc.c
+	head := NO_NODE
+	tail := NO_NODE
+
+	for arguments^ != NO_NODE && c.nodes[arguments^].kind != .Expr_Field_Init {
+		value  := arguments^
+		source := c.nodes[value]
+		if (source.flags & NF_ARGUMENT_SPREAD) != 0 {
+			err_at(c, bc.file_id, source.tok, "a variadic spread cannot follow variadic elements")
+			return NO_NODE
+		}
+		entry         := checked_node_slot(c)
+		c.nodes[entry] = Node {kind = .Expr_Paren, file_id = bc.file_id, tok = source.tok, a = value}
+		p_list_append(c, &head, &tail, entry)
+		arguments^ = source.next
+	}
+
+	literal         := checked_node_slot(c)
+	c.nodes[literal] = Node {kind = .Expr_Compound, file_id = bc.file_id, tok = token, b = head}
+	if check_expr(bc, literal, slice_type) == T_INVALID do return NO_NODE
+	element_type := c.types[slice_type].elem
+
+	for entry := head; entry != NO_NODE; entry = c.nodes[entry].next {
+		actual := c.nodes[entry].type_id
+		if actual == T_INVALID do return NO_NODE
+		if !matching_types(c, element_type, type_default_concrete(c, actual)) {
+			err_at(c, bc.file_id, c.nodes[entry].tok, "variadic element has the wrong type")
+			return NO_NODE
+		}
+	}
+
+	return literal
+}
+
+Argument_Match :: enum u8 {
+	None,
+	Exact,
+	Converted,
+	Borrowed,
+}
+
+Trial_Argument :: struct {
+	value:     u32,
+	parameter: u32,
+	element:   bool,
+	deferred:  bool,
+}
+
+Call_Argument_Order :: struct {
+	count:        u32,
+	variadic:     u32,
+	first_field:  u32,
+	is_closure:   bool,
+	declarations: [^]u32,
+	declaration_file: u32,
+	filled:     [^]bool,
+	trial:      bool,
+	borrowed:   bool,
+	converted:  bool,
+	bindings:   Mono_Bindings,
+	trial_list: [^]Trial_Argument,
+	trial_list_count:    u32,
+	trial_list_capacity: u32,
+}
+
+is_deferred_literal_node :: proc(c: ^Compiler, node_id: u32) -> bool {
+	node := c.nodes[node_id]
+
+	for node.kind == .Expr_Paren do node = c.nodes[node.a]
+
+	if node.kind == .Expr_Enum_Short || node.kind == .Expr_Nil do return true
+	return node.kind == .Expr_Compound && node.a == NO_NODE
+}
+
+enum_shorthand_matches :: proc(c: ^Compiler, name: string, expected: u32) -> bool {
+	et := expected
+	eu := type_unwrap(c, et)
+	if eu == T_INVALID do return false
+	kind := c.types[eu].kind
+	if kind == .Bit_Set || kind == .Maybe {
+		et = c.types[eu].elem
+		eu = type_unwrap(c, et)
+	}
+	if eu == T_INVALID || c.types[eu].kind != .Enum do return false
+	ff := c.types[eu].first_field
+	fc := c.types[eu].field_count
+
+	for index := u32(0); index < fc; index += 1 {
+		if c.fields[ff + index].name == name do return true
+	}
+
+	return false
+}
+
+match_typed_argument :: proc(bc: ^Body_Ctx, expected, actual, value: u32) -> Argument_Match {
+	c := bc.c
+	if expected == T_INVALID || actual == T_INVALID || actual == T_VOID do return .None
+	if actual == T_UNTYPED_INT || actual == T_UNTYPED_FLOAT || actual == T_UNTYPED_BOOL || actual == T_UNTYPED_STRING {
+		if expected == type_default_concrete(c, actual) do return .Exact
+	}
+	if matching_types(c, expected, actual) do return .Exact
+	if copy_allowed(c, expected, actual) do return .Converted
+	expected_info := c.types[type_unwrap(c, expected)]
+	actual_info   := c.types[type_unwrap(c, actual)]
+	if expected_info.kind == .Slice && actual_info.kind == .Array &&
+	matching_types(c, expected_info.elem, actual_info.elem) && argument_is_variable(bc, value) {
+		return .Borrowed
+	}
+	return .None
+}
+
+apply_trial_match :: proc(order: ^Call_Argument_Order, result: Argument_Match) -> bool {
+	if result == .None do return false
+	if result == .Converted do order.converted = true
+	if result == .Borrowed do order.borrowed = true
+	return true
+}
+
+literal_argument_matches :: proc(bc: ^Body_Ctx, argument, expected: u32) -> bool {
+	c       := bc.c
+	node_id := argument
+	n       := c.nodes[node_id]
+
+	for n.kind == .Expr_Paren {
+		node_id = n.a
+		n       = c.nodes[node_id]
+	}
+
+	if n.kind == .Expr_Enum_Short do return enum_shorthand_matches(c, tok_text(c, bc.file_id, n.tok), expected)
+	if n.kind == .Expr_Nil {
+		if c.tokens[n.tok].kind == .Dash_Dash_Dash do return expected != T_INVALID
+		return copy_allowed(c, expected, T_NIL)
+	}
+	if n.kind == .Expr_Compound && n.a == NO_NODE do return compound_matches_type(bc, node_id, expected)
+	return false
+}
+
+value_matches_type :: proc(bc: ^Body_Ctx, value, expected: u32) -> bool {
+	c := bc.c
+	if expected == T_INVALID do return false
+	if is_deferred_literal_node(c, value) do return literal_argument_matches(bc, value, expected)
+	node   := c.nodes[value]
+	actual := node.type_id
+	if actual == T_INVALID {
+		if node.kind == .Expr_Int || node.kind == .Expr_Char do actual = T_UNTYPED_INT
+		else if node.kind == .Expr_Float do actual = T_UNTYPED_FLOAT
+		else if node.kind == .Expr_Bool do actual = T_BOOL
+		else if node.kind == .Expr_String do actual = T_STRING
+		else do actual = check_expr(bc, value, T_INVALID)
+	}
+	if actual == T_INVALID || actual == T_VOID do return false
+	return match_typed_argument(bc, expected, actual, value) != .None
+}
+
+compound_matches_type :: proc(bc: ^Body_Ctx, node_id, expected: u32) -> bool {
+	c  := bc.c
+	n  := c.nodes[node_id]
+	eu := type_unwrap(c, expected)
+	if eu == T_INVALID do return false
+	kind := c.types[eu].kind
+
+	if kind == .Struct {
+		info     := c.types[eu]
+		ff       := info.first_field
+		fc       := info.field_count
+		position := u32(0)
+		cur      := n.b
+
+		for cur != NO_NODE {
+			element := c.nodes[cur]
+			if element.kind == .Expr_Field_Init {
+				key  := c.nodes[element.a]
+				name := tok_text(c, bc.file_id, key.tok)
+				fidx := u32(0)
+				if !lookup_struct_field(c, eu, name, &fidx) do return false
+				if !value_matches_type(bc, element.b, c.fields[fidx].type_id) do return false
+			} else if element.kind == .Expr_Enum_Short && element.c != NO_NODE {
+				name       := tok_text(c, bc.file_id, element.tok)
+				fidx       := u32(0)
+				named      := lookup_struct_field(c, eu, name, &fidx)
+				positional := false
+				if position < fc {
+					ft := c.fields[ff + position].type_id
+					if c.types[type_unwrap(c, ft)].kind == .Enum do positional = enum_shorthand_matches(c, name, ft)
+				}
+				if !named && !positional do return false
+				if !named do position += 1
+			} else {
+				if position >= fc do return false
+				if !value_matches_type(bc, cur, c.fields[ff + position].type_id) do return false
+				position += 1
+			}
+			cur = c.nodes[cur].next
+		}
+
+		return true
+	}
+
+	if kind == .Array || kind == .Slice {
+		info     := c.types[eu]
+		position := u32(0)
+		cur      := n.b
+
+		for cur != NO_NODE {
+			element := c.nodes[cur]
+			value   := cur
+			if element.kind == .Expr_Field_Init {
+				if kind == .Slice do return false
+				key_id := element.a
+				key    := c.nodes[key_id]
+
+				for key.kind == .Expr_Paren {
+					key_id = key.a
+					key    = c.nodes[key_id]
+				}
+
+				if key.kind != .Expr_Int && key.kind != .Expr_Char do return false
+				value = element.b
+			} else {
+				if kind == .Array && position >= info.count do return false
+				position += 1
+			}
+			if !value_matches_type(bc, value, info.elem) do return false
+			cur = c.nodes[cur].next
+		}
+
+		return true
+	}
+
+	if kind == .Bit_Set {
+		elem := c.types[eu].elem
+		cur  := n.b
+
+		for cur != NO_NODE {
+			if c.nodes[cur].kind == .Expr_Field_Init do return false
+			if !value_matches_type(bc, cur, elem) do return false
+			cur = c.nodes[cur].next
+		}
+
+		return true
+	}
+
+	return false
+}
+
+pattern_simple_name :: proc(c: ^Compiler, file_id: u32, field: Node) -> string {
+	if (field.flags & NF_POLY) == 0 || field.a == NO_NODE do return ""
+	pattern := c.nodes[field.a]
+	if pattern.kind != .Type_Named do return ""
+	return tok_text(c, file_id, pattern.tok)
+}
+
+pattern_binding_name :: proc(c: ^Compiler, order: ^Call_Argument_Order, file_id: u32, field: Node) -> string {
+	if field.a == NO_NODE do return ""
+	pattern := c.nodes[field.a]
+	if pattern.kind != .Type_Named || pattern.a != 0 do return ""
+	raw := tok_text(c, file_id, pattern.tok)
+	if (field.flags & NF_POLY) != 0 {
+		if raw == "typeid" do return ""
+		return raw
+	}
+	if order_declares_poly_name(c, order, file_id, raw) do return raw
+	return ""
+}
+
+pattern_needs_binding :: proc(c: ^Compiler, order: ^Call_Argument_Order, file_id: u32, field: Node, bindings: ^Mono_Bindings) -> bool {
+	if field.a == NO_NODE do return false
+	pattern := c.nodes[field.a]
+	if (field.flags & NF_POLY) != 0 && pattern.kind == .Type_Named {
+		raw := tok_text(c, file_id, pattern.tok)
+		if raw == "typeid" do return false
+		if bindings == nil do return true
+		return mono_lookup(bindings^, raw) == T_INVALID
+	}
+	return mono_pattern_needs_binding(c, order, file_id, field.a, bindings)
+}
+
+resolve_pattern_type :: proc(c: ^Compiler, file_id: u32, field: Node, bindings: ^Mono_Bindings, element: bool) -> u32 {
+	if field.a == NO_NODE do return T_INVALID
+	previous := c.cur_mono
+	if bindings != nil do c.cur_mono = bindings^
+	ty        := resolve_type_node(c, file_id, field.a)
+	c.cur_mono = previous
+	if ty == T_INVALID do return T_INVALID
+	if (field.flags & NF_VARIADIC) != 0 && !element do ty = type_slice(c, ty)
+	return ty
+}
+
+infer_parameter_pattern :: proc(c: ^Compiler, order: ^Call_Argument_Order, file_id: u32, field: Node, type_id: u32, bindings: ^Mono_Bindings) -> bool {
+	name := pattern_binding_name(c, order, file_id, field)
+	if name != "" {
+		if type_id == T_NIL do return false
+		return mono_bind(c, bindings, name, type_default_concrete(c, type_id))
+	}
+	return mono_infer_pattern(c, order, file_id, field.a, type_id, bindings)
+}
+
+match_generic_typed :: proc(bc: ^Body_Ctx, order: ^Call_Argument_Order, file_id: u32, field: Node, value, actual: u32, element: bool, bindings: ^Mono_Bindings) -> Argument_Match {
+	c := bc.c
+	if field.a == NO_NODE do return .Exact
+	if pattern_simple_name(c, file_id, field) == "typeid" do return .Exact
+	variadic := (field.flags & NF_VARIADIC) != 0
+	if !pattern_needs_binding(c, order, file_id, field, bindings) {
+		expected := resolve_pattern_type(c, file_id, field, bindings, element)
+		if expected == T_INVALID do return .None
+		return match_typed_argument(bc, expected, actual, value)
+	}
+	pattern    := c.nodes[field.a]
+	infer_type := actual
+	result     := Argument_Match.Exact
+	if variadic && !element {
+		au := type_unwrap(c, actual)
+		if au == T_INVALID do return .None
+		if c.types[au].kind == .Array && argument_is_variable(bc, value) {
+			infer_type = c.types[au].elem
+			result     = .Borrowed
+		} else if c.types[au].kind == .Slice {
+			infer_type = c.types[au].elem
+		} else {
+			return .None
+		}
+	} else if !variadic && pattern.kind == .Type_Slice {
+		au := type_unwrap(c, actual)
+		if au == T_INVALID do return .None
+		if c.types[au].kind == .Array && argument_is_variable(bc, value) {
+			infer_type = type_slice(c, c.types[au].elem)
+			result     = .Borrowed
+		}
+	}
+	if infer_type == T_NIL do return .None
+	if !infer_parameter_pattern(c, order, file_id, field, infer_type, bindings) do return .None
+	return result
+}
+
+match_literal_argument :: proc(bc: ^Body_Ctx, value, expected: u32) -> Argument_Match {
+	c := bc.c
+	if expected == T_INVALID do return .None
+	n := c.nodes[value]
+
+	for n.kind == .Expr_Paren do n = c.nodes[n.a]
+
+	if n.kind == .Expr_Nil {
+		if c.tokens[n.tok].kind == .Dash_Dash_Dash do return .Exact
+		return match_typed_argument(bc, expected, T_NIL, value)
+	}
+	if literal_argument_matches(bc, value, expected) do return .Exact
+	return .None
+}
+
+concrete_parameter_type :: proc(c: ^Compiler, order: ^Call_Argument_Order, parameter: u32, element: bool) -> u32 {
+	expected := c.fields[order.first_field + parameter].type_id
+	if element {
+		eu := type_unwrap(c, expected)
+		if eu == T_INVALID || c.types[eu].kind != .Slice do return T_INVALID
+		expected = c.types[eu].elem
+	}
+	return expected
+}
+
+append_trial_argument :: proc(bc: ^Body_Ctx, order: ^Call_Argument_Order, parameter, value: u32, element: bool) {
+	c := bc.c
+	if order.trial_list_count == order.trial_list_capacity {
+		order.trial_list = ([^]Trial_Argument)(grow_table(&c.arena, rawptr(order.trial_list), &order.trial_list_capacity, size_of(Trial_Argument), int(order.trial_list_count) + 1))
+	}
+	order.trial_list[order.trial_list_count] = Trial_Argument {value = value, parameter = parameter, element = element}
+	order.trial_list_count += 1
+}
+
+argument_actual_type :: proc(bc: ^Body_Ctx, value: u32) -> u32 {
+	node := bc.c.nodes[value]
+	if node.type_id != T_INVALID do return node.type_id
+	return check_expr(bc, value, T_INVALID)
+}
+
+match_trial_candidate :: proc(bc: ^Body_Ctx, order: ^Call_Argument_Order) -> bool {
+	c := bc.c
+
+	for index := u32(0); index < order.trial_list_count; index += 1 {
+		desc := &order.trial_list[index]
+		if is_deferred_literal_node(c, desc.value) {
+			desc.deferred = true
+			continue
+		}
+		if order.declarations != nil {
+			field := c.nodes[order.declarations[desc.parameter]]
+			if field.a == NO_NODE do continue
+			actual := argument_actual_type(bc, desc.value)
+			if actual == T_INVALID || actual == T_VOID do return false
+			if actual == T_NIL {
+				desc.deferred = true
+				continue
+			}
+			result := match_generic_typed(bc, order, order.declaration_file, field, desc.value, actual, desc.element, &order.bindings)
+			if !apply_trial_match(order, result) do return false
+		} else {
+			expected := concrete_parameter_type(c, order, desc.parameter, desc.element)
+			if expected == T_INVALID do return false
+			actual := argument_actual_type(bc, desc.value)
+			if actual == T_INVALID || actual == T_VOID do return false
+			if actual == T_NIL {
+				desc.deferred = true
+				continue
+			}
+			result := match_typed_argument(bc, expected, actual, desc.value)
+			if !apply_trial_match(order, result) do return false
+		}
+	}
+
+	for index := u32(0); index < order.trial_list_count; index += 1 {
+		desc := order.trial_list[index]
+		if !desc.deferred do continue
+		expected := T_INVALID
+		if order.declarations != nil {
+			field := c.nodes[order.declarations[desc.parameter]]
+			if field.a == NO_NODE do continue
+			if pattern_needs_binding(c, order, order.declaration_file, field, &order.bindings) do return false
+			expected = resolve_pattern_type(c, order.declaration_file, field, &order.bindings, desc.element)
+		} else {
+			expected = concrete_parameter_type(c, order, desc.parameter, desc.element)
+		}
+		if expected == T_INVALID do return false
+		result := match_literal_argument(bc, desc.value, expected)
+		if !apply_trial_match(order, result) do return false
+	}
+
+	return true
+}
+
+call_mismatch :: proc(bc: ^Body_Ctx, order: ^Call_Argument_Order, token: u32, message: string) -> bool {
+	if !order.trial do err_at(bc.c, bc.file_id, token, message)
+	return false
+}
+
+// A trial borrows the written arguments. Only the selected procedure gets a list for emission.
+prepare_call_arguments :: proc(bc: ^Body_Ctx, call_node, template, signature: u32, order: ^Call_Argument_Order, head: ^u32) -> bool {
+	c     := bc.c
+	token := c.nodes[call_node].tok
+	if template != 0 {
+		poly        := c.syms[template]
+		declaration := c.nodes[poly.decl_node]
+		if declaration.kind != .Decl_Proc do return call_mismatch(bc, order, token, "expression is not callable")
+		order.count        = statement_operand_count(c, declaration.a)
+		order.declarations = ([^]u32)(arena_alloc(&c.arena, int(order.count) * size_of(u32), 4))
+		order.declaration_file = poly.file_id
+		index := u32(0)
+
+		for parameter := declaration.a; parameter != NO_NODE; parameter = c.nodes[parameter].next {
+			order.declarations[index] = parameter
+			index += 1
+		}
+	} else {
+		info := c.types[type_unwrap(c, signature)]
+		if info.kind != .Proc && info.kind != .Closure do return call_mismatch(bc, order, token, "expression is not callable")
+		order.count       = info.field_count
+		order.first_field = info.first_field
+		order.is_closure  = info.kind == .Closure
+	}
+
+	order.variadic = order.count
+
+	for index := u32(0); index < order.count; index += 1 {
+		variadic := false
+		native   := false
+		if template != 0 {
+			flags   := c.nodes[order.declarations[index]].flags
+			variadic = (flags & NF_VARIADIC) != 0
+			native   = (flags & NF_C_VARARG) != 0
+		} else {
+			field   := c.fields[order.first_field + index]
+			variadic = field.is_variadic
+			native   = field.is_c_var
+		}
+		if native do return call_mismatch(bc, order, token, "native variadic calls are not supported by the seed")
+		if variadic {
+			if order.variadic != order.count do return call_mismatch(bc, order, token, "a variadic call needs one typed variadic parameter")
+			order.variadic = index
+		}
+	}
+
+	if !classify_call_arguments(bc, call_node, order, head) do return false
+
+	for index := u32(0); index < order.count; index += 1 {
+		if order.filled[index] || order.variadic == index do continue
+		if template != 0 {
+			if c.nodes[order.declarations[index]].b != NO_NODE do continue
+		} else if !order.is_closure && c.fields[order.first_field + index].def_node != NO_NODE {
+			continue
+		}
+		return call_mismatch(bc, order, token, "missing required argument in call")
+	}
+
+	if order.trial do return match_trial_candidate(bc, order)
+	return true
+}
+
+classify_call_arguments :: proc(bc: ^Body_Ctx, call_node: u32, order: ^Call_Argument_Order, head: ^u32) -> bool {
+	c    := bc.c
+	call := c.nodes[call_node]
+	order.filled = ([^]bool)(arena_alloc(&c.arena, int(order.count) * size_of(bool), 1))
+
+	for parameter := u32(0); parameter < order.count; parameter += 1 {
+		order.filled[parameter] = false
+	}
+
+	// Both inference and checking use the written order and the same parameter slots.
+	tail       := NO_NODE
+	positional := u32(0)
+	saw_named  := false
+	argument   := call.b
+
+	for argument != NO_NODE {
+		written   := argument
+		source    := c.nodes[written]
+		parameter := positional
+		value     := written
+		argument   = source.next
+		if source.kind == .Expr_Field_Init {
+			saw_named = true
+			name     := c.nodes[source.a]
+			parameter = order.count
+			// A closure's callable type carries no parameter names.
+			if !order.is_closure && name.kind == .Expr_Ident {
+				text := tok_text(c, bc.file_id, name.tok)
+
+				for index := u32(0); index < order.count; index += 1 {
+					parameter_name := ""
+					if order.declarations != nil {
+						field         := c.nodes[order.declarations[index]]
+						parameter_name = tok_text(c, order.declaration_file, field.tok)
+					} else {
+						parameter_name = c.fields[order.first_field + index].name
+					}
+					if parameter_name == text {
+						parameter = index
+						break
+					}
+				}
+			}
+			if parameter == order.count {
+				return call_mismatch(bc, order, name.tok, "unknown named argument")
+			}
+			if order.filled[parameter] {
+				return call_mismatch(bc, order, name.tok, "duplicate argument for parameter")
+			}
+			value = source.b
+		} else {
+			if saw_named {
+				return call_mismatch(bc, order, source.tok, "positional argument cannot follow named argument")
+			}
+			if parameter == order.count {
+				return call_mismatch(bc, order, call.tok, "too many arguments in call")
+			}
+			positional += 1
+		}
+
+		spread := (source.flags & NF_ARGUMENT_SPREAD) != 0
+		if spread {
+			if source.kind == .Expr_Field_Init || parameter != order.variadic {
+				return call_mismatch(bc, order, source.tok, "a spread needs a positional variadic argument")
+			}
+			if argument != NO_NODE && c.nodes[argument].kind != .Expr_Field_Init {
+				return call_mismatch(bc, order, c.nodes[argument].tok, "a variadic spread must end the positional arguments")
+			}
+		} else if parameter == order.variadic && source.kind != .Expr_Field_Init {
+			// The first element identifies the whole positional variadic argument.
+			if order.trial do append_trial_argument(bc, order, parameter, value, true)
+
+			for argument != NO_NODE && c.nodes[argument].kind != .Expr_Field_Init {
+				if (c.nodes[argument].flags & NF_ARGUMENT_SPREAD) != 0 {
+					return call_mismatch(bc, order, c.nodes[argument].tok, "a variadic spread cannot follow variadic elements")
+				}
+				if order.trial do append_trial_argument(bc, order, parameter, argument, true)
+				argument = c.nodes[argument].next
+			}
+		}
+		order.filled[parameter] = true
+		// A later named type constrains earlier literals. Bind types before either pass inspects values.
+		if order.declarations != nil {
+			field := c.nodes[order.declarations[parameter]]
+			if pattern_simple_name(c, order.declaration_file, field) == "typeid" {
+				type_id := bc_resolve_type(bc, value)
+				if !mono_bind(c, &order.bindings, tok_text(c, order.declaration_file, field.tok), type_id) {
+					return call_mismatch(bc, order, c.nodes[value].tok, "expected a type argument")
+				}
+				if order.trial do continue
+				replacement := checked_node_slot(c)
+				c.nodes[replacement] = Node {
+					kind    = .Expr_Int,
+					file_id = bc.file_id,
+					tok     = c.nodes[value].tok,
+					type_id = T_TYPEID,
+					val_i64 = i64(type_id),
+				}
+				value = replacement
+			}
+		}
+		if order.trial {
+			element := parameter == order.variadic && source.kind != .Expr_Field_Init && !spread
+			if !element do append_trial_argument(bc, order, parameter, value, false)
+			continue
+		}
+		entry := checked_node_slot(c)
+		// Checking still needs the written form for variadic arguments.
+		c.nodes[entry] = Node {a = value, b = written, extra = parameter}
+		p_list_append(c, head, &tail, entry)
+	}
+
+	return true
 }
 
 check_call :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 	c := bc.c
 	n := c.nodes[node_id]
+	if n.extra == CALL_ARGUMENTS_CHECKED do return n.type_id
 
 	// 1. Check if callee is a Type conversion `T(x)` (e.g. `u64(x)`, `string(b)`, `My_Type(x)`)
 	is_type_conv := false
@@ -2074,7 +4064,7 @@ check_call :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 				is_type_conv = true
 				conv_tid     = pt
 			} else {
-				sid := lookup_mod_sym(c, bc.mod_id, cname)
+				sid := lookup_visible_sym(c, bc.mod_id, bc.file_id, cname)
 				if sid != 0 {
 					resolve_sym(c, sid)
 					if c.syms[sid].kind == .Type {
@@ -2094,7 +4084,16 @@ check_call :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 	if is_type_conv {
 		ensure_type_layout(c, conv_tid)
-		if n.b != NO_NODE do _ = check_expr(bc, n.b, T_INVALID)
+		arg := n.b
+		if arg == NO_NODE || c.nodes[arg].next != NO_NODE || c.nodes[arg].kind == .Expr_Field_Init || (c.nodes[arg].flags & NF_ARGUMENT_SPREAD) != 0 {
+			err_at(c, bc.file_id, n.tok, "seed conversion takes one value")
+		} else {
+			src := check_expr(bc, arg, T_INVALID)
+			if src == T_UNTYPED_INT && type_is_float(c, conv_tid) do mark_float_conversion(bc, arg)
+			if src != T_INVALID && !conversion_allowed(c, src, conv_tid) {
+				err_at(c, bc.file_id, c.nodes[arg].tok, "seed cannot convert this value to the target type")
+			}
+		}
 		c.nodes[node_id].extra   = 1 // mark as type conversion call
 		c.nodes[node_id].type_id = conv_tid
 		return conv_tid
@@ -2108,120 +4107,260 @@ check_call :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 	if csym >= SYM_BUILTIN_BASE && csym < SYM_LOCAL_BASE {
 		bi := csym - SYM_BUILTIN_BASE
 		c.nodes[node_id].sym_id = csym
+		if math_value_builtin(bi) do return check_math_call(bc, node_id, bi, expected)
 		return check_builtin_call(bc, node_id, bi, ct, expected)
 	}
 
 	// 3b. Proc group or polymorphic proc instantiation
+	poly_sym := u32(0)
 	if csym > 0 && csym < SYM_BUILTIN_BASE {
 		if c.nodes[c.syms[csym].decl_node].kind == .Decl_Proc_Group {
 			chosen := resolve_proc_group(bc, node_id, csym)
-			if chosen != 0 {
-				csym = chosen
-				c.nodes[n.a].sym_id = csym
-				if !c.syms[csym].is_poly {
-					queue_proc(c, csym)
-					ct = c.syms[csym].type_id
-					c.nodes[n.a].type_id = ct
-				}
-			}
-		}
-		if c.syms[csym].is_poly {
-			inst := instantiate_poly_proc(bc, node_id, csym)
-			if inst != 0 {
-				csym = inst
-				c.nodes[n.a].sym_id = csym
+			if chosen == 0 do return T_INVALID
+			csym = chosen
+			c.nodes[n.a].sym_id = csym
+			if !c.syms[csym].is_poly {
+				queue_proc(c, csym)
 				ct = c.syms[csym].type_id
 				c.nodes[n.a].type_id = ct
 			}
 		}
+		if c.syms[csym].is_poly do poly_sym = csym
 	}
 
-	// 4. Normal or indirect proc call
-	cu := type_unwrap(c, ct)
-	if c.types[cu].kind != .Proc && c.types[cu].kind != .Closure {
-		err_at(c, bc.file_id, n.tok, "expression is not callable")
+	order: Call_Argument_Order
+	head := NO_NODE
+	if !prepare_call_arguments(bc, node_id, poly_sym, ct, &order, &head) do return T_INVALID
+	if poly_sym != 0 {
+		errors   := c.error_count
+		instance := instantiate_poly_proc(bc, node_id, poly_sym, head, &order)
+		if instance == 0 {
+			if c.error_count == errors do err_at(c, bc.file_id, n.tok, "cannot infer polymorphic arguments")
+			return T_INVALID
+		}
+		csym = instance
+		c.nodes[n.a].sym_id = csym
+		ct = c.syms[csym].type_id
+		c.nodes[n.a].type_id = ct
+	}
+	if bc.in_pure_proc {
+		callee_pure := false
+		if csym > 0 && csym < SYM_BUILTIN_BASE && c.syms[csym].kind == .Proc {
+			callee_pure = c.syms[csym].is_pure
+		} else {
+			callee_type := type_unwrap(c, ct)
+			if callee_type != T_INVALID && (c.types[callee_type].kind == .Proc || c.types[callee_type].kind == .Closure) {
+				callee_pure = c.types[callee_type].is_pure
+			}
+		}
+		if !callee_pure do err_at(c, bc.file_id, n.tok, "#pure procedure cannot call non-#pure procedure")
+	}
+
+	pt       := c.types[type_unwrap(c, ct)]
+	variadic := order.variadic
+	if variadic != pt.field_count && c.types[c.fields[pt.first_field + variadic].type_id].kind != .Slice {
+		err_at(c, bc.file_id, n.tok, "a variadic call needs one typed variadic parameter")
 		return T_INVALID
 	}
 
-	pt     := c.types[cu]
-	pcount := pt.field_count
+	tail     := NO_NODE
+	argument := NO_NODE
 
-	// Normalize arguments into parameter order (handling named args and default param values!)
-	if pcount > 0 {
-		ordered := ([^]u32)(arena_alloc(&c.arena, int(pcount) * size_of(u32), 8))
-
-		for i := u32(0); i < pcount; i += 1 {
-			ordered[i] = NO_NODE
-		}
-
-		pos := u32(0)
-		cur := c.nodes[node_id].b
-
-		for cur != NO_NODE {
-			nxt := c.nodes[cur].next
-			if c.nodes[cur].kind == .Expr_Field_Init {
-				aname := tok_text(c, bc.file_id, c.nodes[c.nodes[cur].a].tok)
-
-				for i := u32(0); i < pcount; i += 1 {
-					if c.fields[pt.first_field + i].name == aname {
-						ordered[i] = c.nodes[cur].b
-						break
-					}
-				}
-			} else if pos < pcount {
-				ordered[pos] = cur
-				pos         += 1
-			}
-			cur = nxt
-		}
-
-		// Fill omitted params with defaults & check each arg against its param type
-		new_head := NO_NODE
-		new_tail := NO_NODE
-
-		for i := u32(0); i < pcount; i += 1 {
-			pf  := c.fields[pt.first_field + i]
-			arg := ordered[i]
-			if arg == NO_NODE && pf.def_node != NO_NODE {
-				// Wrap default expr in an Expr_Paren node so we don't clobber callee AST's `next`!
-				w := checked_node_slot(c)
-				c.nodes[w] = Node {
-					kind    = .Expr_Paren,
-					file_id = pf.def_file,
-					tok     = c.nodes[pf.def_node].tok,
-					a       = pf.def_node,
-				}
-				// Check default expr in callee's file context (except #caller_location uses caller's tok/file!)
-				if c.nodes[pf.def_node].kind == .Expr_Directive && tok_text(c, pf.def_file, c.nodes[pf.def_node].tok) == "#caller_location" {
-					c.nodes[w].kind    = .Expr_Directive
-					c.nodes[w].file_id = bc.file_id
-					c.nodes[w].tok     = n.tok
-					c.nodes[w].type_id = c.t_source_place
-				} else {
-					dbc: Body_Ctx
-					dbc.c       = c
-					dbc.file_id = pf.def_file
-					dbc.mod_id  = c.files[pf.def_file].module_id
-					dbc.first_local = bc.first_local
-					_ = check_expr(&dbc, pf.def_node, pf.type_id)
-					c.nodes[w].type_id = pf.type_id
-				}
-				arg = w
-			} else if arg != NO_NODE {
-				arg = check_call_argument(bc, arg, pf.type_id)
-				// Wrap in Expr_Paren? No, just relink `next = NO_NODE` since each arg belongs to this call!
-				c.nodes[arg].next = NO_NODE
-			}
-			if arg != NO_NODE {
-				p_list_append(c, &new_head, &new_tail, arg)
+	for entry := head; entry != NO_NODE; entry = c.nodes[entry].next {
+		checked   := c.nodes[entry]
+		source    := c.nodes[checked.b]
+		parameter := checked.extra
+		value     := checked.a
+		parameter_type := c.fields[pt.first_field + parameter].type_id
+		if poly_sym != 0 && c.nodes[value].type_id == T_NIL {
+			kind := c.types[type_unwrap(c, parameter_type)].kind
+			if kind != .Pointer && kind != .Multi_Pointer && kind != .Rawptr && kind != .Slice &&
+			kind != .Proc && kind != .Closure && kind != .Union {
+				err_at(c, bc.file_id, c.nodes[value].tok, "nil argument needs a type that accepts nil")
+				return T_INVALID
 			}
 		}
-
-		c.nodes[node_id].b = new_head
+		if parameter == variadic && source.kind != .Expr_Field_Init && (source.flags & NF_ARGUMENT_SPREAD) == 0 {
+			argument = value
+			value    = check_variadic_elements(bc, &argument, parameter_type, source.tok)
+			if value == NO_NODE do return T_INVALID
+		} else {
+			value = check_call_argument(bc, value, parameter_type)
+			if parameter == variadic {
+				actual := c.nodes[value].type_id
+				if actual == T_INVALID do return T_INVALID
+				if type_unwrap(c, actual) != parameter_type {
+					err_at(c, bc.file_id, c.nodes[value].tok, "variadic slice argument has the wrong type")
+					return T_INVALID
+				}
+			}
+		}
+		c.nodes[entry].a = value
+		c.nodes[entry].b = NO_NODE
+		tail = entry
 	}
 
+	for parameter := u32(0); parameter < pt.field_count; parameter += 1 {
+		if order.filled[parameter] do continue
+		field := c.fields[pt.first_field + parameter]
+		value := field.def_node
+		if parameter == variadic {
+			value = check_variadic_elements(bc, &argument, field.type_id, n.tok)
+			if value == NO_NODE do return T_INVALID
+		} else if value == NO_NODE || pt.kind == .Closure {
+			err_at(c, bc.file_id, n.tok, "missing required argument in call")
+			return T_INVALID
+		} else if c.nodes[value].kind == .Expr_Directive && tok_text(c, field.def_file, c.nodes[value].tok) == "#caller_location" {
+			value = checked_node_slot(c)
+			c.nodes[value] = Node {
+				kind    = .Expr_Directive,
+				file_id = bc.file_id,
+				tok     = n.tok,
+				a       = field.def_node,
+				type_id = c.t_source_place,
+			}
+		} else {
+			value = check_parameter_default(c, pt.first_field + parameter)
+			if value == NO_NODE do return T_INVALID
+		}
+		entry         := checked_node_slot(c)
+		c.nodes[entry] = Node {a = value, extra = parameter}
+		p_list_append(c, &head, &tail, entry)
+	}
+
+	c.nodes[node_id].c       = head
+	c.nodes[node_id].extra   = CALL_ARGUMENTS_CHECKED
 	c.nodes[node_id].type_id = pt.ret_type
 	return pt.ret_type
+}
+
+// Primitive and named types can have the same type ID as a value.
+operand_is_type :: proc(c: ^Compiler, argument: u32) -> bool {
+	node := c.nodes[argument]
+
+	for node.kind == .Expr_Paren {
+		node = c.nodes[node.a]
+	}
+
+	if node.kind != .Expr_Ident && node.kind != .Expr_Selector do return false
+	if node.sym_id == 0 do return node.kind == .Expr_Ident
+	return node.sym_id < SYM_BUILTIN_BASE && c.syms[node.sym_id].kind == .Type
+}
+
+check_builtin_value :: proc(bc: ^Body_Ctx, argument: u32) -> u32 {
+	operand := check_expr(bc, argument, T_INVALID)
+	if operand_is_type(bc.c, argument) do return T_INVALID
+	return operand
+}
+
+check_scalar_operand :: proc(bc: ^Body_Ctx, node, expected: u32) -> u32 {
+	actual := check_expr(bc, node, expected)
+	if type_is_wide_int(bc.c, actual) do err_unsupported(bc.c, bc.file_id, bc.c.nodes[node].tok, "does not support a 128-bit scalar intrinsic operand")
+	return actual
+}
+
+check_integer_intrinsic_operand :: proc(bc: ^Body_Ctx, node, actual, target: u32) -> bool {
+	if actual == T_INVALID do return false
+	c     := bc.c
+	token := c.nodes[node].tok
+	if !type_is_int(c, actual) || operand_is_type(c, node) {
+		err_at(c, bc.file_id, token, "integer intrinsic requires an integer argument")
+	} else if type_is_wide_int(c, actual) {
+		err_unsupported(c, bc.file_id, token, "does not support a 128-bit scalar intrinsic operand")
+	} else if !copy_allowed(c, target, actual) {
+		err_at(c, bc.file_id, token, "integer intrinsic arguments must have the same type")
+	} else if !copy_value_fits(c, bc.file_id, node, target, bc) {
+		err_at(c, bc.file_id, token, copy_range_message(c, target))
+	} else {
+		return true
+	}
+	return false
+}
+
+check_math_call :: proc(bc: ^Body_Ctx, node_id, builtin, expected: u32) -> u32 {
+	c    := bc.c
+	node := c.nodes[node_id]
+	if (builtin == BI_MIN || builtin == BI_MAX) && (node.b == NO_NODE || c.nodes[node.b].next == NO_NODE) {
+		limit: Const_Val
+		if !bc_eval_const(bc, node_id, expected, &limit) {
+			err_at(c, bc.file_id, node.tok, "seed type limit requires an integer, float or enum type")
+			return T_INVALID
+		}
+		c.nodes[node_id].val_i64    = limit.i
+		c.nodes[node_id].value_high = limit.high
+		c.nodes[node_id].type_id    = limit.type_id
+		return limit.type_id
+	}
+	count := math_argument_count(c, node.b, builtin)
+	if count == 0 {
+		err_at(c, bc.file_id, node.tok, "invalid arguments to seed min, max, clamp or abs")
+		return T_INVALID
+	}
+
+	result := T_UNTYPED_INT
+
+	for argument := node.b; argument != NO_NODE; argument = c.nodes[argument].next {
+		hint   := math_argument_hint(builtin, expected, result, argument == node.b)
+		actual := check_scalar_operand(bc, argument, hint)
+		if actual == T_INVALID || type_is_wide_int(c, actual) do return T_INVALID
+		if operand_is_type(c, argument) || (!type_is_int(c, actual) && !type_is_float(c, actual)) {
+			err_at(c, bc.file_id, c.nodes[argument].tok, "seed min, max, clamp and abs require numbers")
+			return T_INVALID
+		}
+		if actual != T_UNTYPED_INT && actual != T_UNTYPED_FLOAT do result = actual
+		if result == T_UNTYPED_INT && actual == T_UNTYPED_FLOAT do result = actual
+	}
+
+	folded: Const_Val
+	errors := c.error_count
+	if eval_math_constant(c, bc.file_id, node.b, builtin, expected, count, &folded, bc) {
+		if folded.is_f64 {
+			c.nodes[node_id].fold     = .Float
+			c.nodes[node_id].fold_u64 = folded.f64_bits
+		} else {
+			record_integer_constant(c, node_id, folded)
+		}
+		c.nodes[node_id].type_id = folded.type_id
+		return folded.type_id
+	}
+	if c.error_count != errors do return T_INVALID
+	if result == T_UNTYPED_INT {
+		err_unsupported(c, bc.file_id, node.tok, "cannot evaluate this untyped integer intrinsic")
+		return T_INVALID
+	}
+	if result == T_UNTYPED_FLOAT && type_is_float(c, expected) do result = expected
+	result = type_default_concrete(c, result)
+
+	for argument := node.b; argument != NO_NODE; argument = c.nodes[argument].next {
+		actual := c.nodes[argument].type_id
+		if actual == T_UNTYPED_INT || actual == T_UNTYPED_FLOAT {
+			actual = check_expr(bc, argument, result)
+			if actual == T_INVALID do return T_INVALID
+		}
+		status := copy_status(c, result, actual, bc.file_id, argument, bc)
+		if status == .Out_Of_Range {
+			err_at(c, bc.file_id, c.nodes[argument].tok, copy_range_message(c, result))
+			return T_INVALID
+		}
+		if status == .Wrong_Type {
+			err_at(c, bc.file_id, c.nodes[argument].tok, "the numeric operand types do not match")
+			return T_INVALID
+		}
+		if type_is_float(c, result) do mark_float_constant(bc, argument, result)
+	}
+
+	c.nodes[node_id].type_id = result
+	return result
+}
+
+check_atomic_pointer :: proc(bc: ^Body_Ctx, node: u32) -> u32 {
+	c       := bc.c
+	pointer := c.types[type_unwrap(c, check_expr(bc, node, T_INVALID))]
+	if pointer.kind == .Pointer || pointer.kind == .Multi_Pointer {
+		if type_is_wide_int(c, pointer.elem) do err_unsupported(c, bc.file_id, c.nodes[node].tok, "does not support a 128-bit atomic integer")
+		if pointer.kind == .Pointer do return pointer.elem
+	}
+	return T_INT
 }
 
 check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32, expected: u32) -> u32 {
@@ -2234,16 +4373,39 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 	if a2 != NO_NODE do a3 = c.nodes[a2].next
 
 	if bi == BI_LEN {
-		_ = check_expr(bc, a1, T_INVALID)
-		c.nodes[node_id].type_id = T_INT
-		return T_INT
+		result := T_INT
+		if a1 == NO_NODE || a2 != NO_NODE {
+			err_at(c, bc.file_id, n.tok, "len requires exactly one argument")
+		} else {
+			operand := check_builtin_value(bc, a1)
+			if operand != T_INVALID && fixed_array_type(c, operand) != T_INVALID {
+				if expected != T_INVALID && (type_is_int(c, expected) || c.types[type_unwrap(c, expected)].kind == .Enum) do result = expected
+			} else if operand == T_INVALID || (!type_is_string(c, operand) && c.types[type_unwrap(c, operand)].kind != .Slice) {
+				err_at(c, bc.file_id, n.tok, "seed len requires an array, pointer to an array, slice or string")
+			}
+		}
+		c.nodes[node_id].type_id = result
+		return result
 	}
 	if bi == BI_RAW_DATA {
-		bt := check_expr(bc, a1, T_INVALID)
-		bu := type_unwrap(c, bt)
+		if a1 == NO_NODE || a2 != NO_NODE {
+			err_at(c, bc.file_id, n.tok, "raw_data requires exactly one argument")
+			return T_INVALID
+		}
+		operand := type_unwrap(c, check_builtin_value(bc, a1))
+		value   := operand
+		if c.types[operand].kind == .Pointer do value = type_unwrap(c, c.types[operand].elem)
+		kind := c.types[value].kind
+		if !type_is_string(c, value) && kind != .Slice && kind != .Array {
+			err_at(c, bc.file_id, n.tok, "raw_data requires an array, slice or string, or a pointer to one")
+			return T_INVALID
+		}
 		rt := T_RAWPTR
-		if c.types[bu].kind == .String do rt = type_ptr(c, T_U8, true)
-		else if c.types[bu].kind == .Slice || c.types[bu].kind == .Array do rt = type_ptr(c, c.types[bu].elem, true)
+		if c.types[operand].kind != .Pointer {
+			element := T_U8
+			if kind == .Slice || kind == .Array do element = c.types[value].elem
+			rt = type_ptr(c, element, true)
+		}
 		c.nodes[node_id].type_id = rt
 		return rt
 	}
@@ -2252,7 +4414,7 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 		if ty == T_INVALID do ty = check_expr(bc, a1, T_INVALID)
 		ensure_type_layout(c, ty)
 		c.nodes[node_id].val_i64 = i64(c.types[ty].size)
-		t := T_INT
+		t := T_UNTYPED_INT
 		if expected != T_INVALID && type_is_int(c, expected) do t = expected
 		c.nodes[node_id].type_id = t
 		return t
@@ -2262,7 +4424,7 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 		if ty == T_INVALID do ty = check_expr(bc, a1, T_INVALID)
 		ensure_type_layout(c, ty)
 		c.nodes[node_id].val_i64 = i64(c.types[ty].align)
-		t := T_INT
+		t := T_UNTYPED_INT
 		if expected != T_INVALID && type_is_int(c, expected) do t = expected
 		c.nodes[node_id].type_id = t
 		return t
@@ -2279,12 +4441,22 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 			}
 		}
 		c.nodes[node_id].val_i64 = off
-		t := T_UINTPTR
+		t := T_UNTYPED_INT
 		if expected != T_INVALID && type_is_int(c, expected) do t = expected
 		c.nodes[node_id].type_id = t
 		return t
 	}
-	if bi == BI_ASSERT || bi == BI_PANIC {
+	if bi == BI_PANIC {
+		if a2 != NO_NODE {
+			err_at(c, bc.file_id, n.tok, "panic accepts at most one argument")
+		} else if a1 != NO_NODE {
+			message := check_builtin_value(bc, a1)
+			if !type_is_string(c, message) do err_at(c, bc.file_id, n.tok, "panic requires a string message")
+		}
+		c.nodes[node_id].type_id = T_VOID
+		return T_VOID
+	}
+	if bi == BI_ASSERT {
 		cur := a1
 
 		for cur != NO_NODE {
@@ -2302,7 +4474,14 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 		return T_INT
 	}
 	if bi == BI_CARD {
-		_ = check_expr(bc, a1, T_INVALID)
+		if a1 == NO_NODE || a2 != NO_NODE {
+			err_at(c, bc.file_id, n.tok, "card requires exactly one argument")
+			return T_INVALID
+		}
+		if !type_is_bit_set(c, check_builtin_value(bc, a1)) {
+			err_at(c, bc.file_id, n.tok, "card requires a bit_set argument")
+			return T_INVALID
+		}
 		c.nodes[node_id].type_id = T_INT
 		return T_INT
 	}
@@ -2310,7 +4489,7 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 		cur := a1
 
 		for cur != NO_NODE {
-			_   = check_expr(bc, cur, T_UINTPTR)
+			_   = check_scalar_operand(bc, cur, T_UINTPTR)
 			cur = c.nodes[cur].next
 		}
 
@@ -2321,14 +4500,19 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 		cur := a1
 
 		for cur != NO_NODE {
-			_   = check_expr(bc, cur, T_INVALID)
+			_   = check_scalar_operand(bc, cur, T_INVALID)
 			cur = c.nodes[cur].next
 		}
 
 		c.nodes[node_id].type_id = T_VOID
 		return T_VOID
 	}
-	if bi == BI_TRAP || bi == BI_CPU_RELAX || bi == BI_ATOMIC_FENCE {
+	if bi == BI_TRAP {
+		if a1 != NO_NODE do err_at(c, bc.file_id, n.tok, "trap takes no arguments")
+		c.nodes[node_id].type_id = T_VOID
+		return T_VOID
+	}
+	if bi == BI_CPU_RELAX || bi == BI_ATOMIC_FENCE {
 		if a1 != NO_NODE do _ = check_expr(bc, a1, T_ATOMIC_ORDER)
 		c.nodes[node_id].type_id = T_VOID
 		return T_VOID
@@ -2351,34 +4535,28 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 		c.nodes[node_id].type_id = T_VOID
 		return T_VOID
 	}
-	if bi == BI_CTZ || bi == BI_CLZ || bi == BI_COUNT_ONES || bi == BI_BYTE_SWAP || bi == BI_ABS || bi == BI_SQRT {
-		t1 := check_expr(bc, a1, expected)
+	if bi == BI_CTZ || bi == BI_CLZ || bi == BI_COUNT_ONES || bi == BI_BYTE_SWAP {
+		if a1 == NO_NODE || a2 != NO_NODE {
+			err_at(c, bc.file_id, n.tok, "bit intrinsic requires exactly one argument")
+			return T_INVALID
+		}
+		context_type := T_INVALID
+		if type_is_int(c, expected) do context_type = expected
+		actual := check_expr(bc, a1, context_type)
+		result := type_default_concrete(c, actual)
+		if !check_integer_intrinsic_operand(bc, a1, actual, result) do return T_INVALID
+		c.nodes[node_id].type_id = result
+		return result
+	}
+	if bi == BI_SQRT {
+		t1 := check_scalar_operand(bc, a1, expected)
 		t1  = type_default_concrete(c, t1)
 		c.nodes[node_id].type_id = t1
 		return t1
 	}
-	if (bi == BI_MIN || bi == BI_MAX) && a2 == NO_NODE {
-		limit: Const_Val
-		if !bc_eval_const(bc, node_id, expected, &limit) {
-			err_at(c, bc.file_id, n.tok, "seed type limit requires an integer, float or enum type")
-			return T_INVALID
-		}
-		c.nodes[node_id].val_i64 = limit.i
-		c.nodes[node_id].type_id = limit.type_id
-		return limit.type_id
-	}
-	if bi == BI_MIN || bi == BI_MAX || bi == BI_CLAMP {
-		t1 := check_expr(bc, a1, expected)
-		t2 := check_expr(bc, a2, t1)
-		if t1 == T_UNTYPED_INT && t2 != T_UNTYPED_INT do t1 = t2
-		t1 = type_default_concrete(c, t1)
-		if a3 != NO_NODE do _ = check_expr(bc, a3, t1)
-		c.nodes[node_id].type_id = t1
-		return t1
-	}
 	if bi == BI_PTR_OFFSET {
-		pt := check_expr(bc, a1, T_INVALID)
-		if a2 != NO_NODE do _ = check_expr(bc, a2, T_INT)
+		pt := check_scalar_operand(bc, a1, T_INVALID)
+		if a2 != NO_NODE do _ = check_scalar_operand(bc, a2, T_INT)
 		c.nodes[node_id].type_id = pt
 		return pt
 	}
@@ -2389,11 +4567,15 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 		return T_INT
 	}
 	if bi == BI_TYPEID_OF {
-		c.nodes[node_id].val_i64 = 1
+		ty := bc_resolve_type(bc, a1)
+		if ty == T_INVALID do ty = check_expr(bc, a1, T_INVALID)
+		if ty == T_INVALID do return T_INVALID
+		c.nodes[node_id].val_i64 = i64(ty)
 		c.nodes[node_id].type_id = T_TYPEID
 		return T_TYPEID
 	}
 	if bi == BI_CONTEXT_DEFAULT {
+		if bc.in_pure_proc do err_at(c, bc.file_id, n.tok, "#pure procedure cannot access context")
 		c.nodes[node_id].type_id = c.t_context
 		return c.t_context
 	}
@@ -2402,19 +4584,6 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 		c.nodes[node_id].type_id = T_BOOL
 		return T_BOOL
 	}
-	if bi == BI_SIMD_STUB {
-		cur := a1
-
-		for cur != NO_NODE {
-			_   = check_expr(bc, cur, T_INVALID)
-			cur = c.nodes[cur].next
-		}
-
-		rt := T_U16
-		if expected != T_INVALID && expected != T_VOID do rt = expected
-		c.nodes[node_id].type_id = rt
-		return rt
-	}
 	if bi == BI_ATOMIC_LOAD {
 		if recv_type != T_VOID && c.types[recv_type].kind == .Atomic {
 			if a1 != NO_NODE do _ = check_expr(bc, a1, T_ATOMIC_ORDER)
@@ -2422,10 +4591,7 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 			c.nodes[node_id].type_id = et
 			return et
 		}
-		pt := check_expr(bc, a1, T_INVALID)
-		pu := type_unwrap(c, pt)
-		et := T_INT
-		if c.types[pu].kind == .Pointer do et = c.types[pu].elem
+		et := check_atomic_pointer(bc, a1)
 		if a2 != NO_NODE do _ = check_expr(bc, a2, T_ATOMIC_ORDER)
 		c.nodes[node_id].type_id = et
 		return et
@@ -2440,10 +4606,7 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 			c.nodes[node_id].type_id = rt
 			return rt
 		}
-		pt := check_expr(bc, a1, T_INVALID)
-		pu := type_unwrap(c, pt)
-		et := T_INT
-		if c.types[pu].kind == .Pointer do et = c.types[pu].elem
+		et := check_atomic_pointer(bc, a1)
 		if a2 != NO_NODE do _ = check_expr(bc, a2, et)
 		if a3 != NO_NODE do _ = check_expr(bc, a3, T_ATOMIC_ORDER)
 		rt := et
@@ -2461,10 +4624,7 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 			c.nodes[node_id].type_id = rt
 			return rt
 		}
-		pt := check_expr(bc, a1, T_INVALID)
-		pu := type_unwrap(c, pt)
-		et := T_INT
-		if c.types[pu].kind == .Pointer do et = c.types[pu].elem
+		et := check_atomic_pointer(bc, a1)
 		if a2 != NO_NODE do _ = check_expr(bc, a2, et)
 		if a3 != NO_NODE do _ = check_expr(bc, a3, et)
 		rt := type_tuple2(c, et, T_BOOL)
@@ -2472,10 +4632,19 @@ check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32,
 		return rt
 	}
 	if bi == BI_OVERFLOW_ADD || bi == BI_OVERFLOW_SUB || bi == BI_OVERFLOW_MUL {
-		t1 := check_expr(bc, a1, T_INVALID)
-		t1  = type_default_concrete(c, t1)
-		if a2 != NO_NODE do _ = check_expr(bc, a2, t1)
-		rt := type_tuple2(c, t1, T_BOOL)
+		if a2 == NO_NODE || a3 != NO_NODE {
+			err_at(c, bc.file_id, n.tok, "overflow intrinsic requires exactly two arguments")
+			return T_INVALID
+		}
+		left   := check_expr(bc, a1, T_INVALID)
+		right  := check_expr(bc, a2, left)
+		result := left
+		if left == T_UNTYPED_INT do result = right
+		result       = type_default_concrete(c, result)
+		left_valid  := check_integer_intrinsic_operand(bc, a1, left, result)
+		right_valid := check_integer_intrinsic_operand(bc, a2, right, result)
+		if !left_valid || !right_valid do return T_INVALID
+		rt := type_tuple2(c, result, T_BOOL)
 		c.nodes[node_id].type_id = rt
 		return rt
 	}

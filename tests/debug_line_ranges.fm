@@ -6,6 +6,7 @@
 #import "std:binary/pe"
 #import "std:bytes"
 #import "std:memory"
+#import "std:strings"
 #import "std:testing"
 
 section_bytes :: proc(file: []u8, name: string) -> []u8 {
@@ -103,6 +104,171 @@ debug_line_ranges :: proc(t: ^testing.T) {
 	if !testing.expect(t, len(header) >= 10, "files without rows still have a header") do return
 	testing.expect_value(t, len(header), 10 + int(bytes.unchecked_get_u32_le(header[6:])))
 	testing.expect_value(t, len(section_bytes(object, ".rela.debug_line")), 0)
+}
+
+@(test)
+debug_unit_children :: proc(t: ^testing.T) {
+	payload: [16]u8
+	files := string.["input.fm"]
+	procedures := image.Procedure.[
+		{name = "empty"},
+		{name = "stub", size = 4, foreign = true},
+		{name = "run", size = 4, file = -1},
+	]
+	program := image.Image {
+		bytes = payload[:], code_size = 4, rodata_start = 16, data_start = 16,
+		entry = -1, files = files[:],
+	}
+	storage: [8192]u8
+
+	for count in 0..=len(procedures) {
+		program.procedures = procedures[:count]
+		arena  := memory.arena_make(storage[:])
+		file   := elf.object_file(program, memory.arena_allocator(&arena))
+		abbrev := section_bytes(file, ".debug_abbrev")
+		info   := section_bytes(file, ".debug_info")
+		// Header, abbreviation code, producer, language, unit name, directory and address fields.
+		unit_end := 11 + 1 + len("formula") + 1 + 2 + len(files[0]) + 1 + 2 + 8 + 4 + 4
+		if !testing.expect(t, len(abbrev) >= 3 && len(info) >= unit_end, "Read the compile unit") do continue
+		has_subprogram := count == len(procedures)
+		// The first abbreviation starts with its ULEB128 code, DW_TAG_compile_unit and DW_CHILDREN flag.
+		testing.expect_value(t, abbrev[2], u8(1) if has_subprogram else u8(0))
+		child_bytes := 1 + len("run") + 1 + 8 + 4 + 1 if has_subprogram else 0
+		if testing.expect_value(t, len(info), unit_end + child_bytes) && has_subprogram {
+			testing.expect_value(t, info[unit_end], 3)
+			testing.expect_value(t, info[len(info) - 1], 0)
+		}
+		testing.expect_value(t, int(bytes.unchecked_get_u32_le(info)), len(info) - 4)
+		testing.expect_value(t, len(section_bytes(file, ".rela.debug_info")), 24 * (4 if has_subprogram else 3))
+	}
+}
+
+@(test)
+object_procedure_name :: proc(t: ^testing.T) {
+	payload: [96]u8
+	payload[0]  = 0xc3 // ret
+	files      := string.["input.fm"]
+	procedures := image.Procedure.[{size = 1, line = 1, object_entry = true, exported = true}]
+	program := image.Image {
+		bytes = payload[:], code_size = 1, rodata_start = 16, rodata_size = 80, data_start = 96,
+		entry = 0, context_place = 16, context_default = -1, initialize_arguments = -1, environment = -1,
+		procedures = procedures[:], files = files[:],
+	}
+	storage: [8192]u8
+
+	for name in string.["public_entry", "main"] {
+		procedures[0].name = name
+		local_entry       := name == "main"
+		expected := image.LOCAL_ENTRY_NAME if local_entry else name
+		arena    := memory.arena_make(storage[:])
+		object   := elf.object_file(program, memory.arena_allocator(&arena))
+		symbols  := section_bytes(object, ".symtab")
+		names    := section_bytes(object, ".strtab")
+		found    := false
+
+		for offset := 0; offset + 24 <= len(symbols); offset += 24 {
+			symbol := symbols[offset:offset + 24]
+			text   := bytes.cstring_at(names, int(bytes.unchecked_get_u32_le(symbol))) or_continue
+			if text != expected do continue
+			// ELF st_info: STT_FUNC with STB_LOCAL or STB_GLOBAL.
+			testing.expect_value(t, symbol[4], u8(0x02) if local_entry else u8(0x12))
+			testing.expect_value(t, bytes.unchecked_get_u16_le(symbol[6:]), 1)
+			testing.expect_value(t, elf.get_u64(symbol, 8), 0)
+			found = true
+		}
+
+		testing.expectf(t, found, "ELF defines {}", expected)
+		info := section_bytes(object, ".debug_info")
+		// Header, unit tag, producer, language, unit name, directory, addresses and subprogram tag.
+		debug_name  := 11 + 1 + 8 + 2 + len(files[0]) + 1 + 2 + 8 + 4 + 4 + 1
+		text, named := bytes.cstring_at(info, debug_name)
+		testing.expect(t, named && text == expected, "DWARF uses the object symbol name")
+
+		arena = memory.arena_make(storage[:])
+		coff := pe.object_file(program, {}, memory.arena_allocator(&arena))
+		if !testing.expect(t, len(coff) >= pe.COFF_HEADER_SIZE, "Read the COFF object") do continue
+		table := pe.get_u32(coff, 8)
+		count := pe.get_u32(coff, 12)
+		names  = coff[table + count * pe.COFF_SYMBOL_SIZE:]
+		found  = false
+
+		for index in 0..<count {
+			at := table + index * pe.COFF_SYMBOL_SIZE
+			// Both expected names exceed the eight-byte inline field.
+			if pe.get_u32(coff, at) != 0 do continue
+			text := bytes.cstring_at(names, pe.get_u32(coff, at + 4)) or_continue
+			if text != expected do continue
+			storage_class := pe.IMAGE_SYM_CLASS_STATIC if local_entry else pe.IMAGE_SYM_CLASS_EXTERNAL
+			testing.expect_value(t, int(coff[at + 16]), storage_class)
+			testing.expect_value(t, pe.get_u16(coff, at + 12), 1)
+			testing.expect_value(t, pe.get_u32(coff, at + 8), 0)
+			found = true
+		}
+
+		testing.expectf(t, found, "COFF defines {}", expected)
+
+		found = false
+
+		for index in 0..<pe.get_u16(coff, 2) {
+			at := pe.COFF_HEADER_SIZE + index * pe.COFF_SECTION_HEADER_SIZE
+			if transmute(string) coff[at:at + 8] != ".debug$S" do continue
+			start := pe.get_u32(coff, at + 20)
+			end   := start + pe.get_u32(coff, at + 16)
+
+			for offset := start + 4; offset + 8 <= end; {
+				kind   := pe.get_u32(coff, offset)
+				size   := pe.get_u32(coff, offset + 4)
+				offset += 8
+				if kind == pe.CV_DEBUG_S_SYMBOLS {
+					for record := offset; record + 4 <= offset + size; record += 2 + pe.get_u16(coff, record) {
+						if pe.get_u16(coff, record + 2) != pe.CV_SYM_S_GPROC32 do continue
+						// S_GPROC32 has 39 bytes before its name.
+						text := bytes.cstring_at(coff[:offset + size], record + 39) or_continue
+						found = found || text == expected
+					}
+				}
+				offset += memory.align_forward(size, 4)
+			}
+		}
+
+		testing.expect(t, found, "CodeView uses the object symbol name")
+	}
+}
+
+@(test)
+codeview_limits :: proc(t: ^testing.T) {
+	payload: [16]u8
+	files      := string.["input.fm"]
+	procedures := image.Procedure.[{name = "run", place = 0, size = 4, file = 0, line = 1}]
+	rows       := image.Line.[{place = 1, file = 0, line = 1}]
+	program := image.Image {
+		bytes = payload[:], code_size = 4, rodata_start = 16, data_start = 16,
+		entry = -1, startup = -1, procedures = procedures[:], files = files[:],
+	}
+
+	for statements in bool.[false, true] {
+		if statements do program.lines = rows[:]
+
+		for line in int.[0x00ff_ffff, 0x0100_0000, 0x00f0_0f00, 0x00fe_efee] {
+			procedures[0].line = 1 if statements else line
+			rows[0].line       = line
+			range_error: pe.CodeView_Range_Error
+			object := pe.object_file(program, {}, context.allocator, range_error = &range_error)
+			testing.expect_value(t, len(object) > 0, line == 0x00ff_ffff)
+			testing.expect_value(t, range_error.line, 0 if line == 0x00ff_ffff else line)
+		}
+	}
+
+	rows[0].line = 1
+	// The procedure record includes 39 header bytes and the terminating zero.
+	name, failure := strings.repeat("a", 0xff00 - 39)
+	if !testing.expect_value(t, failure, .None) do return
+	procedures[0].name = name[:len(name) - 1]
+	testing.expect(t, len(pe.object_file(program, {}, context.allocator)) > 0, "Accept the largest CodeView record")
+	procedures[0].name = name
+	range_error: pe.CodeView_Range_Error
+	testing.expect(t, pe.object_file(program, {}, context.allocator, range_error = &range_error) == nil, "Reject the first oversized CodeView record")
+	testing.expect_value(t, range_error.record_size, 0xff04)
 }
 
 @(test)

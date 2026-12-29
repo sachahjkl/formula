@@ -7,6 +7,10 @@
 
 // The second result tells check_expr whether to run its common finish.
 check_call_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, call: ^parser.Ast_Node) -> (result: Type_Id, finish: bool) {
+	// Each call selects the destinations of its own arguments.
+	previous_run := bc.run_argument
+	if inspecting_run_argument(bc) do bc.run_argument = nil
+	defer bc.run_argument = previous_run
 	p := bc.program
 	f := p.files[bc.file_index]
 	if bc.unevaluated_operand && !record_expression_flag(p, bc.file_index, node, .Unevaluated) do return TYPE_INVALID, false
@@ -30,18 +34,28 @@ check_call_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, call: ^
 	} else if callee.kind == .Expr_Ident {
 		found_proc: u32
 		callee_name := lexer.token_value(f.ast.source, f.ast.tokens[callee.token], f.ast.names)
-		if is_expression_probe(callee_name) {
+		if unbound_expression_probe(p, bc.file_index, bc, callee.token, callee_name) {
+			deferred  := bc.deferred_reads
 			value, ok := eval_expression_probe(p, bc.file_index, node, bc, callee_name == "is_constant")
 			if !ok {
+				// A skipped probe has a Boolean type even when its answer needs a key.
+				if bc.partial_predicate && bc.skipped_choice != nil && bc.deferred_reads != deferred {
+					return check_expr_finish(bc, node, expected, TYPE_BOOL), false
+				}
 				// An incomplete query supplies no boolean operand to its enclosing probe.
 				if p.checking_probe do bc.reported_dependency_failures += 1
 				return TYPE_INVALID, false
 			}
 			if bind_comptime_value(p, &f.node_symbols[node], { kind = .Int, type_id = TYPE_BOOL, int_val = value }) == TYPE_INVALID do return TYPE_INVALID, false
-			return check_expr_finish(bc, node, expected, TYPE_BOOL), false
+			result = check_expr_finish(bc, node, expected, TYPE_BOOL)
+			if scope := bc.argument_calls; scope != nil && scope.file == f {
+				// The probe owns its operand. The caller only consumes the bound boolean.
+				if !record_argument_call(bc, scope, node, result, pending_inputs = false) do return TYPE_INVALID, false
+			}
+			return result, false
 		}
 		conversion_type, is_conversion, found_proc = body_call_conversion(bc, call.a, callee_name)
-		if !is_conversion && found_proc != 0 && bc.using_count == 0 && bc.local_const_count == 0 && (p.symbols[found_proc].marks & SYMBOL_MARK_WEAK_IMPORT) == 0 {
+		if !is_conversion && found_proc != 0 && bc.using_count == 0 && bc.local_const_count == 0 && body_inherited_constants(bc) == nil && (p.symbols[found_proc].marks & SYMBOL_MARK_WEAK_IMPORT) == 0 {
 			direct_procedure_symbol = found_proc
 		}
 	} else if callee.kind == .Type_Simd || (callee.kind == .Expr_Call && call_names_parametric_type(p, bc.file_index, bc.module_index, call.a)) {
@@ -64,7 +78,7 @@ check_call_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, call: ^
 				}
 			}
 		}
-		if body_find_local_binding(bc, mod_alias) < 0 {
+		if local_reference(p, bc, mod_alias).kind != .Variable {
 			tmod, imp_ok := lookup_import(p, bc.file_index, mod_alias)
 			if imp_ok && !p.modules[tmod].is_intrinsics {
 				declaration := namespace_declaration(p, bc.file_index, tmod, 0, callee_member)
@@ -88,8 +102,12 @@ check_call_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, call: ^
 		}
 	}
 	// A conversion fixes the result even when its operand reads the declaration being inferred.
-	if is_conversion && bc.infer_call_result do return conversion_type, true
-	if is_conversion do return check_call_conversion(bc, node, call, conversion_type)
+	if is_conversion && bc.infer_call_result && initializer_operator_query(bc) == nil do return conversion_type, true
+	if is_conversion {
+		// A type conversion has no signature decision of its own.
+		bc.run_argument = previous_run
+		return check_call_conversion(bc, node, call, conversion_type)
+	}
 
 	callee_type: Type_Id
 	if direct_procedure_symbol != 0 {
@@ -99,26 +117,29 @@ check_call_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, call: ^
 		f.node_types[call.a] = callee_type
 	} else {
 		saved_callee := bc.callee
+		failures     := bc.reported_dependency_failures
 		bc.callee     = {file = bc.file_index, node = call.a}
 		callee_type   = check_expr(bc, call.a, TYPE_INVALID)
 		bc.callee     = saved_callee
-		callee        = &f.ast.nodes[call.a]
+		// A pending binding already accounts for this failed callee.
+		if callee_type == TYPE_INVALID && bc.reported_dependency_failures != failures do return TYPE_INVALID, false
+		callee = &f.ast.nodes[call.a]
 	}
-	is_direct_sym := callee.kind == .Expr_Directive || (callee.kind == .Expr_Proc_Lit && callee.flags & parser.NODE_FLAG_LAMBDA != 0) || callee.kind == .Expr_Ident || (callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && (f.node_types[callee.a] == TYPE_INVALID || (f.node_symbols[call.a] >= BUILTIN_SYMBOL_BASE && f.node_symbols[call.a] < LOCAL_SYMBOL_BASE)))
+	// A promoted field belongs to the callee expression. Its call is indirect, as for an explicit selector.
+	binding       := f.node_symbols[call.a]
+	is_direct_sym := callee.kind == .Expr_Directive || (callee.kind == .Expr_Proc_Lit && callee.flags & parser.NODE_FLAG_CLOSURE == 0) ||
+	(callee.kind == .Expr_Ident && !node_sym_is_using_field(binding)) ||
+	(callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && (f.node_types[callee.a] == TYPE_INVALID || node_sym_is_builtin(binding)))
 	// A partial bake can still name a template. Its call selects the concrete signature.
 	if callee.kind == .Expr_Bake_Arguments && callee_type == TYPE_INVALID do is_direct_sym = true
-	callee_symbol := f.node_symbols[call.a] if is_direct_sym else u32(0)
-	if callee_symbol >= BUILTIN_SYMBOL_BASE && callee_symbol < LOCAL_SYMBOL_BASE {
+	callee_symbol := binding if is_direct_sym else u32(0)
+	if node_sym_is_builtin(callee_symbol) {
 		return check_builtin_call(bc, node, call, callee, expected, callee_symbol, callee_type)
 	}
 	if scope := bc.argument_calls; scope != nil && scope.file == f {
 		result, finish = check_procedure_call(bc, node, call, callee_symbol, callee_type)
-		if result == TYPE_INVALID || p.table_full || p.parallel_abort || p.waiting_hit do return result, finish
-		if !collections.stack_push(&scope.nodes, node) {
-			storage_error(p, bc.file_index, call.token, "the checker cannot store calls in an argument", "E5004")
-			return TYPE_INVALID, false
-		}
-		if !record_expression_flag(p, bc.file_index, node, .Checked_Argument) do return TYPE_INVALID, false
+		if !finish && f.node_types[node] == TYPE_INVALID && computed_operand(bc) do return result, false
+		if !record_argument_call(bc, scope, node, result, pending_inputs = scope.inspection && !p.checking_probe) do return TYPE_INVALID, false
 		return result, finish
 	}
 	if callee_symbol != 0 && callee_symbol < p.symbol_count {
@@ -132,27 +153,143 @@ check_call_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, call: ^
 
 @(private)
 Argument_Calls :: struct {
-	file:  ^Source_File,
-	nodes: collections.Stack(u32),
+	previous:     ^Argument_Calls,
+	file:         ^Source_File,
+	nodes:        collections.Stack(u32),
+	inline_nodes: [8]u32,
+	expansions:   collections.Map(u32, ^Prepared_Expansion),
+	operator_effects: collections.Map([2]u32, bool),
+	inspection:       bool,
+	join_may_replay:  bool,
+	conversion:       Operand_Conversion,
+}
+
+@(private)
+begin_argument_calls :: proc(bc: ^Body_Checker, scope: ^Argument_Calls) {
+	scope^      = {previous = bc.argument_calls, file = bc.program.files[bc.file_index]}
+	scope.nodes = walk_stack_make(scope.inline_nodes)
+	bc.argument_calls = scope
+}
+
+@(private)
+record_argument_call :: proc(bc: ^Body_Checker, scope: ^Argument_Calls, node: u32, result: Type_Id, pending_inputs: bool) -> bool {
+	p := bc.program
+	if result == TYPE_INVALID || p.table_full || p.parallel_abort || p.waiting_hit do return true
+	// A computed run's preflight cannot materialize the inputs that the reached element owns.
+	if bc.frame_input.computed_run do return true
+	// A signature alone cannot satisfy the lexical reads or defaults of a selected key.
+	if bc.unevaluated_operand {
+		if query := operand_type_probe(bc); query != nil && query.initializer == nil do return true
+	}
+	if !collections.stack_push(&scope.nodes, node) {
+		storage_error(p, bc.file_index, scope.file.ast.nodes[node].token, "the checker cannot store calls in an argument", "E5004")
+		return false
+	}
+	if !record_expression_flag(p, bc.file_index, node, .Checked_Argument) do return false
+	if pending_inputs do scope.file.expression_flags[node] += { .Pending_Inputs }
+	return true
+}
+
+@(private)
+release_argument_calls :: proc(bc: ^Body_Checker, scope: ^Argument_Calls) {
+	bc.argument_calls = scope.previous
+
+	for checked in scope.nodes.items[:scope.nodes.count] {
+		if int(checked) < len(scope.file.expression_flags) do scope.file.expression_flags[checked] -= { .Checked_Argument, .Pending_Inputs }
+	}
+
+	collections.map_destroy(&scope.expansions)
+	collections.map_destroy(&scope.operator_effects)
+	collections.stack_release(&scope.nodes)
+}
+
+// A compile-time consumer needs the complete operand now. Its calls still belong
+// to the enclosing check, so a second visit cannot specialize them again.
+@(private)
+check_immediate_operand :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, operand_hint := Operand_Hint.None) -> Type_Id {
+	scope      := bc.argument_calls
+	inspecting := scope != nil && scope.file == bc.program.files[bc.file_index] && scope.inspection
+	if inspecting do scope.inspection = false
+	defer if inspecting do scope.inspection = true
+	return check_operand_with_hint(bc, node, expected, hint = operand_hint, settle_integer_width = true)
+}
+
+// Inference checked the signature and its effects. Apply the input reads and writes
+// at the call's position in the caller, including reads before a later argument writes.
+@(private)
+check_argument_inputs :: proc(bc: ^Body_Checker, node: u32) -> bool {
+	p     := bc.program
+	scope := bc.argument_calls
+	file  := p.files[bc.file_index]
+	if scope == nil || scope.file != file || scope.inspection || bc.unevaluated_operand || p.checking_probe do return true
+	file.expression_flags[node] -= {.Pending_Inputs}
+	if scope.expansions.count != 0 {
+		if prepared, found := collections.map_get(&scope.expansions, node); found {
+			return bind_expansion(bc, node, prepared) != TYPE_INVALID
+		}
+	}
+	call   := file.ast.nodes[node]
+	target := file.node_symbols[node]
+	if target >= EXPAND_SYMBOL_BASE && target - EXPAND_SYMBOL_BASE < p.expand_instance_count do return true
+	if target == 0 || target >= p.symbol_count || p.symbols[target].kind != .Proc {
+		if check_expr(bc, call.a, TYPE_INVALID) == TYPE_INVALID do return false
+	}
+	parameters       := call_comptime_parameters(p, file, call.a, target)
+	save_arguments   := closure_recording_call(bc)
+	signature        := &p.types[type_unwrap_distinct(p, file.node_types[call.a])]
+	runtime_position := u32(0)
+	position         := u32(0)
+
+	for current := call.b; current != parser.NO_NODE; current = file.ast.nodes[current].next {
+		argument := file.ast.nodes[current]
+		skip     := call_argument_is_comptime(p, bc.file_index, argument, position, parameters)
+		position += 1
+		if skip do continue
+		value  := argument.a if argument.kind == .Field_Init else current
+		actual := check_expr(bc, value, file.node_types[value])
+		if bc.hit_polymorphic_call || actual == TYPE_INVALID do return false
+		if argument.kind != .Field_Init && runtime_position < signature.field_count {
+			field := &p.fields[signature.first_field + runtime_position]
+			if .Variadic not_in field.flags {
+				if tuple := call_argument_tuple(p, actual, field.type_id); tuple != nil {
+					position         += tuple.field_count - 1
+					runtime_position += tuple.field_count
+					if save_arguments && !closure_save_tuple_argument(bc, value, tuple) do return false
+					continue
+				}
+				runtime_position += 1
+			}
+		}
+		if save_arguments && closure_value_type(p, actual) && !closure_save_operand(bc, value) do return false
+	}
+
+	flow_call_defaults(bc, node, call.a)
+	closure_record_call(bc, node, target)
+	return true
 }
 
 // Probes and contextual conversions revisit the same arguments. Other files own their own calls.
 @(private = "file")
 check_inferred_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, symbol: u32, type: Type_Id) -> (Type_Id, bool) {
-	previous      := bc.argument_calls
-	buffer: [8]u32 = ---
-	scope         := Argument_Calls {file = bc.program.files[bc.file_index], nodes = walk_stack_make(buffer)}
-	bc.argument_calls = &scope
-	defer {
-		bc.argument_calls = previous
-
-		for checked in scope.nodes.items[:scope.nodes.count] {
-			if int(checked) < len(scope.file.expression_flags) do scope.file.expression_flags[checked] -= { .Checked_Argument }
-		}
-
-		collections.stack_release(&scope.nodes)
-	}
+	scope: Argument_Calls = ---
+	begin_argument_calls(bc, &scope)
+	defer release_argument_calls(bc, &scope)
 	return check_procedure_call(bc, node, call, symbol, type)
+}
+
+// A conversion and a fold of that conversion must agree before reading the operand.
+@(private)
+check_conversion_arguments :: proc(p: ^Program, file: File_Id, call: ^parser.Ast_Node, conversion_type: Type_Id) -> bool {
+	nodes := p.files[file].ast.nodes
+	if call.b == parser.NO_NODE || nodes[call.b].next != parser.NO_NODE {
+		program_error_typed(p, file, nodes[call.a].token, "a conversion to ", conversion_type, " takes one value", "E4115")
+		return false
+	}
+	if nodes[call.b].kind == .Field_Init {
+		program_error_typed(p, file, nodes[call.b].token, "a conversion to ", conversion_type, " takes a value, not a named argument", "E4132")
+		return false
+	}
+	return check_argument_without_spread(p, file, call.b)
 }
 
 check_call_conversion :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, conversion_type: Type_Id) -> (Type_Id, bool) {
@@ -161,18 +298,7 @@ check_call_conversion :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_No
 	ensure_type_layout(p, conversion_type)
 	if !bind_type_symbol(p, &f.node_symbols[node], conversion_type) do return TYPE_INVALID, false
 	f.node_types[call.a] = conversion_type
-	// A conversion takes one value: `i64()` passed the check before 2026-12-10 and stopped the lowering, and a
-	// second value was never read (found by `formulatool fuzz`).
-	if call.b == parser.NO_NODE || f.ast.nodes[call.b].next != parser.NO_NODE {
-		program_error_typed(p, bc.file_index, f.ast.nodes[call.a].token, "a conversion to ", conversion_type, " takes one value", "E4115")
-		return TYPE_INVALID, false
-	}
-	// `int(value = 0)` names an argument, which a conversion has not: the check took the value, and the lowering
-	// stopped (found by `formulatool fuzz` in a mutant).
-	if f.ast.nodes[call.b].kind == .Field_Init {
-		program_error_typed(p, bc.file_index, f.ast.nodes[call.b].token, "a conversion to ", conversion_type, " takes a value, not a named argument", "E4132")
-		return TYPE_INVALID, false
-	}
+	if !check_conversion_arguments(p, bc.file_index, call, conversion_type) do return TYPE_INVALID, false
 	expected_argument := TYPE_INVALID
 	if p.types[conversion_type].kind == .Simd && f.ast.nodes[call.b].kind != .Expr_Nil do expected_argument = p.types[conversion_type].element_type
 	source := check_expr(bc, call.b, expected_argument)
@@ -181,7 +307,64 @@ check_call_conversion :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_No
 	return conversion_type, true
 }
 
+// A constrained signature must keep its decision with the real call.
+@(private)
+defer_operand_decision :: proc(bc: ^Body_Checker, callee: u32) -> bool {
+	if bc.ordered_operand_type == nil || inquiry_call_decision(bc, callee) do return false
+	return constrained_procedure(bc.program, callee)
+}
+
+@(private)
+inquiry_call_decision :: proc(bc: ^Body_Checker, callee: u32) -> bool {
+	if !bc.type_inquiry || !bc.unevaluated_operand || bc.skipped_choice != nil do return false
+	if bc.program.symbols[callee].is_expand || !constrained_procedure(bc.program, callee) do return false
+	if !bc.program.checking_probe do return true
+	query := operand_type_probe(bc)
+	return query != nil && query.initializer == nil
+}
+
+@(private = "file")
+constrained_procedure :: proc(p: ^Program, callee: u32) -> bool {
+	info := &p.symbols[callee]
+	if !info.is_polymorphic do return false
+	source      := p.files[info.file_index]
+	declaration := source.ast.nodes[info.decl_node]
+	return declaration.d != parser.NO_NODE || parser.attribute_modify_block(source.ast.nodes, declaration.attribute_metadata) != parser.NO_NODE
+}
+
 check_procedure_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, callee_symbol: u32, callee_type: Type_Id) -> (Type_Id, bool) {
+	query := operand_type_probe(bc)
+	if query == nil || query.replay == nil || query.replay.decision != node || !ordered_source_at(bc, query, query.replay.source) {
+		return bind_procedure_call(bc, node, call, callee_symbol, callee_type)
+	}
+	// Execute the signature decision in its lexical scope. The operand and the selected body stay unevaluated.
+	query.input = query.replay^
+	saved      := begin_ordered_execution(bc)
+	defer end_ordered_execution(bc, saved)
+	bc.unevaluated_operand = true
+	p      := bc.program
+	group  := callee_symbol != 0 && callee_symbol < p.symbol_count && p.symbols[callee_symbol].kind == .Proc_Group
+	replay := query.replay
+	if group {
+		// If a refusal exposes a missing key, return it to the lexical owner.
+		bc.ordered_operand_type = query
+		query.replay = nil
+		query.input  = {}
+	}
+	result, bound  := bind_procedure_call(bc, node, call, callee_symbol, callee_type, retain_group_signature = group)
+	query.replay    = replay
+	query.completed = bound && result != TYPE_INVALID
+	if query.completed && group {
+		query.value_file = bc.file_index
+		query.value      = p.files[bc.file_index].node_symbols[node]
+		query.result     = result
+	}
+	return result, bound
+}
+
+@(private = "file")
+bind_procedure_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, callee_symbol: u32, callee_type: Type_Id,
+	retain_group_signature := false) -> (Type_Id, bool) {
 	p      := bc.program
 	f      := p.files[bc.file_index]
 	result := TYPE_INVALID
@@ -191,14 +374,62 @@ check_procedure_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Nod
 	// call of the check.
 	callee_info: ^Symbol_Info
 	if callee_symbol > 0 && callee_symbol < p.symbol_count do callee_info = &p.symbols[callee_symbol]
+	selection: Group_Constraint
+	if callee_info != nil && callee_info.kind == .Proc && defer_operand_decision(bc, callee_symbol) {
+		// Both inquiries can use the output without accepting the call or testing a predicate.
+		query := operand_type_probe(bc)
+		if !p.checking_probe || bc.skipped_choice != nil || query == nil || callee_info.is_expand do return TYPE_INVALID, false
+		if !query.numeric_context && operator_result_path(bc, node) == nil do return TYPE_INVALID, false
+		declaration := p.files[callee_info.file_index].ast.nodes[callee_info.decl_node]
+		if declaration.d != parser.NO_NODE do return TYPE_INVALID, false
+		selection.operator_result = true
+	}
 	if callee_type == TYPE_INVALID && callee_info != nil && callee_info.kind == .Proc {
 		if declaration_type_blocked(p) || .Failed in callee_info.delivery || p.waiting_hit || p.parallel_abort do return TYPE_INVALID, false
 	}
+	if bc.frame_input.reads.classifying_receiver &&
+	((callee_info != nil && (callee_info.kind == .Proc || callee_info.kind == .Proc_Group)) ||
+		p.types[callee_type].kind == .Proc || p.types[callee_type].kind == .Closure) {
+		// In this probe the callee is enough. The ordinary check owns argument and signature decisions.
+		bc.frame_input.reads.runtime = true
+		return TYPE_INVALID, false
+	}
+	computed         := bc.frame_input.computed_run && computed_signature_check(bc)
+	inquiry_decision := callee_info != nil && callee_info.kind == .Proc && inquiry_call_decision(bc, callee_symbol)
+	if callee_info != nil && callee_info.kind == .Proc {
+		if computed && callee_info.is_expand && !expansion_scope_available(bc) {
+			report_expansion_scope_error(bc, callee_symbol, node)
+			return TYPE_INVALID, false
+		}
+		inspect_result := computed_signature_check(bc) &&
+		!callee_info.is_expand && constrained_procedure(p, callee_symbol)
+		if ((computed || bc.ordered_operand_type != nil || inquiry_decision || inspect_result) && callee_info.is_polymorphic) ||
+		(computed && callee_info.is_expand) {
+			if _, ready := resolve_candidate_call(bc, callee_symbol, node, &selection); !ready {
+				if selection.pending_destination != TYPE_INVALID do return selection.pending_destination, false
+				return selection.pending_result, bc.ordered_operand_type != nil && selection.pending_result != TYPE_INVALID
+			}
+		}
+	}
 	if callee_info != nil && callee_info.kind == .Proc_Group {
-		winner, wok := resolve_proc_group_call(bc, callee_symbol, node)
-		if !wok do return TYPE_INVALID, false
+		// The replay already checked the arguments in this concrete operand.
+		// Repeating selection would request the same refused candidates again.
+		winner := f.node_symbols[node]
+		if !bc.unevaluated_operand || p.computed_binding != nil || ordered_operand_request(bc, node) == nil || f.node_types[node] == TYPE_INVALID ||
+		winner == 0 || winner >= p.symbol_count || p.symbols[winner].kind != .Proc {
+			ready: bool
+			winner, ready = resolve_candidate_call(bc, callee_symbol, node, &selection, retain_group_signature)
+			if !ready {
+				if selection.pending_destination != TYPE_INVALID do return selection.pending_destination, false
+				return selection.pending_result, !retain_group_signature && bc.ordered_operand_type != nil && selection.pending_result != TYPE_INVALID
+			}
+		}
 		if p.symbols[winner].is_expand {
-			result = expand_macro_call(bc, winner, node)
+			if computed {
+				bc.frame_input.pending_signature = true
+				return selection.pending_result, false
+			}
+			result = expand_macro_call(bc, winner, node, group = &selection)
 			f.node_types[node] = result
 			return result, false
 		}
@@ -208,11 +439,20 @@ check_procedure_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Nod
 		called_sym = winner
 		result     = p.types[wtype].kind_data.procedure_returns.type_id
 	} else if callee_info != nil && callee_info.is_expand {
+		if computed {
+			bc.frame_input.pending_signature = true
+			return selection.pending_result, false
+		}
 		result = expand_macro_call(bc, callee_symbol, node)
 		f.node_types[node] = result
 		return result, false
 	} else if callee_info != nil && callee_info.is_polymorphic {
-		inst_sym, inst_ok := instantiate_poly_proc(bc, callee_symbol, node)
+		if bc.frame_input.computed_run && !computed && selection.phase != .Apply {
+			// A direct call needs the same effect-free signature check as a group member.
+			if probe_group_member(bc, callee_symbol, node, nil, &selection) == .Unresolved do return TYPE_INVALID, false
+		}
+		decision := &selection if inquiry_decision && selection.phase == .Apply else nil
+		inst_sym, inst_ok := instantiate_poly_proc(bc, callee_symbol, node, group = decision)
 		if !inst_ok do return TYPE_INVALID, false
 		inst_type := p.symbols[inst_sym].type_id
 		f.node_symbols[node] = inst_sym
@@ -250,7 +490,11 @@ check_procedure_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Nod
 				return TYPE_INVALID, false
 			}
 		}
-		if !bc.infer_call_result && !bind_call_args_checked(bc, node, callee_type) do return TYPE_INVALID, false
+		if (p.types[callee_type].kind == .Closure || target_sym >= LOCAL_SYMBOL_BASE || target_sym == 0) && closure_recording_call(bc) {
+			closure_defer_snapshot(bc, call.a, node, projection = CLOSURE_CALLEE_SNAPSHOT)
+		}
+		check_inputs := !bc.infer_call_result || initializer_operator_query(bc) != nil
+		if check_inputs && !bind_call_args_checked(bc, node, callee_type, target_sym) do return TYPE_INVALID, false
 		if p.types[callee_type].kind == .Closure {
 			f.node_symbols[node] = 0
 			called_sym = 0
@@ -269,19 +513,48 @@ check_procedure_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Nod
 		}
 		if result != TYPE_INVALID && !p.types[result].layout_done do ensure_type_layout(p, result)
 	}
+	if p.expression_probe != nil && result != TYPE_INVALID &&
+	bc.procedure_value_call != (Call_Target {file = bc.file_index, .node}) do inspect_ordered_call(bc, called_sym)
+	if p.expression_probe != nil && result != TYPE_INVALID && call_checks_body(bc) && f.ast.nodes[call.a].kind == .Expr_Proc_Lit &&
+	!check_probe_literal_body(bc, call.a, f.node_symbols[call.a]) do return TYPE_INVALID, false
 	check_call_effects(bc, node, call, called_sym, callee_type)
+	if result != TYPE_INVALID do closure_record_call(bc, node, called_sym)
 	return result, true
+}
+
+@(private)
+call_checks_body :: proc(bc: ^Body_Checker, selects_procedure := false) -> bool {
+	return !bc.infer_call_result && (!bc.unevaluated_operand || selects_procedure)
+}
+
+@(private = "file")
+check_probe_literal_body :: proc(bc: ^Body_Checker, literal, symbol: u32) -> bool {
+	p := bc.program
+	if symbol < p.expression_probe.entry.symbols || symbol >= p.symbol_count do return true
+	target := &p.symbols[symbol]
+	if target.kind != .Proc || target.file_index != bc.file_index || target.decl_node != literal ||
+	target.is_polymorphic || target.is_expand || target.removed do return true
+	// Argument inspection also disables flow, but its checked calls can be reused by the probe.
+	if bc.closure_dead {
+		scope := bc.argument_calls
+		if scope == nil || !scope.inspection do return true
+	}
+	check_single_proc_body(p, symbol)
+	return target.checked && !target.body_check_failed
 }
 
 @(private)
 check_call_effects :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, called_sym: u32, callee_type: Type_Id) {
 	p := bc.program
+	if bc.frame_input.reads.active do bc.frame_input.reads.runtime = true
 	if bc.unevaluated_operand {
 		if call.kind != .Expr_Call do _ = record_expression_flag(p, bc.file_index, node, .Unevaluated)
 		return
 	}
+	if call.kind == .Expr_Call do flow_call_defaults(bc, node, call.a)
+	direct         := called_sym > 0 && called_sym < p.symbol_count && p.symbols[called_sym].kind == .Proc
 	callee_is_pure := false
-	if called_sym > 0 && called_sym < p.symbol_count && p.symbols[called_sym].kind == .Proc {
+	if direct {
 		callee_is_pure = p.symbols[called_sym].is_pure
 	} else if callee_type != TYPE_INVALID && (p.types[callee_type].kind == .Proc || p.types[callee_type].kind == .Closure) {
 		callee_is_pure = p.types[callee_type].is_pure
@@ -289,7 +562,7 @@ check_call_effects :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 	if bc.in_pure_proc && !callee_is_pure {
 		program_error(p, bc.file_index, error_place_node(node), "#pure procedure cannot call non-#pure procedure", "E4172")
 	}
-	if bc.parallel_depth > 0 && !callee_is_pure {
+	if parallel_loop_active(bc) && !callee_is_pure {
 		program_error(p, bc.file_index, error_place_node(node), "for #parallel can only call #pure procedures", "E4173")
 	}
 	if bc.context_absent && bc.push_context_depth == 0 && bc.proc_symbol != 0 && callee_needs_context(p, called_sym, callee_type) {
@@ -297,17 +570,75 @@ check_call_effects :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 		program_error_named(p, bc.file_index, error_place_node(node), "", call_name(p, bc.file_index, node), " needs the context", "E4174")
 		program_note(p, .Help, "call it inside `push_context`, or after `context = value`")
 	} else if bc.push_context_depth == 0 && bc.proc_symbol != 0 {
-		if called_sym > 0 && called_sym < p.symbol_count {
+		if direct {
 			context_call_push(p, Context_Call_Edge {
 					caller_sym = bc.proc_symbol,
 					callee_sym = called_sym,
 					file_index = bc.file_index,
 					tok        = call.token,
 				})
-		} else if callee_type != TYPE_INVALID && (p.types[callee_type].kind == .Proc || p.types[callee_type].kind == .Closure) && abi_has_context(p, p.types[callee_type].abi_id) {
+		} else if callee_needs_context(p, called_sym, callee_type) {
 			p.symbols[bc.proc_symbol].calls_indirect_ctx = true
 		}
 	}
+}
+
+// Argument inspection resolves the signature before it applies the runtime operands.
+@(private = "file")
+flow_call_defaults :: proc(bc: ^Body_Checker, node, callee: u32) {
+	p := bc.program
+	if !flow_tracks_path(bc) || bc.infer_call_result || p.checking_probe || bc.hit_polymorphic_call || p.parallel_abort || p.table_full do return
+	signature := &p.types[type_unwrap_distinct(p, p.files[bc.file_index].node_types[callee])]
+	if (signature.kind != .Proc && signature.kind != .Closure) ||
+	signature.kind_data.procedure_returns.metadata & PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS == 0 do return
+	bc.flow.reachable = semantic_completion(p, bc.file_index, node, test = .Call_Defaults, write_flow = &bc.flow).normal
+}
+
+// A constant or a type can consume the call before the ordinary expression check.
+@(private)
+check_builtin_arguments :: proc(p: ^Program, file: File_Id, node, operation: u32) -> bool {
+	source := p.files[file]
+	call   := &source.ast.nodes[node]
+	token  := call.token if call.kind == .Type_Named else source.ast.nodes[call.a].token
+	count  := 0
+
+	for argument := call.b; argument != parser.NO_NODE; argument = source.ast.nodes[argument].next {
+		if !check_argument_without_spread(p, file, argument) do return false
+		if source.ast.nodes[argument].kind == .Field_Init {
+			program_error_named(p, file, source.ast.nodes[argument].token, "", node_tok_text(p, file, token), " takes no named argument", "E4134")
+			return false
+		}
+		count += 1
+	}
+
+	if least, most, takes, counted := builtin_argument_count(operation); counted {
+		if count < least || (most >= 0 && count > most) {
+			program_error_named(p, file, error_place_node(node), "", node_tok_text(p, file, token), takes, "E4135")
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+check_feature_argument :: proc(bc: ^Body_Checker, argument: u32) -> bool {
+	p      := bc.program
+	errors := p.error_count
+	cycles := p.cycle_count
+	outer  := bc.frame_input.reads
+	bc.frame_input.reads = {.errors, active = true}
+	defer bc.frame_input.reads = outer
+	type := check_expr(bc, argument, TYPE_STRING)
+	if type == TYPE_INVALID || projection_interrupted(p, errors, cycles) || declaration_type_blocked(p) || p.parallel_abort || p.table_full do return false
+	valid := type_is_string(p, type)
+	if valid && constant_read_deferred(bc) {
+		if outer.active do outer.deferred = true
+	} else if valid {
+		_, valid = eval_feature_query(p, bc.file_index, argument)
+		if projection_interrupted(p, errors, cycles) || declaration_type_blocked(p) || p.parallel_abort || p.table_full do return false
+	}
+	if !valid do program_error(p, bc.file_index, error_place_node(argument), "has_target_feature requires a constant string", "E6123")
+	return valid
 }
 
 check_builtin_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, callee: ^parser.Ast_Node, expected: Type_Id, callee_symbol: u32, callee_type: Type_Id) -> (Type_Id, bool) {
@@ -317,32 +648,24 @@ check_builtin_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 	// The callee keeps the intrinsic that its name gives, so each check of the call reads the form again;
 	// the call holds the operation, which the later stages read.
 	form      := callee_symbol - BUILTIN_SYMBOL_BASE
-	operation := form
-	// The tests of integers keep the other builtins out of the switches: each call of a builtin went through
-	// them, 0.04% of a check of `src/driver` (2026-12-10).
-	if form >= BUILTIN_ATOMIC_LOAD_EXPLICIT && form <= BUILTIN_ATOMIC_CAS_WEAK_EXPLICIT do operation = atomic_operation(form)
+	operation := builtin_operation(form)
 
-	// A builtin takes its arguments by position: `len(value = text)` passed the check, and the lowering
-	// stopped (found by `formulatool fuzz` in a mutant).
-	for argument := call.b; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
-		if f.ast.nodes[argument].kind != .Field_Init do continue
-		program_error_named(p, bc.file_index, f.ast.nodes[argument].token, "", node_tok_text(p, bc.file_index, callee.token), " takes no named argument", "E4134")
-		return TYPE_INVALID, false
-	}
-
-	if least, most, takes, counted := builtin_argument_count(operation); counted {
-		count := 0
-
-		for argument := call.b; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next do count += 1
-
-		if count < least || (most >= 0 && count > most) {
-			program_error_named(p, bc.file_index, error_place_node(node), "", node_tok_text(p, bc.file_index, callee.token), takes, "E4135")
-			return TYPE_INVALID, false
-		}
-	}
+	if !check_builtin_arguments(p, bc.file_index, node, operation) do return TYPE_INVALID, false
 	if form == BUILTIN_PANIC_CONTEXTLESS do operation = BUILTIN_TRAP
 	f.node_symbols[node] = BUILTIN_SYMBOL_BASE + operation
-	if operation == BUILTIN_ATOMIC_NAND || (operation >= BUILTIN_ATOMIC_LOAD && operation <= BUILTIN_ATOMIC_CAS) {
+	atomic_access       := operation == BUILTIN_ATOMIC_NAND || (operation >= BUILTIN_ATOMIC_LOAD && operation <= BUILTIN_ATOMIC_CAS)
+	// These calls read state that is not in their arguments.
+	if bc.frame_input.reads.active {
+		switch operation {
+		case BUILTIN_READ_CYCLE_COUNTER, BUILTIN_X86_RDRAND, BUILTIN_X86_RDSEED, BUILTIN_X86_XGETBV, BUILTIN_X86_CPUID,
+			BUILTIN_VOLATILE_LOAD, BUILTIN_UNALIGNED_LOAD, BUILTIN_WASM_MEMORY_SIZE, BUILTIN_WASM_MEMORY_GROW,
+			BUILTIN_WASM_ATOMIC_NOTIFY, BUILTIN_WASM_ATOMIC_WAIT:
+			bc.frame_input.reads.runtime = true
+		case:
+			if atomic_access do bc.frame_input.reads.runtime = true
+		}
+	}
+	if atomic_access {
 		if operation != form || callee_type == TYPE_VOID || p.types[callee_type].kind != .Atomic {
 			if !check_atomic_form(bc, node, form) do return TYPE_INVALID, false
 		}
@@ -399,6 +722,7 @@ check_builtin_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 			return TYPE_INVALID, false
 		}
 		if at != TYPE_INVALID {
+			if p.types[type_unwrap_distinct(p, at)].kind == .Array do flow_expose_place(bc, call.b)
 			if p.types[at].kind == .String {
 				result = type_pointer(p, TYPE_U8, true)
 			} else if p.types[at].kind == .Slice || p.types[at].kind == .Rel_Slice || p.types[at].kind == .Array {
@@ -434,8 +758,9 @@ check_builtin_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 			result = TYPE_UNTYPED_INT
 		}
 	} else if operation == BUILTIN_TYPE_PROC_PARAM_TYPE || operation == BUILTIN_TYPE_ELEM_TYPE {
-		res_t := resolve_type_node(p, bc.file_index, node)
-		if call.b != parser.NO_NODE do f.node_types[call.b] = res_t
+		res_t := resolve_intrinsic_type(p, bc.file_index, node, operation)
+		if res_t == TYPE_INVALID do return TYPE_INVALID, false
+		f.node_types[call.b] = res_t
 		result = TYPE_TYPEID
 	} else if operation == BUILTIN_SIZE_OF || operation == BUILTIN_ALIGN_OF {
 		tid := resolve_sizeof_target_type(p, bc.file_index, call.b, bc)
@@ -451,12 +776,22 @@ check_builtin_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 	} else if operation == BUILTIN_ASSERT || operation == BUILTIN_PANIC || form == BUILTIN_PANIC_CONTEXTLESS {
 		name    := node_tok_text(p, bc.file_index, callee.token)
 		message := call.b
+		assertion: Normal_Completion
+		track_assertion := false
 		if operation == BUILTIN_ASSERT {
-			if condition_type := check_expr(bc, call.b, TYPE_INVALID); condition_type != TYPE_BOOL {
+			if condition_type := check_expr(bc, call.b, TYPE_INVALID); !type_is_boolean(p, condition_type) {
 				condition_check(bc, name, call.b, condition_type)
+			} else if flow_tracks_path(bc) && !bc.infer_call_result && !p.checking_probe &&
+			!bc.hit_polymorphic_call && !p.parallel_abort && !p.table_full {
+				assertion       = semantic_completion(p, bc.file_index, call.b, test = .Condition, write_flow = &bc.flow)
+				track_assertion = bc.flow.on
 			}
 			message = f.ast.nodes[call.b].next
 		}
+		journal        := bc.flow.journal.count
+		failure_branch := track_assertion && assertion.normal && assertion.truth == .Unknown && message != parser.NO_NODE
+		if failure_branch do bc.flow.nesting += 1
+		if track_assertion do bc.flow.reachable = assertion.normal && assertion.truth != .True
 		if message != parser.NO_NODE {
 			// A bare trap does not evaluate its message, and the handler reads a string when there is a report.
 			previous := bc.unevaluated_operand
@@ -467,6 +802,12 @@ check_builtin_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 				program_error_named_typed(p, bc.file_index, error_place_node(message), name, " takes a string message, not ", message_type, "E4195")
 			}
 		}
+		// Reads on failure still count. Only the state after the condition can reach success.
+		if failure_branch {
+			if bc.flow.on do flow_undo(bc, journal)
+			bc.flow.nesting -= 1
+		}
+		if track_assertion do bc.flow.reachable = assertion.normal && assertion.truth != .False
 		result = TYPE_VOID
 	} else if operation == BUILTIN_COPY {
 		return check_builtin_copy(bc, call)
@@ -529,8 +870,9 @@ check_builtin_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 		}
 		result = TYPE_INT
 	} else if operation == BUILTIN_CARD {
-		at := check_expr(bc, call.b, TYPE_INVALID)
-		if at != TYPE_INVALID && p.types[at].kind != .Bit_Set {
+		set := check_expr(bc, call.b, TYPE_INVALID)
+		if set == TYPE_INVALID do return TYPE_INVALID, false
+		if p.types[set].kind != .Bit_Set {
 			program_error(p, bc.file_index, error_place_node(node), "card() requires a bit_set argument", "E4147")
 			return TYPE_INVALID, false
 		}
@@ -604,7 +946,7 @@ check_builtin_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 		if at == TYPE_INVALID do return TYPE_INVALID, false
 		if at == TYPE_UNTYPED_INT {
 			at = expected if (expected != TYPE_INVALID && type_is_integer(p, expected) && expected != TYPE_UNTYPED_INT) else TYPE_INT
-			_  = check_expr(bc, a1, at)
+			_  = convert_operator_operand(bc, a1, at)
 		}
 		if !type_is_integer(p, at) {
 			program_error(p, bc.file_index, f.ast.nodes[a1].token, "bit intrinsic requires an integer argument", "E4153")
@@ -621,7 +963,7 @@ check_builtin_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 		if at == TYPE_INVALID do return TYPE_INVALID, false
 		if at == TYPE_UNTYPED_FLOAT || at == TYPE_UNTYPED_INT {
 			at = expected if (expected != TYPE_INVALID && type_is_float(p, expected) && expected != TYPE_UNTYPED_FLOAT) else TYPE_F64
-			_  = check_expr(bc, a1, at)
+			_  = convert_operator_operand(bc, a1, at)
 		}
 		if !type_is_float(p, at) {
 			program_error(p, bc.file_index, f.ast.nodes[a1].token, "sqrt requires a floating-point argument", "E4154")
@@ -661,7 +1003,7 @@ check_builtin_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 		if a3 != parser.NO_NODE do _ = check_expr(bc, a3, p.types[t1].element_type)
 		result = t1
 	} else if operation == BUILTIN_HAS_TARGET_FEATURE {
-		if call.b != parser.NO_NODE do _ = check_expr(bc, call.b, TYPE_STRING)
+		if !check_feature_argument(bc, call.b) do return TYPE_INVALID, false
 		result = TYPE_BOOL
 	} else if operation == BUILTIN_OVERFLOW_ADD || operation == BUILTIN_OVERFLOW_SUB || operation == BUILTIN_OVERFLOW_MUL {
 		return check_builtin_overflow(bc, node, call)
@@ -837,8 +1179,8 @@ check_builtin_overflow :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_N
 		return TYPE_INVALID, false
 	}
 	if val_t != TYPE_INVALID {
-		_ = check_expr(bc, a1, val_t)
-		_ = check_expr(bc, a2, val_t)
+		if t1 != val_t do _ = convert_operator_operand(bc, a1, val_t)
+		if t2 != val_t do _ = convert_operator_operand(bc, a2, val_t)
 	}
 	return type_pair_tuple(p, val_t, TYPE_BOOL), true
 }
@@ -932,6 +1274,8 @@ check_builtin_copy :: proc(bc: ^Body_Checker, call: ^parser.Ast_Node) -> (Type_I
 		}
 		if !ok_copy {
 			program_error(p, bc.file_index, f.ast.nodes[a2].token, "copy takes a source slice of the elements of the destination", "E4144")
+		} else {
+			check_parallel_lhs_write(bc, a1, elements = true)
 		}
 	}
 	return TYPE_INT, true
@@ -941,12 +1285,9 @@ check_builtin_len :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, 
 	p      := bc.program
 	f      := p.files[bc.file_index]
 	result := TYPE_INVALID
-	if call.b == parser.NO_NODE || f.ast.nodes[call.b].next != parser.NO_NODE {
-		program_error(p, bc.file_index, error_place_node(node), "len() requires exactly 1 argument", "E4135")
-		return TYPE_INVALID, false
-	}
-	an := &f.ast.nodes[call.b]
+	an     := &f.ast.nodes[call.b]
 	previous_input := bc.frame_input
+	value_read     := begin_ordered_value_read(bc)
 	is_const_len   := false
 	valid\  _len   := false
 	if an.kind == .Type_Array || an.kind == .Type_Simd {
@@ -960,8 +1301,17 @@ check_builtin_len :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, 
 			valid_len    = true
 		}
 	} else if an.kind == .Expr_Ident {
-		pbt, is_pb := lookup_poly_binding(p, node_tok_text(p, bc.file_index, an.token))
-		if is_pb {
+		name      := node_tok_text(p, bc.file_index, an.token)
+		reference := local_reference(p, bc, name)
+		poly_type := local_reference_names_type(p, reference)
+		if poly_type && bc.using_count != 0 {
+			_, _, _, promoted := body_using_field(bc, name, type_only = true)
+			if p.table_full || p.parallel_abort do return TYPE_INVALID, false
+			poly_type = !promoted
+		}
+		if poly_type {
+			pbt := read_local_query_type(p, bc, bc.file_index, call.b, reference)
+			if pbt == TYPE_INVALID do return TYPE_INVALID, false
 			pbt_u := type_unwrap_distinct(p, pbt)
 			ensure_type_layout(p, pbt_u)
 			if p.types[pbt_u].kind == .Enum || p.types[pbt_u].kind == .Array || p.types[pbt_u].kind == .Simd {
@@ -1029,6 +1379,12 @@ check_builtin_len :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, 
 		} else if uk == .Cstring {
 			valid_len = true
 		}
+		// A signature can supply the length without binding the procedure call.
+		// Keep its type so the folder does not need to reopen the operand's scope.
+		if bc.constant_check == .Computed_Element && is_const_len && f.node_types[call.b] == TYPE_INVALID &&
+		fixed_length_array_type(p, at) != TYPE_INVALID {
+			f.node_types[call.b] = at
+		}
 	}
 	if !valid_len {
 		program_error(p, bc.file_index, an.token, "len() requires a string, cstring, slice, array, #simd, or enum/array/#simd type", "E4136")
@@ -1037,6 +1393,7 @@ check_builtin_len :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, 
 	if is_const_len {
 		// A fixed length depends only on the type of the operand.
 		bc.frame_input = previous_input
+		discard_ordered_value_read(value_read)
 		if expected != TYPE_INVALID && type_is_integer(p, expected) && p.types[type_unwrap_distinct(p, expected)].size <= 8 {
 			result = expected
 		} else {
@@ -1059,7 +1416,9 @@ check_fixed_length_operand :: proc(p: ^Program, file: File_Id, node: u32, body: 
 		if fixed_length_array_type(p, actual) == TYPE_INVALID do restore_probe_annotations(source, &saved, keep_comptime)
 		else do collections.stack_release(&saved)
 	}
-	if !probe_annotations_ready(p, file, node, source.ast.nodes[node].token, &saved, keep_comptime) do return TYPE_INVALID
+	// The layout check can already have executed a local procedure to compute the length.
+	if !probe_annotations_ready(p, file, node, source.ast.nodes[node].token, &saved, keep_comptime,
+		ordered = source.ast.nodes[node].kind == .Expr_Block) do return TYPE_INVALID
 	if body == nil || body.file_index != file {
 		actual = check_module_operand(p, file, node, unevaluated = true, length_operand = true)
 	} else {
@@ -1146,8 +1505,8 @@ check_ordered_call :: proc(bc: ^Body_Checker, name: string, first: u32, expected
 	if result != TYPE_INVALID && result != TYPE_UNTYPED_INT {
 		for node := first; node != parser.NO_NODE; node = file.ast.nodes[node].next {
 			operand := file.node_types[node]
-			if operand == TYPE_UNTYPED_INT || operand == TYPE_UNTYPED_FLOAT {
-				_ = check_expr(bc, node, result)
+			if operand != result && (operand == TYPE_UNTYPED_INT || operand == TYPE_UNTYPED_FLOAT) {
+				_ = convert_operator_operand(bc, node, result)
 			}
 		}
 	}
@@ -1185,7 +1544,7 @@ check_builtin_simd_binary :: proc(bc: ^Body_Checker, node: u32, call: ^parser.As
 			program_error(p, bc.file_index, error_place_node(node), "SIMD binary intrinsic requires two matching #simd vectors", "E4156")
 			return TYPE_INVALID, false
 		}
-		_ = check_expr(bc, a2, et)
+		if t2 != et do _ = convert_operator_operand(bc, a2, et)
 	}
 	if operation == BUILTIN_SIMD_LANES_EQ || operation == BUILTIN_SIMD_LANES_CMP {
 		result = simd_mask_vector_type(p, t1)
