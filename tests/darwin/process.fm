@@ -1,6 +1,9 @@
 #module darwin_process
 
+#import "base:target"
 #import "std:os"
+#import "std:sys/darwin"
+#import "std:sys/linux"
 #import "std:testing"
 #import "std:temporal"
 #import "std:text/strconv"
@@ -9,6 +12,8 @@
 CHILD_STATUS :: 23
 // Decimal numbers passed to child commands fit easily in this stack buffer.
 NUMBER_BUFFER_BYTES :: 16
+// Bound each wait even on a busy test host.
+GROUP_WAIT_LIMIT :: 5 * temporal.Second
 
 // A cross-built executable can also exercise the driver's launch pattern without a native test runner.
 main :: proc() -> int {
@@ -65,10 +70,24 @@ test_drain_both_pipes :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(output.stderr_bytes), total_bytes)
 }
 
+expect_group_closed :: proc(t: ^testing.T, child: ^os.Process) {
+	identifier := child.pid
+	testing.expect_value(t, os.process_close(child), os.Error.None)
+	// A second close must not hide a failure to reap the leader on the first close.
+	#if target.OS == .Darwin {
+		result := darwin.waitpid(identifier, nil, darwin.WNOHANG)
+		reason := darwin.__error()^
+		testing.expect_value(t, result, i32(-1))
+		testing.expect_value(t, reason, darwin.ECHILD)
+	} else #if target.OS == .Linux {
+		testing.expect_value(t, linux.process_wait(identifier, nil, linux.WNOHANG), -i64(linux.Errno.ECHILD))
+	}
+	testing.expect_value(t, os.process_close(child), os.Error.None)
+}
+
 @(test)
 test_wait_and_kill_group :: proc(t: ^testing.T) {
 	poll_timeout :: temporal.Millisecond
-	kill_wait_limit :: 5 * temporal.Second
 	// Shell convention reports a signal exit as 128 plus SIGKILL (9).
 	killed_status :: 128 + 9
 	reader, writer, pipe_error := os.pipe()
@@ -85,14 +104,71 @@ test_wait_and_kill_group :: proc(t: ^testing.T) {
 	_, timeout_error := os.process_wait(&child, poll_timeout)
 	testing.expect_value(t, timeout_error, os.Error.Timeout)
 	if !testing.expect_value(t, os.process_kill(&child), os.Error.None) do return
-	final, wait_error := os.process_wait(&child, kill_wait_limit)
+	final, wait_error := os.process_wait(&child, GROUP_WAIT_LIMIT)
 	if !testing.expect_value(t, wait_error, os.Error.None) do return
 	testing.expect_value(t, final.exit_code, killed_status)
 	cached, cached_error := os.process_wait(&child, 0)
 	testing.expect_value(t, cached_error, os.Error.None)
 	testing.expect_value(t, cached.exit_code, killed_status)
-	testing.expect_value(t, os.process_close(&child), os.Error.None)
-	testing.expect_value(t, os.process_close(&child), os.Error.None)
+	expect_group_closed(t, &child)
+}
+
+@(test)
+test_kill_after_group_exit :: proc(t: ^testing.T) {
+	command    := [3]string {"/bin/sh", "-c", "exit 0"}
+	child, err := os.process_start(os.Process_Desc {command = command[:], kill_tree = true})
+	if !testing.expect_value(t, err, os.Error.None) do return
+	defer _ = os.process_close(&child)
+	state, wait_error := os.process_wait(&child, GROUP_WAIT_LIMIT)
+	if !testing.expect_value(t, wait_error, os.Error.None) do return
+	testing.expect_value(t, state.exit_code, 0)
+	testing.expect_value(t, os.process_kill(&child), os.Error.None)
+	testing.expect_value(t, os.process_kill(&child), os.Error.None)
+	expect_group_closed(t, &child)
+}
+
+// The descendant never writes. Its output pipe becomes readable only at EOF.
+pipe_ready :: proc(reader: os.File, timeout: temporal.Duration) -> int {
+	milliseconds := i32(timeout / temporal.Millisecond)
+	#if target.OS == .Darwin {
+		pipes := [1]darwin.Poll_Descriptor {{descriptor = reader.descriptor, events = darwin.POLLIN}}
+		return int(darwin.poll(raw_data(pipes[:]), u32(len(pipes)), milliseconds))
+	} else #if target.OS == .Linux {
+		pipes      := [1]linux.Poll_Fd {{fd = reader.descriptor, events = {.In}}}
+		count, err := linux.poll(pipes[:], milliseconds)
+		if err != .NONE do return -1
+		return count
+	}
+	return -1
+}
+
+@(test)
+test_kill_descendant_after_leader_exit :: proc(t: ^testing.T) {
+	input, release, input_error := os.pipe()
+	if !testing.expect_value(t, input_error, os.Error.None) do return
+	defer _ = os.close(input)
+	// EOF releases the descendant even if group termination fails.
+	defer _ = os.close(release)
+	output, writer, output_error := os.pipe()
+	if !testing.expect_value(t, output_error, os.Error.None) do return
+	defer _ = os.close(output)
+	// Save stdin on the first descriptor above stderr before the shell redirects background stdin to /dev/null.
+	command    := [3]string {"/bin/sh", "-c", "exec 3<&0; read line <&3 & exit 0"}
+	child, err := os.process_start(os.Process_Desc {command = command[:], stdin = input, stdout = writer, kill_tree = true})
+	_ = os.close(writer)
+	if !testing.expect_value(t, err, os.Error.None) do return
+	defer _ = os.process_close(&child)
+	state, wait_error := os.process_wait(&child, GROUP_WAIT_LIMIT)
+	if !testing.expect_value(t, wait_error, os.Error.None) do return
+	testing.expect_value(t, state.exit_code, 0)
+	testing.expect_value(t, pipe_ready(output, 0), 0)
+	testing.expect_value(t, os.process_kill(&child), os.Error.None)
+	if testing.expect_value(t, pipe_ready(output, GROUP_WAIT_LIMIT), 1) {
+		probe: [1]u8
+		_, read_error := os.read(output, probe[:])
+		testing.expect_value(t, read_error, os.Error.EOF)
+	}
+	expect_group_closed(t, &child)
 }
 
 @(test)

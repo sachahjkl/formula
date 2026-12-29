@@ -91,6 +91,12 @@ Run temporary executables through `std:os` so they inherit the process environme
 Use `std:format` to print a procedure result. This keeps system calls and number formatting out of the generated harness.
 On Darwin, output from the formatter and the failure handler must work before the caller installs a context or an allocator.
 
+For `kill_tree`, keep the group leader waitable until close. Its identifier must stay reserved while descendants can receive a signal.
+An exited leader does not imply an empty group. Always signal the group before reaping the leader.
+XNU's [killpg1](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sig.c) skips zombies and reports `EPERM` when no member accepts the signal.
+Treat this as success only after confirming that the exited leader is the sole member.
+On a real signal error, report the error and still arrange to reap the direct child. Close consumes the handle in both cases.
+
 Compile the existing `quad.bento` entry points to AIR libraries. Load the libraries through Metal without a shader compiler on the user's Mac.
 Use the GPU of the main display when available. On a headless Mac request the default Metal device.
 This keeps the [required CoreGraphics dependency](https://developer.apple.com/documentation/metal/mtlcreatesystemdefaultdevice()) in command line programs.
