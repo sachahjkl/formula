@@ -40,6 +40,8 @@ echo $?
 ./formula test tests/darwin/mount_darwin.fm --cache never
 ./formula test tests/darwin/publication_darwin.fm --cache never
 ./formula test tests/darwin/signals_darwin.fm --cache never
+./formula test tests/os_pipe.fm --cache never
+./formula test tests/stdlib_ssh_destination.fm --cache never
 ./formula test tests/darwin_syscall.fm --cache never
 ./formula test tests/x11_protocol.fm --cache never
 ./formula test tests/sync_wait_contract.fm --cache never
@@ -51,6 +53,8 @@ The metadata tests query the test program and its child. The mount tests read `/
 The publication test renames an open directory and checks where new files appear.
 It also checks that an exclusive rename preserves an existing file.
 The signal tests check that a protected pipe writer reports `EPIPE` and preserves the process signal handler.
+The pipe tests read buffered data before and after the writer closes.
+The SSH tests parse destinations without opening a connection.
 The compiler rejects direct calls and aliases of `base:intrinsics.syscall` on Darwin with `E4197`.
 Use `std:sys/posix` or `std:sys/darwin` for system calls.
 The X11 tests check protocol fields without connecting to a display.

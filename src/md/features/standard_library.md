@@ -66,6 +66,8 @@ A signal that interrupts a bounded wait does not extend its deadline.
 
 `std:os.pipe_read_available` lets a worker drain a child pipe while the child can still write.
 Query the buffered byte count before one bounded read. This preserves the pipe mode for inherited handles.
+Keep the ioctl requests in the system bindings. Linux and Darwin use different numbers for `FIONREAD`.
+On Apple Silicon the output pointer is a variadic argument, so an object check alone cannot verify the call.
 Only one reader can use the pipe because a second reader can consume the bytes between those calls.
 An empty pipe gives no portable proof of EOF. Report zero even when Windows detects a closed writer.
 Use `os.read` to observe EOF once all writers have closed.
