@@ -6,6 +6,10 @@ Provide a clean-room, zero-C-dependency SSHv2 client in Formula's standard libra
 
 ## Decisions
 
+- **Destination syntax precedes configuration.** Keep the original alias and leave omitted users and ports unset so callers can apply host settings.
+  Only an SSH URL can specify a port. In a bare destination, colons belong to an IPv6 literal.
+  Borrow both names from the input. Reject percent escapes so decoding cannot introduce a second interpretation of the separators.
+
 - **Modern-only cryptography.** Only `curve25519-sha256` (RFC 8731) for key exchange, `ssh-ed25519` (RFC 8709) for host keys and user public keys, and AEAD ciphers (`chacha20-poly1305@openssh.com` preferred, `aes128-gcm@openssh.com` RFC 5647 fallback). Legacy CBC, CTR+EtM, SHA-1, RSA, and DSA are refused.
 - **Strict KEX (`kex-strict-c-v00@openssh.com`).** Prevents CVE-2023-48795 (Terrapin) by rejecting unexpected packets before `SSH_MSG_NEWKEYS` and resetting both sequence numbers to 0 at `NEWKEYS`.
 - **Two-layer separation.** `wire.fm` and `keys.fm` import zero OS modules so every RFC 4251/4253/4252/4254 encoder, decoder, cipher, key parser, and `known_hosts` matcher can be unit-tested and fuzzed deterministically without sockets.
