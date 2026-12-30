@@ -1,0 +1,165 @@
+#module os
+
+#import "std:bytes"
+#import "std:memory"
+#import "std:strings"
+#import "std:sys/darwin"
+#import "std:temporal"
+
+@(private = "file")
+libproc_error :: proc "contextless" (reason: i32) -> Error {
+	// Each successful query for all processes includes the caller.
+	return .IO_Error if reason == 0 else darwin_error(reason)
+}
+
+@(private)
+@(contract = "blocking")
+platform_process_list :: proc(allocator: Allocator, location: Source_Place) -> ([]int, Error) {
+	// Four reads allow three doublings when the process table grows. Cap scratch space at 4 MiB.
+	MAXIMUM_BUFFER_BYTES :: 4 * 1024 * 1024
+	MAXIMUM_READS :: 4
+	identifier_bytes :: size_of(i32)
+	scratch_allocator := heap_allocator()
+
+	darwin.__error()^ = 0
+	estimated_bytes  := int(darwin.proc_listpids(darwin.PROC_ALL_PIDS, 0, nil, 0))
+	if estimated_bytes == 0 do return nil, libproc_error(darwin.__error()^)
+	if estimated_bytes < 0 || estimated_bytes > MAXIMUM_BUFFER_BYTES || estimated_bytes % identifier_bytes != 0 {
+		return nil, .IO_Error
+	}
+
+	capacity := estimated_bytes
+
+	for _ in 0..<MAXIMUM_READS {
+		scratch, allocation_error := memory.make_slice_non_zeroed(i32, capacity / identifier_bytes, scratch_allocator, location)
+		if allocation_error != .None do return nil, .Out_Of_Memory
+		defer memory.free_slice(scratch, scratch_allocator, location)
+
+		darwin.__error()^ = 0
+		written := int(darwin.proc_listpids(darwin.PROC_ALL_PIDS, 0, raw_data(scratch), i32(capacity)))
+		if written == 0 do return nil, libproc_error(darwin.__error()^)
+		if written < 0 || written > capacity || written % identifier_bytes != 0 do return nil, .IO_Error
+		if written == capacity {
+			if capacity == MAXIMUM_BUFFER_BYTES do return nil, .IO_Error
+			capacity = min(capacity * 2, MAXIMUM_BUFFER_BYTES)
+			continue
+		}
+
+		identifiers := scratch[:written / identifier_bytes]
+		count       := 0
+
+		for identifier in identifiers {
+			if identifier > 0 do count += 1
+		}
+
+		if count == 0 do return nil, .IO_Error
+
+		result, result_error := memory.make_slice_non_zeroed(int, count, allocator, location)
+		if result_error != .None do return nil, .Out_Of_Memory
+		index := 0
+
+		for identifier in identifiers {
+			if identifier <= 0 do continue
+			result[index] = int(identifier)
+			index        += 1
+		}
+
+		return result, .None
+	}
+
+	return nil, .IO_Error
+}
+
+@(private = "file")
+@(contract = "blocking")
+process_bsd_info :: proc(identifier: i32, record: ^darwin.Process_Bsd_Info) -> Error {
+	// A nonzero argument asks XNU to look for zombies as well.
+	live_process_only :: u64(0)
+	darwin.__error()^ = 0
+	written := darwin.proc_pidinfo(identifier, darwin.PROC_PIDTBSDINFO, live_process_only, record, size_of(darwin.Process_Bsd_Info))
+	if written == 0 do return libproc_error(darwin.__error()^)
+	if written != size_of(darwin.Process_Bsd_Info) do return .IO_Error
+	if record.pbi_pid != u32(identifier) do return .Not_Found
+	microseconds_per_second :: u64(temporal.Second / temporal.Microsecond)
+	if record.pbi_start_tvsec == 0 || record.pbi_start_tvusec >= microseconds_per_second do return .IO_Error
+	return .None
+}
+
+@(private)
+@(contract = "blocking")
+platform_process_info_by_pid :: proc(process_id: int, selection: Process_Info_Fields, allocator: Allocator, location: Source_Place) -> (Process_Info, Error) {
+	if process_id > int(max(i32)) do return {}, .Invalid_Argument
+	identifier := i32(process_id)
+	original: darwin.Process_Bsd_Info
+	if failure := process_bsd_info(identifier, &original); failure != .None do return {}, failure
+
+	info := Process_Info {pid = process_id}
+	if .PPID in selection && original.pbi_ppid > 0 && original.pbi_ppid <= u32(max(i32)) {
+		info.ppid    = int(original.pbi_ppid)
+		info.fields += {.PPID}
+	}
+	if .Priority in selection {
+		info.priority = int(original.pbi_nice)
+		info.fields  += {.Priority}
+	}
+
+	executable_buffer: [darwin.PROC_PIDPATHINFO_MAXSIZE]u8
+	directories: darwin.Process_Vnode_Path_Info
+	executable, working_directory: string
+	if .Executable_Path in selection {
+		darwin.__error()^ = 0
+		length := int(darwin.proc_pidpath(identifier, &executable_buffer, u32(len(executable_buffer))))
+		if length == 0 && darwin.__error()^ == darwin.ENOMEM do return {}, .Out_Of_Memory
+		if length > 0 && length < len(executable_buffer) {
+			path := bytes.cstring_at(executable_buffer[:length + 1], 0) or_else ""
+			if len(path) == length && path[0] == '/' do executable = path
+		}
+	}
+	if .Working_Dir in selection {
+		darwin.__error()^ = 0
+		written := darwin.proc_pidinfo(identifier, darwin.PROC_PIDVNODEPATHINFO, 0, &directories, size_of(darwin.Process_Vnode_Path_Info))
+		if written == 0 && darwin.__error()^ == darwin.ENOMEM do return {}, .Out_Of_Memory
+		if written == size_of(darwin.Process_Vnode_Path_Info) {
+			directory := &directories.pvi_cdir
+			name      := memory.slice_to_bytes(directory.vip_path[:])
+			path      := bytes.cstring_at(name, 0) or_else ""
+			if len(path) > 0 && path[0] == '/' && directory.vip_vi.vi_stat.vst_ino != 0 {
+				// XNU can return an absolute suffix on path overflow. Check the directory it names.
+				status: darwin.File_Status
+				result := darwin.stat(cstring(raw_data(name)), &status)
+				if result != 0 && darwin.__error()^ == darwin.ENOMEM do return {}, .Out_Of_Memory
+				if result == 0 &&
+				u32(status.st_dev) == directory.vip_vi.vi_stat.vst_dev &&
+				status.st_ino == directory.vip_vi.vi_stat.vst_ino && darwin.S_ISDIR(status.st_mode) {
+					working_directory = path
+				}
+			}
+		}
+	}
+
+	if .Executable_Path in selection || .Working_Dir in selection {
+		// A failed path lookup can mean the process exited between queries.
+		current: darwin.Process_Bsd_Info
+		if failure := process_bsd_info(identifier, &current); failure != .None do return {}, failure
+		if current.pbi_start_tvsec != original.pbi_start_tvsec || current.pbi_start_tvusec != original.pbi_start_tvusec {
+			return {}, .Not_Found
+		}
+	}
+
+	if len(executable) > 0 {
+		owned, allocation_error := strings.clone(executable, allocator, location)
+		if allocation_error != .None do return {}, .Out_Of_Memory
+		info.executable_path = owned
+		info.fields         += {.Executable_Path}
+	}
+	if len(working_directory) > 0 {
+		owned, allocation_error := strings.clone(working_directory, allocator, location)
+		if allocation_error != .None {
+			process_info_destroy(info, allocator, location)
+			return {}, .Out_Of_Memory
+		}
+		info.working_dir = owned
+		info.fields     += {.Working_Dir}
+	}
+	return info, .None
+}

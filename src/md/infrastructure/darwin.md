@@ -177,6 +177,15 @@ Plume also checks that a second hard link prevents replacement and that an expli
 Successful `fdopendir` transfers the descriptor to the stream. Close it with `closedir`. On failure the caller still owns it.
 See the [XNU headers](https://github.com/apple-oss-distributions/xnu/tree/main/bsd/sys) and the [libc directory interface](https://github.com/apple-oss-distributions/Libc/blob/main/include/dirent.h).
 
+Trame and Classeur need volume flags and mount points. Keep the public `statfs` record in `std:sys/darwin`.
+Use the [Ventura 64-bit inode layout](https://github.com/apple-oss-distributions/xnu/blob/xnu-8792.41.9/bsd/sys/mount.h) and the unsuffixed libSystem symbols on arm64.
+`statfs` looks up one path. `fstatfs` checks the open directory that the watcher owns, even after a rename.
+`getfsstat` takes a signed byte capacity and returns a record count.
+A null buffer counts mounts. A non-null buffer returns at most the number of whole records that fit.
+The mount table can change between calls. The caller owns buffer sizing and retry decisions.
+Use `MNT_NOWAIT` alone to list cached records without refreshing mounted filesystems.
+Keep volume selection and access policy outside the bindings.
+
 Timed waits use `__ulock_wait2`. macOS 13 lacks `os_sync_wait_on_address`.
 With `ULF_NO_ERRNO`, [XNU](https://github.com/apple-oss-distributions/xnu/blob/xnu-8792.81.2/bsd/kern/sys_ulock.c) returns a waiter count on success and a negative errno on failure.
 Like [libplatform](https://github.com/apple-oss-distributions/libplatform/blob/main/src/os/lock.c) and [libpthread](https://github.com/apple-oss-distributions/libpthread/blob/main/src/pthread_cond.c), treat interrupts and copy-in faults as transient.
@@ -202,6 +211,24 @@ Accept `EPERM` only if a complete list includes the reserved leader and every lo
 An incomplete list or any other lookup result leaves the permission error intact.
 Test this with two children in one group. Hold both exit statuses until the group closes, independent of launchd's schedule.
 On a real signal error, report the error and still arrange to reap the direct child. Close consumes the handle in both cases.
+
+Inspecteur needs parent IDs for the process tree, nice values for scheduling and paths for the Properties view.
+Keep the public libproc records in `std:sys/darwin`. Image lookup and directory lookup share the same vnode record.
+Darwin uses signed `char` arrays. Interpret their storage as bytes before reading a path, including non-ASCII names.
+Treat `proc_listpids` results as byte counts. Retry a full buffer with a larger one, with a fixed retry limit.
+Discard nonpositive identifiers. The API has no generation number or truncation flag for changes inside the kernel.
+Use `PROC_PIDTBSDINFO` for the parent identifier, the signed nice value and the process start time.
+Before publishing paths, read the start time again. Reject a missing or changed identity instead of mixing records.
+Path reads are separate snapshots. The same process can change its executable or working directory between calls.
+Use `proc_pidpath` for the executable and `PROC_PIDVNODEPATHINFO` for the working directory.
+XNU can return a partial working directory path because it ignores the path builder's status.
+Require an absolute path that resolves to the device and inode returned with the directory.
+Keep an unavailable path absent if the process identity is still valid. Never infer arguments, environment or user names.
+Allocate results only after validation. If allocation fails, release any owned partial result.
+See Apple's [libproc wrappers](https://github.com/apple-oss-distributions/xnu/blob/xnu-8792.81.2/libsyscall/wrappers/libproc/libproc.c),
+[ABI records](https://github.com/apple-oss-distributions/xnu/blob/xnu-8792.81.2/bsd/sys/proc_info.h),
+[process queries](https://github.com/apple-oss-distributions/xnu/blob/xnu-8792.81.2/bsd/kern/proc_info.c)
+and [path builder](https://github.com/apple-oss-distributions/xnu/blob/xnu-8792.81.2/bsd/vfs/vfs_cache.c).
 
 Compile the existing `quad.bento` entry points to AIR libraries. Load the libraries through Metal without a shader compiler on the user's Mac.
 Use the GPU of the main display when available. On a headless Mac request the default Metal device.

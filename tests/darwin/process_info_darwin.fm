@@ -1,0 +1,187 @@
+#+build darwin
+#module process_info
+
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/darwin"
+#import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+
+Limited_Allocator :: struct {
+	remaining, allocated, outstanding: int,
+}
+
+limited_allocate :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location: Source_Place) -> ([]u8, memory.Allocator_Error) {
+	limit    := (^Limited_Allocator)(data)
+	backing  := os.heap_allocator()
+	allocate := transmute(memory.Allocator_Proc)(backing.procedure)
+	switch mode {
+	case .Allocate, .Allocate_Non_Zeroed:
+		if limit.remaining == 0 do return nil, .Out_Of_Memory
+		buffer, failure := allocate(backing.data, mode, size, alignment, old_memory, old_size, location)
+		if failure == .None {
+			limit.remaining   -= 1
+			limit.allocated   += 1
+			limit.outstanding += 1
+		}
+		return buffer, failure
+	case .Free:
+		buffer, failure := allocate(backing.data, mode, size, alignment, old_memory, old_size, location)
+		if failure == .None do limit.outstanding -= 1
+		return buffer, failure
+	case:
+		return nil, .Mode_Not_Implemented
+	}
+}
+
+@(test)
+process_list_keeps_positive_identifiers :: proc(test: ^testing.T) {
+	// A single caller allocation holds the final list.
+	limit     := Limited_Allocator {remaining = 1}
+	allocator := Allocator {procedure = transmute(rawptr)(limited_allocate), data = &limit}
+	identifiers, failure := os.process_list(allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	contains_self := false
+	self := os.pid()
+
+	for identifier in identifiers {
+		if !testing.expect(test, identifier > 0, "the list omits nonpositive identifiers") do break
+		if identifier == self do contains_self = true
+	}
+
+	testing.expect(test, contains_self, "the list contains the test process")
+	testing.expect_value(test, limit.outstanding, 1)
+	memory.free_slice(identifiers, allocator)
+	testing.expect_value(test, limit.outstanding, 0)
+}
+
+@(test)
+process_info_reports_only_selected_fields :: proc(test: ^testing.T) {
+	self := os.pid()
+	limit: Limited_Allocator // Numeric and unavailable fields need no result allocation.
+	allocator        := Allocator {procedure = transmute(rawptr)(limited_allocate), data = &limit}
+	selected         := os.Process_Info_Fields {.Priority, .Command_Line, .Command_Args, .Environment, .Username}
+	numeric, failure := os.process_info_by_pid(self, selected, allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer os.process_info_destroy(numeric, allocator)
+	testing.expect(test, numeric.pid == self, "the result identifies the test process")
+	testing.expect_value(test, numeric.fields, os.Process_Info_Fields {.Priority})
+	// A zero nice value is valid. Compare with the kernel even when the value looks unset.
+	record: darwin.Process_Bsd_Info
+	written := darwin.proc_pidinfo(i32(self), darwin.PROC_PIDTBSDINFO, 0, &record, size_of(darwin.Process_Bsd_Info))
+	if !testing.expect_value(test, written, size_of(darwin.Process_Bsd_Info)) do return
+	testing.expect_value(test, numeric.priority, int(record.pbi_nice))
+	testing.expect(test, numeric.ppid == 0 && numeric.executable_path == "" && numeric.working_dir == "", "unselected fields stay empty")
+	testing.expect(test, numeric.command_line == "" && len(numeric.command_args) == 0 &&
+		len(numeric.environment) == 0 && numeric.username == "", "unavailable fields stay empty")
+
+	path, path_failure := os.process_info_by_pid(self, {.Executable_Path})
+	if !testing.expect_value(test, path_failure, os.Error.None) do return
+	defer os.process_info_destroy(path)
+	testing.expect_value(test, path.fields, os.Process_Info_Fields {.Executable_Path})
+	testing.expect(test, len(path.executable_path) > 0 && path.executable_path[0] == '/', "the executable path is absolute")
+	testing.expect(test, path.working_dir == "" && path.ppid == 0 && path.priority == 0, "the path query leaves other fields empty")
+}
+
+@(test)
+process_metadata_rejects_invalid_input :: proc(test: ^testing.T) {
+	// Negative values denote process groups in other APIs. A Darwin PID fits in a signed C int.
+	group_identifier :: -1
+	out_of_range := int(max(i32)) + 1
+
+	for identifier in ([]int { 0, group_identifier, out_of_range }) {
+		info, failure := os.process_info_by_pid(identifier, {.PPID})
+		testing.expect_value(test, failure, os.Error.Invalid_Argument)
+		testing.expect(test, info.pid == 0 && info.fields == {}, "an invalid identifier returns no metadata")
+	}
+
+	no_allocator: Allocator
+	info, info_failure := os.process_info_by_pid(os.pid(), {.PPID}, no_allocator)
+	testing.expect_value(test, info_failure, os.Error.Invalid_Argument)
+	testing.expect(test, info.pid == 0 && info.fields == {}, "an invalid allocator returns no metadata")
+	identifiers, list_failure := os.process_list(no_allocator)
+	testing.expect_value(test, list_failure, os.Error.Invalid_Argument)
+	testing.expect(test, identifiers == nil, "an invalid allocator returns no list")
+}
+
+@(test)
+process_list_reports_allocation_refusal :: proc(test: ^testing.T) {
+	limit: Limited_Allocator // Refuse the first caller allocation.
+	allocator := Allocator {procedure = transmute(rawptr)(limited_allocate), data = &limit}
+	identifiers, failure := os.process_list(allocator)
+	defer memory.free_slice(identifiers, allocator)
+	testing.expect_value(test, failure, os.Error.Out_Of_Memory)
+	testing.expect(test, identifiers == nil, "allocation failure returns no list")
+}
+
+@(test)
+process_info_releases_partial_result :: proc(test: ^testing.T) {
+	// Allow the executable path allocation and refuse the working directory allocation.
+	limit         := Limited_Allocator {remaining = 1}
+	allocator     := Allocator {procedure = transmute(rawptr)(limited_allocate), data = &limit}
+	info, failure := os.process_info_by_pid(os.pid(), {.Executable_Path, .Working_Dir}, allocator)
+	defer os.process_info_destroy(info, allocator)
+	testing.expect_value(test, failure, os.Error.Out_Of_Memory)
+	testing.expect_value(test, limit.allocated, 1)
+	testing.expect_value(test, limit.outstanding, 0)
+	testing.expect(test, info.pid == 0 && info.fields == {} && info.executable_path == "" && info.working_dir == "",
+		"allocation failure returns no partial metadata")
+}
+
+@(test)
+process_info_omits_unavailable_child_paths :: proc(test: ^testing.T) {
+	wait_limit :: 5 * temporal.Second // Bound the wait for the fixture to exit on a busy runner.
+	// macOS can resolve a temporary directory through /private. Compare the UTF-8 suffix only.
+	root, directory_error := os.make_directory_temp("", "formula-process-info-*-雪", context.temp_allocator)
+	if !testing.expect_value(test, directory_error, os.Error.None) do return
+	defer _ = os.remove(root)
+	reader, writer, pipe_error := os.pipe()
+	if !testing.expect_value(test, pipe_error, os.Error.None) do return
+	defer _ = os.close(reader)
+
+	// The shell keeps its working directory until the test closes the writer.
+	command := string.["/bin/sh", "-c", "read -r line; exit 0"]
+	child, child_error := os.process_start({command = command[:], working_dir = root, stdin = reader})
+	defer if child.pid > 0 do _ = os.process_close(&child)
+	defer if writer != (os.File {}) do _ = os.close(writer)
+	if !testing.expect_value(test, child_error, os.Error.None) do return
+
+	selected := os.Process_Info_Fields {.PPID, .Working_Dir}
+	before, before_error := os.process_info_by_pid(int(child.pid), selected)
+	if !testing.expect_value(test, before_error, os.Error.None) do return
+	defer os.process_info_destroy(before)
+	if !testing.expect_value(test, before.fields, selected) do return
+	testing.expect(test, before.ppid == os.pid(), "the test process is the child's parent")
+	testing.expect(test, strings.has_suffix(before.working_dir, "-雪"), "the directory keeps the original UTF-8 bytes")
+	if !testing.expect_value(test, os.remove(root), os.Error.None) do return
+	// A replacement at the old name cannot stand in for the child's open directory.
+	if !testing.expect_value(test, os.make_directory(root), os.Error.None) do return
+
+	after, after_error := os.process_info_by_pid(int(child.pid), selected)
+	if !testing.expect_value(test, after_error, os.Error.None) do return
+	defer os.process_info_destroy(after)
+	testing.expect_value(test, after.fields, os.Process_Info_Fields {.PPID})
+	testing.expect(test, after.working_dir == "", "an unlinked directory leaves the path absent")
+
+	close_error := os.close(writer)
+	writer       = {}
+	if !testing.expect_value(test, close_error, os.Error.None) do return
+	deadline := os.monotonic_nanoseconds() + i64(wait_limit)
+
+	for {
+		event: darwin.Signal_Info
+		result := darwin.waitid(darwin.P_PID, u32(child.pid), &event, darwin.WEXITED | darwin.WNOWAIT | darwin.WNOHANG)
+		if result == 0 && event.pid == child.pid && event.code == darwin.CLD_EXITED do break
+		if !testing.expect(test, result == 0 || darwin.__error()^ == darwin.EINTR, "the child status can be read") do return
+		if !testing.expect(test, os.monotonic_nanoseconds() < deadline, "the child exits after its input closes") do return
+		threads.yield()
+	}
+
+	// WNOWAIT keeps the PID reserved until close. Only a live process can supply metadata.
+	gone, gone_error := os.process_info_by_pid(int(child.pid), selected)
+	defer os.process_info_destroy(gone)
+	testing.expect_value(test, gone_error, os.Error.Not_Found)
+	testing.expect(test, gone.pid == 0 && gone.fields == {}, "an exited child returns no metadata")
+}

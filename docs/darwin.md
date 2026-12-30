@@ -36,6 +36,8 @@ unset FORMULA_ROOT
 echo $?
 ./formula run tests/darwin/calls.fm narrow -- -120 5888
 ./formula test tests/darwin/process.fm --cache never
+./formula test tests/darwin/process_info_darwin.fm --cache never
+./formula test tests/darwin/mount_darwin.fm --cache never
 ./formula test tests/darwin/publication_darwin.fm --cache never
 ./formula test tests/darwin/signals_darwin.fm --cache never
 ./formula test tests/darwin_syscall.fm --cache never
@@ -45,6 +47,7 @@ echo $?
 
 `hello` prints `hello from formula` and exits with status `7`.
 The named procedure prints `-97`. The process tests check argument passing, streams, working directories and timeouts.
+The metadata tests query the test program and its child. The mount tests read `/` and the cached mount table.
 The publication test renames an open directory and checks where new files appear.
 It also checks that an exclusive rename preserves an existing file.
 The signal tests check that a protected pipe writer reports `EPIPE` and preserves the process signal handler.
@@ -52,6 +55,23 @@ The compiler rejects direct calls and aliases of `base:intrinsics.syscall` on Da
 Use `std:sys/posix` or `std:sys/darwin` for system calls.
 The X11 tests check protocol fields without connecting to a display.
 The synchronization tests check expired waits and available semaphore permits.
+
+## Read process and volume information
+
+Call `os.process_list` to list visible process IDs. Free the result with `memory.free_slice` and the same allocator.
+Use `os.process_info_by_pid` to request `.Executable_Path`, `.Working_Dir`, `.PPID` or `.Priority` (the signed nice value).
+Check `info.fields` before reading each field. A missing path stays absent. Other selectors return no fields on macOS.
+If macOS refuses the initial process query, the call returns an error.
+Release the result with `os.process_info_destroy` and the same allocator.
+
+The process can change its executable or working directory between queries. An ID can be reused after a process exits.
+Darwin does not support `os.process_open` or `kill_with_parent`.
+
+In `std:sys/darwin`, call `statfs` for a path or `fstatfs` for an open descriptor.
+For a cached list, call `getfsstat` with `MNT_NOWAIT`. A null buffer returns a record count.
+Pass the buffer size in **bytes**. The result counts complete `File_System_Status` records.
+If the buffer fills, retry with more space. Bound the number of retries because mounts can change.
+On failure, these calls return `-1` and set `errno`. Keep mount sources private. Network paths can include account names.
 
 ## Check the GPU
 
@@ -130,5 +150,3 @@ xcrun clang -arch arm64 -mmacosx-version-min=13.0 import_pointer.o tests/data/im
 ```
 
 The caller checks that the first Formula call writes both fields of its C variable and returns the second field's address.
-
-On Darwin, `std:os` does not yet support `kill_with_parent`, `process_open`, `process_list` or `process_info_by_pid`.

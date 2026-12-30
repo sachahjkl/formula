@@ -4,7 +4,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **Run Formula on Apple Silicon.** Verify the [Darwin arm64 compiler](src/md/infrastructure/darwin.md) by rebuilding it on a Mac. Check Metal output against known pixels.
 - **0.24: freeze the language.** Document ownership, lifetimes, aliasing and concurrency in the [language reference](site/guide/index.html). Classify each disputed case as defined, target-specific, rejected or undefined and test each guarantee.
 - **0.24: make compiler failures reproducible.** Run [differential fuzzing](src/md/infrastructure/fuzzing.md) continuously and retain minimized regressions for every compiler fix. Require two million distinct completed seeds, stress tests for malformed and deeply nested inputs, and no open wrong-code or internal compiler errors.
 - **Verify the release self-build.** Measure the [median throughput](src/md/infrastructure/speed_budget.md#release-self-build-gate) on an idle host. Require more than one million lines per second.
