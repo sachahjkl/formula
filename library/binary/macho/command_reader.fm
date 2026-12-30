@@ -1,0 +1,280 @@
+#module macho
+
+codec :: #import "std:bytes"
+#import "std:memory"
+
+@(private)
+Inspection_Layout :: struct {
+	segments:  []Segment_Range,
+	libraries: int,
+	streams:   Bind_Streams,
+	chained:   []u8,
+}
+
+@(private)
+read_executable_commands :: proc(data: []u8, allocator: Allocator) -> (info: Executable, layout: Inspection_Layout, ok: bool) {
+	HEADER_SIZE :: size_of(Mach_Header_64)
+	if len(data) < HEADER_SIZE || codec.unchecked_get_u32_le(data[offset_of(Mach_Header_64, magic):]) != MH_MAGIC_64 do return {}, {}, false
+	file_type := codec.unchecked_get_u32_le(data[offset_of(Mach_Header_64, file_type):])
+	if file_type != MH_EXECUTE || codec.unchecked_get_u32_le(data[offset_of(Mach_Header_64, reserved):]) != 0 do return {}, {}, false
+	command_size := codec.unchecked_get_u32_le(data[offset_of(Mach_Header_64, command_size):])
+	count        := codec.unchecked_get_u32_le(data[offset_of(Mach_Header_64, commands):])
+	if u64(command_size) > u64(len(data) - HEADER_SIZE) || count > command_size / size_of(Load_Command) do return {}, {}, false
+	table         := data[HEADER_SIZE:][:int(command_size)]
+	segment_count := 0
+	position      := 0
+
+	for _ in 0..<int(count) {
+		record, valid := read_command(table[position:])
+		if !valid do return {}, {}, false
+		if record.kind == LC_SEGMENT_64 do segment_count += 1
+		position += len(record.bytes)
+	}
+
+	if position != len(table) || segment_count == 0 do return {}, {}, false
+	commands, command_error := memory.make_slice_non_zeroed(Command, int(count), allocator)
+	if command_error != .None do return {}, {}, false
+	segments, segment_error := memory.make_slice_non_zeroed(Segment_Range, segment_count, allocator)
+	if segment_error != .None {
+		memory.free_slice(commands, allocator)
+		return {}, {}, false
+	}
+
+	result := Executable {
+		cpu       = codec.unchecked_get_u32_le(data[offset_of(Mach_Header_64, cpu):]),
+		subtype   = codec.unchecked_get_u32_le(data[offset_of(Mach_Header_64, subtype):]),
+		file_type = file_type,
+		flags     = codec.unchecked_get_u32_le(data[offset_of(Mach_Header_64, flags):]),
+		commands  = commands,
+	}
+	details := Inspection_Layout {segments = segments}
+	if !decode_commands(data, table, &result, &details) {
+		memory.free_slice(segments, allocator)
+		memory.free_slice(commands, allocator)
+		return {}, {}, false
+	}
+	return result, details, true
+}
+
+@(private = "file")
+read_command :: proc(rest: []u8) -> (Command, bool) {
+	if len(rest) < size_of(Load_Command) do return {}, false
+	command_size := int(codec.unchecked_get_u32_le(rest[offset_of(Load_Command, size):]))
+	// loader.h requires cmdsize to be a multiple of eight in a 64-bit image.
+	if command_size < size_of(Load_Command) || command_size > len(rest) || command_size % size_of(u64) != 0 do return {}, false
+	return {kind = codec.unchecked_get_u32_le(rest[offset_of(Load_Command, kind):]), bytes = rest[:command_size]}, true
+}
+
+@(private = "file")
+decode_commands :: proc(data, table: []u8, info: ^Executable, layout: ^Inspection_Layout) -> bool {
+	// Five classic streams, the export trie, signature, function starts, data in code,
+	// symbol records and strings, and six dynamic tables. Chained fixups replace the classic streams.
+	PAYLOAD_CAPACITY :: 5 + 4 + 2 + 6
+	payloads      := [PAYLOAD_CAPACITY]File_Range {}
+	payload_count := 0
+	first_payload := size_of(Mach_Header_64) + len(table)
+	linkedit: Segment_Range
+	has_text := false
+	file_end, virtual_end: u64
+	seen: u64
+	symbol_count, grouped_symbols: u64
+	has_dyld := false
+	position, segment_index := 0, 0
+
+	for index in 0..<len(info.commands) {
+		// The first pass bounds every command and counts the segment records.
+		record, _ := read_command(table[position:])
+		raw       := record.bytes
+		position  += len(raw)
+
+		switch record.kind {
+		case LC_SEGMENT_64:
+			range, valid := read_segment(raw, len(data))
+			if !valid do return false
+			// A mapped range must follow the previous nonempty range in each address space.
+			// A zero-fill segment can have file offset zero at any position in the list.
+			if range.size != 0 {
+				if range.offset < file_end do return false
+				file_end = range.offset + range.size
+			}
+			if range.extent != 0 {
+				if range.address < virtual_end do return false
+				virtual_end = range.address + range.extent
+			}
+			layout.segments[segment_index] = range
+			segment_index += 1
+			if range.name == "__TEXT" {
+				if has_text || range.offset != 0 || range.size < u64(first_payload) do return false
+				has_text = true
+			} else if range.name == "__LINKEDIT" {
+				if linkedit.size != 0 || range.size == 0 do return false
+				linkedit = range
+			}
+		case LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB:
+			path, valid := read_command_path(raw, size_of(Dylib_Command), offset_of(Dylib_Command, name))
+			if !valid do return false
+			record.path       = path
+			layout.libraries += 1
+		case LC_LOAD_DYLINKER, LC_RPATH, LC_DYLD_ENVIRONMENT:
+			// All three store one lc_str at the same offset.
+			path, valid := read_command_path(raw, size_of(Dylinker_Command), offset_of(Dylinker_Command, name))
+			if !valid do return false
+			record.path = path
+		case LC_BUILD_VERSION:
+			if len(raw) < size_of(Build_Version_Command) do return false
+			tools := u64(codec.unchecked_get_u32_le(raw[offset_of(Build_Version_Command, tools):]))
+			// A build_tool_version contains a tool identifier and a packed version.
+			TOOL_SIZE :: 2 * size_of(u32)
+			if u64(len(raw) - size_of(Build_Version_Command)) != tools * TOOL_SIZE do return false
+			info.platform = codec.unchecked_get_u32_le(raw[offset_of(Build_Version_Command, platform):])
+			info.minos    = codec.unchecked_get_u32_le(raw[offset_of(Build_Version_Command, minimum):])
+			info.sdk      = codec.unchecked_get_u32_le(raw[offset_of(Build_Version_Command, sdk):])
+		case LC_DYLD_INFO, LC_DYLD_INFO_ONLY:
+			if has_dyld || len(raw) != size_of(Dyld_Info_Command) do return false
+			// Rebase and export ranges also occupy space even though their bytes are not decoded.
+			fields := int.[offset_of(Dyld_Info_Command, rebase), offset_of(Dyld_Info_Command, bind),
+				offset_of(Dyld_Info_Command, weak), offset_of(Dyld_Info_Command, lazy), offset_of(Dyld_Info_Command, exports)]
+			streams := [len(fields)]^[]u8 {nil, &layout.streams.regular, &layout.streams.weak, &layout.streams.lazy, nil}
+
+			for field, stream_index in fields {
+				range := read_payload_range(raw[field:])
+				if !record_payload(payloads[:], &payload_count, range, first_payload, len(data)) do return false
+				stream := streams[stream_index]
+				if stream != nil && range.size != 0 do stream^ = data[int(range.offset):][:int(range.size)]
+			}
+
+			has_dyld = true
+		case LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE, LC_CODE_SIGNATURE, LC_FUNCTION_STARTS, LC_DATA_IN_CODE:
+			if len(raw) != size_of(Linkedit_Data_Command) do return false
+			range := read_payload_range(raw[offset_of(Linkedit_Data_Command, offset):])
+			if !record_payload(payloads[:], &payload_count, range, first_payload, len(data)) do return false
+			if record.kind == LC_DYLD_CHAINED_FIXUPS {
+				if has_dyld || range.size == 0 do return false
+				layout.chained = data[int(range.offset):][:int(range.size)]
+				has_dyld       = true
+			}
+		case LC_SYMTAB:
+			if len(raw) != size_of(Symbol_Table_Command) do return false
+			symbols      := read_payload_range(raw[offset_of(Symbol_Table_Command, symbols):])
+			symbol_count  = symbols.size
+			symbols.size *= size_of(Nlist_64)
+			strings      := read_payload_range(raw[offset_of(Symbol_Table_Command, strings):])
+			if !record_payload(payloads[:], &payload_count, symbols, first_payload, len(data)) ||
+			!record_payload(payloads[:], &payload_count, strings, first_payload, len(data)) do return false
+		case LC_DYSYMTAB:
+			if len(raw) != size_of(Dynamic_Symbol_Command) do return false
+			// dyld checks all three groups against LC_SYMTAB, which can follow this command.
+			locals  := read_payload_range(raw[offset_of(Dynamic_Symbol_Command, first_local):])
+			globals := read_payload_range(raw[offset_of(Dynamic_Symbol_Command, first_global):])
+			imports := read_payload_range(raw[offset_of(Dynamic_Symbol_Command, first_import):])
+			if locals.offset != 0 || globals.offset != locals.size || imports.offset != globals.offset + globals.size do return false
+			grouped_symbols = imports.offset + imports.size
+			// An independent relocation table can bind sites outside the supported dyld stream.
+			if codec.unchecked_get_u32_le(raw[offset_of(Dynamic_Symbol_Command, external_count):]) != 0 ||
+			codec.unchecked_get_u32_le(raw[offset_of(Dynamic_Symbol_Command, local_count):]) != 0 do return false
+			// loader.h stores the symbol and module indices as two words in dylib_table_of_contents.
+			CONTENTS_ENTRY_SIZE :: 2 * size_of(u32)
+			// dylib_module_64 stores twelve words and one 64-bit Objective-C address.
+			MODULE_ENTRY_SIZE :: 12 * size_of(u32) + size_of(u64)
+			// Each dylib_reference packs a symbol index and flags into one word.
+			REFERENCE_ENTRY_SIZE :: size_of(u32)
+			// Each indirect symbol table entry is one index word.
+			INDIRECT_ENTRY_SIZE :: size_of(u32)
+			fields := int.[offset_of(Dynamic_Symbol_Command, contents), offset_of(Dynamic_Symbol_Command, modules),
+				offset_of(Dynamic_Symbol_Command, references), offset_of(Dynamic_Symbol_Command, indirect),
+				offset_of(Dynamic_Symbol_Command, external), offset_of(Dynamic_Symbol_Command, local)]
+			widths := u64.[CONTENTS_ENTRY_SIZE, MODULE_ENTRY_SIZE, REFERENCE_ENTRY_SIZE, INDIRECT_ENTRY_SIZE, RELOCATION_SIZE, RELOCATION_SIZE]
+
+			for field, field_index in fields {
+				range      := read_payload_range(raw[field:])
+				range.size *= widths[field_index]
+				if !record_payload(payloads[:], &payload_count, range, first_payload, len(data)) do return false
+			}
+		case LC_MAIN:
+			if len(raw) != size_of(Entry_Point_Command) do return false
+		case LC_UUID:
+			if len(raw) != size_of(Uuid_Command) do return false
+		case LC_SOURCE_VERSION:
+			// source_version_command adds a packed 64-bit version.
+			if len(raw) != size_of(Load_Command) + size_of(u64) do return false
+		}
+
+		// Only recognized singleton commands enter this mask. Their base kinds fit in one word.
+		switch record.kind {
+		case LC_LOAD_DYLINKER, LC_BUILD_VERSION, LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE, LC_CODE_SIGNATURE,
+			LC_FUNCTION_STARTS, LC_DATA_IN_CODE, LC_SYMTAB, LC_DYSYMTAB, LC_MAIN, LC_UUID, LC_SOURCE_VERSION:
+			bit := u64(1) << (record.kind & ~u32(LC_REQ_DYLD))
+			if seen & bit != 0 do return false
+			seen |= bit
+		}
+		info.commands[index] = record
+	}
+
+	if seen & (1 << LC_DYSYMTAB) != 0 && symbol_count != grouped_symbols do return false
+	if !has_text || linkedit.size == 0 do return false
+
+	for range in payloads[:payload_count] {
+		if range.offset < linkedit.offset || !range_fits(range.offset - linkedit.offset, range.size, linkedit.size) do return false
+	}
+
+	return seen & (1 << LC_BUILD_VERSION) != 0 && has_dyld
+}
+
+@(private = "file")
+read_command_path :: proc(raw: []u8, fixed_size, field: int) -> (string, bool) {
+	if len(raw) < fixed_size do return "", false
+	start := int(codec.unchecked_get_u32_le(raw[field:]))
+	if start < fixed_size do return "", false
+	path, found := codec.cstring_at(raw, start)
+	if !found || len(path) == 0 do return "", false
+	return path, true
+}
+
+@(private = "file")
+read_segment :: proc(raw: []u8, file_size: int) -> (Segment_Range, bool) {
+	if len(raw) < size_of(Segment_Command_64) do return {}, false
+	sections := u64(codec.unchecked_get_u32_le(raw[offset_of(Segment_Command_64, sections):]))
+	if u64(len(raw) - size_of(Segment_Command_64)) != sections * size_of(Section_64) do return {}, false
+	name := raw[offset_of(Segment_Command_64, name):][:size_of(Name_Field)]
+	end  := codec.index_byte(name, 0)
+	if end >= 0 do name = name[:end]
+	range := Segment_Range {
+		name    = string(name),
+		address = codec.unchecked_get_u64_le(raw[offset_of(Segment_Command_64, address):]),
+		extent  = codec.unchecked_get_u64_le(raw[offset_of(Segment_Command_64, extent):]),
+		offset  = codec.unchecked_get_u64_le(raw[offset_of(Segment_Command_64, offset):]),
+		size    = codec.unchecked_get_u64_le(raw[offset_of(Segment_Command_64, size):]),
+	}
+	if !range_fits(range.address, range.extent, max(u64)) ||
+	!range_fits(range.offset, range.size, u64(file_size)) || range.size > range.extent do return {}, false
+	return range, true
+}
+
+@(private = "file")
+File_Range :: struct { offset, size: u64 }
+
+@(private = "file")
+range_fits :: proc(offset, size, limit: u64) -> bool {
+	return offset <= limit && size <= limit - offset
+}
+
+@(private = "file")
+read_payload_range :: proc(raw: []u8) -> File_Range {
+	// Linkedit payloads encode an offset followed by a byte size or an element count.
+	return {offset = u64(codec.unchecked_get_u32_le(raw)), size = u64(codec.unchecked_get_u32_le(raw[size_of(u32):]))}
+}
+
+@(private = "file")
+record_payload :: proc(payloads: []File_Range, count: ^int, range: File_Range, first, limit: int) -> bool {
+	if !range_fits(range.offset, range.size, u64(limit)) do return false
+	if range.size == 0 do return true
+	if range.offset < u64(first) || count^ >= len(payloads) do return false
+
+	for previous in payloads[:count^] {
+		if range.offset < previous.offset + previous.size && previous.offset < range.offset + range.size do return false
+	}
+
+	payloads[count^] = range
+	count^ += 1
+	return true
+}

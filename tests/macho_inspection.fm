@@ -1,0 +1,616 @@
+#module macho_inspection_test
+
+#import "std:binary/macho"
+codec :: #import "std:bytes"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+// Apple loader.h, 64-bit little-endian records. Keep these wire sizes independent of the reader.
+HEADER\   _BYTES :: 32
+SEGMENT\  _BYTES :: 72
+BUILD\    _BYTES :: 24
+DEPENDENCY_BYTES :: 32 // dylib_command and eight bytes for the install name.
+UUID\     _BYTES :: 24
+CLASSIC\  _BYTES :: 48
+CHAINED\  _BYTES :: 16
+TEXT :: HEADER_BYTES
+DATA :: TEXT + SEGMENT_BYTES
+LINKEDIT :: DATA + SEGMENT_BYTES
+BUILD :: LINKEDIT + SEGMENT_BYTES
+DEPENDENCY :: BUILD + BUILD_BYTES
+UUID :: DEPENDENCY + DEPENDENCY_BYTES
+DYLD :: UUID + UUID_BYTES
+CLASSIC_END :: DYLD + CLASSIC_BYTES
+TEXT_BYTES :: 512 // Room for the command table, including optional symbol commands.
+DATA_BYTES :: 1024 // The virtual bind sites stay separate from the link-edit data.
+PAYLOAD :: TEXT_BYTES + DATA_BYTES
+FILE_BYTES :: PAYLOAD + 1024 // Room for the allocation test's extended import table.
+WORD :: size_of(u32)
+POINTER :: size_of(u64)
+// mach_header_64 places ncmds and sizeofcmds after the file type.
+COMMAND_COUNT :: 4 * WORD
+TABLE\ _SIZE :: COMMAND_COUNT + WORD
+COMMAND_SIZE :: WORD // load_command.cmdsize follows cmd.
+PATH_FIELD :: 2 * WORD // dylib_command.dylib.name follows the load command.
+INSTALL_NAME :: 24 // The string follows the fixed part of dylib_command.
+// segment_command_64: the address, virtual size, file offset and file size follow the 16-byte name.
+SEGMENT_NAME :: 2 * WORD
+SEGMENT_ADDRESS :: SEGMENT_NAME + 16
+SEGMENT_EXTENT :: SEGMENT_ADDRESS + POINTER
+SEGMENT_OFFSET :: SEGMENT_EXTENT + POINTER
+SEGMENT_SIZE :: SEGMENT_OFFSET + POINTER
+SEGMENTS :: 3 // __TEXT, __DATA and __LINKEDIT.
+DATA_INDEX :: 1 // Only __TEXT precedes __DATA.
+FIRST_LIBRARY :: 1 // The fixture declares one dependency.
+LOADER_COMMANDS :: SEGMENTS + 4 // Build version, dependency, UUID and dyld metadata.
+
+word :: codec.unchecked_put_u32_le
+wide :: codec.unchecked_put_u64_le
+
+command :: proc(data: []u8, start, kind, size: int) {
+	word(data[start:], u32(kind))
+	word(data[start + COMMAND_SIZE:], u32(size))
+}
+
+fixture :: proc(data: []u8, chained: bool) {
+	// mach_header_64 begins with magic, CPU, subtype, type, ncmds and sizeofcmds.
+	FILE_TYPE :: 3 * WORD
+	PLATFORM :: 2 * WORD // build_version_command.platform
+	MINIMUM :: PLATFORM + WORD
+	SDK :: MINIMUM + WORD
+	// The packed version uses two bytes for the major and one each for the minor and patch.
+	MACOS_13_2_1 :: 0x000d0201
+	SDK_26_5 :: 0x001a0500
+	length := CHAINED_BYTES if chained else CLASSIC_BYTES
+	word(data, macho.MH_MAGIC_64)
+	word(data[WORD:], macho.CPU_TYPE_ARM | macho.CPU_ARCH_ABI64)
+	word(data[FILE_TYPE:], macho.MH_EXECUTE)
+	word(data[COMMAND_COUNT:], LOADER_COMMANDS)
+	word(data[TABLE_SIZE:], u32(DYLD + length - HEADER_BYTES))
+	// The initial mapping uses the same offsets in memory and on disk.
+	names  := string.["__TEXT", "__DATA", "__LINKEDIT"]
+	limits := int.[0, TEXT_BYTES, PAYLOAD, len(data)]
+
+	for name, index in names {
+		start := TEXT + index * SEGMENT_BYTES
+		size  := limits[index + 1] - limits[index]
+		command(data, start, macho.LC_SEGMENT_64, SEGMENT_BYTES)
+		copy(data[start + SEGMENT_NAME:], transmute([]u8) name)
+		wide(data[start + SEGMENT_ADDRESS:], u64(limits[index]))
+		wide(data[start + SEGMENT_EXTENT:], u64(size))
+		wide(data[start + SEGMENT_OFFSET:], u64(limits[index]))
+		wide(data[start + SEGMENT_SIZE:], u64(size))
+	}
+
+	command(data, BUILD, macho.LC_BUILD_VERSION, BUILD_BYTES)
+	word(data[BUILD + PLATFORM:], macho.PLATFORM_MACOS)
+	word(data[BUILD + MINIMUM:], MACOS_13_2_1)
+	word(data[BUILD + SDK:], SDK_26_5)
+	command(data, DEPENDENCY, macho.LC_LOAD_DYLIB, DEPENDENCY_BYTES)
+	word(data[DEPENDENCY + PATH_FIELD:], INSTALL_NAME)
+	copy(data[DEPENDENCY + INSTALL_NAME:], transmute([]u8) "libA\0")
+	command(data, UUID, macho.LC_UUID, UUID_BYTES)
+	command(data, DYLD, macho.LC_DYLD_CHAINED_FIXUPS if chained else macho.LC_DYLD_INFO_ONLY, length)
+}
+
+reject :: proc(t: ^testing.T, data: []u8, reason: string, loc := #caller_location) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+	info, ok  := macho.inspect_executable(data, allocator)
+	testing.expect(t, !ok && info.file_type == 0 && info.commands == nil && info.imports == nil, reason, loc = loc)
+	macho.destroy_executable(&info, allocator)
+	testing.expect(t, tracker.live_count == 0 && tracker.bad_free_count == 0, "Invalid input releases all temporary storage.", loc = loc)
+}
+
+reject_word :: proc(t: ^testing.T, data: []u8, offset: int, value: u32, reason: string, loc := #caller_location) {
+	previous := codec.unchecked_get_u32_le(data[offset:])
+	word(data[offset:], value)
+	reject(t, data, reason, loc)
+	word(data[offset:], previous)
+}
+
+@(test)
+commands_borrow_paths_and_preserve_unknown_records :: proc(t: ^testing.T) {
+	// The inspector reports the raw command. The packager decides which commands and paths to accept.
+	UNKNOWN :: 0x7fff // Unassigned in loader.h.
+	DEPENDENCY_INDEX :: SEGMENTS + 1 // All segments and the build version come first.
+	UNKNOWN\  _INDEX :: DEPENDENCY_INDEX + 1
+	heap := os.heap_allocator()
+
+	for kind in u32.[macho.LC_LOAD_DYLIB, macho.LC_LOAD_WEAK_DYLIB, macho.LC_REEXPORT_DYLIB, macho.LC_LAZY_LOAD_DYLIB,
+		macho.LC_LOAD_UPWARD_DYLIB, macho.LC_LOAD_DYLINKER, macho.LC_RPATH, macho.LC_DYLD_ENVIRONMENT] {
+		data: [FILE_BYTES]u8
+		fixture(data[:], false)
+		word(data[DEPENDENCY:], kind)
+		word(data[UUID:], UNKNOWN)
+		info, ok := macho.inspect_executable(data[:], heap)
+		if !testing.expect(t, ok, "Report loader strings with their original command.") do continue
+		defer macho.destroy_executable(&info, heap)
+		if !testing.expect_value(t, len(info.commands), LOADER_COMMANDS) do continue
+		item := info.commands[DEPENDENCY_INDEX]
+		testing.expect_value(t, item.kind, kind)
+		testing.expect_value(t, item.path, "libA")
+		testing.expect(t, raw_data(item.bytes) == &data[DEPENDENCY] && len(item.bytes) == DEPENDENCY_BYTES, "Borrow command bytes.")
+		testing.expect(t, raw_data(item.path) == &data[DEPENDENCY + INSTALL_NAME], "Borrow the embedded path.")
+		testing.expect_value(t, info.commands[UNKNOWN_INDEX].kind, u32(UNKNOWN))
+		testing.expect_value(t, info.commands[UNKNOWN_INDEX].path, "")
+		macho.destroy_executable(&info, heap)
+		testing.expect(t, info.commands == nil && info.imports == nil && info.file_type == 0, "Clear a released result.")
+	}
+}
+
+@(test)
+commands_reject_incomplete_or_ambiguous_metadata :: proc(t: ^testing.T) {
+	data: [FILE_BYTES]u8
+	fixture(data[:], false)
+	// Header and command offsets from mach_header_64, build_version_command and segment_command_64.
+	RESERVED :: HEADER_BYTES - WORD
+	TOOLS :: BUILD_BYTES - WORD
+	SECTIONS :: SEGMENT_BYTES - 2 * WORD
+	// UUID and build_version_command have equal sizes when the tool count is zero.
+	reject_word(t, data[:], 0, 0, "Wrong magic.")
+	reject_word(t, data[:], RESERVED, 1, "The reserved header field must be zero.")
+	reject_word(t, data[:], COMMAND_COUNT, max(u32), "Command count cannot fit.")
+	reject_word(t, data[:], COMMAND_COUNT, LOADER_COMMANDS - 1, "Unaccounted command bytes.")
+	reject_word(t, data[:], TABLE_SIZE, max(u32), "Command table exceeds the file.")
+	reject_word(t, data[:], TEXT + COMMAND_SIZE, 0, "Empty command.")
+	reject_word(t, data[:], TEXT + SECTIONS, 1, "Missing section.")
+	reject_word(t, data[:], BUILD + COMMAND_SIZE, BUILD_BYTES - 1, "Unaligned command.")
+	reject_word(t, data[:], BUILD + TOOLS, 1, "Missing build tool.")
+	reject_word(t, data[:], BUILD, 0, "Missing build version.")
+	reject_word(t, data[:], UUID, macho.LC_BUILD_VERSION, "Duplicate build version.")
+	reject_word(t, data[:], DYLD, 0, "Missing dyld metadata.")
+	reject_word(t, data[:], DEPENDENCY + PATH_FIELD, INSTALL_NAME - 1, "Path inside the fixed record.")
+	reject_word(t, data[:], DEPENDENCY + PATH_FIELD, DEPENDENCY_BYTES, "Path outside the command.")
+	reject_word(t, data[:], DEPENDENCY + INSTALL_NAME, 0, "Empty install name.")
+	// The name fills one word. Overwrite its terminator and every padding byte in the next word.
+	reject_word(t, data[:], DEPENDENCY + INSTALL_NAME + WORD, max(u32), "The NUL must belong to this command.")
+
+	for length in 0..<CLASSIC_END do reject(t, data[:length], "Every prefix of the command table is incomplete.")
+}
+
+@(test)
+commands_keep_segments_and_linkedit_records_disjoint :: proc(t: ^testing.T) {
+	data: [FILE_BYTES]u8
+	classic(data[:], {ORDINAL, SYMBOL, 'x', 0, TYPE, POSITION, 0, BIND, DONE}, nil, nil)
+	reject_word(t, data[:], TEXT + SEGMENT_NAME, 0, "Missing __TEXT.")
+	reject_word(t, data[:], TEXT + SEGMENT_SIZE, CLASSIC_END - 1, "The command table exceeds __TEXT.")
+	reject_word(t, data[:], LINKEDIT + SEGMENT_NAME, 0, "Missing __LINKEDIT.")
+	reject_word(t, data[:], DATA + SEGMENT_ADDRESS, TEXT_BYTES - 1, "Overlapping virtual ranges.")
+	reject_word(t, data[:], DATA + SEGMENT_OFFSET, TEXT_BYTES - 1, "Overlapping file ranges.")
+	reject_word(t, data[:], REGULAR, PAYLOAD - 1, "The bind stream starts in __DATA.")
+	reject_word(t, data[:], LINKEDIT + SEGMENT_SIZE, 1, "The bind stream exceeds __LINKEDIT.")
+}
+
+@(test)
+commands_check_symbol_partitions_in_either_order :: proc(t: ^testing.T) {
+	// loader.h: append a symtab_command and a dysymtab_command after the classic records.
+	SYMBOL\  _BYTES :: 24
+	DYNAMIC\ _BYTES :: 80
+	EXTRA_COMMANDS :: 2
+	TABLE_END :: CLASSIC_END + SYMBOL_BYTES + DYNAMIC_BYTES
+	ENTRY_BYTES :: 16 // nlist_64
+	TOTAL :: 3 // One local, one external definition and one undefined symbol.
+	// Each dysymtab_command group holds a start index and a count.
+	FIRST_LOCAL :: 2 * WORD
+	FIRST_GLOBAL :: FIRST_LOCAL + 2 * WORD
+	FIRST_IMPORT :: FIRST_GLOBAL + 2 * WORD
+	EXTERNAL_RELOCATIONS :: DYNAMIC_BYTES - 4 * WORD
+	LOCAL\  _RELOCATIONS :: DYNAMIC_BYTES - 2 * WORD
+	SYMBOL_OFFSET_FIELD :: 2 * WORD
+	heap := os.heap_allocator()
+
+	for dynamic_first in ([]bool { false, true }) {
+		data: [FILE_BYTES]u8
+		fixture(data[:], false)
+		word(data[COMMAND_COUNT:], LOADER_COMMANDS + EXTRA_COMMANDS)
+		word(data[TABLE_SIZE:], TABLE_END - HEADER_BYTES)
+		symbols := CLASSIC_END + DYNAMIC_BYTES if dynamic_first else CLASSIC_END
+		dynamic := CLASSIC_END if dynamic_first else CLASSIC_END + SYMBOL_BYTES
+		command(data[:], symbols, macho.LC_SYMTAB, SYMBOL_BYTES)
+		word(data[symbols + SYMBOL_OFFSET_FIELD:], PAYLOAD)
+		word(data[symbols + SYMBOL_OFFSET_FIELD + WORD:], TOTAL)
+		command(data[:], dynamic, macho.LC_DYSYMTAB, DYNAMIC_BYTES)
+
+		for field, index in int.[FIRST_LOCAL, FIRST_GLOBAL, FIRST_IMPORT] {
+			word(data[dynamic + field:], u32(index))
+			word(data[dynamic + field + WORD:], 1)
+		}
+
+		info, ok := macho.inspect_executable(data[:], heap)
+		defer macho.destroy_executable(&info, heap)
+		testing.expect(t, ok && len(info.imports) == 0, "An undefined symbol alone does not bind a site.")
+		reject_word(t, data[:], dynamic + FIRST_LOCAL, 1, "The first group must start at zero.")
+		reject_word(t, data[:], dynamic + FIRST_GLOBAL, 0, "The local and external groups overlap.")
+		reject_word(t, data[:], dynamic + FIRST_IMPORT, TOTAL, "A gap precedes the undefined group.")
+		reject_word(t, data[:], dynamic + FIRST_IMPORT + WORD, 0, "The groups omit the last symbol.")
+		reject_word(t, data[:], dynamic + FIRST_GLOBAL + WORD, max(u32), "A wrapped index cannot match a group.")
+		reject_word(t, data[:], dynamic, macho.LC_SYMTAB, "The symbol table cannot have two owners.")
+
+		for field in int.[EXTERNAL_RELOCATIONS, LOCAL_RELOCATIONS] {
+			word(data[dynamic + field:], PAYLOAD + TOTAL * ENTRY_BYTES)
+			reject_word(t, data[:], dynamic + field + WORD, 1, "Legacy relocations introduce another source of fixups.")
+		}
+	}
+}
+
+// dyld_info_command has an offset and a size for each stream. Binds follow the rebase pair.
+REGULAR :: DYLD + 4 * WORD
+WEAK :: REGULAR + 2 * WORD
+LAZY :: WEAK + 2 * WORD
+
+classic :: proc(data, regular, weak, lazy: []u8) {
+	fixture(data, false)
+	start := PAYLOAD
+
+	for stream, index in ([]u8).[regular, weak, lazy] {
+		if len(stream) == 0 do continue
+		field := REGULAR + index * 2 * WORD
+		word(data[field:], u32(start))
+		word(data[field + WORD:], u32(len(stream)))
+		copy(data[start:], stream)
+		start += len(stream)
+	}
+}
+
+// Apple loader.h: the first library is an immediate. The signed special ordinal occupies the low nibble.
+ORDINAL :: 0x10 | FIRST_LIBRARY
+SPECIAL :: 0x30
+SYMBOL :: macho.BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM
+TYPE :: macho.BIND_OPCODE_SET_TYPE_IMM | macho.BIND_TYPE_POINTER
+POSITION :: macho.BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | DATA_INDEX
+BIND :: macho.BIND_OPCODE_DO_BIND
+DONE :: macho.BIND_OPCODE_DONE
+REPEAT :: 0xc0 // BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB.
+
+@(test)
+classic_binds_keep_sites_compact_and_flags_independent :: proc(t: ^testing.T) {
+	// The first operation uses a negative addend. The pointer operations then use all four address updates.
+	FLAT :: SPECIAL | 0x0e // -2 in the low nibble.
+	OPTIONAL :: 1 // BIND_SYMBOL_FLAGS_WEAK_IMPORT.
+	DEFINITION :: 8 // BIND_SYMBOL_FLAGS_NON_WEAK_DEFINITION.
+	ADDEND :: 0x60
+	NEGATIVE_ONE :: 0x7f // SLEB128 for -1.
+	ADVANCE :: 0x80
+	BIND_ADVANCE :: 0xa0
+	BIND_SCALE :: 0xb0 | 1 // Skip one extra pointer.
+	SITES :: 2 // One repeated operation, two sites.
+	regular := []u8 {FLAT, SYMBOL | OPTIONAL, '_', 'r', 0, TYPE, ADDEND, NEGATIVE_ONE, POSITION, 0,
+		ADVANCE, POINTER, BIND, BIND_ADVANCE, POINTER, BIND_SCALE, REPEAT, SITES, POINTER, DONE, 0}
+	weak := []u8 {SYMBOL | DEFINITION, '_', 's', 0, SYMBOL, '_', 'w', 0, TYPE, POSITION, 0, BIND, DONE}
+	lazy := []u8 {ORDINAL, SYMBOL, '_', 'a', 0, POSITION, 0, BIND, DONE,
+		SPECIAL, SYMBOL, '_', 'b', 0, POSITION, POINTER, BIND, DONE, 0}
+	data: [FILE_BYTES]u8
+	classic(data[:], regular, weak, lazy)
+	heap     := os.heap_allocator()
+	info, ok := macho.inspect_executable(data[:], heap)
+	if !testing.expect(t, ok, "Read all three bind streams.") do return
+	defer macho.destroy_executable(&info, heap)
+	expected := macho.Imported_Symbol.[
+		{"_r", macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP, true},
+		{"_r", macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP, true},
+		{"_r", macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP, true},
+		{"_r", macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP, true},
+		{"_w", macho.BIND_SPECIAL_DYLIB_WEAK_LOOKUP, false},
+		{"_a", FIRST_LIBRARY, false},
+		{"_b", macho.BIND_SPECIAL_DYLIB_SELF, false},
+	]
+	if !testing.expect_value(t, len(info.imports), len(expected)) do return
+
+	for item, index in expected {
+		testing.expect_value(t, info.imports[index].name, item.name)
+		testing.expect_value(t, info.imports[index].ordinal, item.ordinal)
+		testing.expect_value(t, info.imports[index].weak, item.weak)
+	}
+
+	NAME_START :: PAYLOAD + 2 // The first name follows the ordinal and symbol opcodes.
+	testing.expect(t, raw_data(info.imports[0].name) == &data[NAME_START], "Borrow the exact dyld string.")
+	reject_word(t, data[:], LAZY, PAYLOAD, "Two bind streams overlap.")
+	reject_word(t, data[:], WEAK, HEADER_BYTES, "A bind stream overlaps a command.")
+	reject_word(t, data[:], REGULAR + WORD, max(u32), "The bind stream exceeds the file.")
+}
+
+@(test)
+classic_repeats_check_the_last_site_without_visiting_the_sites :: proc(t: ^testing.T) {
+	// More sites than a 32-bit counter can describe, encoded in six ULEB128 bytes.
+	SITES :: u64(1) << 40
+	prefix := u8.[ORDINAL, SYMBOL, 'x', 0, TYPE, POSITION, 0, REPEAT]
+	TRAILER :: 2 // Zero skip and DONE.
+	stream: [len(prefix) + codec.MAX_VARINT_BYTES + TRAILER]u8
+	copy(stream[:], prefix[:])
+	written, encoded := codec.uleb128_encode(stream[len(prefix):], SITES)
+	if !testing.expect(t, encoded, "Encode the virtual run.") do return
+	data: [FILE_BYTES]u8
+	classic(data[:], stream[:len(prefix) + written + TRAILER], nil, nil)
+	wide(data[DATA + SEGMENT_EXTENT:], SITES * POINTER)
+	wide(data[LINKEDIT + SEGMENT_ADDRESS:], TEXT_BYTES + SITES * POINTER)
+	heap     := os.heap_allocator()
+	info, ok := macho.inspect_executable(data[:], heap)
+	defer macho.destroy_executable(&info, heap)
+	testing.expect(t, ok && len(info.imports) == 1, "A repeated bind contributes one target.")
+	wide(data[DATA + SEGMENT_EXTENT:], SITES * POINTER - 1)
+	reject(t, data[:], "The last pointer must fit.")
+}
+
+@(test)
+classic_text_and_empty_operations_use_their_actual_site_width :: proc(t: ^testing.T) {
+	// dyld advances the cursor by a pointer, even for the final 32-bit text fixup.
+	TEXT_ABSOLUTE :: 2 // BIND_TYPE_TEXT_ABSOLUTE32
+	TEXT_RELATIVE :: 3 // BIND_TYPE_TEXT_PCREL32
+	DEFINITION :: 8 // BIND_SYMBOL_FLAGS_NON_WEAK_DEFINITION
+	SITE :: DATA_BYTES - size_of(u32)
+	TYPE_INDEX :: 4 // Ordinal, symbol opcode, name and terminator.
+	heap := os.heap_allocator()
+
+	for kind in u8.[TEXT_ABSOLUTE, TEXT_RELATIVE] {
+		prefix := u8.[ORDINAL, SYMBOL, 'x', 0, macho.BIND_OPCODE_SET_TYPE_IMM | kind, POSITION]
+		suffix := u8.[BIND, REPEAT, 0, 0, DONE]
+		stream: [len(prefix) + codec.MAX_VARINT_BYTES + len(suffix)]u8
+		copy(stream[:], prefix[:])
+		written, encoded := codec.uleb128_encode(stream[len(prefix):], SITE)
+		if !testing.expect(t, encoded, "Encode the last four bytes.") do return
+		copy(stream[len(prefix) + written:], suffix[:])
+		data: [FILE_BYTES]u8
+		classic(data[:], stream[:len(prefix) + written + len(suffix)], {SYMBOL | DEFINITION, 'y', 0, DONE}, nil)
+		word(data[DYLD:], macho.LC_DYLD_INFO)
+		info, ok := macho.inspect_executable(data[:], heap)
+		defer macho.destroy_executable(&info, heap)
+		testing.expect(t, ok && len(info.imports) == 1 && info.imports[0].name == "x", "Zero sites and a definition add no imports.")
+		data[PAYLOAD + TYPE_INDEX] = TYPE
+		reject(t, data[:], "A full pointer cannot fit in the last four bytes.")
+	}
+}
+
+@(test)
+classic_rejects_truncated_or_unsupported_binds :: proc(t: ^testing.T) {
+	CONTINUATION :: 0x80 // An isolated continuation byte truncates LEB128.
+	THREADED :: 0xd0 // The legacy arm64e threaded format needs a separate decoder.
+	ADDEND :: 0x60 // BIND_OPCODE_SET_ADDEND_SLEB.
+	BAD_SCOPE :: SPECIAL | 0x0c // -4 is not a defined special ordinal.
+	BAD_FLAG :: 2 // Only the weak and non-weak-definition flags exist.
+	SECOND_LIBRARY :: FIRST_LIBRARY + 1
+	UNKNOWN_SEGMENT :: macho.BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | SEGMENTS
+	RESERVED :: 1 // The fixed opcodes have no immediate operand.
+	cases := []struct { stream: []u8, reason: string } {
+		{{BIND, DONE}, "Missing target and position."},
+		{{SYMBOL, 0}, "Empty symbol."},
+		{{SYMBOL, 'x'}, "Unterminated symbol."},
+		{{SYMBOL | BAD_FLAG, 'x', 0, DONE}, "Unknown symbol flag."},
+		{{BAD_SCOPE, DONE}, "Unknown special ordinal."},
+		{{macho.BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB, SECOND_LIBRARY, DONE}, "Missing dependency."},
+		{{macho.BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB, CONTINUATION}, "Incomplete ordinal."},
+		{{ADDEND, CONTINUATION}, "Incomplete addend."},
+		{{UNKNOWN_SEGMENT, 0, DONE}, "Missing segment."},
+		{{THREADED, DONE}, "Threaded bind."},
+		{{ORDINAL, SYMBOL, 'x', 0, TYPE, POSITION, 0, BIND | RESERVED, DONE}, "Unexpected immediate on a fixed bind."},
+		{{ORDINAL, SYMBOL, 'x', 0, TYPE, POSITION, 0, REPEAT | RESERVED, 1, 0, DONE}, "Unexpected immediate on a bind run."},
+		{{ORDINAL, SYMBOL, 'x', 0, TYPE, POSITION, 0, ADDEND | RESERVED, 0, BIND, DONE}, "Unexpected immediate on an addend."},
+		{{DONE, BIND}, "Instructions after DONE."},
+		{{ORDINAL, SYMBOL, 'x', 0, TYPE, POSITION, 0, BIND}, "Missing final DONE."},
+		{{ORDINAL, SYMBOL, 'x', 0, TYPE, POSITION, 0, REPEAT, 1, CONTINUATION}, "Incomplete skip."},
+	}
+
+	for item in cases {
+		data: [FILE_BYTES]u8
+		classic(data[:], item.stream, nil, nil)
+		reject(t, data[:], item.reason)
+	}
+}
+
+// Apple fixup-chains.h: dyld_chained_fixups_header holds seven words. Its offsets are relative to the payload.
+STARTS :: 7 * WORD
+SEGMENT_TABLE :: (1 + SEGMENTS) * WORD // One count and one offset per segment.
+DATA_STARTS :: STARTS + (1 + DATA_INDEX) * WORD
+START_RECORD :: STARTS + SEGMENT_TABLE
+PAGE_COUNT :: 20 // The per-segment page count follows max_valid_pointer.
+RECORD_SIZE :: PAGE_COUNT + 2 * size_of(u16) // The count and one page start.
+TABLE :: START_RECORD + RECORD_SIZE + WORD // Pad to the next eight-byte boundary.
+SYMBOLS :: "_alpha\0_omega\0"
+PAGE_BYTES :: 4096 // The fixture uses the smaller of the two Apple page sizes.
+IMPORT_COUNT :: 4 // A later name, a shared name, a suffix and the shared name again.
+PLAIN :: 1 // DYLD_CHAINED_IMPORT
+ADDEND32 :: 2 // DYLD_CHAINED_IMPORT_ADDEND
+ADDEND64 :: 3 // DYLD_CHAINED_IMPORT_ADDEND64
+DATA_OFFSET :: DYLD + 2 * WORD // linkedit_data_command.dataoff
+DATA_SIZE :: DATA_OFFSET + WORD
+
+chained_fixture :: proc(data: []u8, format: int, count: int = IMPORT_COUNT) -> int {
+	// Each successive import format doubles the width from four bytes to sixteen.
+	entry_size := WORD << u32(format - PLAIN)
+	pool       := TABLE + count * entry_size
+	fixture(data, true)
+	word(data[DATA_OFFSET:], PAYLOAD)
+	word(data[DATA_SIZE:], u32(pool + len(SYMBOLS)))
+	block := data[PAYLOAD:]
+	// Version zero, starts, imports, symbols, import count, import format and uncompressed strings.
+	header := u32.[0, STARTS, TABLE, u32(pool), u32(count), u32(format), 0]
+
+	for value, index in header do word(block[index * WORD:], value)
+
+	word(block[STARTS:], SEGMENTS)
+	word(block[DATA_STARTS:], SEGMENT_TABLE)
+	record := block[START_RECORD:]
+	word(record, RECORD_SIZE)
+	POINTER_FORMAT :: 6 // DYLD_CHAINED_PTR_64_OFFSET.
+	SEGMENT_BASE :: 2 * WORD // The 64-bit offset follows the size, page size and format.
+	codec.unchecked_put_u16_le(record[WORD:], PAGE_BYTES)
+	codec.unchecked_put_u16_le(record[WORD + size_of(u16):], POINTER_FORMAT)
+	wide(record[SEGMENT_BASE:], TEXT_BYTES)
+	codec.unchecked_put_u16_le(record[PAGE_COUNT:], 1)
+	copy(block[pool:], transmute([]u8) SYMBOLS)
+	ordinals := int.[FIRST_LIBRARY, macho.BIND_SPECIAL_DYLIB_WEAK_LOOKUP, macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP, macho.BIND_SPECIAL_DYLIB_WEAK_LOOKUP]
+	offsets  := u32.[len("_alpha\0"), 0, len("_"), 0]
+	// The weak bit follows either an eight-bit or a sixteen-bit library ordinal.
+	NARROW_BITS :: 8
+	WIDE\ _BITS :: 16
+
+	for ordinal, index in ordinals {
+		entry    := block[TABLE + index * entry_size:]
+		optional := u32(1) if index == IMPORT_COUNT - 1 else u32(0)
+		if format == ADDEND64 {
+			word(entry, u32(u16(ordinal)) | optional << WIDE_BITS)
+			word(entry[WORD:], offsets[index])
+			wide(entry[POINTER:], max(u64)) // The addend does not change the import name.
+		} else {
+			word(entry, u32(u8(ordinal)) | optional << NARROW_BITS | offsets[index] << (NARROW_BITS + 1))
+			if format == ADDEND32 do word(entry[WORD:], max(u32))
+		}
+	}
+
+	return PAYLOAD + pool
+}
+
+@(test)
+chained_formats_preserve_table_order_and_shared_names :: proc(t: ^testing.T) {
+	heap := os.heap_allocator()
+	expected := macho.Imported_Symbol.[
+		{"_omega", FIRST_LIBRARY, false},
+		{"_alpha", macho.BIND_SPECIAL_DYLIB_WEAK_LOOKUP, false},
+		{"alpha", macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP, false},
+		{"_alpha", macho.BIND_SPECIAL_DYLIB_WEAK_LOOKUP, true},
+	]
+
+	for format in int.[PLAIN, ADDEND32, ADDEND64] {
+		data: [FILE_BYTES]u8
+		pool     := chained_fixture(data[:], format)
+		info, ok := macho.inspect_executable(data[:], heap)
+		if !testing.expect(t, ok, "Decode the chained import layout.") do continue
+		defer macho.destroy_executable(&info, heap)
+		if !testing.expect_value(t, len(info.imports), len(expected)) do continue
+
+		for target, index in expected {
+			testing.expect_value(t, info.imports[index].name, target.name)
+			testing.expect_value(t, info.imports[index].ordinal, target.ordinal)
+			testing.expect_value(t, info.imports[index].weak, target.weak)
+		}
+
+		testing.expect(t, raw_data(info.imports[1].name) == &data[pool] && raw_data(info.imports[3].name) == &data[pool], "Both imports borrow the first name.")
+	}
+}
+
+@(test)
+commands_reject_competing_sources_of_bindings :: proc(t: ^testing.T) {
+	// Leave room for both dyld commands and keep the original chained payload intact.
+	BOTH_END :: DYLD + CHAINED_BYTES + CLASSIC_BYTES
+	data: [FILE_BYTES]u8
+	_         = chained_fixture(data[:], PLAIN)
+	heap     := os.heap_allocator()
+	info, ok := macho.inspect_executable(data[:], heap)
+	defer macho.destroy_executable(&info, heap)
+	if !testing.expect(t, ok, "The chained fixup data is intact.") do return
+	word(data[COMMAND_COUNT:], LOADER_COMMANDS + 1)
+	word(data[TABLE_SIZE:], BOTH_END - HEADER_BYTES)
+	command(data[:], DYLD + CHAINED_BYTES, macho.LC_DYLD_INFO_ONLY, CLASSIC_BYTES)
+	reject(t, data[:], "Even an empty classic stream conflicts with a chained command.")
+}
+
+@(test)
+chained_rejects_bad_tables_before_publishing_targets :: proc(t: ^testing.T) {
+	data: [FILE_BYTES]u8
+	pool := chained_fixture(data[:], ADDEND64)
+	// Offsets of the seven words in dyld_chained_fixups_header.
+	START\ _OFFSET :: PAYLOAD + WORD
+	TABLE\ _OFFSET :: START_OFFSET + WORD
+	POOL\  _OFFSET :: TABLE_OFFSET + WORD
+	COUNT :: POOL_OFFSET + WORD
+	FORMAT :: COUNT + WORD
+	COMPRESSION :: FORMAT + WORD
+	ENTRY :: PAYLOAD + TABLE
+	RESERVED :: 1 << 17 // The first reserved bit above the 16-bit ordinal and weak flag.
+	UNKNOWN_FORMAT :: ADDEND64 + 1
+	SECOND_LIBRARY :: FIRST_LIBRARY + 1
+	BAD_POINTER :: 3 // DYLD_CHAINED_PTR_32 in a 64-bit executable.
+	FORMAT\   _SHIFT :: 16 // The high half of the page size and pointer format word.
+	PAGE_START_SHIFT :: 16 // The first page start follows the 16-bit count.
+	reject_word(t, data[:], DATA_SIZE, 0, "Empty fixups.")
+	reject_word(t, data[:], DATA_OFFSET, max(u32), "Invalid fixup offset.")
+	reject_word(t, data[:], PAYLOAD, 1, "Unsupported header version.")
+	reject_word(t, data[:], START_OFFSET, STARTS - 1, "Starts overlap the header.")
+	reject_word(t, data[:], TABLE_OFFSET, START_RECORD, "Imports overlap the starts record.")
+	reject_word(t, data[:], POOL_OFFSET, u32(pool - PAYLOAD - 1), "Strings overlap the last import.")
+	reject_word(t, data[:], COUNT, max(u32), "Declared imports exceed the payload.")
+	reject_word(t, data[:], FORMAT, UNKNOWN_FORMAT, "Unknown entry format.")
+	reject_word(t, data[:], COMPRESSION, 1, "Compressed symbol pool.")
+	reject_word(t, data[:], PAYLOAD + STARTS, 0, "Segment count disagrees with the commands.")
+	reject_word(t, data[:], PAYLOAD + DATA_STARTS, WORD, "Starts record overlaps the offset table.")
+	reject_word(t, data[:], PAYLOAD + START_RECORD, RECORD_SIZE - 1, "Truncated first page start.")
+	reject_word(t, data[:], PAYLOAD + START_RECORD + WORD, PAGE_BYTES | BAD_POINTER << FORMAT_SHIFT, "Wrong pointer width.")
+	reject_word(t, data[:], PAYLOAD + START_RECORD + PAGE_COUNT, 1 | DATA_BYTES << PAGE_START_SHIFT, "Pointer beyond file data.")
+	reject_word(t, data[:], ENTRY, RESERVED, "Reserved import bits.")
+	reject_word(t, data[:], ENTRY, SECOND_LIBRARY, "Unknown dependency.")
+	reject_word(t, data[:], ENTRY + WORD, len(SYMBOLS), "Name outside symbol pool.")
+	reject_word(t, data[:], ENTRY + WORD, len("_alpha"), "Name starts at its terminator.")
+	data[pool + len(SYMBOLS) - 1] = 'x'
+	reject(t, data[:], "A trailing zero outside the fixups cannot end a name.")
+}
+
+@(test)
+chained_pointer_format_limits_the_import_table :: proc(t: ^testing.T) {
+	// Apple's arm64e bindings have a 16-bit index. The userland24 variant has a 24-bit index.
+	ARM64E :: 1
+	ARM64E_USERLAND24 :: 12
+	ARM64E_SHARED_CACHE :: 13 // Shared-cache pointers only encode rebases.
+	TOO_MANY :: 1 << 16
+	POINTER_FORMAT :: PAYLOAD + START_RECORD + WORD + size_of(u16)
+	BYTES :: PAYLOAD + TABLE + TOO_MANY * WORD + len(SYMBOLS)
+	heap := os.heap_allocator()
+	data, failure := memory.make_slice(u8, BYTES, heap)
+	if !testing.expect_value(t, failure, memory.Allocator_Error.None) do return
+	defer memory.free_slice(data, heap)
+	_ = chained_fixture(data, PLAIN, TOO_MANY)
+	codec.unchecked_put_u16_le(data[POINTER_FORMAT:], ARM64E_USERLAND24)
+	info, ok := macho.inspect_executable(data, heap)
+	defer macho.destroy_executable(&info, heap)
+	testing.expect(t, ok && len(info.imports) == TOO_MANY, "The larger ordinal field can identify these imports.")
+	codec.unchecked_put_u16_le(data[POINTER_FORMAT:], ARM64E)
+	reject(t, data, "The import count exceeds the pointer format.")
+	codec.unchecked_put_u16_le(data[POINTER_FORMAT:], ARM64E_SHARED_CACHE)
+	reject(t, data, "The pointer format has no bind ordinals.")
+}
+
+Allocation_Limit :: struct { backing: Allocator, remaining: int }
+
+limited_allocate :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location: Source_Place) -> ([]u8, memory.Allocator_Error) {
+	limit := (^Allocation_Limit)(data)
+	if mode == .Allocate || mode == .Allocate_Non_Zeroed {
+		if limit.remaining == 0 do return nil, .Out_Of_Memory
+		limit.remaining -= 1
+	}
+	callback := transmute(memory.Allocator_Proc) limit.backing.procedure
+	return callback(limit.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(test)
+inspection_releases_every_partial_allocation :: proc(t: ^testing.T) {
+	// Exceed radix sort's insertion limit so the test also denies the sort's scratch allocation.
+	MANY_TARGETS :: 32
+	heap := os.heap_allocator()
+
+	for chained in ([]bool { false, true }) {
+		data: [FILE_BYTES]u8
+		if chained {
+			_ = chained_fixture(data[:], ADDEND64, MANY_TARGETS)
+		} else {
+			classic(data[:], {ORDINAL, SYMBOL, 'x', 0, TYPE, POSITION, 0, BIND, DONE}, nil, nil)
+		}
+		tracker := memory.tracking_allocator_make(heap, heap)
+		defer memory.tracking_allocator_destroy(&tracker)
+		backing  := memory.tracking_allocator(&tracker)
+		info, ok := macho.inspect_executable(data[:], backing)
+		if !testing.expect(t, ok, "Measure the allocations of a successful decode.") do continue
+		macho.destroy_executable(&info, backing)
+		allocations := tracker.allocation_count
+		testing.expect(t, allocations > 0 && tracker.live_count == 0 && tracker.bad_free_count == 0, "Release both result arrays.")
+
+		for allowed in 0..<allocations {
+			limit     := Allocation_Limit {backing, allowed}
+			allocator := Allocator {procedure = transmute(rawptr) limited_allocate, data = &limit}
+			partial, accepted := macho.inspect_executable(data[:], allocator)
+			testing.expect(t, !accepted && partial.commands == nil && partial.imports == nil, "No partial result after allocation failure.")
+			testing.expect(t, tracker.live_count == 0 && tracker.bad_free_count == 0, "Release all work before reporting failure.")
+		}
+	}
+}

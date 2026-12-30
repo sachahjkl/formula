@@ -91,6 +91,37 @@ Dyld allocates the block with `malloc`. Section alignment alone cannot guarantee
 Reserve extra space inside each over-aligned slot. Round the address returned by the resolver inside that space.
 The descriptor names the start of the slot, so the object and the executable use the same address calculation.
 
+## Inspect a linked executable
+
+Trame checks each installed application before it ships. The compiler emits classic dyld bind opcodes.
+Apple's linker can instead emit chained fixups. Inspect the records dyld uses in both cases.
+An undefined symbol table can be stripped. A selector string can describe an optional method with a runtime guard.
+Neither tells the packager which symbols the loader requires.
+
+Keep the file format in `std:binary/macho`. Trame decides which platforms, loaders, paths and APIs it accepts.
+Read a thin little-endian 64-bit executable with a build version and one source of import metadata.
+Require the header and commands in `__TEXT` and all link-edit records in `__LINKEDIT`.
+Check nonempty file and memory ranges in segment order. This bounds the work even for a long command table.
+The address of `__TEXT` anchors the chain starts. The pointer format bounds the import count before allocation.
+Keep load commands in file order. Bound each embedded path by its own command, including the terminating zero.
+Reject empty paths, ambiguous metadata, invalid ranges, reserved operand bits and compressed symbol pools.
+When `LC_DYSYMTAB` partitions the symbol table, require contiguous local, external and undefined groups.
+Check the sum against `LC_SYMTAB` in either command order. Never use these groups as a list of imports.
+Reject legacy relocation tables alongside dyld fixups. Otherwise the result can omit a second source of bindings.
+Inspection covers load commands, segment ranges and import metadata. It does not follow pointer chains, load the image or verify its signature.
+
+Preserve the exact symbol spelling, the signed library ordinal and the weak-import flag independently.
+The weak lookup ordinal selects a search scope. It does not set the weak-import bit.
+Report a chained import once per table entry. Report a classic bind once per operation with at least one site.
+Never expand a repeat count into a list of addresses. Equal targets can appear more than once.
+Borrow command bytes and names from the input. The caller owns the two result arrays and the input separately.
+If decoding or allocation fails, release all intermediate storage and return an empty result.
+
+Use Apple's [load commands](https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h),
+[link-edit checks](https://github.com/apple-oss-distributions/dyld/blob/main/mach_o/Image.cpp),
+[chain records](https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h)
+and [bind interpreter](https://github.com/apple-oss-distributions/dyld/blob/main/mach_o/BindOpcodes.cpp).
+
 ## Host and graphics
 
 Use libSystem for Darwin services. Keep its ABI details in the system layer.

@@ -1,0 +1,195 @@
+#module macho
+
+#import "std:bytes"
+#import "std:memory"
+
+// Count before allocating so the result has exactly the size that free_slice expects.
+@(private)
+read_classic_imports :: proc(streams: Bind_Streams, segments: []Segment_Range, libraries: int, allocator: Allocator) -> (imports: []Imported_Symbol, ok: bool) {
+	// Each result count fits in an int, but the sum of three stream counts also needs to fit.
+	MAX_COUNT :: max(int)
+
+	if libraries < 0 do return nil, false
+
+	kinds := Classic_Bind_Kind.[.Regular, .Weak, .Lazy]
+	data  := [len(kinds)][]u8 {streams.regular, streams.weak, streams.lazy}
+	counts: [len(kinds)]int
+	total := 0
+
+	for stream, index in data {
+		count, valid := scan_classic_bind(stream, segments, libraries, kinds[index], nil)
+		if !valid || count > MAX_COUNT - total do return nil, false
+		counts[index] = count
+		total        += count
+	}
+
+	result, error := memory.make_slice_non_zeroed(Imported_Symbol, total, allocator)
+	if error != .None do return nil, false
+
+	start := 0
+
+	for stream, index in data {
+		end := start + counts[index]
+		if end == start do continue
+		written, valid := scan_classic_bind(stream, segments, libraries, kinds[index], result[start:end])
+		if !valid || written != counts[index] {
+			memory.free_slice(result, allocator)
+			return nil, false
+		}
+		start = end
+	}
+
+	return result, true
+}
+
+@(private = "file")
+Classic_Bind_Kind :: enum { Regular, Weak, Lazy }
+
+@(private = "file")
+Classic_Bind_State :: struct {
+	symbol:        Imported_Symbol,
+	segment:       int,
+	offset, width: u64,
+	has_ordinal, pending: bool,
+}
+
+// The opcode bytes, immediate masks and flags come from XNU mach-o/loader.h.
+@(private = "file")
+scan_classic_bind :: proc(stream: []u8, segments: []Segment_Range, libraries: int, kind: Classic_Bind_Kind, output: []Imported_Symbol) -> (count: int, ok: bool) {
+	OPCODE\  _MASK :: 0xf0
+	IMMEDIATE_MASK :: 0x0f
+	SET_DYLIB_ORDINAL_IMMEDIATE :: 0x10
+	SET_DYLIB_SPECIAL_IMMEDIATE :: 0x30
+	SET_ADDEND_SIGNED :: 0x60
+	ADD_ADDRESS_UNSIGNED :: 0x80
+	DO_BIND_ADD_ADDRESS_UNSIGNED :: 0xa0
+	DO_BIND_ADD_ADDRESS_SCALED :: 0xb0
+	DO_BIND_REPEAT_WITH_SKIP :: 0xc0
+	TEXT_ABSOLUTE\  _32 :: 2
+	TEXT_PC_RELATIVE_32 :: 3
+	WEAK_IMPORT :: 0x1
+	NON_WEAK_DEFINITION :: 0x8
+	MAX_OFFSET :: max(u64)
+
+	if len(stream) == 0 do return 0, true
+
+	initial := Classic_Bind_State {segment = -1}
+	if kind == .Weak {
+		initial.symbol.ordinal = BIND_SPECIAL_DYLIB_WEAK_LOOKUP
+		initial.has_ordinal    = true
+	}
+	// A lazy program starts at an independent entry point with implicit pointer type.
+	if kind == .Lazy do initial.width = POINTER_SIZE
+	state      := initial
+	reader     := bytes.reader_make(stream)
+	terminated := false
+
+	for reader.position < len(stream) {
+		instruction     := stream[reader.position]
+		reader.position += 1
+		opcode    := instruction & OPCODE_MASK
+		immediate := instruction & IMMEDIATE_MASK
+		// Only the immediate forms assign a meaning to the low nibble.
+		switch opcode {
+		case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB, SET_ADDEND_SIGNED, ADD_ADDRESS_UNSIGNED,
+			BIND_OPCODE_DO_BIND, DO_BIND_ADD_ADDRESS_UNSIGNED, DO_BIND_REPEAT_WITH_SKIP:
+			if immediate != 0 do return 0, false
+		}
+		terminated = instruction == BIND_OPCODE_DONE
+		if terminated {
+			if state.pending do return 0, false
+			if kind != .Lazy {
+				for padding in stream[reader.position:] {
+					if padding != 0 do return 0, false
+				}
+
+				return count, true
+			}
+			state = initial
+			continue
+		}
+
+		switch opcode {
+		case SET_DYLIB_ORDINAL_IMMEDIATE, BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB, SET_DYLIB_SPECIAL_IMMEDIATE:
+			ordinal := int(immediate)
+			if opcode == BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB {
+				value := bytes.read_uleb128(&reader) or_return
+				if value > u64(libraries) do return 0, false
+				ordinal = int(value)
+			}
+			// A nonzero special immediate encodes a negative ordinal with an implicit high nibble.
+			if opcode == SET_DYLIB_SPECIAL_IMMEDIATE && immediate != 0 do ordinal = int(immediate) - (IMMEDIATE_MASK + 1)
+			if !valid_import_ordinal(ordinal, libraries) || (kind == .Weak && ordinal != BIND_SPECIAL_DYLIB_WEAK_LOOKUP) do return 0, false
+			state.symbol.ordinal = ordinal
+			state.has_ordinal    = true
+			state.pending        = true
+		case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
+			name, found := bytes.cstring_at(stream, reader.position)
+			if !found || len(name) == 0 || (immediate & ~u8(WEAK_IMPORT | NON_WEAK_DEFINITION)) != 0 do return 0, false
+			state.symbol.name = name
+			reader.position  += len(name) + 1
+			state.symbol.weak = (immediate & WEAK_IMPORT) != 0
+			// dyld can announce a strong definition without emitting a bind site.
+			if (immediate & NON_WEAK_DEFINITION) == 0 do state.pending = true
+		case BIND_OPCODE_SET_TYPE_IMM:
+			switch immediate {
+			case BIND_TYPE_POINTER:
+				state.width = POINTER_SIZE
+			case TEXT_ABSOLUTE_32, TEXT_PC_RELATIVE_32:
+				state.width = size_of(u32)
+			case:
+				return 0, false
+			}
+			state.pending = true
+		case SET_ADDEND_SIGNED:
+			// Inspection reports targets, not resolved values, so it only validates the addend.
+			_ = bytes.read_sleb128(&reader) or_return
+			state.pending = true
+		case BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
+			offset := bytes.read_uleb128(&reader) or_return
+			if int(immediate) >= len(segments) || offset > segments[immediate].extent do return 0, false
+			state.segment = int(immediate)
+			state.offset  = offset
+			state.pending = true
+		case ADD_ADDRESS_UNSIGNED:
+			advance := bytes.read_uleb128(&reader) or_return
+			if state.segment < 0 do return 0, false
+			extent := segments[state.segment].extent
+			if state.offset > extent || advance > extent - state.offset do return 0, false
+			state.offset += advance
+			state.pending = true
+		case BIND_OPCODE_DO_BIND, DO_BIND_ADD_ADDRESS_UNSIGNED, DO_BIND_ADD_ADDRESS_SCALED, DO_BIND_REPEAT_WITH_SKIP:
+			repeats := u64(1)
+			skip    := u64(0)
+			switch opcode {
+			case DO_BIND_ADD_ADDRESS_UNSIGNED:
+				skip = bytes.read_uleb128(&reader) or_return
+			case DO_BIND_ADD_ADDRESS_SCALED:
+				skip = u64(immediate) * POINTER_SIZE
+			case DO_BIND_REPEAT_WITH_SKIP:
+				repeats = bytes.read_uleb128(&reader) or_return
+				skip    = bytes.read_uleb128(&reader) or_return
+			}
+			state.pending = false
+			if repeats == 0 do continue
+			if state.segment < 0 || !state.has_ordinal || len(state.symbol.name) == 0 || state.width == 0 do return 0, false
+			// dyld advances by pointer size even when a text bind writes only 32 bits.
+			if skip > MAX_OFFSET - POINTER_SIZE do return 0, false
+			stride := skip + POINTER_SIZE
+			// Check the last site and the final cursor separately. Only the sites write into the segment.
+			extent := segments[state.segment].extent
+			if state.offset > extent || state.width > extent - state.offset do return 0, false
+			if repeats - 1 > (extent - state.offset - state.width) / stride || repeats > (MAX_OFFSET - state.offset) / stride do return 0, false
+			state.offset += repeats * stride
+			if output != nil {
+				if count >= len(output) do return 0, false
+				output[count] = state.symbol
+			}
+			count += 1
+		case:
+			return 0, false
+		}
+	}
+
+	return count, terminated
+}

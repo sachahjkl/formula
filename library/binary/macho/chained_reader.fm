@@ -1,0 +1,220 @@
+#module macho
+
+#import "std:bytes"
+#import "std:memory"
+#import "std:sort"
+
+// Apple dyld: include/mach-o/fixup-chains.h and mach_o/ChainedFixups.cpp.
+@(private = "file")
+Chained_Header :: struct #packed {
+	version, starts, imports, symbols, import_count, import_format, symbol_format: u32,
+}
+
+@(private = "file")
+Chained_Segment_Starts :: struct #packed {
+	size: u32,
+	page_size, pointer_format: u16,
+	segment_offset:    u64,
+	max_valid_pointer: u32,
+	page_count:        u16,
+}
+
+@(private = "file")
+Chained_Import_Format :: enum u32 { Plain = 1, Addend, Addend64 }
+
+@(private)
+read_chained_imports :: proc(fixups: []u8, segments: []Segment_Range, libraries: int, allocator: Allocator) -> (imports: []Imported_Symbol, ok: bool) {
+	get :: bytes.unchecked_get_u32_le
+	header_size :: size_of(Chained_Header)
+	if len(fixups) < header_size do return nil, false
+	// Only version zero and an uncompressed symbol pool have the layout below.
+	if get(fixups[offset_of(Chained_Header, version):]) != 0 ||
+	get(fixups[offset_of(Chained_Header, symbol_format):]) != 0 do return nil, false
+	starts  := int(get(fixups[offset_of(Chained_Header, starts):]))
+	table   := int(get(fixups[offset_of(Chained_Header, imports):]))
+	symbols := int(get(fixups[offset_of(Chained_Header, symbols):]))
+	if starts < header_size || table < starts || symbols < table || symbols > len(fixups) do return nil, false
+
+	format := Chained_Import_Format(get(fixups[offset_of(Chained_Header, import_format):]))
+	entry_size: int
+	switch format {
+	case .Plain: entry_size = size_of(u32)
+	case .Addend: entry_size = size_of(u32) + size_of(i32)
+	case .Addend64: entry_size = size_of(u64) + size_of(u64)
+	case: return nil, false
+	}
+	count := int(get(fixups[offset_of(Chained_Header, import_count):]))
+	if count > (symbols - table) / entry_size do return nil, false
+	if !valid_chained_starts(fixups[starts:table], segments, count, allocator) do return nil, false
+
+	targets, target_error := memory.make_slice_non_zeroed(Imported_Symbol, count, allocator)
+	if target_error != .None do return nil, false
+	if !decode_chained_targets(fixups[table:table + count * entry_size], fixups[symbols:], targets, entry_size, format, libraries, allocator) {
+		memory.free_slice(targets, allocator)
+		return nil, false
+	}
+	return targets, true
+}
+
+@(private = "file")
+valid_chained_starts :: proc(starts: []u8, segments: []Segment_Range, imports: int, allocator: Allocator) -> bool {
+	offset_size :: size_of(u32)
+	get :: bytes.unchecked_get_u32_le
+	if len(starts) < offset_size do return false
+	count := int(get(starts))
+	if count != len(segments) || count > (len(starts) - offset_size) / offset_size do return false
+	offsets_end := offset_size + count * offset_size
+	remaining   := len(starts) - offsets_end
+
+	// The segment that maps the file header defines the preferred load address.
+	base := max(u64)
+
+	for segment in segments {
+		if segment.name == "__TEXT" {
+			base = segment.address
+			break
+		}
+	}
+
+	ranges, failure := memory.make_slice_non_zeroed(u64, count, allocator)
+	if failure != .None do return false
+	defer memory.free_slice(ranges, allocator)
+	used := 0
+	pointer_format: u16
+
+	for segment, index in segments {
+		offset := int(get(starts[offset_size + index * offset_size:]))
+		if offset == 0 do continue
+		if offset < offsets_end || offset > len(starts) - size_of(Chained_Segment_Starts) do return false
+		size := int(get(starts[offset:]))
+		if size < size_of(Chained_Segment_Starts) || size > len(starts) - offset || size > remaining do return false
+		// Limit page validation work even if several offsets refer to overlapping records.
+		remaining -= size
+		record    := starts[offset:offset + size]
+		format    := bytes.unchecked_get_u16_le(record[offset_of(Chained_Segment_Starts, pointer_format):])
+		if used == 0 {
+			if !valid_chained_pointer_format(format, imports) do return false
+		} else if format != pointer_format do return false
+		if !valid_chained_segment(record, segment, base) do return false
+		pointer_format = format
+		ranges[used]   = interval(offset, size)
+		used += 1
+	}
+
+	return (used != 0 || imports == 0) && disjoint(ranges[:used], allocator)
+}
+
+@(private = "file")
+valid_chained_pointer_format :: proc(format: u16, imports: int) -> bool {
+	// Apple's DYLD_CHAINED_PTR_* constants. Formats 3, 4 and 5 encode 32-bit pointers.
+	ARM64E :: 1
+	POINTER_64 :: 2
+	POINTER_64_OFFSET :: 6
+	ARM64E_KERNEL :: 7
+	POINTER_64_KERNEL_CACHE :: 8
+	ARM64E_USERLAND :: 9
+	ARM64E_FIRMWARE :: 10
+	X86_64_KERNEL_CACHE :: 11
+	ARM64E_USERLAND24 :: 12
+	ARM64E_SHARED_CACHE :: 13
+	ARM64E_SEGMENTED :: 14
+	// ChainedFixups::validLinkedit requires the count to stay below the largest bind ordinal.
+	WIDE_ORDINAL_BITS :: 24
+	switch format {
+	case ARM64E, ARM64E_KERNEL, ARM64E_USERLAND, ARM64E_FIRMWARE:
+		return imports < int(max(u16))
+	case POINTER_64, POINTER_64_OFFSET, ARM64E_USERLAND24:
+		return imports < (1 << WIDE_ORDINAL_BITS) - 1
+	case POINTER_64_KERNEL_CACHE, X86_64_KERNEL_CACHE, ARM64E_SHARED_CACHE, ARM64E_SEGMENTED:
+		return imports == 0
+	}
+	return false
+}
+
+@(private = "file")
+valid_chained_segment :: proc(record: []u8, segment: Segment_Range, base: u64) -> bool {
+	// A 32-bit chain uses max_valid_pointer to distinguish pointers from other values.
+	if bytes.unchecked_get_u32_le(record[offset_of(Chained_Segment_Starts, max_valid_pointer):]) != 0 do return false
+	segment_offset := bytes.unchecked_get_u64_le(record[offset_of(Chained_Segment_Starts, segment_offset):])
+	if base == max(u64) || segment.address < base || segment_offset != segment.address - base do return false
+
+	SMALL_PAGE_SIZE :: 4 * 1024
+	LARGE_PAGE_SIZE :: 16 * 1024
+	page_size := u64(bytes.unchecked_get_u16_le(record[offset_of(Chained_Segment_Starts, page_size):]))
+	if page_size != SMALL_PAGE_SIZE && page_size != LARGE_PAGE_SIZE do return false
+	pages      := int(bytes.unchecked_get_u16_le(record[offset_of(Chained_Segment_Starts, page_count):]))
+	page_table := record[size_of(Chained_Segment_Starts):]
+	start_size :: size_of(u16)
+	if pages > len(page_table) / start_size do return false
+	if pages > 0 && u64(pages - 1) * page_size >= segment.extent do return false
+
+	// Apple's 64-bit chains have one start per page. The all-ones entry means no fixups.
+	NO_PAGE_START :: u64(max(u16))
+	mapped := min(segment.size, segment.extent)
+
+	for page in 0..<pages {
+		start := u64(bytes.unchecked_get_u16_le(page_table[page * start_size:]))
+		if start == NO_PAGE_START do continue
+		place := u64(page) * page_size + start
+		if start > page_size - POINTER_SIZE || place > mapped || mapped - place < POINTER_SIZE do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+decode_chained_targets :: proc(table, symbols: []u8, targets: []Imported_Symbol, entry_size: int, format: Chained_Import_Format, libraries: int, allocator: Allocator) -> bool {
+	order, failure := memory.make_slice_non_zeroed(u64, len(targets), allocator)
+	if failure != .None do return false
+	defer memory.free_slice(order, allocator)
+
+	// Apple reserves only the top 15 values in each ordinal width for special lookup scopes.
+	LAST_ORDINAL_BYTE :: 0xf0
+	LAST_ORDINAL_WORD :: 0xfff0
+	// The weak bit follows the ordinal. The wide form then reserves 15 bits before the 32-bit name offset.
+	NARROW_ORDINAL_BITS :: 8
+	WIDE_ORDINAL\ _BITS :: 16
+	NARROW_NAME_SHIFT :: NARROW_ORDINAL_BITS + 1
+	WIDE_NAME\ _SHIFT :: 32
+	WIDE_RESERVED_MASK :: u32(max(u32)) << (WIDE_ORDINAL_BITS + 1)
+
+	for index in 0..<len(targets) {
+		entry  := table[index * entry_size:]
+		fields := bytes.unchecked_get_u32_le(entry)
+		ordinal: int
+		weak: bool
+		name_offset: u32
+		if format == .Addend64 {
+			if fields & WIDE_RESERVED_MASK != 0 do return false
+			encoded    := u16(fields)
+			ordinal     = int(i16(encoded)) if encoded > LAST_ORDINAL_WORD else int(encoded)
+			weak        = fields & (1 << WIDE_ORDINAL_BITS) != 0
+			name_offset = bytes.unchecked_get_u32_le(entry[WIDE_NAME_SHIFT / 8:])
+		} else {
+			encoded    := u8(fields)
+			ordinal     = int(i8(encoded)) if encoded > LAST_ORDINAL_BYTE else int(encoded)
+			weak        = fields & (1 << NARROW_ORDINAL_BITS) != 0
+			name_offset = fields >> NARROW_NAME_SHIFT
+		}
+		if !valid_import_ordinal(ordinal, libraries) || int(name_offset) >= len(symbols) do return false
+		targets[index] = Imported_Symbol {.ordinal, .weak}
+		order[index]   = u64(name_offset) << SORT_OFFSET_SHIFT | u64(index)
+	}
+
+	// Scan each string range once, even when targets share a name or point at its suffix.
+	if len(order) > 1 && !sort.radix_sort_u64_alloc(order, allocator) do return false
+	end := -1
+
+	for key in order {
+		offset := int(key >> SORT_OFFSET_SHIFT)
+		if offset > end {
+			name, found := bytes.cstring_at(symbols, offset)
+			if !found do return false
+			end = offset + len(name)
+		}
+		if offset == end do return false
+		targets[int(u32(key))].name = string(symbols[offset:end])
+	}
+
+	return true
+}
