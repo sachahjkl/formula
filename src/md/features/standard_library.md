@@ -53,6 +53,17 @@ Copy compares canonical paths. In both cases compare whole path components.
 On Windows compare the components with simple case folding. A folded component
 can have a different UTF-8 length from its original spelling.
 
+Wren needs to distinguish a signal from a normal exit with the same code.
+`std:os` reports the raw terminating signal in `Process_State.signal` and `Process_Output.signal`.
+The signal is zero on a normal exit, while a wait is pending, and on Windows.
+On Unix, `exit_code` stays at 128 plus the signal for callers that use shell exit codes.
+Wren can return `-1` for a positive signal and use `exit_code` for a normal exit.
+Cache the exit code and signal together so later waits return the same result.
+Use `waitid` for ordinary children and group leaders on Linux and macOS.
+Both paths read the same cause. Only a group leader needs `WNOWAIT` to reserve its identifier until close.
+On Unix, a wait that gets `ECHILD` returns `.Not_Found`. No terminal state is available to cache.
+A signal that interrupts a bounded wait does not extend its deadline.
+
 `std:os/process_batch` keeps each result in the job that supplied the command.
 Workers claim jobs as they finish, and open log files only for active jobs.
 The caller sets the command order and interprets each exit code. Launch and

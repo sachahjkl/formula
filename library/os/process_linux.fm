@@ -156,14 +156,6 @@ linux_prepare_exec :: proc(
 }
 
 @(private)
-linux_decode_wait_status :: proc "contextless" (wait_status: i32) -> int {
-	if (wait_status & 0x7F) == 0 {
-		return int((wait_status >> 8) & 0xFF)
-	}
-	return 128 + int(wait_status & 0x7F)
-}
-
-@(private)
 linux_set_nonblocking :: proc(descriptor: i32) {
 	flags := linux.descriptor_fcntl(descriptor, linux.F_GETFL, 0)
 	if flags >= 0 {
@@ -355,82 +347,35 @@ LINUX_TEXT_BUSY_TRIES :: 50
 
 @(private)
 @(contract = "blocking")
-platform_process_wait :: proc(proc_handle: ^Process, timeout: temporal.Duration) -> (state: Process_State, err: Error) {
-	if proc_handle.pid <= 0 do return {}, .Invalid_Argument
-	if proc_handle.kill_tree do return linux_wait_group_leader(proc_handle, timeout)
-	wait_status: i32 = 0
-
-	if timeout < 0 {
-		for {
-			waited := linux.process_wait(proc_handle.pid, &wait_status, 0)
-			if waited == linux.EINTR do continue
-			if waited < 0 do return {}, linux_errno_to_error(waited)
-			break
-		}
-
-		normal := (wait_status & 0x7F) == 0
-		code   := linux_decode_wait_status(wait_status)
-		proc_handle.running   = false
-		proc_handle.exited    = true
-		proc_handle.exit_code = code
-		return Process_State {
-			pid       = int(proc_handle.pid),
-			exited    = true,
-			exit_code = code,
-			success   = normal && code == 0,
-		}
-	}
-
-	if timeout == 0 {
-		for {
-			waited := linux.process_wait(proc_handle.pid, &wait_status, linux.WNOHANG)
-			if waited == linux.EINTR do continue
-			if waited < 0 do return {}, linux_errno_to_error(waited)
-			if waited == 0 do return Process_State { pid = int(proc_handle.pid), exited = false }, .Timeout
-			break
-		}
-
-		normal := (wait_status & 0x7F) == 0
-		code   := linux_decode_wait_status(wait_status)
-		proc_handle.running   = false
-		proc_handle.exited    = true
-		proc_handle.exit_code = code
-		return Process_State {
-			pid       = int(proc_handle.pid),
-			exited    = true,
-			exit_code = code,
-			success   = normal && code == 0,
-		}
-	}
-
-	start_ns := linux.monotonic_nanoseconds()
-	limit_ns := i64(timeout)
+platform_process_wait :: proc(child: ^Process, timeout: temporal.Duration) -> (state: Process_State, err: Error) {
+	if child.pid <= 0 do return {}, .Invalid_Argument
+	options: linux.Wait_Options = {.WEXITED}
+	// Reserve the leader's PID until close so a later group kill cannot target a reused PGID.
+	if child.kill_tree do options |= { .WNOWAIT }
+	if timeout >= 0 do options |= { .WNOHANG }
+	started := linux.monotonic_nanoseconds() if timeout > 0 else i64(0)
 
 	for {
-		waited := linux.process_wait(proc_handle.pid, &wait_status, linux.WNOHANG)
-		if waited == linux.EINTR do continue
-		if waited < 0 do return {}, linux_errno_to_error(waited)
-		if waited > 0 {
-			normal := (wait_status & 0x7F) == 0
-			code   := linux_decode_wait_status(wait_status)
-			proc_handle.running   = false
-			proc_handle.exited    = true
-			proc_handle.exit_code = code
-			return Process_State {
-				pid       = int(proc_handle.pid),
-				exited    = true,
-				exit_code = code,
-				success   = normal && code == 0,
+		information: linux.Sig_Info
+		error := linux.waitid(.PID, linux.Id(child.pid), &information, options)
+		if error == .EINTR {
+			if timeout <= 0 do continue
+		} else if error != .NONE {
+			return {}, linux_errno_to_error(-i64(i32(error)))
+		} else if information.pid != 0 {
+			status := int(information.status)
+			if information.code == i32(linux.Sig_Child_Code.EXITED) do return process_record_exit(child, status, 0)
+			if information.code == i32(linux.Sig_Child_Code.KILLED) || information.code == i32(linux.Sig_Child_Code.DUMPED) {
+				return process_record_exit(child, PROCESS_SIGNAL_EXIT_BASE + status, status)
 			}
 		}
-		now_ns := linux.monotonic_nanoseconds()
-		if start_ns < 0 || now_ns < 0 do return Process_State { pid = int(proc_handle.pid), exited = false }, .Timeout
-		elapsed := now_ns - start_ns
-		if elapsed >= limit_ns do return Process_State { pid = int(proc_handle.pid), exited = false }, .Timeout
-		remaining := limit_ns - elapsed
-		sleep_ns  := remaining
-		if sleep_ns > 1_000_000 do sleep_ns = 1_000_000
-		_ = linux.sleep_nanoseconds(sleep_ns)
+		if timeout < 0 do continue
+		if timeout == 0 do return Process_State { pid = int(child.pid) }, .Timeout
+		now       := linux.monotonic_nanoseconds()
+		remaining := i64(timeout) - (now - started)
+		if started < 0 || now < 0 || remaining <= 0 do return Process_State { pid = int(child.pid) }, .Timeout
+		// Check for exit once per millisecond at most, without extending a shorter deadline.
+		if error != .EINTR do _ = linux.sleep_nanoseconds(min(remaining, i64(temporal.Millisecond)))
 	}
 }
 
