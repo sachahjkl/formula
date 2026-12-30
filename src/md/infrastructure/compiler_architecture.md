@@ -458,13 +458,15 @@ The flag identifies a generic declaration. The checker still decides which argum
 - **Startup visits dependencies before their importers.** Walk all module IDs in descending order, including implicit modules and distinct parameter instances.
   Follow resolved imports in file and declaration order with an explicit stack. Skip an edge to a module already on the stack or finished.
   This breaks cycles at the first return to an active module. Each module gets its slices once, when its last import is done.
-  Fill each slice in declaration order. Run all global initializers, then context defaults, then all `@(init)` procedures.
+  Run all global initializers, then context defaults, then all `@(init)` procedures.
+  Order global initializers by source position within each module. The checker can register a selected `#if` branch after later declarations.
+  Keep the registration order for `@(init)` procedures within each module.
   Plain procedures cannot be initializers or exports. Skip their run unless the image needs the entire root module.
 - **Local statics join the module's global startup.** Retain a static declaration in reachable code even if no expression reads it.
   Follow the checked expression of an omitted default in the file that declares the profile, for direct and indirect calls.
   A static runs at its lexical declaration, after any statics inside its initializer. A reader before that point sees zero.
-  Place each concrete specialization at the source declaration. Keep separate storage for each copy and use symbol order to break ties.
-  The native entry and the Wasm start function use the same plan. Without local statics, keep the ordinary startup scan.
+  Place each concrete specialization at the source declaration. Keep separate storage for each copy and preserve registration order for ties.
+  The native entry and the Wasm start function use the same plan.
   The interpreter still initializes a static on first use during `#run`.
 - **Pass 2 resolves the procedure signatures on workers**, and a join on one thread interns their pending types in symbol order ([units.md](units.md), "The state of layer 2 in pure Formula").
   - Enqueue a contiguous run of plain procedures by ID without rereading their symbols on the coordinator. Workers skip retired and previously resolved entries. The serial resolver checks the same conditions on retry.
