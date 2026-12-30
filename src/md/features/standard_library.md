@@ -64,6 +64,12 @@ Both paths read the same cause. Only a group leader needs `WNOWAIT` to reserve i
 On Unix, a wait that gets `ECHILD` returns `.Not_Found`. No terminal state is available to cache.
 A signal that interrupts a bounded wait does not extend its deadline.
 
+`std:os.pipe_read_available` lets a worker drain a child pipe while the child can still write.
+Query the buffered byte count before one bounded read. This preserves the pipe mode for inherited handles.
+Only one reader can use the pipe because a second reader can consume the bytes between those calls.
+An empty pipe gives no portable proof of EOF. Report zero even when Windows detects a closed writer.
+Use `os.read` to observe EOF once all writers have closed.
+
 `std:os/process_batch` keeps each result in the job that supplied the command.
 Workers claim jobs as they finish, and open log files only for active jobs.
 The caller sets the command order and interprets each exit code. Launch and
