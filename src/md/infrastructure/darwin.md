@@ -156,6 +156,10 @@ On the last check, consume an available permit even at expiry.
 Read the condition sequence with the mutex held again, so a signal during reacquisition is observable.
 
 For `kill_tree`, keep the group leader waitable until close. Its identifier must stay reserved while descendants can receive a signal.
+On macOS, `waitid` can report a stop even with `WEXITED`. Wren saw a suspended shell reported as exit code 145.
+Only `CLD_EXITED`, `CLD_KILLED` and `CLD_DUMPED` end a wait. A normal exit can itself have code 145.
+With `WNOWAIT`, consume a stop or continuation separately. Exclude `WEXITED` from that call so a concurrent exit stays waitable.
+Otherwise a blocking wait can repeatedly read the same notification. A bounded wait keeps its original deadline.
 An exited leader does not imply an empty group. Always signal the group before reaping the leader.
 XNU's [killpg1](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sig.c) reports `EPERM` if no member accepts the signal.
 This includes groups whose members have all exited. A pipe can reach EOF while a descendant still appears in `proc_listpgrppids`.

@@ -4,6 +4,7 @@
 #import "std:sys/darwin"
 #import "std:temporal"
 #import "std:testing"
+#import "std:threads"
 #import "std:text/strconv"
 
 @(test)
@@ -55,4 +56,61 @@ process_exit_reports_wait_status :: proc(t: ^testing.T) {
 	state, wait_error := os.process_wait(&child, WAIT_LIMIT)
 	if !testing.expect_value(t, wait_error, os.Error.None) do return
 	testing.expect_value(t, state.exit_code, CHILD_STATUS)
+}
+
+@(test)
+process_wait_keeps_a_suspended_leader_alive :: proc(t: ^testing.T) {
+	// A real exit can have the same value as a stop mistaken for a signal exit.
+	SIGNAL_EXIT_BASE :: 128 // Shell convention for an exit caused by a signal.
+	EXIT_STATUS :: SIGNAL_EXIT_BASE + int(darwin.Signal.SIGSTOP)
+	STATUS_DIGITS :: 3 // A shell exit status fits in three decimal digits.
+	WAIT_LIMIT :: 5 * temporal.Second // Bound each transition on a busy runner.
+	buffer: [STATUS_DIGITS]u8
+	status, valid := strconv.format_int(buffer[:], EXIT_STATUS)
+	if !testing.expect(t, valid, "the exit code fits in the argument") do return
+	command := string.["/bin/sh", "-c", `kill -STOP $$ && exit "$1"`, "sh", status]
+
+	for resume in ([]bool { false, true }) {
+		child, start_error := os.process_start({command = command[:], kill_tree = true})
+		if !testing.expect_value(t, start_error, os.Error.None) do return
+		defer _ = os.process_close(&child)
+		// Observe the stop without consuming the notification that exposed the false exit.
+		deadline := os.monotonic_nanoseconds() + i64(WAIT_LIMIT)
+
+		for {
+			info: darwin.Signal_Info
+			result := darwin.waitid(darwin.P_PID, u32(child.pid), &info, darwin.WSTOPPED | darwin.WNOWAIT | darwin.WNOHANG)
+			if result == 0 && info.pid == child.pid {
+				if !testing.expect_value(t, info.code, darwin.CLD_STOPPED) do return
+				if !testing.expect_value(t, info.status, i32(darwin.Signal.SIGSTOP)) do return
+				break
+			}
+			if !testing.expect(t, result == 0 || darwin.__error()^ == darwin.EINTR, "wait for the stop") do return
+			if !testing.expect(t, os.monotonic_nanoseconds() < deadline, "the leader stopped") do return
+			threads.yield()
+		}
+
+		for timeout in ([]temporal.Duration { 0, temporal.Millisecond }) {
+			state, error := os.process_wait(&child, timeout)
+			if !testing.expect_value(t, error, os.Error.Timeout) do return
+			testing.expect(t, !state.exited && !child.exited && child.running, "a suspended leader still owns the group")
+		}
+
+		expected := SIGNAL_EXIT_BASE + int(darwin.SIGKILL)
+		if resume {
+			if !testing.expect_value(t, darwin.kill(child.pid, i32(darwin.Signal.SIGCONT)), i32(0)) do return
+			expected = EXIT_STATUS
+		} else {
+			if !testing.expect_value(t, os.process_kill(&child), os.Error.None) do return
+		}
+		final, wait_error := os.process_wait(&child, WAIT_LIMIT)
+		if !testing.expect_value(t, wait_error, os.Error.None) do return
+		testing.expect_value(t, final.exit_code, expected)
+		testing.expect(t, final.exited && child.exited && !child.running, "only termination completes the wait")
+		// A group leader must remain waitable until close, even after a stop and a concurrent exit.
+		exit_info: darwin.Signal_Info
+		if !testing.expect_value(t, darwin.waitid(darwin.P_PID, u32(child.pid), &exit_info, darwin.WEXITED | darwin.WNOWAIT | darwin.WNOHANG), i32(0)) do return
+		testing.expect_value(t, exit_info.pid, child.pid)
+		testing.expect_value(t, exit_info.code, darwin.CLD_EXITED if resume else darwin.CLD_KILLED)
+	}
 }
