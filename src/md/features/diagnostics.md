@@ -22,6 +22,9 @@ E7103 identifies a native stack switch in the interpreter. It cannot resume anot
 E7077 describes a host read. Its guidance about host access cannot fix a stack switch.
 Type queries use E4135 for the same argument count error in a type, a directive or an expression.
 This retires E6011 and E6014. E6012 and E6013 still distinguish an invalid index type from an invalid position.
+Atomic intrinsics and methods use the assignment constraint for each value operand.
+Retire E4168 with the separate method check. E8001 points to the incompatible operand and gives the expected type.
+If several `#as` paths match, E6270 still identifies the ambiguous conversion.
 
 Use an ASCII letter prefix and at least four decimal digits. The suffix is text,
 not an integer. It can grow past 9999. Only the exact prefixes E (mandatory errors)
