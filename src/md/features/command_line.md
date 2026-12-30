@@ -89,6 +89,22 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
 - Refused: **a table of flags written by hand** next to the record. Two descriptions of one flag drift apart.
 - Refused: **reflection at run time.** `#fields` gives the parser as straight code, with no type tables in the program.
 
+### Test directory shards
+
+Several Linux runners stopped or lost contact during the file tests. The logs do not establish a common cause.
+Shards reduce the work lost when a runner stops and let CI retry only the failed batches.
+`--shard I/N` selects whole files. The runner keeps the directory root, the `tests:` collection and all requested modes.
+The test filter selects procedures inside a file. It cannot divide file checks, such as diagnostics and IR patterns.
+
+Validate every discovered name before selecting a shard. Use the zero-based rank in the original byte-sorted list.
+A file belongs to shard `I` exactly when its rank modulo `N` equals `I - 1`.
+Each rank has one such remainder, so the shards cover the full list and do not overlap.
+Compact the name list in place before allocating jobs. Keep the directory's original size for the source snapshot decision.
+
+Keep the option in `Test_Options`. Capture its occurrences so an empty argument cannot look like an absent flag.
+Reject multiple occurrences, a directly named file and `--write-ir`.
+IR publication depends on the full batch of readers. A shard cannot verify that batch.
+
 ### The output
 
 - **A graphical build uses the same command options and build pipeline.** `--gui` opens the build view.

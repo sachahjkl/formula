@@ -1,0 +1,174 @@
+#module commands
+
+#import "std:collections"
+#import "std:encoding/json"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/linux"
+
+@(private)
+Ci_Batch :: struct {
+	name:  string,
+	steps: collections.Array(Suite_Step),
+}
+
+@(private = "file")
+ci_add_step :: proc(batches: ^collections.Array(Ci_Batch), name: string, step: Suite_Step) -> bool {
+	for &batch in collections.to_slice(batches) {
+		if batch.name != name do continue
+		return collections.append(&batch.steps, step) == .None || out_of_memory()
+	}
+
+	batch := Ci_Batch {.name, steps = collections.array_make(Suite_Step, 0, batches.allocator)}
+	return (collections.append(&batch.steps, step) == .None && collections.append(batches, batch) == .None) || out_of_memory()
+}
+
+// Keep the full-suite definitions of work and slots. Split only the file runs of tests and list_walks.
+@(private)
+ci_test_batches :: proc(arena: ^memory.Growing_Arena, steps: []Suite_Step, compiler_bin: string, tests_dir: string) -> ([]Ci_Batch, bool) {
+	// Spread the two-mode file run across twice as many workers as the debug-only run.
+	test\    _parts :: 8
+	list_walk_parts :: 4
+	// Pair the existing determinism steps to limit the number of runners without changing their slot budget.
+	determinism_steps_per_batch :: 2
+	allocator := memory.growing_arena_allocator(arena)
+	batches   := collections.array_make(Ci_Batch, 0, allocator)
+	determinism_steps := 0
+
+	for step in steps {
+		name := "checks"
+		switch step.name {
+		case "seed", "modus_stage":
+			name = "prepare"
+		case "tests", "list_walks":
+			list_walks := step.name == "list_walks"
+			count      := list_walk_parts if list_walks else test_parts
+
+			for index in 1..=count {
+				part := format.to_string("{}/{}", index, count, allocator = allocator)
+				name  = format.to_string("{}_{}", step.name, index, allocator = allocator)
+				if part == "" || name == "" do return nil, out_of_memory()
+				ordinary     := [compiler_bin, "test", tests_dir, "--shard", part]
+				walks        := [compiler_bin, "test", tests_dir, "--mode", "debug", "--list-walks", "--shard", part]
+				arguments    := walks[:] if list_walks else ordinary[:]
+				shard        := step
+				shard.command = memory.growing_arena_allocate_slice(arena, string, len(arguments)) or { return nil, out_of_memory() }
+				_ = copy(shard.command, arguments)
+				if !ci_add_step(&batches, name, shard) do return nil, false
+			}
+
+			continue
+		case "arm64_reach", "ir_dump", "modus_modules":
+			name = step.name
+		case "examples", "selfhost", "module_run", "elf_symbols":
+			// The consumers of build/test/examples must run in the same workspace as its producers.
+			name = "examples"
+		case:
+			if strings.has_prefix(step.name, "determinism_") {
+				name = determinism_step_name(arena, determinism_steps / determinism_steps_per_batch + 1)
+				determinism_steps += 1
+			}
+		}
+		if !ci_add_step(&batches, name, step) do return nil, false
+	}
+
+	return collections.to_slice(&batches), true
+}
+
+@(private)
+ci_batch_name_valid :: proc(name: string) -> bool {
+	if name == "" do return false
+
+	for character in transmute([]u8) name {
+		if !is_ascii_alnum_byte(character) && character != '-' && character != '_' do return false
+	}
+
+	return true
+}
+
+@(private)
+ci_test_plan_json :: proc(arena: ^memory.Growing_Arena, batches: []Ci_Batch) -> (string, bool) {
+	builder := strings.builder_make(0, memory.growing_arena_allocator(arena))
+	if !append_str(&builder, "{\"batch\":[") do return "", false
+	separator := ""
+
+	for batch in batches {
+		if batch.name == "prepare" do continue
+		if !ci_batch_name_valid(batch.name) do return "", fail("invalid CI batch name: ", batch.name)
+		if !append_str(&builder, separator) do return "", false
+		if json.quote_into(&builder, batch.name) != .None do return "", out_of_memory()
+		separator = ","
+	}
+
+	if !append_str(&builder, "]}\n") do return "", false
+	return strings.to_string(&builder), true
+}
+
+@(private)
+ci_test_products_present :: proc(arena: ^memory.Growing_Arena, repo_root: string, modus_source: string, quiet: bool = false) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+	allocator := memory.growing_arena_allocator(arena)
+
+	for relative in ["build", "build/bootstrap", "build/bootstrap/stages"] {
+		directory := join_repo_path(arena, repo_root, relative) or_return
+		if !ci_product_directory_present(arena, directory, quiet) do return false
+	}
+
+	stamp :: "build/bootstrap/stages/source.stamp"
+	files := [
+		"build/formula", "build/formula-debug", "build/formulatool",
+		"build/bootstrap/stages/bootstrap", "build/bootstrap/stages/debug-1", "build/bootstrap/stages/debug-2",
+		"build/bootstrap/stages/release-1", "build/bootstrap/stages/release-2", stamp,
+	]
+
+	for relative in files {
+		path        := join_repo_path(arena, repo_root, relative) or_return
+		info, error := os.lstat(path, allocator)
+		if error != .None || info.type != .Regular || info.size <= 0 {
+			return !quiet && fail("missing, empty or invalid CI product: ", path)
+		}
+		if relative != stamp {
+			name := strings.clone_to_cstring(path, allocator) or { return out_of_memory() }
+			if linux.access(name, linux.X_OK) != .NONE do return !quiet && fail("CI product is not executable: ", path)
+		}
+	}
+
+	modus := join_repo_path(arena, repo_root, "build/modus") or_return
+	return stage_modus_tree(arena, modus_source, modus, verify = true, quiet = quiet)
+}
+
+@(private)
+command_ci_test_linux :: proc(arena: ^memory.Growing_Arena, repo_root: string, name: string, color: Color_Mode) -> int {
+	if !ci_batch_name_valid(name) do return fail_status("invalid CI batch name: ", name)
+	modus_source, found := modus_source_root(arena)
+	if !found do return fail_status("ci-test requires MODUS_SOURCE with a src directory")
+	processors   := max(os.processor_count(), 1)
+	compiler_bin := selfhost_release_path(arena, repo_root) or { return 1 }
+	tests_dir    := join_repo_path(arena, repo_root, "tests") or { return 1 }
+	batches      := ci_test_batches(arena, suite_steps(arena, processors, true), compiler_bin, tests_dir) or { return 1 }
+
+	if name == "plan" {
+		line := ci_test_plan_json(arena, batches) or { return 1 }
+		if !os.write_standard_output(line) do return fail_status("cannot write the CI plan")
+		return 0
+	}
+
+	for &batch in batches {
+		if batch.name != name do continue
+		steps := collections.to_slice(&batch.steps)
+		if name == "prepare" {
+			status := suite_run_steps(arena, repo_root, color, processors, steps, "CI preparation")
+			if status != 0 do return status
+			if !ci_test_products_present(arena, repo_root, modus_source) do return 1
+			write_stdout("Comparing src/driver with and without list walks in debug and release\n")
+			return 0 if list_walks_driver_test(arena, repo_root, compiler_bin) else 1
+		}
+		if !ci_test_products_present(arena, repo_root, modus_source) do return 1
+		return suite_run_steps(arena, repo_root, color, processors, steps, name, prepared = true)
+	}
+
+	return fail_status("unknown CI batch: ", name)
+}

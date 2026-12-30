@@ -1,0 +1,234 @@
+#module test_shard_cli
+
+#import "std:encoding/json"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+#import "base:target"
+
+PASS_SOURCE :: `#module sample
+#import "std:testing"
+@(test) check_value :: proc(test: ^testing.T) { testing.expect(test, true) }
+`
+
+IR_SOURCE :: `#module sample
+// ir debug: Return
+value :: proc() -> int { return 7 }
+`
+
+run_test_cli :: proc(test: ^testing.T, compiler, root, input: string, arguments: ..string) -> (output: os.Process_Output, ok: bool) {
+	prefix := string.[compiler, "test", input, "--cache", "never", "--threads", "1", "--format", "json"]
+	command, allocation := memory.make_slice(string, len(prefix) + len(arguments), context.allocator)
+	if !testing.expect_value(test, allocation, .None) do return {}, false
+	defer memory.free_slice(command, context.allocator)
+	copy(command, prefix[:])
+	copy(command[len(prefix):], arguments)
+	// A filter on the outer test must not hide a failure in the fixture.
+	output, failure := os.process_run({working_dir = root, .command, env = {"FORMULA_TEST_FILTER="}})
+	return output, testing.expect_value(test, failure, .None)
+}
+
+@(test)
+shards_partition_files_and_keep_modes :: proc(test: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return
+	root, failure := os.make_directory_temp("", "formula-shards-*")
+	if !testing.expect_value(test, failure, .None) do return
+	defer _ = os.remove_all(root)
+
+	folder_name :: "suite with space"
+	input :: "./" + folder_name + "/../" + folder_name
+	folder := path.join(root, folder_name)
+	helper := path.join(folder, "support")
+	if !testing.expect_value(test, os.make_directory_all(helper), .None) do return
+	helper_source :: "#module support\nVALUE :: true\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(helper, "value.fm"), transmute([]u8) string(helper_source)), .None) do return
+
+	collection_source :: `#module sample
+#import "std:testing"
+#import "tests:support"
+@(test) check_value :: proc(test: ^testing.T) { testing.expect(test, support.VALUE) }
+`
+	release_failure_source :: `#module sample
+#import "std:testing"
+#import "base:target"
+@(test) check_value :: proc(test: ^testing.T) { testing.expect(test, target.DEBUG, "release fails") }
+`
+	diagnostic_source :: `#module sample
+value :: proc() -> int {
+	return nope // expected-error: is not declared
+}
+`
+	excluded_source :: "#+build modus\n#module sample\n"
+	// Create files in reverse name order. The three shards have sizes 2, 2 and 1.
+	Fixture :: struct { name, source, shard, release_status: string }
+	fixtures := Fixture.[
+		{name = "e.fm", source = excluded_source, shard = "2/3", release_status = "skipped"},
+		{name = "d.fm", source = diagnostic_source, shard = "1/3", release_status = "passed"},
+		{name = "c.fm", source = IR_SOURCE, shard = "3/3", release_status = "passed"},
+		{name = "b.fm", source = release_failure_source, shard = "2/3", release_status = "failed"},
+		{name = "a.fm", source = collection_source, shard = "1/3", release_status = "passed"},
+	]
+
+	for fixture in fixtures {
+		if !testing.expect_value(test, os.write_entire_file(path.join(folder, fixture.name), transmute([]u8) fixture.source), .None) do return
+	}
+
+	seen: [len(fixtures)]bool
+
+	for shard in string.["1/3", "2/3", "3/3"] {
+		output, ran := run_test_cli(test, compiler, root, input, "--shard", shard, "--list-walks")
+		if !ran do return
+		defer os.process_output_destroy(output)
+		remaining      := string(output.stdout_bytes)
+		failed         := 0
+		listed         := 0
+		reported_files := i64(-1)
+
+		for len(remaining) > 0 {
+			line, tail, _ := strings.cut_byte(remaining, '\n')
+			remaining      = tail
+			record, error := json.parse(strings.trim_space(line))
+			if !testing.expect_value(test, error.kind, .None) do return
+			defer json.destroy(&record)
+			event := json.text(record, "event")
+			if event == "test_result" do reported_files = json.integer(record, "files", default = -1)
+			if event != "test_file" do continue
+			listed        += 1
+			reported_path := json.text(record, "file")
+			directory, name, _ := strings.cut_byte(reported_path, '/')
+			testing.expect_value(test, directory, folder_name)
+			matched := false
+
+			for fixture, index in fixtures {
+				if name != fixture.name do continue
+				matched = true
+				testing.expect_value(test, fixture.shard, shard)
+				testing.expect(test, !seen[index], reported_path)
+				seen[index]   = true
+				debug_status := "skipped" if fixture.release_status == "skipped" else "passed"
+				testing.expect_value(test, json.text(record, "modes", 0, "mode"), "debug")
+				testing.expect_value(test, json.text(record, "modes", 0, "status"), debug_status)
+				testing.expect_value(test, json.text(record, "modes", 1, "mode"), "release")
+				testing.expect_value(test, json.text(record, "modes", 1, "status"), fixture.release_status)
+				testing.expect_value(test, json.text(record, "status"), fixture.release_status)
+				testing.expect_value(test, json.integer(record, "checks", default = -1), 0 if debug_status == "skipped" else 1)
+				if fixture.release_status == "failed" {
+					failed += 1
+					testing.expect(test, strings.contains(json.text(record, "modes", 1, "output"), "release fails"), line)
+				}
+				break
+			}
+
+			testing.expect(test, matched, reported_path)
+		}
+
+		testing.expect_value(test, reported_files, i64(listed))
+		testing.expect_value(test, output.exit_code, 1 if failed > 0 else 0)
+	}
+
+	for fixture, index in fixtures do testing.expect(test, seen[index], fixture.name)
+}
+
+@(test)
+shard_arguments_and_single_file_directory :: proc(test: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return
+	root, failure := os.make_directory_temp("", "formula-shard-options-*")
+	if !testing.expect_value(test, failure, .None) do return
+	defer _ = os.remove_all(root)
+	filename :: "sample.fm"
+	source_path := path.join(root, filename)
+	if !testing.expect_value(test, os.write_entire_file(source_path, transmute([]u8) string(PASS_SOURCE)), .None) do return
+
+	Mode_Case :: struct { mode, shard: string }
+
+	for example in Mode_Case.[{ "debug", "" }, { "debug", "--shard=01/01" }, { "release", "--shard=1/1" }] {
+		arguments   := string.["--mode", example.mode, example.shard]
+		count       := len(arguments) - (1 if example.shard == "" else 0)
+		output, ran := run_test_cli(test, compiler, root, ".", ..arguments[:count])
+		if !ran do return
+		defer os.process_output_destroy(output)
+		testing.expect_value(test, output.exit_code, 0)
+		line, _, _    := strings.cut_byte(string(output.stdout_bytes), '\n')
+		record, error := json.parse(strings.trim_space(line))
+		if !testing.expect_value(test, error.kind, .None) do return
+		defer json.destroy(&record)
+		testing.expect_value(test, json.text(record, "event"), "test_file")
+		testing.expect_value(test, json.text(record, "modes", 0, "mode"), example.mode)
+		testing.expect_value(test, json.text(record, "modes", 1, "mode"), "")
+	}
+
+	Refusal :: struct { input, first, second, message: string }
+	// Check the first decimal count that overflows the parser, before checking the folder size.
+	first_u64_overflow :: "18446744073709551616"
+	usage_error :: 2 // The CLI reserves status 1 for a failure after argument validation.
+	cases := Refusal.[
+		{input = ".", first = "--shard", second = "", message = "expects I/N"},
+		{input = ".", first = "--mode=debug", second = "--shard=", message = "expects I/N"},
+		{input = ".", first = "--mode=debug", second = "--shard", message = "--shard"},
+		{input = ".", first = "--mode=debug", second = "--shard=0/1", message = "expects I/N"},
+		{input = ".", first = "--mode=debug", second = "--shard=2/1", message = "expects I/N"},
+		{input = ".", first = "--mode=debug", second = "--shard=2/2", message = "at most the number of test files"},
+		{input = ".", first = "--mode=debug", second = "--shard=+1/1", message = "expects I/N"},
+		{input = ".", first = "--mode=debug", second = "--shard=1/ 1", message = "expects I/N"},
+		{input = ".", first = "--mode=debug", second = "--shard=1/1/1", message = "expects I/N"},
+		{input = ".", first = "--mode=debug", second = "--shard=1/" + first_u64_overflow, message = "expects I/N"},
+		{input = ".", first = "--shard=1/1", second = "--shard=1/1", message = "accepts one I/N value"},
+		{input = "./" + filename, first = "--mode=debug", second = "--shard=1/1", message = "requires a test directory"},
+	]
+
+	for example in cases {
+		output, ran := run_test_cli(test, compiler, root, example.input, example.first, example.second)
+		if !ran do return
+		defer os.process_output_destroy(output)
+		testing.expect_value(test, output.exit_code, usage_error)
+		report := string(output.stdout_bytes)
+		testing.expect(test, strings.contains(report, example.message) || strings.contains(string(output.stderr_bytes), example.message), example.second)
+		testing.expect(test, !strings.contains(report, "\"event\":\"test_file\""), report)
+	}
+
+	stale_ir := strings.replace_all(IR_SOURCE, "Return", "obsolete") or { testing.expect(test, false, "Prepare a stale IR pattern"); return }
+	if !testing.expect_value(test, os.write_entire_file(source_path, transmute([]u8) stale_ir), .None) do return
+	refused, ran := run_test_cli(test, compiler, root, ".", "--mode", "debug", "--write-ir", "--shard=1/1")
+	if !ran do return
+	defer os.process_output_destroy(refused)
+	testing.expect_value(test, refused.exit_code, usage_error)
+	testing.expect(test, strings.contains(string(refused.stdout_bytes), "cannot be used with --write-ir"), string(refused.stdout_bytes))
+	original, read_error := os.read_entire_file(source_path)
+	if !testing.expect_value(test, read_error, .None) do return
+	testing.expect_value(test, string(original), stale_ir)
+
+	written, ran_rewrite := run_test_cli(test, compiler, root, ".", "--mode", "debug", "--write-ir")
+	if !ran_rewrite do return
+	defer os.process_output_destroy(written)
+	testing.expect_value(test, written.exit_code, 0)
+	updated, update_error := os.read_entire_file(source_path)
+	if !testing.expect_value(test, update_error, .None) do return
+	testing.expect(test, !strings.contains(string(updated), "obsolete"), string(updated))
+}
+
+#if target.OS == .Linux {
+	@(test)
+	shard_checks_names_outside_selection :: proc(test: ^testing.T) {
+		compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+		if !testing.expect(test, found && path.is_absolute(compiler)) do return
+		root, failure := os.make_directory_temp("", "formula-shard-names-*")
+		if !testing.expect_value(test, failure, .None) do return
+		defer _ = os.remove_all(root)
+		// The native entry sorts after a.fm. Portable path syntax rejects its separator.
+		bad_name :: "z\\invalid.fm"
+		bad_path := strings.concatenate({ root, "/", bad_name }) or { testing.expect(test, false, "Build the native entry path"); return }
+		if !testing.expect_value(test, os.write_entire_file(path.join(root, "a.fm"), transmute([]u8) string(PASS_SOURCE)), .None) do return
+		if !testing.expect_value(test, os.write_entire_file(bad_path, transmute([]u8) string(PASS_SOURCE)), .None) do return
+		output, ran := run_test_cli(test, compiler, root, ".", "--mode=debug", "--shard=1/2")
+		if !ran do return
+		defer os.process_output_destroy(output)
+		testing.expect_value(test, output.exit_code, 1)
+		report := string(output.stdout_bytes)
+		testing.expect(test, strings.contains(report, "drive prefix or a path separator"), report)
+		testing.expect(test, !strings.contains(report, "\"event\":\"test_file\""), report)
+	}
+}

@@ -111,12 +111,46 @@ Decided on 2026-12-10: the suite took 7 min 14 s with 11 min of CPU on 16 thread
   When another step runs, `suite_run` starts a ready step only if it fits in the remaining slots. When no step runs, a ready step can start regardless of its reservation.
   Batch steps (`ir_dump`, `modus_modules`, `warnings`, `library_targets`) pass `--threads 1` per child (`arm64_reach` passes `--threads 2` for `tests/*.fm` and keeps `--threads 1` and `--threads 16` on `src/driver`) and merge debug and `--release` into one batch with no barrier between modes.
 
+### Linux CI batches
+
+Linux CI prepares the seed and stages the Modus sources once per revision.
+It compares the bytes of `src/driver` with and without list walks in both modes during preparation.
+Each batch checks the compilers, the tool, the bootstrap stages and stamp, and the staged Modus sources.
+
+The hidden `ci-test` command requires Linux and `MODUS_SOURCE`.
+Its `plan` action writes one compact JSON line with the batch names. Its `prepare` action runs the preparation steps.
+The command entry point dispatches to `suite_ci_linux.fm` on Linux and reports an error on other targets.
+The Linux file owns the batch plan, JSON output and product checks.
+The local suite and CI batches share the scheduler in `suite_cmd.fm`.
+The plan derives from the local suite. Eight batches run the ordinary test files.
+Four batches run the debug test files with list walks. Only these batches pass a shard to `formula test`.
+Each determinism batch runs two existing steps. The other batches keep the existing steps and processor reservations.
+The batch that consumes example outputs also builds those outputs.
+
+The scheduler accepts the prepared seed and staged Modus tree as external prerequisites for batches.
+All other prerequisites must pass in the same batch. A missing or failed prerequisite fails the batch.
+
+Preparation and each batch check the required files before accepting these prerequisites. The plan does not check products.
+The compiler and stage executables must be regular, nonempty files with execute permission.
+The source stamp must be a regular, nonempty file.
+One source walk defines both staging and validation for `boot`, `library` and `modulus` under `MODUS_SOURCE/src`.
+Each staged tree must contain a usable Formula source and all the files and directories selected by that walk.
+The check rejects symbolic links and unexpected file types at required destination paths.
+It checks structure and permissions. The workflow checks the archive digest and revision separately.
+
 ## Evidence for a revision
 
 The suite discovers the test files in the checkout. A fixed count can hide missing tests after a file moves.
 Keep the revision, the two fixed-point digests and the logs under `build/test_steps/` together.
 Check the debug and release results for `tests/` and `tests/language/` separately from the determinism shards.
 Record skipped steps with their prerequisites. A successful fixed point alone says nothing about a skipped target.
+
+The Linux jobs share one archive from the preparation job of the same workflow run.
+Tar preserves executable permissions and the directory layout of the compiler stages and the Modus sources.
+The preparation job publishes the archive name and digest with the test matrix.
+Each batch checks the digest and the source revision before running any tool from the archive.
+Use the preparation job's archive name again when retrying failed batches. The retry has its own attempt number.
+Keep the other batches running after a failure. The Linux check requires preparation and the entire matrix to pass.
 
 `packages.default` in `flake.nix`, `formulatool package`, and GitHub Releases bootstrap from `bootstrap/` with zero C compilers, verify the pure-Formula debug (`build/formula-debug`) and `--release` (`build/formula`) fixed points, and ship the pure-Formula self-hosted binary as `formula` / `formula.exe`.
 

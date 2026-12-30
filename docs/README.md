@@ -1434,6 +1434,12 @@ All explicit values for one program parameter must agree across imports.
 
 Save the following examples in separate files. Run `formula test <file>` for each one. To run the repository tests in `tests/`, use `formula test tests`.
 
+Use `formula test tests --shard 1/4` to run the first of four shards of a test directory.
+Use decimal digits for `I` and `N` in `--shard I/N`, with `1 <= I <= N` and at least `N` test files.
+The runner sorts the file names by bytes and assigns them to shards in turn.
+Run all `N` shards against the same directory contents to test each file once in every requested mode.
+The option requires a directory and is incompatible with `--write-ir`.
+
 Use `@(test)` to check a result:
 
 ```formula
