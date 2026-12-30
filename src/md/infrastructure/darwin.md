@@ -102,6 +102,11 @@ Run temporary executables through `std:os` so they inherit the process environme
 Use `std:format` to print a procedure result. This keeps system calls and number formatting out of the generated harness.
 On Darwin, output from the formatter and the failure handler must work before the caller installs a context or an allocator.
 
+Launch Services starts the installed application for Trame. The process that checks its window does not own the child.
+Use `EVFILT_PROC` with `NOTE_EXIT` to observe termination. Request `NOTE_EXITSTATUS` when the caller can inspect the status.
+Require both flags before interpreting `data` as a wait status. A notification alone cannot prove a successful exit.
+Keep the filter and flags with the XNU event layout in `std:sys/darwin`.
+
 Trame replaces documents by descriptor, checks private directories and handles broken pipes. Wren maps files and reads modification times.
 Expose the common Unix operations in `std:sys/posix`. Keep Darwin declarations and the layout of system records in `std:sys/darwin`.
 Use one file status record for libSystem, POSIX and the compiler. A copy can lose the inode, the birth time or bits of the mode.
