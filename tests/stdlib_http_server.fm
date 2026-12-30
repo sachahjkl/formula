@@ -1,4 +1,4 @@
-#+build linux
+#+build linux, darwin, windows
 #module stdlib_http_server
 
 // End-to-end integration tests for the fiber-backed `std:net/http` server and client:
@@ -8,14 +8,233 @@
 // - Live per-request fault isolation (panic, nil deref SIGSEGV, divide-by-zero SIGFPE -> 500, server survives)
 // - RFC 9112 smuggling rejection (CL+TE, duplicate Host) and body size caps (413)
 
+#import "base:target"
 #import "std:format"
+#import "std:memory"
 #import "std:testing"
 net :: #import "std:net/address"
 #import "std:net/http"
 #import "std:net/socket"
+#import "std:net/tls"
+#import "std:net/websocket"
 #import "std:os"
+#import "std:sync"
+#import "std:sys/linux"
 #import "std:temporal"
 #import "std:threads"
+#import "std:threads/fiber"
+
+#if target.OS == .Linux {
+	// Bound loopback I/O and leave time for the test to stop a suspended fiber.
+	LIFECYCLE\  _DEADLINE :: 5 * temporal.Second
+	SUSPENSION\ _DEADLINE :: 2 * LIFECYCLE_DEADLINE
+
+	// Each warmup frame needs a heap buffer and fits in the client's frame reader.
+	WARMUP_FRAME_BYTES :: 6 * 1024
+	WARMUP_FRAME_COUNT :: 2
+	// Set both TCP buffers below the payload size to force a suspended write.
+	SOCKET_BUFFER_BYTES :: i32(4096)
+	SO_SNDBUF :: 7
+	SO_RCVBUF :: 8
+
+	Lifecycle_State :: struct {
+		allocator:   Allocator,
+		entered:     sync.Sema,
+		tls_backing: rawptr,
+		accepted_descriptor:   i32,
+		replacement_source:    i32,
+		tls_descriptor_closed: bool,
+		replaced:         bool,
+		handler_returned: bool,
+		frame_payload:    []u8,
+		frame_size:       int,
+		warmup_frame_size: int,
+		live\    _frames:  int,
+		peak_live_frames:  int,
+		frames_at_probe:   int,
+	}
+
+	lifecycle_allocator :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location: Source_Place) -> ([]u8, memory.Allocator_Error) {
+		state       := (^Lifecycle_State)(data)
+		callback    := transmute(memory.Allocator_Proc) state.allocator.procedure
+		result, err := callback(state.allocator.data, mode, size, alignment, old_memory, old_size, location)
+		if err != .None do return result, err
+		if mode == .Free && old_memory == state.tls_backing && old_memory != nil {
+			// Reuse exactly the closed TLS descriptor before cleanup can touch a stale copy.
+			state.tls_descriptor_closed = linux.descriptor_fcntl(state.accepted_descriptor, linux.F_GETFD, 0) < 0
+			if !state.tls_descriptor_closed do return result, err
+			descriptor, duplicate_error := linux.dup2(state.replacement_source, state.accepted_descriptor)
+			state.replaced = duplicate_error == .NONE && descriptor == state.accepted_descriptor
+		}
+		if state.frame_size > 0 {
+			if (mode == .Allocate || mode == .Allocate_Non_Zeroed) && (size == state.frame_size || size == state.warmup_frame_size) {
+				state.live_frames     += 1
+				state.peak_live_frames = max(state.peak_live_frames, state.live_frames)
+			}
+			if mode == .Free && (old_size == state.frame_size || old_size == state.warmup_frame_size) {
+				state.live_frames -= 1
+			}
+		}
+		return result, err
+	}
+
+	hold_tls_handler :: proc(_: ^http.Server_Request, response: ^http.Response_Writer, data: rawptr) {
+		state := (^Lifecycle_State)(data)
+		state.accepted_descriptor = i32(response.connection.stream.handle.raw)
+		state.tls_backing         = raw_data(response.connection.tls_backing)
+		sync.sema_post(&state.entered)
+		_ = fiber.fiber_wait_readable(uintptr(state.accepted_descriptor), SUSPENSION_DEADLINE)
+		state.handler_returned = true
+	}
+
+	@(test)
+	http_tls_shutdown_preserves_reused_descriptor :: proc(t: ^testing.T) {
+		certificate: [tls.MAX_CERTIFICATE_SIZE]u8
+		config := http.Server_Tls_Config {enabled = true, has_entropy = true}
+		// The zero seed and entropy belong only to this private loopback fixture.
+		der, certificate_error := tls.x509_make_self_signed_ed25519(certificate[:], config.server_seed, "localhost", "localhost")
+		if !testing.expect(t, certificate_error == .None) do return
+		config.certificate_der = der
+		state     := Lifecycle_State {allocator = os.heap_allocator()}
+		allocator := Allocator {procedure = transmute(rawptr) lifecycle_allocator, data = &state}
+		server: http.Http_Server
+		options := http.Server_Options {
+			listen_address      = net.socket_address(net.IP4_LOOPBACK, 0),
+			read_header_timeout = LIFECYCLE_DEADLINE,
+			tls = config,
+			// The TLS handshake can use more stack than a plain HTTP handler.
+			fiber_stack_bytes = 4 * fiber.DEFAULT_STACK_BYTES,
+		}
+		if !testing.expect(t, http.server_init(&server, options, hold_tls_handler, &state, allocator) == .None) do return
+		defer http.server_destroy(&server)
+		if !testing.expect(t, http.server_listen(&server) == .None) do return
+		address, bound := http.server_local_address(&server)
+		if !testing.expect(t, bound == .None) do return
+		stream, connected := socket.tcp_connect(address)
+		if !testing.expect(t, connected == .None) do return
+		client, allocation_error := memory.new(tls.Tls_Stream, state.allocator)
+		if !testing.expect(t, allocation_error == .None) {
+			socket.tcp_close(&stream)
+			return
+		}
+		defer memory.free(client, state.allocator)
+		client.tcp = stream
+		defer tls.tls_close(client)
+		if !testing.expect(t, socket.tcp_set_timeout(stream, LIFECYCLE_DEADLINE) == .None) do return
+		state.replacement_source = i32(stream.handle.raw)
+
+		args := Server_Thread_Args {server = &server}
+		worker, started := threads.thread_spawn(server_thread_entry, &args)
+		if !testing.expect(t, started) do return
+		defer {
+			http.server_shutdown(&server)
+			testing.expect(t, threads.thread_join(&worker))
+			if state.replaced {
+				flags := linux.descriptor_fcntl(state.accepted_descriptor, linux.F_GETFD, 0)
+				testing.expect(t, flags >= 0, "cleanup closed the replacement descriptor")
+				if flags >= 0 do _ = linux.file_close(state.accepted_descriptor)
+			}
+		}
+		if !testing.expect(t, tls.tls_connect(client, stream, "localhost", {}) == .None) do return
+		request     := "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+		count, sent := tls.tls_write(client, transmute([]u8) request)
+		if !testing.expect(t, sent == .None && count == len(request)) do return
+		if !testing.expect(t, sync.sema_wait_with_timeout(&state.entered, LIFECYCLE_DEADLINE)) do return
+		http.server_shutdown(&server)
+		if !testing.expect(t, sync.sema_wait_with_timeout(&args.finished, LIFECYCLE_DEADLINE)) do return
+		testing.expect_value(t, args.result, http.Server_Error.None)
+		testing.expect(t, state.tls_descriptor_closed, "TLS did not close the accepted descriptor before freeing its backing")
+		testing.expect(t, state.replaced, "the release hook did not replace the TLS descriptor")
+		testing.expect(t, !state.handler_returned, "the TLS handler did not stay suspended")
+	}
+
+	hold_websocket_handler :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, data: rawptr) {
+		state := (^Lifecycle_State)(data)
+		if request.path == "/probe" {
+			state.frames_at_probe = state.live_frames
+			_ = http.response_write_text(response, .Ok, "probe")
+			return
+		}
+		buffer_bytes := SOCKET_BUFFER_BYTES
+		if linux.socket_set_option(i32(response.connection.stream.handle.raw), linux.SOL_SOCKET, SO_SNDBUF, &buffer_bytes, u32(size_of(i32))) != 0 do return
+		ws, upgraded := http.server_upgrade_websocket(request, response)
+		if !upgraded do return
+		// Wait for the client to set its receive buffer before sending any frames.
+		start: [1]u8
+		if frame, received := http.websocket_read_frame(&ws, start[:], LIFECYCLE_DEADLINE); !received || frame.opcode != .Binary do return
+
+		for _ in 0..<WARMUP_FRAME_COUNT {
+			if !http.websocket_write_frame(&ws, .Binary, state.frame_payload[:WARMUP_FRAME_BYTES]) do return
+		}
+
+		_ = http.websocket_write_frame(&ws, .Binary, state.frame_payload)
+		state.handler_returned = true
+	}
+
+	@(test)
+	http_websocket_shutdown_releases_suspended_frame :: proc(t: ^testing.T) {
+		// One frame larger than both TCP buffers is enough to hold the writer.
+		FRAME_PAYLOAD_BYTES :: 4 * 1024 * 1024
+		heap := os.heap_allocator()
+		payload, allocation_error := memory.make_slice(u8, FRAME_PAYLOAD_BYTES, heap)
+		if !testing.expect(t, allocation_error == .None) do return
+		defer memory.free_slice(payload, heap)
+		state := Lifecycle_State {
+			allocator         = heap,
+			frame_payload     = payload,
+			frame_size        = websocket.websocket_encoded_len(len(payload), false),
+			warmup_frame_size = websocket.websocket_encoded_len(WARMUP_FRAME_BYTES, false),
+		}
+		allocator := Allocator {procedure = transmute(rawptr) lifecycle_allocator, data = &state}
+		server: http.Http_Server
+		options := http.Server_Options {
+			listen_address = net.socket_address(net.IP4_LOOPBACK, 0),
+			write_timeout  = SUSPENSION_DEADLINE,
+		}
+		if !testing.expect(t, http.server_init(&server, options, hold_websocket_handler, &state, allocator) == .None) do return
+		defer http.server_destroy(&server)
+		if !testing.expect(t, http.server_listen(&server) == .None) do return
+		address, bound := http.server_local_address(&server)
+		if !testing.expect(t, bound == .None) do return
+		args := Server_Thread_Args {server = &server}
+		worker, started := threads.thread_spawn(server_thread_entry, &args)
+		if !testing.expect(t, started) do return
+		ws: http.WebSocket_Connection
+		defer {
+			http.server_shutdown(&server)
+			testing.expect(t, threads.thread_join(&worker))
+			http.websocket_connection_destroy(&ws, heap)
+		}
+		client_options := http.Client_Options {timeout_milliseconds = i32(LIFECYCLE_DEADLINE / temporal.Millisecond)}
+		upgraded: http.Client_Error
+		ws, upgraded = http.websocket_connect(format.temp("ws://127.0.0.1:{}/ws", address.port), client_options, heap)
+		if !testing.expect(t, upgraded == .None) do return
+		buffer_bytes := SOCKET_BUFFER_BYTES
+		set_buffer   := linux.socket_set_option(i32(ws.stream.handle.raw), linux.SOL_SOCKET, SO_RCVBUF, &buffer_bytes, u32(size_of(i32)))
+		if !testing.expect(t, set_buffer == 0) do return
+		if !testing.expect(t, http.websocket_write_frame(&ws, .Binary, nil)) do return
+		warmup: [WARMUP_FRAME_BYTES]u8
+
+		for _ in 0..<WARMUP_FRAME_COUNT {
+			frame, received := http.websocket_read_frame(&ws, warmup[:], LIFECYCLE_DEADLINE)
+			if !testing.expect(t, received && frame.opcode == .Binary && len(frame.payload) == len(warmup)) do return
+		}
+
+		// Stop reading until the server abandons its pending write.
+		probe  := "GET /probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+		status := send_raw_and_read_status(address.port, probe)
+		http.server_shutdown(&server)
+		finished := sync.sema_wait_with_timeout(&args.finished, LIFECYCLE_DEADLINE)
+		if !testing.expect(t, finished) do return
+		testing.expect_value(t, status, int(u16(http.Status.Ok)))
+		testing.expect_value(t, args.result, http.Server_Error.None)
+		testing.expect_value(t, server.isolated_faults, 0)
+		testing.expect(t, !state.handler_returned, "the WebSocket write did not stay suspended")
+		testing.expect_value(t, state.frames_at_probe, 1)
+		testing.expect_value(t, state.peak_live_frames, 1)
+		testing.expect_value(t, state.live_frames, 0)
+	}
+}
 
 handle_ok :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, user_data: rawptr) {
 	_ = request
@@ -106,17 +325,106 @@ handle_div0 :: proc(request: ^http.Server_Request, response: ^http.Response_Writ
 }
 
 Server_Thread_Args :: struct {
-	server: ^http.Http_Server,
+	server:   ^http.Http_Server,
+	finished: sync.Sema,
+	result:   http.Server_Error,
 }
 
 server_thread_entry :: proc "contextless" (raw: rawptr) {
 	args := (^Server_Thread_Args)(raw)
 	push_context () {
 		push_context (allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
-			_ = http.server_serve(args.server)
+			args.result = http.server_serve(args.server)
 			os.temp_allocator_destroy_thread()
+			sync.sema_post(&args.finished)
 		}
 	}
+}
+
+// Keep a live handler suspended when the client asks the server to stop.
+hold_stream :: proc(_: ^http.Server_Request, response: ^http.Response_Writer, _: rawptr) {
+	if !http.response_begin_stream(response, .Ok, "text/plain") do return
+	// Bound a failed handoff even if the client keeps its connection open.
+	CLIENT_DEADLINE :: 10 * temporal.Second
+	_ = fiber.fiber_wait_readable(response.connection.stream.handle.raw, CLIENT_DEADLINE)
+}
+
+@(test)
+http_shutdown_releases_a_suspended_handler :: proc(t: ^testing.T) {
+	server: http.Http_Server
+	options := http.Server_Options {listen_address = {address = net.Ip4 {127, 0, 0, 1}}}
+	if !testing.expect(t, http.server_init(&server, options, hold_stream, allocator = os.heap_allocator()) == .None) do return
+	defer http.server_destroy(&server)
+	if !testing.expect(t, http.server_listen(&server) == .None) do return
+	address, bound := http.server_local_address(&server)
+	if !testing.expect(t, bound == .None && address.port != 0) do return
+	stream, connected := socket.tcp_connect(address)
+	if !testing.expect(t, connected == .None) do return
+	defer socket.tcp_close(&stream)
+	// Fail promptly when the serving thread cannot start or produce its headers.
+	HEADER_DEADLINE :: 5 * temporal.Second
+	if !testing.expect(t, socket.tcp_set_timeout(stream, HEADER_DEADLINE) == .None) do return
+	args := Server_Thread_Args {server = &server}
+	worker, started := threads.thread_spawn(server_thread_entry, &args)
+	if !testing.expect(t, started) do return
+	defer {
+		http.server_shutdown(&server)
+		testing.expect(t, threads.thread_join(&worker))
+		testing.expect_value(t, server.active_connections, 0)
+		testing.expect(t, !server.listening && !server.listener.handle.open)
+	}
+	request := "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+	if !testing.expect(t, socket.tcp_write_all(stream, transmute([]u8) request) == .None) do return
+	// The first response byte proves that the handler has run.
+	first: [1]u8
+	count, received := socket.tcp_read(stream, first[:])
+	if !testing.expect(t, received == .None && count == len(first) && first[0] == 'H') do return
+	testing.expect_value(t, http.server_listen(&server), http.Server_Error.Invalid_Argument)
+	testing.expect_value(t, http.server_serve(&server), http.Server_Error.Invalid_Argument)
+	testing.expect(t, !server.stopping.load(.Acquire))
+}
+
+@(test)
+http_accept_failure_stops_the_server :: proc(t: ^testing.T) {
+	server: http.Http_Server
+	options := http.Server_Options {listen_address = {address = net.Ip4 {127, 0, 0, 1}}}
+	if !testing.expect(t, http.server_init(&server, options, hold_stream, allocator = os.heap_allocator()) == .None) do return
+	defer http.server_destroy(&server)
+	if !testing.expect(t, http.server_listen(&server) == .None) do return
+	// Lose the listener before the accept loop starts. Retrying cannot restore it.
+	socket.listener_close(&server.listener)
+	args := Server_Thread_Args {server = &server}
+	worker, started := threads.thread_spawn(server_thread_entry, &args)
+	if !testing.expect(t, started) do return
+	// Stop the old retry loop if it cannot report its error.
+	EXIT_DEADLINE :: 5 * temporal.Second
+	finished := sync.sema_wait_with_timeout(&args.finished, EXIT_DEADLINE)
+	if !finished do http.server_shutdown(&server)
+	testing.expect(t, threads.thread_join(&worker))
+	testing.expect(t, finished, "the failed accept loop kept retrying")
+	testing.expect_value(t, args.result, http.Server_Error.Accept_Failed)
+	testing.expect(t, !server.listening && !server.listener.handle.open)
+}
+
+@(test)
+http_listener_has_a_single_owner :: proc(t: ^testing.T) {
+	server: http.Http_Server
+	options := http.Server_Options {listen_address = {address = net.Ip4 {127, 0, 0, 1}}}
+	if !testing.expect(t, http.server_init(&server, options, hold_stream, allocator = os.heap_allocator()) == .None) do return
+	defer http.server_destroy(&server)
+	if !testing.expect(t, http.server_listen(&server) == .None) do return
+	first := server.listener
+	if http.server_listen(&server) == .None {
+		socket.listener_close(&first)
+		testing.expect(t, false, "a second listen replaced an open descriptor")
+		return
+	}
+	testing.expect_value(t, server.listener.handle.raw, first.handle.raw)
+	http.server_shutdown(&server)
+	testing.expect(t, server.listener.handle.open, "shutdown leaves the listener with its owner")
+	testing.expect(t, http.server_serve(&server) == .None)
+	testing.expect(t, !server.listener.handle.open && !server.listening)
+	testing.expect_value(t, http.server_listen(&server), http.Server_Error.Invalid_Argument)
 }
 
 send_raw_and_read_status :: proc(port: u16, raw_request: string) -> int {

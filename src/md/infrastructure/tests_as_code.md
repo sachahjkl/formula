@@ -124,6 +124,11 @@ procedure :: proc(...) {
 - **A positive pattern holds in a line after the line of the previous positive pattern; a negative pattern holds in no line between the two positive patterns around it**, or to the end. `{{.*}}` matches any text, as in FileCheck. A value number (`v12`) is a fact of the output: a pattern that must not depend on it uses `{{.*}}`.
 - **`formula test --write-ir <file>` prepares new patterns for each block whose patterns are positive and on consecutive lines.** It writes one `// ir debug:` or `// ir release:` line for each line of IR in the modes that the block names. It keeps blocks with negative patterns and checks them against the replacement text.
 - **Publication is per file.** The command checks all patterns and runs the selected test modes on the same in-memory replacement at the original path. It writes the replacement only when those checks pass. Other files can still publish when a file fails.
+- **Unchanged patterns need no writer.** The test lets the compiler read the file while it blocks publication.
+  On POSIX it holds the advisory lock that publication takes. On Windows it opens the file with read sharing only.
+  An exclusive byte-range lock on Windows also blocks reads.
+  Run the same command with stale patterns under the same guard. Require a publication error and the original bytes.
+  This control catches a guard that silently allows replacement.
 - **A `#load` of the file being rewritten prevents publication.** This includes reads from an import and reads that use another path to the same file.
 - **A file may hold only patterns**: it then runs no executable.
 

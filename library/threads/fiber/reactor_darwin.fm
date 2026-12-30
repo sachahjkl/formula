@@ -1,0 +1,171 @@
+#module fiber
+
+#import "std:collections"
+#import "std:sys/darwin"
+#import "std:temporal"
+
+@(private)
+Darwin_Registration :: struct {
+	item:     ^Fiber,
+	identity: u64,
+}
+
+@(private)
+Platform_Reactor :: struct {
+	descriptor: i32,
+	open:       bool,
+	identity:   u64,
+	waits:      collections.Map(u64, Darwin_Registration),
+}
+
+// The wake event has its own filter namespace. Its identifier can equal an open descriptor.
+@(private)
+DARWIN_WAKE_IDENTIFIER :: u64(0)
+
+@(private)
+darwin_reactor_change :: proc "contextless" (queue: i32, change: ^darwin.Kevent64) -> bool {
+	for {
+		result := darwin.kevent64(queue, ([^]darwin.Kevent64)(change), 1, nil, 0, 0, nil)
+		if result >= 0 do return true
+		if darwin.__error()^ != darwin.EINTR do return false
+	}
+}
+
+@(private)
+platform_reactor_init :: proc(reactor: ^Platform_Reactor) -> bool {
+	if reactor == nil do return false
+	descriptor := darwin.kqueue()
+	if descriptor < 0 do return false
+	wake := darwin.Kevent64 {
+		ident  = DARWIN_WAKE_IDENTIFIER,
+		filter = darwin.EVFILT_USER,
+		flags  = darwin.EV_ADD | darwin.EV_CLEAR,
+	}
+	// XNU creates the queue with close-on-exec set before publishing the descriptor.
+	if !darwin_reactor_change(descriptor, &wake) {
+		_ = darwin.close(descriptor)
+		return false
+	}
+	reactor.descriptor = descriptor
+	reactor.open       = true
+	return true
+}
+
+@(private)
+platform_reactor_destroy :: proc(reactor: ^Platform_Reactor) {
+	if reactor == nil || !reactor.open do return
+	_ = darwin.close(reactor.descriptor)
+	collections.map_destroy(&reactor.waits)
+	reactor^ = {}
+}
+
+@(private)
+platform_reactor_wake :: proc(reactor: ^Platform_Reactor) {
+	if reactor == nil || !reactor.open do return
+	wake := darwin.Kevent64 {
+		ident  = DARWIN_WAKE_IDENTIFIER,
+		filter = darwin.EVFILT_USER,
+		fflags = darwin.NOTE_TRIGGER,
+	}
+	_ = darwin_reactor_change(reactor.descriptor, &wake)
+}
+
+@(private)
+darwin_wait_key :: proc "contextless" (descriptor: u64, filter: i16) -> u64 {
+	// Reserve the low bit for direction. A descriptor is at most a nonnegative C int.
+	return (descriptor << 1) | u64(filter == darwin.EVFILT_WRITE)
+}
+
+@(private)
+platform_reactor_arm :: proc(reactor: ^Platform_Reactor, descriptor: uintptr, writable: bool, item: ^Fiber) -> bool {
+	if reactor == nil || !reactor.open || item == nil || descriptor > uintptr(max(i32)) do return false
+	filter := writable ?darwin.EVFILT_WRITE: darwin.EVFILT_READ
+	key    := darwin_wait_key(u64(descriptor), filter)
+	if collections.map_has(&reactor.waits, key) || reactor.identity == max(u64) do return false
+
+	// Keep fiber addresses in userspace. A returned event can only match its own registration.
+	reactor.identity       += 1
+	reactor.waits.allocator = item.scheduler.allocator
+	registration := Darwin_Registration {item = item, identity = reactor.identity}
+	if collections.map_set(&reactor.waits, key, registration, item.scheduler.location) != .None do return false
+
+	change := darwin.Kevent64 {
+		ident  = u64(descriptor),
+		filter = filter,
+		flags  = darwin.EV_ADD | darwin.EV_ONESHOT | darwin.EV_UDATA_SPECIFIC,
+		udata  = registration.identity,
+	}
+	if darwin_reactor_change(reactor.descriptor, &change) do return true
+	_ = collections.map_remove(&reactor.waits, key)
+	return false
+}
+
+@(private)
+platform_reactor_disarm :: proc(reactor: ^Platform_Reactor, descriptor: uintptr, item: ^Fiber) {
+	if reactor == nil || !reactor.open || item == nil || descriptor > uintptr(max(i32)) do return
+
+	for filter in i16.[darwin.EVFILT_READ, darwin.EVFILT_WRITE] {
+		key := darwin_wait_key(u64(descriptor), filter)
+		registration, found := collections.map_get(&reactor.waits, key)
+		if !found || registration.item != item do continue
+
+		// Retire the userspace identity even if close already removed the kernel registration.
+		_ = collections.map_remove(&reactor.waits, key)
+		change := darwin.Kevent64 {
+			ident  = u64(descriptor),
+			filter = filter,
+			flags  = darwin.EV_DELETE | darwin.EV_UDATA_SPECIFIC,
+			udata  = registration.identity,
+		}
+		_ = darwin_reactor_change(reactor.descriptor, &change)
+		return
+	}
+}
+
+@(private)
+@(contract = "blocking")
+platform_reactor_poll :: proc(scheduler: ^Scheduler, timeout_milliseconds: i32) -> bool {
+	if scheduler == nil || !scheduler.reactor.open do return false
+	reactor := &scheduler.reactor
+	timeout: darwin.Timespec
+	timeout_pointer: ^darwin.Timespec
+	if timeout_milliseconds >= 0 {
+		total         := i64(timeout_milliseconds) * i64(temporal.Millisecond)
+		timeout.tv_sec = total / i64(temporal.Second)
+		timeout.tv_nsec = total % i64(temporal.Second)
+		timeout_pointer = &timeout
+	}
+
+	// Keep each kernel read on the stack, regardless of the number of registered waits.
+	batch_capacity :: 64
+	events: [batch_capacity]darwin.Kevent64
+	immediate: darwin.Timespec
+
+	for {
+		count := darwin.kevent64(reactor.descriptor, nil, 0, raw_data(events[:]), len(events), 0, timeout_pointer)
+		// Return on EINTR so the scheduler recomputes the remaining time from its deadlines.
+		if count < 0 do return darwin.__error()^ == darwin.EINTR
+
+		for event in events[:int(count)] {
+			if event.filter != darwin.EVFILT_READ && event.filter != darwin.EVFILT_WRITE do continue
+			key := darwin_wait_key(event.ident, event.filter)
+			registration, found := collections.map_get(&reactor.waits, key)
+			if !found || registration.identity != event.udata do continue
+			_ = collections.map_remove(&reactor.waits, key)
+
+			status := Wait_Status.Ready
+			if event.flags & darwin.EV_ERROR != 0 {
+				status = .Error
+			} else if event.flags & darwin.EV_EOF != 0 && !(event.filter == darwin.EVFILT_READ && event.data > 0) {
+				// A socket puts its pending errno in fflags when it reports EOF.
+				status = event.fflags != 0 ? .Error: .Closed
+			}
+			scheduler_wake_fiber_io(scheduler, registration.item, status)
+		}
+
+		if count < batch_capacity do return true
+		// kqueue returns the user event at most once per batch. Every other event consumes a one-shot filter.
+		// Each extra poll requires at least capacity minus one consumed filters.
+		timeout_pointer = &immediate
+	}
+}

@@ -7,15 +7,14 @@
 #import "std:collections"
 #import "std:sys/windows"
 
-// The shadow space of Win64 above the return address of `fiber_entry_trampoline`, which a fiber enters by a `ret`, not
-// by a call: the trampoline keeps the homes of its argument registers there, as any procedure of the convention does
-// (src/md/features/calling_conventions.md).
-@(private)
-FIBER_ENTRY_SHADOW_BYTES :: 32
+// VirtualProtect rounds its region to 4 KiB pages on Windows amd64.
+GUARD_PAGE_BYTES :: 4096
 
 @(private)
 Platform_Reactor :: struct {
 	open: bool,
+	poll_descriptors: collections.Array(windows.WSAPOLLFD),
+	poll_owners:      collections.Array(^Fiber),
 }
 
 @(private)
@@ -130,6 +129,8 @@ platform_reactor_init :: proc(reactor: ^Platform_Reactor) -> bool {
 @(private)
 platform_reactor_destroy :: proc(reactor: ^Platform_Reactor) {
 	if reactor == nil do return
+	collections.destroy(&reactor.poll_descriptors)
+	collections.destroy(&reactor.poll_owners)
 	reactor^ = {}
 }
 
@@ -140,58 +141,80 @@ platform_reactor_wake :: proc(reactor: ^Platform_Reactor) {
 
 @(private)
 platform_reactor_arm :: proc(reactor: ^Platform_Reactor, descriptor: uintptr, writable: bool, item: ^Fiber) -> bool {
-	_ = descriptor
 	_ = writable
 	_ = item
-	return reactor != nil && reactor.open
+	// Winsock can fail the entire poll if no entry names a valid socket.
+	return reactor != nil && reactor.open && windows.SOCKET(descriptor) != windows.INVALID_SOCKET
 }
 
 @(private)
-platform_reactor_disarm :: proc(reactor: ^Platform_Reactor, descriptor: uintptr) {
-	_ = reactor
-	_ = descriptor
-}
+platform_reactor_disarm :: proc(_: ^Platform_Reactor, _: uintptr, _: ^Fiber) {}
 
 @(private)
 @(contract = "blocking")
-platform_reactor_poll :: proc(scheduler: ^Scheduler, timeout_milliseconds: i32) {
-	if scheduler == nil || !scheduler.reactor.open do return
-	poll_fds: [64]windows.WSAPOLLFD
-	poll_fibers: [64]^Fiber
-	count := 0
+platform_reactor_poll :: proc(scheduler: ^Scheduler, timeout_milliseconds: i32) -> bool {
+	if scheduler == nil || !scheduler.reactor.open do return false
+	descriptors := &scheduler.reactor.poll_descriptors
+	owners      := &scheduler.reactor.poll_owners
+	descriptors.allocator = scheduler.allocator
+	owners.allocator      = scheduler.allocator
+	// Retain capacity so repeated polls of the same number of waits do not allocate.
+	collections.array_clear(descriptors)
+	collections.array_clear(owners)
 
 	for item in collections.to_slice(&scheduler.fibers) {
-		if item == nil || count >= len(poll_fds) do continue
+		if item == nil do continue
 		if item.state != .Waiting_Read && item.state != .Waiting_Write do continue
-		poll_fds[count] = windows.WSAPOLLFD {
+		// WSAPoll takes a 32-bit descriptor count.
+		if descriptors.count == int(max(u32)) do return false
+		descriptor := windows.WSAPOLLFD {
 			fd     = windows.SOCKET(item.wait_descriptor),
 			events = item.state == .Waiting_Write ?windows.POLLWRNORM: windows.POLLRDNORM,
 		}
-		poll_fibers[count] = item
-		count += 1
+		// A partial poll can leave a ready socket waiting forever.
+		if collections.array_append(descriptors, descriptor, scheduler.location) != .None do return false
+		if collections.array_append(owners, item, scheduler.location) != .None do return false
 	}
 
-	if count == 0 {
-		if timeout_milliseconds > 0 {
-			windows.Sleep(windows.DWORD(timeout_milliseconds))
+	// Limit stop latency even if every fiber sleeps and no socket can wake the thread.
+	MAXIMUM_WAIT_MILLISECONDS :: 50
+	wait_milliseconds := timeout_milliseconds
+	if wait_milliseconds < 0 || wait_milliseconds > MAXIMUM_WAIT_MILLISECONDS do wait_milliseconds = MAXIMUM_WAIT_MILLISECONDS
+	if descriptors.count == 0 {
+		if wait_milliseconds > 0 do windows.Sleep(windows.DWORD(wait_milliseconds))
+		return true
+	}
+	poll_descriptors := collections.to_slice(descriptors)
+	poll_owners      := collections.to_slice(owners)
+	ready := windows.WSAPoll(&poll_descriptors[0], u32(len(poll_descriptors)), wait_milliseconds)
+	if ready < 0 {
+		poll_error := windows.WSAGetLastError()
+		if poll_error == windows.WSAEINTR do return true
+		// Native Winsock reports WSAEINVAL when no socket is valid. Wine reports WSAENOTSOCK.
+		if poll_error != windows.WSAEINVAL && poll_error != windows.WSAENOTSOCK do return false
+
+		// WSAEINVAL also covers bad poll arguments. Confirm that every handle is invalid before waking fibers.
+		for &descriptor in poll_descriptors {
+			socket_type: i32
+			option_size := i32(size_of(socket_type))
+			result      := windows.getsockopt(descriptor.fd, windows.SOL_SOCKET, windows.SO_TYPE, &socket_type, &option_size)
+			if result != windows.SOCKET_ERROR || windows.WSAGetLastError() != windows.WSAENOTSOCK do return false
+			descriptor.revents = windows.POLLNVAL
 		}
-		return
 	}
-	// Cap wait slice so `scheduler_stop` is responsive on Windows without a wakeup socket.
-	wait_ms := timeout_milliseconds
-	if wait_ms < 0 || wait_ms > 50 do wait_ms = 50
-	ready := windows.WSAPoll(&poll_fds[0], u32(count), wait_ms)
-	if ready <= 0 do return
 
-	for index in 0..<count {
-		revents := poll_fds[index].revents
+	// Wine can set POLLNVAL without counting it as a ready socket.
+	for index in 0..<len(poll_descriptors) {
+		revents := poll_descriptors[index].revents
 		if revents == 0 do continue
 		status := Wait_Status.Ready
-		if (revents & windows.POLLERR) != 0 {
+		if (revents & (windows.POLLERR | windows.POLLNVAL)) != 0 {
 			status = .Error
 		} else if (revents & windows.POLLHUP) != 0 && (revents & (windows.POLLRDNORM | windows.POLLWRNORM)) == 0 {
 			status = .Closed
 		}
-		scheduler_wake_fiber_io(scheduler, poll_fibers[index], status)
+		scheduler_wake_fiber_io(scheduler, poll_owners[index], status)
 	}
+
+	return true
 }

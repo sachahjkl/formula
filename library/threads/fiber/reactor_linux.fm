@@ -1,0 +1,169 @@
+#module fiber
+
+#import "std:collections"
+#import "std:sys/linux"
+
+@(private)
+Linux_Registration :: struct {
+	descriptor: i32,
+	item:       ^Fiber,
+}
+
+@(private)
+Platform_Reactor :: struct {
+	epoll\ _descriptor: i32,
+	wake\  _descriptor: i32,
+	open: bool,
+	next_identity: u64,
+	owners:        collections.Map(i32, u64),
+	waits:         collections.Map(u64, Linux_Registration),
+}
+
+// Reserve zero for eventfd. A wait identity never repeats within one epoll instance.
+@(private)
+LINUX_WAKE_IDENTITY :: u64(0)
+
+@(private)
+platform_reactor_init :: proc(reactor: ^Platform_Reactor) -> bool {
+	if reactor == nil do return false
+	queue := linux.epoll_create1(linux.EPOLL_CLOEXEC)
+	if queue < 0 do return false
+	wake := linux.eventfd2(0, linux.EFD_NONBLOCK | linux.EFD_CLOEXEC)
+	if wake < 0 {
+		_ = linux.file_close(i32(queue))
+		return false
+	}
+	event := linux.Epoll_Event {
+		events = linux.EPOLLIN,
+		data   = LINUX_WAKE_IDENTITY,
+	}
+	if linux.epoll_ctl(i32(queue), linux.EPOLL_CTL_ADD, i32(wake), &event) != .NONE {
+		_ = linux.file_close(i32(wake))
+		_ = linux.file_close(i32(queue))
+		return false
+	}
+	reactor.epoll_descriptor = i32(queue)
+	reactor.wake_descriptor  = i32(wake)
+	reactor.open = true
+	return true
+}
+
+@(private)
+platform_reactor_destroy :: proc(reactor: ^Platform_Reactor) {
+	if reactor == nil || !reactor.open do return
+	_ = linux.file_close(reactor.wake_descriptor)
+	_ = linux.file_close(reactor.epoll_descriptor)
+	collections.map_destroy(&reactor.owners)
+	collections.map_destroy(&reactor.waits)
+	reactor^ = {}
+}
+
+@(private)
+platform_reactor_wake :: proc(reactor: ^Platform_Reactor) {
+	if reactor == nil || !reactor.open do return
+	// An eventfd write adds one native-endian u64 to its counter.
+	increment := u64(1)
+	bytes     := transmute([size_of(u64)]u8) increment
+
+	for {
+		_, error := linux.write(reactor.wake_descriptor, bytes[:])
+		if error != .EINTR do return
+	}
+}
+
+@(private)
+platform_reactor_arm :: proc(reactor: ^Platform_Reactor, descriptor: uintptr, writable: bool, item: ^Fiber) -> bool {
+	if reactor == nil || !reactor.open || item == nil || descriptor > uintptr(max(i32)) do return false
+	target := i32(descriptor)
+	if collections.map_has(&reactor.owners, target) || reactor.next_identity == max(u64) do return false
+
+	// The kernel holds an identity only. An alias can keep an old interest alive after close.
+	reactor.next_identity += 1
+	identity  := reactor.next_identity
+	scheduler := item.scheduler
+	reactor.owners.allocator = scheduler.allocator
+	reactor.waits.allocator  = scheduler.allocator
+	if collections.map_set(&reactor.owners, target, identity, scheduler.location) != .None do return false
+	registration := Linux_Registration {descriptor = target, item = item}
+	if collections.map_set(&reactor.waits, identity, registration, scheduler.location) != .None {
+		_ = collections.map_remove(&reactor.owners, target)
+		return false
+	}
+
+	interest := writable ?linux.EPOLLOUT: linux.EPOLLIN | linux.EPOLLRDHUP
+	event := linux.Epoll_Event {
+		events = interest | linux.EPOLLONESHOT,
+		data   = identity,
+	}
+	if linux.epoll_ctl(reactor.epoll_descriptor, linux.EPOLL_CTL_ADD, target, &event) == .NONE do return true
+	_ = collections.map_remove(&reactor.waits, identity)
+	_ = collections.map_remove(&reactor.owners, target)
+	return false
+}
+
+@(private)
+platform_reactor_unregister :: proc(reactor: ^Platform_Reactor, descriptor: i32) {
+	_ = collections.map_remove(&reactor.owners, descriptor)
+	_ = linux.epoll_ctl(reactor.epoll_descriptor, linux.EPOLL_CTL_DEL, descriptor, nil)
+}
+
+@(private)
+platform_reactor_disarm :: proc(reactor: ^Platform_Reactor, descriptor: uintptr, item: ^Fiber) {
+	if reactor == nil || !reactor.open || item == nil || descriptor > uintptr(max(i32)) do return
+	target := i32(descriptor)
+	identity, owned := collections.map_get(&reactor.owners, target)
+	if !owned do return
+	registration, found := collections.map_get(&reactor.waits, identity)
+	if !found || registration.item != item do return
+	// Retire the identity even if close already removed the kernel registration.
+	_ = collections.map_remove(&reactor.waits, identity)
+	platform_reactor_unregister(reactor, target)
+}
+
+@(private)
+@(contract = "blocking")
+platform_reactor_poll :: proc(scheduler: ^Scheduler, timeout_milliseconds: i32) -> bool {
+	if scheduler == nil || !scheduler.reactor.open do return false
+	reactor := &scheduler.reactor
+	// Keep each kernel read on the stack, regardless of the number of registered waits.
+	batch_capacity :: 256
+	events: [batch_capacity]linux.Epoll_Event
+	remaining_timeout := timeout_milliseconds
+
+	for {
+		count := linux.epoll_wait(reactor.epoll_descriptor, events[:], remaining_timeout)
+		// Let the scheduler recompute its remaining time after a signal.
+		if count < 0 do return count == linux.EINTR
+
+		for event in events[:int(count)] {
+			identity := event.data
+			if identity == LINUX_WAKE_IDENTITY {
+				// A full eventfd read clears its u64 counter.
+				drain: [size_of(u64)]u8
+
+				for {
+					_, error := linux.read(reactor.wake_descriptor, drain[:])
+					if error != .EINTR do break
+				}
+
+				continue
+			}
+			_, registration, found := collections.remove_kv(&reactor.waits, identity)
+			if !found do continue
+			platform_reactor_unregister(reactor, registration.descriptor)
+
+			status := Wait_Status.Ready
+			if (event.events & linux.EPOLLERR) != 0 {
+				status = .Error
+			} else if (event.events & (linux.EPOLLHUP | linux.EPOLLRDHUP)) != 0 && (event.events & (linux.EPOLLIN | linux.EPOLLOUT)) == 0 {
+				status = .Closed
+			}
+			scheduler_wake_fiber_io(scheduler, registration.item, status)
+		}
+
+		if count < batch_capacity do return true
+		// epoll returns eventfd at most once per batch. Every other event consumes a one-shot interest.
+		// Each extra poll requires at least capacity minus one consumed interests, including stale ones.
+		remaining_timeout = 0
+	}
+}

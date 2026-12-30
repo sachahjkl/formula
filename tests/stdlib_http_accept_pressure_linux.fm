@@ -1,0 +1,147 @@
+#+build linux
+#module stdlib_http_accept_pressure
+
+net :: #import "std:net/address"
+#import "std:net/http"
+#import "std:net/socket"
+#import "std:os"
+#import "std:sys/linux"
+#import "std:temporal"
+#import "std:testing"
+#import "std:threads/fiber"
+
+Accept_Pressure_Result :: enum u8 {
+	Ok,
+	Listener_Setup_Failed,
+	Client_Setup_Failed,
+	Descriptor_Fill_Failed,
+	Expected_EMFILE,
+	Probe_Setup_Failed,
+	Server_Stopped_Early,
+	Response_Missing,
+}
+
+// Leave a deadline for the client and a separate deadline to reap the child.
+RESPONSE_DEADLINE :: 5 * temporal.Second
+CHILD\  _DEADLINE :: 2 * RESPONSE_DEADLINE
+
+Accept_Probe :: struct {
+	server: ^http.Http_Server,
+	client: socket.Tcp_Stream,
+	reserved_descriptor: i32,
+	sent\   _response:   bool,
+	received_response:   bool,
+}
+
+accept_pressure_handler :: proc(_: ^http.Server_Request, response: ^http.Response_Writer, data: rawptr) {
+	probe := (^Accept_Probe)(data)
+	probe.sent_response = http.response_write_text(response, .Ok, "recovered")
+}
+
+accept_pressure_probe :: proc(data: rawptr) {
+	probe := (^Accept_Probe)(data)
+	defer http.server_shutdown(probe.server)
+
+	// The server enqueues its accept fiber after this probe. Give it one turn with no free descriptor.
+	fiber.fiber_yield()
+	if linux.file_close(probe.reserved_descriptor) != 0 do return
+
+	if fiber.fiber_wait_readable(probe.client.handle.raw, RESPONSE_DEADLINE) != .Ready do return
+	first_byte: [1]u8
+	count, failure         := socket.tcp_read_nonblocking(probe.client, first_byte[:])
+	probe.received_response = failure == .None && count == len(first_byte) && first_byte[0] == 'H'
+}
+
+run_accept_pressure_child :: proc() -> Accept_Pressure_Result {
+	// Leave room for the listener, reactor and client, but bound the number of open calls.
+	DESCRIPTOR_LIMIT :: 32
+	limit := linux.RLimit {cur = DESCRIPTOR_LIMIT, max = DESCRIPTOR_LIMIT}
+	if linux.setrlimit(.NOFILE, &limit) != .NONE do return .Descriptor_Fill_Failed
+
+	server: http.Http_Server
+	probe   := Accept_Probe {server = &server}
+	options := http.Server_Options {listen_address = net.socket_address(net.IP4_LOOPBACK, 0)}
+	if http.server_init(&server, options, accept_pressure_handler, &probe, os.heap_allocator()) != .None do return .Listener_Setup_Failed
+	defer http.server_destroy(&server)
+	if http.server_listen(&server) != .None do return .Listener_Setup_Failed
+	address, bound := http.server_local_address(&server)
+	if bound != .None do return .Listener_Setup_Failed
+
+	client, connected := socket.tcp_connect(address)
+	if connected != .None do return .Client_Setup_Failed
+	defer socket.tcp_close(&client)
+	request := "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+	if socket.tcp_set_timeout(client, RESPONSE_DEADLINE) != .None ||
+	socket.tcp_write_all(client, transmute([]u8) request) != .None do return .Client_Setup_Failed
+
+	// The child owns the filler descriptors until exit. Keep one to release during the test.
+	reserved_descriptor := i32(-1)
+
+	for _ in 0..<DESCRIPTOR_LIMIT {
+		descriptor, failure := linux.openat(linux.AT_FDCWD, "/dev/null", {})
+		if failure == .EMFILE do break
+		if failure != .NONE do return .Descriptor_Fill_Failed
+		reserved_descriptor = descriptor
+	}
+
+	if reserved_descriptor < 0 do return .Descriptor_Fill_Failed
+
+	// A failed accept leaves the queued request for the server to accept after recovery.
+	accept_result := linux.socket_accept(i32(server.listener.handle.raw), nil, nil, linux.SOCK_NONBLOCK)
+	if accept_result != -i64(linux.Errno.EMFILE) do return .Expected_EMFILE
+
+	probe.client = client
+	probe.reserved_descriptor = reserved_descriptor
+	if fiber.scheduler_spawn(&server.scheduler, accept_pressure_probe, &probe) == nil do return .Probe_Setup_Failed
+	if http.server_serve(&server) != .None do return .Server_Stopped_Early
+	if !probe.sent_response || !probe.received_response do return .Response_Missing
+	return .Ok
+}
+
+@(test)
+http_recovers_from_accept_descriptor_exhaustion :: proc(t: ^testing.T) {
+	descriptors: [2]i32
+	if !testing.expect(t, linux.pipe2(&descriptors) == .NONE) do return
+	read_descriptor, write_descriptor := descriptors[0], descriptors[1]
+	defer { _ = linux.file_close(read_descriptor) }
+	child, failure := linux.fork()
+	if failure != .NONE {
+		_ = linux.file_close(write_descriptor)
+		testing.expect(t, false, "Cannot fork the descriptor exhaustion test")
+		return
+	}
+	if child == 0 {
+		_       = linux.file_close(read_descriptor)
+		result := [1]u8 {u8(run_accept_pressure_child())}
+		_, _    = linux.write(write_descriptor, result[:])
+		linux.exit_group(0)
+	}
+	_ = linux.file_close(write_descriptor)
+
+	// Wait for the child to close the pipe. A stalled child cannot hold the test runner.
+	poll_descriptors  := [1]linux.Poll_Fd {{fd = read_descriptor}}
+	ready, poll_error := linux.poll(poll_descriptors[:], i32(CHILD_DEADLINE / temporal.Millisecond))
+	finished := poll_error == .NONE && ready == 1 && .Hup in poll_descriptors[0].revents
+	if !finished do _ = linux.kill(child, .SIGKILL)
+	reaped := linux.process_wait(i32(child), nil, 0)
+	if !testing.expect(t, reaped == i64(child)) do return
+	if !testing.expect(t, finished, "The descriptor exhaustion child did not exit") do return
+	result: [1]u8
+	count, read_error := linux.read(read_descriptor, result[:])
+	if !testing.expect(t, read_error == .NONE && count == len(result), "The child did not report a result") do return
+	testing.expect_value(t, Accept_Pressure_Result(result[0]), Accept_Pressure_Result.Ok)
+}
+
+@(test)
+tcp_accept_rejects_a_non_listening_socket :: proc(t: ^testing.T) {
+	datagram, bound := socket.udp_bind(net.socket_address(net.IP4_LOOPBACK, 0))
+	if !testing.expect(t, bound == .None) do return
+	defer socket.udp_close(&datagram)
+
+	// Borrow the descriptor to simulate an invalid listener. The datagram socket still owns it.
+	listener := socket.Tcp_Listener {handle = datagram.handle}
+	stream, _, failure := socket.tcp_accept_nonblocking(listener)
+	defer socket.tcp_close(&stream)
+	testing.expect_value(t, failure, socket.Socket_Error.Accept_Failed)
+	testing.expect(t, !stream.handle.open)
+}

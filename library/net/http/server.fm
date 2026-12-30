@@ -29,6 +29,7 @@ Server_Error :: enum u8 {
 	Scheduler_Failed = 3,
 	Out_Of_Memory    = 4,
 	Unsupported      = 5,
+	Accept_Failed    = 6,
 }
 
 // Optional TLS 1.3 server credentials (Ed25519 certificate + key) for HTTPS serving.
@@ -98,26 +99,29 @@ Response_Writer :: struct {
 WebSocket_Connection :: struct {
 	stream:     socket.Tcp_Stream,
 	tls_stream: ^tls.Tls_Stream,
-	is_tls:     bool,
-	is_client:  bool,
-	open:       bool,
-	stopped:    Atomic(bool),
+	server_connection: ^Server_Connection,
+	is_tls:    bool,
+	is_client: bool,
+	open:      bool,
+	stopped:   Atomic(bool),
 	write_timeout: temporal.Duration,
 	read_buffer:   [8192]u8,
 	read_filled:   int,
 }
 
-// Per-connection state owned by a connection fiber.
+// The server must also own connections whose suspended handlers cannot run deferred cleanup.
 @(private)
 Server_Connection :: struct {
-	server:       ^Http_Server,
-	stream:       socket.Tcp_Stream,
+	server:         ^Http_Server,
+	previous, next: ^Server_Connection,
+	stream:         socket.Tcp_Stream, // Borrowed once TLS takes ownership.
 	peer:         net.Socket_Address,
 	tls_stream:   ^tls.Tls_Stream,
 	tls_backing:  []u8,
 	is_tls:       bool,
 	headers_sent: bool,
 	upgraded:     bool,
+	websocket_write_buffer: []u8,
 	request_arena: memory.Growing_Arena,
 }
 
@@ -131,7 +135,9 @@ Http_Server :: struct {
 	listener:     socket.Tcp_Listener,
 	scheduler:    fiber.Scheduler,
 	listening:    bool,
+	claimed:      Atomic(bool),
 	stopping:     Atomic(bool),
+	connections:  ^Server_Connection,
 	active_connections: int,
 	total_requests:     u64,
 	isolated_faults:    u64,
@@ -391,9 +397,10 @@ server_upgrade_websocket :: proc(
 	return WebSocket_Connection {
 		stream     = conn.stream,
 		tls_stream = conn.tls_stream,
-		is_tls     = conn.is_tls,
-		is_client  = false,
-		open       = true,
+		server_connection = conn,
+		is_tls    = conn.is_tls,
+		is_client = false,
+		open      = true,
 		write_timeout = conn.server.options.write_timeout,
 	}, true
 }
@@ -440,9 +447,20 @@ websocket_write_frame :: proc(ws: ^WebSocket_Connection, opcode: websocket.Opcod
 		if err != .None do return false
 		return ws_write_raw(ws, wire) == .None
 	}
-	heap_wire, alloc_err := memory.make_slice(u8, needed, os.heap_allocator())
+	conn      := ws.server_connection
+	allocator := os.heap_allocator()
+	if conn != nil {
+		if len(conn.websocket_write_buffer) != 0 do return false
+		allocator = conn.server.allocator
+	}
+	heap_wire, alloc_err := memory.make_slice(u8, needed, allocator)
 	if alloc_err != .None do return false
-	defer memory.free_slice(heap_wire, os.heap_allocator())
+	// A suspended server write can lose its stack before the defer runs.
+	if conn != nil do conn.websocket_write_buffer = heap_wire
+	defer {
+		if conn != nil do conn.websocket_write_buffer = nil
+		memory.free_slice(heap_wire, allocator)
+	}
 	wire, err := websocket.websocket_encode_frame(heap_wire, frame)
 	if err != .None do return false
 	return ws_write_raw(ws, wire) == .None
@@ -548,9 +566,12 @@ server_init :: proc(
 	server.handler      = handler
 	server.handler_data = handler_data
 
+	// Reserve the accept loop separately from the connection limit.
+	ACCEPT_FIBERS :: 1
+	if server.options.max_connections > max(int) - ACCEPT_FIBERS do return .Invalid_Argument
 	sched_opts := fiber.Scheduler_Options {
 		stack_bytes = server.options.fiber_stack_bytes,
-		max_fibers  = server.options.max_connections + 16,
+		max_fibers  = server.options.max_connections + ACCEPT_FIBERS,
 	}
 	if !fiber.scheduler_init(&server.scheduler, sched_opts, allocator, location) {
 		return .Scheduler_Failed
@@ -558,10 +579,17 @@ server_init :: proc(
 	return .None
 }
 
-// Binds the TCP listener in non-blocking mode so `server_local_address` is immediately queryable.
+// Binds one non-blocking listener. A second call leaves the original listener open.
 @(require_results)
 server_listen :: proc(server: ^Http_Server) -> Server_Error {
-	if server == nil do return .Invalid_Argument
+	if server == nil || server.claimed.exchange(true, .Acquire) do return .Invalid_Argument
+	defer server.claimed.store(false, .Release)
+	if server.listening || server.stopping.load(.Acquire) do return .Invalid_Argument
+	return server_bind(server)
+}
+
+@(private)
+server_bind :: proc(server: ^Http_Server) -> Server_Error {
 	listener, err := socket.tcp_listen(server.options.listen_address, server.options.backlog)
 	if err != .None do return .Bind_Failed
 	if socket.listener_set_nonblocking(&listener, true) != .None {
@@ -573,25 +601,21 @@ server_listen :: proc(server: ^Http_Server) -> Server_Error {
 	return .None
 }
 
-// Returns the bound local address of `server` (useful when binding port 0 for ephemeral ports).
+// Read the bound address after `server_listen` and before starting the serving thread.
 @(require_results)
 server_local_address :: proc(server: ^Http_Server) -> (net.Socket_Address, socket.Socket_Error) {
 	if server == nil || !server.listening do return {}, .Closed
 	return socket.tcp_local_address(server.listener)
 }
 
-// Thread-safe graceful shutdown trigger.
+// Wake the serving thread. It can still be using the listener until it returns.
 server_shutdown :: proc(server: ^Http_Server) {
 	if server == nil do return
 	server.stopping.store(true, .Release)
-	if server.listening {
-		socket.listener_close(&server.listener)
-		server.listening = false
-	}
 	fiber.scheduler_stop(&server.scheduler)
 }
 
-// Releases all resources owned by `server`.
+// Release the server after joining the serving thread.
 server_destroy :: proc(server: ^Http_Server, location := #caller_location) {
 	if server == nil do return
 	if server.listening {
@@ -604,14 +628,29 @@ server_destroy :: proc(server: ^Http_Server, location := #caller_location) {
 
 // Runs the server accept loop and connection fibers until `server_shutdown` is called.
 server_serve :: proc(server: ^Http_Server) -> Server_Error {
-	if server == nil do return .Invalid_Argument
+	// A second serving thread must not run cleanup for a listener it does not own.
+	if server == nil || server.claimed.exchange(true, .Acquire) do return .Invalid_Argument
+	defer server.claimed.store(false, .Release)
+	defer {
+		if server.listening {
+			socket.listener_close(&server.listener)
+			server.listening = false
+		}
+
+		for server.connections != nil { server_connection_cleanup(server.connections) }
+	}
+	if server.stopping.load(.Acquire) do return .None
 	if !server.listening {
-		if err := server_listen(server); err != .None do return err
+		if err := server_bind(server); err != .None do return err
 	}
 	if fiber.scheduler_spawn(&server.scheduler, server_accept_fiber, server) == nil {
+		if server.stopping.load(.Acquire) do return .None
 		return .Out_Of_Memory
 	}
-	fiber.scheduler_run(&server.scheduler)
+	// The scheduler can retain suspended stacks after a failure. Only destruction can release them.
+	defer server_shutdown(server)
+	if !fiber.scheduler_run(&server.scheduler) do return .Scheduler_Failed
+	if !server.stopping.load(.Acquire) do return .Accept_Failed
 	return .None
 }
 
@@ -619,21 +658,43 @@ server_serve :: proc(server: ^Http_Server) -> Server_Error {
 server_accept_fiber :: proc(user_data: rawptr) {
 	server := (^Http_Server)(user_data)
 
+	// A continuously full listen queue must still give existing connections a turn.
+	ACCEPT_BATCH :: 32
+	// A queued client keeps the listener readable. Limit failed accepts to 100 per second.
+	ACCEPT_RESOURCE_RETRY_INTERVAL :: 10 * temporal.Millisecond
+	accepted := 0
+
 	for !server.stopping.load(.Acquire) && server.listening {
+		if accepted == ACCEPT_BATCH {
+			accepted = 0
+			fiber.fiber_yield()
+			continue
+		}
 		client, peer, err := socket.tcp_accept_nonblocking(server.listener)
-		if err == .Would_Block {
-			wait_st := fiber.fiber_wait_readable(server.listener.handle.raw, 50 * temporal.Millisecond)
+		if err == .Resource_Exhausted {
+			accepted = 0
+			fiber.fiber_sleep(ACCEPT_RESOURCE_RETRY_INTERVAL)
+			continue
+		}
+		if err == .Would_Block || err == .Timed_Out {
+			accepted = 0
+			wait_st := fiber.fiber_wait_readable(server.listener.handle.raw)
 			if wait_st == .Closed || wait_st == .Error {
-				if server.stopping.load(.Acquire) do break
+				// A refused registration cannot make progress by retrying the same accept.
+				fiber.scheduler_stop(&server.scheduler)
+				break
 			}
 			continue
 		}
 		if err != .None {
-			if server.stopping.load(.Acquire) do break
-			continue
+			// An invalid listener cannot make progress. Let server_serve release the suspended connections.
+			fiber.scheduler_stop(&server.scheduler)
+			break
 		}
+		accepted += 1
 		if server.active_connections >= server.options.max_connections {
-			_ = fiber_tcp_write_all(client, transmute([]u8) string("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 19\r\n\r\nService Unavailable"), 2 * temporal.Second)
+			// A rejected socket has no connection owner. Do not suspend with it on this stack.
+			_, _ = socket.tcp_write_nonblocking(client, transmute([]u8) string("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 19\r\n\r\nService Unavailable"))
 			socket.tcp_close(&client)
 			continue
 		}
@@ -647,16 +708,16 @@ server_accept_fiber :: proc(user_data: rawptr) {
 		}
 		conn^ = Server_Connection {
 			server = server,
+			next   = server.connections,
 			stream = client,
 			peer   = peer,
 			request_arena = memory.growing_arena_make(server.allocator),
 		}
+		if conn.next != nil { conn.next.previous = conn }
+		server.connections         = conn
 		server.active_connections += 1
 		if fiber.scheduler_spawn(&server.scheduler, server_connection_fiber, conn, server_connection_fault_handler, server.location) == nil {
-			server.active_connections -= 1
-			memory.destroy(&conn.request_arena, server.location)
-			socket.tcp_close(&conn.stream)
-			memory.free(conn, server.allocator, server.location)
+			server_connection_cleanup(conn)
 		}
 	}
 }
@@ -665,19 +726,21 @@ server_accept_fiber :: proc(user_data: rawptr) {
 server_connection_cleanup :: proc(conn: ^Server_Connection) {
 	if conn == nil do return
 	server := conn.server
+	if conn.previous == nil { server.connections = conn.next } else { conn.previous.next = conn.next }
+	if conn.next != nil { conn.next.previous = conn.previous }
+	server.active_connections -= 1
 	if conn.tls_stream != nil {
 		tls.tls_close(conn.tls_stream)
-		conn.tls_stream = nil
+	} else {
+		socket.tcp_close(&conn.stream)
 	}
 	if len(conn.tls_backing) > 0 {
 		memory.free_slice(conn.tls_backing, server.allocator, server.location)
-		conn.tls_backing = nil
 	}
-	socket.tcp_close(&conn.stream)
+	if len(conn.websocket_write_buffer) > 0 {
+		memory.free_slice(conn.websocket_write_buffer, server.allocator, server.location)
+	}
 	memory.destroy(&conn.request_arena, server.location)
-	if server != nil && server.active_connections > 0 {
-		server.active_connections -= 1
-	}
 	memory.free(conn, server.allocator, server.location)
 }
 
@@ -739,25 +802,28 @@ server_connection_fiber :: proc(user_data: rawptr) {
 		backing, b_err := memory.make_slice(u8, size_of(tls.Tls_Stream), server.allocator, server.location)
 		if b_err != .None do return
 		conn.tls_backing = backing
-		conn.tls_stream  = (^tls.Tls_Stream)(raw_data(backing))
 		entropy         := opts.tls.entropy
 		if !opts.tls.has_entropy {
 			crypto.rand_bytes(entropy[:])
 		}
 		defer crypto.wipe(entropy[:])
-		if tls.tls_accept(conn.tls_stream, conn.stream, opts.tls.server_seed, opts.tls.certificate_der, entropy) != .None {
+		// Transfer ownership before the handshake so a failed handshake also closes through TLS.
+		tls_stream     := (^tls.Tls_Stream)(raw_data(backing))
+		tls_stream.tcp  = conn.stream
+		conn.tls_stream = tls_stream
+		if tls.tls_accept(tls_stream, conn.stream, opts.tls.server_seed, opts.tls.certificate_der, entropy) != .None {
 			return
 		}
 		conn.is_tls = true
 	}
 
-	raw_buf, raw_err := memory.make_slice(u8, opts.max_header_bytes, server.allocator, server.location)
+	// Header storage survives the per-request reset and is reclaimed even if the stack faults.
+	connection_memory := memory.allocator(&conn.request_arena)
+	raw_buf, raw_err  := memory.make_slice(u8, opts.max_header_bytes, connection_memory, server.location)
 	if raw_err != .None do return
-	defer memory.free_slice(raw_buf, server.allocator, server.location)
 
-	header_slots, hdr_err := memory.make_slice(Header, opts.max_header_count, server.allocator, server.location)
+	header_slots, hdr_err := memory.make_slice(Header, opts.max_header_count, connection_memory, server.location)
 	if hdr_err != .None do return
-	defer memory.free_slice(header_slots, server.allocator, server.location)
 
 	buffered         := 0
 	requests_on_conn := 0

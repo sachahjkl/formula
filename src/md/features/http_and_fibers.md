@@ -1,22 +1,86 @@
 # Pure-Formula Fibers and HTTP Client/Server
 
-`std:threads/fiber` provides portable stackful cooperative fibers with hardware and software fault isolation. `std:net/http` builds a hardened HTTP/1.1, TLS 1.3, and RFC 6455 WebSocket client and server on top of those fibers, `std:net/socket`, `std:net/tls`, and `std:net/websocket`, with zero C library dependencies.
+`std:threads/fiber` gives each cooperative fiber a stack and isolates faults in the active fiber.
+`std:net/http` uses these fibers to serve HTTP/1.1, TLS 1.3 and WebSocket requests.
+The Darwin backend calls libSystem.
 
 ## Purpose
 
 - Replace external HTTP/WebSocket dependencies (`libcurl`) across Formula and Trame programs with pure-Formula code.
 - Serve thousands of concurrent HTTP/1.1 keep-alive, SSE, TLS 1.3, and WebSocket connections on lightweight guard-paged fiber stacks instead of 2 MiB OS threads.
-- Isolate per-request faults (`panic`, `assert`, bounds checks, null-pointer dereferences, stack overflows, and integer divide-by-zero) on both Linux and Windows so a single failing request returns `500 Internal Server Error`, reclaims its arena, and never terminates the server process.
+- Isolate faults on a request stack so the server can reclaim that request and continue serving other clients.
+
+## Apple Silicon
+
+Tower uses the HTTP server for its local agent service. The previous Darwin reactor refused initialization.
+The first switch also trapped on arm64. Building the executable cannot detect either failure.
+Exercise the scheduler and the HTTP server with real sockets on the target.
+
+- Use the [arm64 context switch](../infrastructure/backends.md#the-arm64-context-switch) on the same thread.
+  Keep the initial stack pointer aligned above an inaccessible page. A new fiber enters through the C trampoline.
+  Each suspension saves the Formula context register, including changes inside a nested `push_context`.
+- Use `kqueue` for one-shot descriptor readiness and an `EVFILT_USER` event to wake a blocked scheduler.
+  A timeout retires only its own wait. The scheduler owns its registrations until it removes them or receives the event.
+  A readable socket can still contain bytes when the peer closes. Let the read consume them before reporting EOF.
+- Install the signal stack for the duration of a run on its calling thread. A server can be destroyed on another thread.
+  Recover only from a synchronous fault on the active fiber stack. Resume the saved scheduler through the signal return.
+  Preserve the thread's previous alternate stack and process signal dispositions. Reject incompatible handlers.
+  Refuse a run when the caller blocks a required fault signal. Leave the caller's mask unchanged.
+  Do not resume the scheduler with the temporary mask of another signal handler.
+  The application must keep its signal dispositions and the scheduler thread's mask stable during a run.
+  The system has no atomic operation to replace a handler only if its address still matches.
+  Software failure uses the assertion callback. A faulted stack never returns to the free pool.
+- Requesting shutdown wakes the scheduler. Only the serving thread or its owner after join can retire the listener.
+  This keeps the accept loop from using a recycled descriptor.
+  Bind and serve claim exclusive use of the listener. A second caller must leave the owner's connections intact.
+  A stop before the serving thread starts still retires the listener.
+  The server retains each connection until normal completion, fault recovery or cancellation.
+  A suspended stack cannot run deferred cleanup. Keep header storage in the connection arena before the request mark.
+  Give each accepted socket one closing owner, including a failed TLS handshake. Other copies of its handle are borrowed.
+  A large WebSocket write can suspend. Keep its temporary storage reachable from the connection until the write completes.
+  Repeated writes must not retain a separate buffer for every frame.
+
+## Scheduling and admission
+
+The ready queue owns at most one position per live fiber. Reserve it at spawn, before publishing a stack.
+An append-only queue grew at each turn when two fibers yielded to each other. A failed growth stranded a live fiber.
+Use a circular queue and give each ready fiber one turn before checking pending I/O and expired deadlines.
+Reserve the guard page before rounding the requested stack size. Reject an unrepresentable mapping before allocating it.
+Recompute deadlines after an interrupted poll. A permanent polling error stops the scheduler and reports failure.
+Retrying that error can spin forever and strand an HTTP listener with live connections.
+After a failure the owner can destroy the scheduler and its suspended stacks.
+Collect readiness for all registered waits before expiring deadlines, even when the kernel fills an event batch.
+Bound each poll by the registrations present at its start. A stream of wake notifications must not starve timers.
+Reject an invalid Windows socket before polling so unrelated waits can still progress.
+The owner of a descriptor must keep it open until its wait returns or the scheduler stops.
+Closing a descriptor can silently remove its kernel registration without notifying an indefinite waiter.
+
+The entry procedure inherits the context of `scheduler_spawn`, including application fields and the logger.
+Only the assertion handler changes. A nested context on one stack must not change its peers or the scheduler.
+
+The HTTP accept loop yields between bounded batches. Otherwise a queue of incoming connections can keep the
+first connection from running. A lost peer leaves the listener usable.
+If the system runs out of descriptors or socket buffers, suspend only the accept fiber before retrying.
+Waiting for readability can spin because a connection already waits in the queue.
+Existing handlers can finish and release descriptors. Shutdown must interrupt the wait.
+A permanent accept failure stops the scheduler so the serving thread can close the listener and release its connections.
 
 ## Fiber Design (`std:threads/fiber`)
 
 - **Context switch**: x86-64 `#asm(...)` procedures save and restore callee-saved registers (`rbx`, `rbp`, `r12`–`r15`, `rsp`, `rip` on SysV Linux; plus `rdi`, `rsi`, and `xmm6`–`xmm15` on Win64).
-- **Guard-paged stacks**: allocated via `mmap` + `mprotect(PROT_NONE)` on Linux and `VirtualAlloc` + `PAGE_GUARD` on Windows. Default stack size is 64 KiB, pooled and reused across connections.
+- **Guard-paged stacks**: Linux and Darwin protect the lowest page of a mapping. Windows uses `VirtualProtect` with `PAGE_NOACCESS`.
+  The default usable stack size is 64 KiB. Only a clean stack can return to the pool.
 - **Software fault isolation**: each running fiber installs a custom `context.assertion_failed` procedure. On `panic`, `assert`, or a failed check of the language (a bound, a division, `u.(T)`, `m.?`, `unreachable()`), it records the message and `Source_Place`, marks the fiber `.Faulted`, and switches directly back to the scheduler context without executing the trailing trap.
 - **Hardware fault isolation**:
-  - **Linux**: each worker thread installs an alternate signal stack (`sigaltstack`) and a `rt_sigaction` (`SA_SIGINFO | SA_ONSTACK | SA_NODEFER`) handler for `SIGSEGV`, `SIGFPE`, and `SIGBUS`. When a fault occurs inside an active fiber, the handler classifies the fault (including guard-page stack overflow vs access violation), stores the fault address, marks the fiber `.Faulted`, and rewrites `ucontext.uc_mcontext.gregs` to resume directly at the scheduler context.
+  - **Linux**: the alternate stack belongs to the calling thread, while all concurrent schedulers share signal dispositions.
+    Preserve the original stack and dispositions. Refuse an incompatible handler before running any fiber.
+    Recover a synchronous fault only when the interrupted stack belongs to the active fiber.
   - **Windows**: registers a Vectored Exception Handler (`AddVectoredExceptionHandler`) for `EXCEPTION_ACCESS_VIOLATION`, `EXCEPTION_INT_DIVIDE_BY_ZERO`, and `EXCEPTION_STACK_OVERFLOW`. When a fault occurs inside an active fiber, the handler records the fault, rewrites `ContextRecord` registers to the scheduler context, and returns `EXCEPTION_CONTINUE_EXECUTION`.
-- **Reactor**: non-blocking readiness polling via Linux `epoll` (`epoll_create1`, `epoll_ctl`, `epoll_wait`) with `eventfd2` cross-thread wakeup, and Windows `WSAPoll` / `std:io/poll`, paired with a deadline timer queue.
+  - **Darwin**: [the alternate stack and signal return](#apple-silicon) cover memory faults on a running fiber.
+- **Reactor**: Linux uses `epoll` and `eventfd2`. Darwin uses `kqueue`. Windows uses `WSAPoll`.
+  The scheduler checks deadlines between batches of ready fibers.
+  Every waiting socket must participate in the Windows poll. A fixed prefix can leave a ready socket waiting forever.
+  Linux must retire the original wait before a descriptor can be reused. Descriptor zero is valid.
 
 ## HTTP Security & Protocol Invariants (`std:net/http`)
 

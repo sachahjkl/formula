@@ -1,0 +1,215 @@
+#+build windows
+#module stdlib_fiber_reactor_windows
+
+#import "std:memory"
+#import "std:net/address"
+#import "std:net/socket"
+#import "std:os"
+#import "std:sys/windows"
+#import "std:temporal"
+#import "std:testing"
+#import "std:threads/fiber"
+
+// Bound the loopback readiness check and the waits that report a result.
+READINESS_TIMEOUT :: 2 * temporal.Second
+
+Last_Wait :: struct {
+	scheduler:  ^fiber.Scheduler,
+	descriptor: uintptr,
+	result:     fiber.Wait_Status,
+}
+
+wait_on_idle_socket :: proc(user_data: rawptr) {
+	receiver := (^socket.Udp_Socket)(user_data)
+	_         = fiber.fiber_wait_readable(receiver.handle.raw)
+}
+
+wait_on_last_socket :: proc(user_data: rawptr) {
+	wait       := (^Last_Wait)(user_data)
+	wait.result = fiber.fiber_wait_readable(wait.descriptor, READINESS_TIMEOUT)
+	fiber.scheduler_stop(wait.scheduler)
+}
+
+Read_Wait :: struct {
+	descriptor: uintptr,
+	result:     fiber.Wait_Status,
+	returned:   bool,
+}
+
+wait_on_socket :: proc(user_data: rawptr) {
+	wait         := (^Read_Wait)(user_data)
+	wait.result   = fiber.fiber_wait_readable(wait.descriptor, READINESS_TIMEOUT)
+	wait.returned = true
+}
+
+queue_datagram :: proc(t: ^testing.T, sender, receiver: socket.Udp_Socket) -> bool {
+	destination, address_error := socket.local_address(receiver)
+	if !testing.expect_value(t, address_error, .None) do return false
+	payload := "ready"
+	sent, send_error := socket.udp_send_to(sender, transmute([]u8) payload, destination)
+	if !testing.expect_value(t, send_error, .None) do return false
+	if !testing.expect_value(t, sent, len(payload)) do return false
+	// Confirm that the datagram is queued before the scheduler starts.
+	readable, poll_error := socket.poll_readable(receiver, READINESS_TIMEOUT)
+	if !testing.expect_value(t, poll_error, .None) do return false
+	return testing.expect(t, readable, "receiver did not receive the datagram")
+}
+
+@(test)
+test_windows_reactor_polls_last_socket :: proc(t: ^testing.T) {
+	// Put the only readable socket just past the old 64-entry poll array.
+	SOCKET_COUNT :: 65
+	loopback := address.socket_address(address.IP4_LOOPBACK, 0)
+	receivers: [SOCKET_COUNT]socket.Udp_Socket
+	defer {
+		for index in 0..<len(receivers) do socket.close(&receivers[index])
+	}
+
+	for index in 0..<len(receivers) {
+		receiver, error := socket.udp_bind(loopback)
+		if !testing.expect_value(t, error, .None) do return
+		receivers[index] = receiver
+	}
+
+	last := receivers[len(receivers) - 1]
+	sender, bind_error := socket.udp_bind(loopback)
+	if !testing.expect_value(t, bind_error, .None) do return
+	defer socket.close(&sender)
+	if !queue_datagram(t, sender, last) do return
+
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, os.heap_allocator()), "scheduler init failed") do return
+	defer fiber.scheduler_destroy(&scheduler)
+
+	for index in 0..<len(receivers) - 1 {
+		item := fiber.scheduler_spawn(&scheduler, wait_on_idle_socket, &receivers[index])
+		if !testing.expect(t, item != nil, "idle receiver spawn failed") do return
+	}
+
+	wait := Last_Wait {scheduler = &scheduler, descriptor = last.handle.raw, result = .Error}
+	item := fiber.scheduler_spawn(&scheduler, wait_on_last_socket, &wait)
+	if !testing.expect(t, item != nil, "last receiver spawn failed") do return
+	if !testing.expect(t, fiber.scheduler_run(&scheduler), "scheduler run failed") do return
+	testing.expect_value(t, wait.result, .Ready)
+}
+
+check_invalid_wait :: proc(t: ^testing.T, invalid_descriptor: uintptr, receiver: ^socket.Udp_Socket = nil) {
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, os.heap_allocator()), "scheduler init failed") do return
+	defer fiber.scheduler_destroy(&scheduler)
+
+	invalid := Read_Wait {descriptor = invalid_descriptor}
+	item    := fiber.scheduler_spawn(&scheduler, wait_on_socket, &invalid)
+	if !testing.expect(t, item != nil, "invalid wait spawn failed") do return
+	valid: Read_Wait
+	if receiver != nil {
+		valid.descriptor = receiver.handle.raw
+		item = fiber.scheduler_spawn(&scheduler, wait_on_socket, &valid)
+		if !testing.expect(t, item != nil, "loopback wait spawn failed") do return
+	}
+
+	ok := fiber.scheduler_run(&scheduler)
+	testing.expect(t, ok, "invalid wait stopped the scheduler")
+	testing.expect(t, invalid.returned, "invalid wait never returned")
+	testing.expect_value(t, invalid.result, .Error)
+	if receiver != nil {
+		testing.expect(t, valid.returned, "loopback wait never returned")
+		testing.expect_value(t, valid.result, .Ready)
+	}
+}
+
+@(test)
+test_windows_reactor_rejects_invalid_sockets :: proc(t: ^testing.T) {
+	loopback := address.socket_address(address.IP4_LOOPBACK, 0)
+	receiver, receive_error := socket.udp_bind(loopback)
+	if !testing.expect_value(t, receive_error, .None) do return
+	defer socket.close(&receiver)
+	sender, send_error := socket.udp_bind(loopback)
+	if !testing.expect_value(t, send_error, .None) do return
+	defer socket.close(&sender)
+	if !queue_datagram(t, sender, receiver) do return
+
+	closed, close_error := socket.udp_bind(loopback)
+	if !testing.expect_value(t, close_error, .None) do return
+	closed_descriptor := closed.handle.raw
+	socket.close(&closed)
+
+	for invalid_descriptor in [uintptr(windows.INVALID_SOCKET), closed_descriptor] {
+		check_invalid_wait(t, invalid_descriptor)
+		check_invalid_wait(t, invalid_descriptor, &receiver)
+	}
+}
+
+Poll_Allocation_Limit :: struct {
+	backing:      Allocator,
+	fail_attempt: int,
+	attempts:     int,
+}
+
+limited_poll_allocator :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, location: Source_Place) -> ([]u8, memory.Allocator_Error) {
+	limit := (^Poll_Allocation_Limit)(data)
+	if limit.fail_attempt > 0 && (mode == .Allocate || mode == .Allocate_Non_Zeroed) {
+		limit.attempts += 1
+		if limit.attempts >= limit.fail_attempt do return nil, .Out_Of_Memory
+	}
+	backing := transmute(memory.Allocator_Proc) limit.backing.procedure
+	return backing(limit.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+check_poll_allocation_failure :: proc(t: ^testing.T, descriptor: uintptr, fail_attempt: int) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	limit     := Poll_Allocation_Limit {backing = memory.tracking_allocator(&tracker)}
+	allocator := Allocator {procedure = transmute(rawptr) limited_poll_allocator, data = &limit}
+
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, allocator), "scheduler init failed") do return
+	defer {
+		fiber.scheduler_destroy(&scheduler)
+		testing.expect_value(t, tracker.live_count, 0)
+		testing.expect_value(t, tracker.bad_free_count, 0)
+	}
+	// Nine waits exceed the initial eight entries in each collections.Array.
+	WAIT_COUNT :: 9
+	waits: [WAIT_COUNT]Read_Wait
+	items: [WAIT_COUNT]^fiber.Fiber
+
+	for index in 0..<len(waits) {
+		waits[index].descriptor = descriptor
+		items[index] = fiber.scheduler_spawn(&scheduler, wait_on_socket, &waits[index])
+		if !testing.expect(t, items[index] != nil, "wait spawn failed") do return
+	}
+
+	// The allocator refuses only after admission, when the reactor builds its arrays.
+	limit.fail_attempt = fail_attempt
+	ok := fiber.scheduler_run(&scheduler)
+	testing.expect(t, !ok, "scheduler accepted a partial poll batch")
+	testing.expect_value(t, limit.attempts, fail_attempt)
+	if !testing.expect_value(t, scheduler.active_count, len(waits)) do return
+
+	for item, index in items {
+		testing.expect(t, !waits[index].returned, "wait resumed after allocation failure")
+		testing.expect_value(t, item.state, .Waiting_Read)
+		testing.expect_value(t, item.wait_descriptor, descriptor)
+	}
+}
+
+@(test)
+test_windows_reactor_refuses_partial_poll_on_allocation_failure :: proc(t: ^testing.T) {
+	loopback := address.socket_address(address.IP4_LOOPBACK, 0)
+	receiver, receive_error := socket.udp_bind(loopback)
+	if !testing.expect_value(t, receive_error, .None) do return
+	defer socket.close(&receiver)
+	sender, send_error := socket.udp_bind(loopback)
+	if !testing.expect_value(t, send_error, .None) do return
+	defer socket.close(&sender)
+	if !queue_datagram(t, sender, receiver) do return
+
+	// The first two allocations create the arrays. The next two grow them.
+	DESCRIPTOR_GROWTH_ATTEMPT :: 3
+	check_poll_allocation_failure(t, receiver.handle.raw, DESCRIPTOR_GROWTH_ATTEMPT)
+	OWNER_GROWTH_ATTEMPT :: 4
+	check_poll_allocation_failure(t, receiver.handle.raw, OWNER_GROWTH_ATTEMPT)
+}

@@ -1,0 +1,271 @@
+#module fiber
+
+#import "std:sync"
+#import "std:sys/darwin"
+
+@(private)
+Platform_Fault_Guard :: struct {
+	previous_stack: darwin.Signal_Stack,
+	caller_mask:    darwin.Signal_Set,
+	signal\ _stack: rawptr,
+	active_slot:    ^^Fiber,
+	installed:      bool,
+}
+
+@(private)
+fault_signals :: [2]darwin.Signal {.SIGSEGV, .SIGBUS}
+
+@(private)
+fault_disposition_lock: sync.Mutex
+@(private)
+fault_disposition_users: int
+@(private)
+previous_fault_actions: [len(fault_signals)]darwin.Signal_Action
+
+// Keep the key for the process lifetime. A handler can still be entering after the last guard leaves.
+@(private)
+fault_thread_key: Atomic(uint)
+@(private)
+fault_thread_key_created: bool
+
+@(private)
+darwin_fiber_signal_handler :: proc "c" (
+	signal_number: darwin.Signal,
+	information: ^darwin.Signal_Info,
+	context_record: ^darwin.Arm64_User_Context,
+) #no_bounds_check {
+	// Darwin's pthread_getspecific reads the TSD slot directly. The Mach-O TLS resolver can allocate.
+	key    := fault_thread_key.load(.Acquire)
+	guard  := (^Platform_Fault_Guard)(darwin.pthread_getspecific(key))
+	active := guard != nil ?guard.active_slot^: nil
+	if active == nil || active.scheduler == nil || active.stack_base == nil ||
+	context_record == nil || context_record.uc_mcsize != uint(size_of(darwin.Arm64_Machine_Context)) ||
+	context_record.uc_mcontext == nil || information == nil ||
+	!darwin_is_memory_fault(signal_number, information, context_record.uc_mcontext) {
+		darwin_deliver_default_fault(signal_number)
+		return
+	}
+
+	// XNU saves the interrupted mask and restores it on sigreturn. An outer handler
+	// with a different mask must not be bypassed by switching back to the scheduler.
+	if context_record.uc_sigmask != guard.caller_mask {
+		darwin_deliver_default_fault(signal_number)
+		return
+	}
+
+	machine     := context_record.uc_mcontext
+	stack_start := uintptr(active.stack_base)
+	interrupted_stack := uintptr(machine.thread.sp)
+	// The fault address can be outside the fiber. Its interrupted stack pointer must be inside.
+	if interrupted_stack < stack_start || interrupted_stack - stack_start > uintptr(active.stack_total_size) {
+		darwin_deliver_default_fault(signal_number)
+		return
+	}
+
+	fault_address := uintptr(information.address)
+	kind := Fiber_Fault_Kind.Access_Violation
+	if fault_address >= stack_start && fault_address < active.guard_page_end {
+		kind = .Stack_Overflow
+	} else if signal_number == .SIGBUS {
+		kind = .Bus_Error
+	}
+
+	active.fault.kind = kind
+	active.fault.fault_address = fault_address
+	active.state = .Faulted
+
+	frame := &active.scheduler.scheduler_frame
+	// AAPCS64 preserves x19 through x29, including Formula's context register x28.
+	first_preserved_register :: 19
+
+	for index in 0..<len(frame.preserved) {
+		machine.thread.x[first_preserved_register + index] = frame.preserved[index]
+	}
+
+	machine.thread.fp = frame.frame_pointer
+	machine.thread.lr = frame.link_register
+	machine.thread.sp = frame.stack_pointer
+	machine.thread.pc = frame.program_counter
+	machine.neon.fpcr = u32(frame.floating_control)
+	machine.neon.fpsr = u32(frame.floating_status)
+	// Match the cooperative switch, which saves the full q8 through q15 registers.
+	first_preserved_vector :: 8
+
+	for index in 0..<len(frame.vectors) {
+		machine.neon.vectors[first_preserved_vector + index] = frame.vectors[index]
+	}
+
+	// Return through libSystem's trampoline to restore the mask and alternate-stack state.
+	guard.active_slot^ = nil
+}
+
+@(private)
+darwin_is_memory_fault :: proc "contextless" (
+	signal_number: darwin.Signal,
+	information: ^darwin.Signal_Info,
+	machine: ^darwin.Arm64_Machine_Context,
+) -> bool {
+	if information.signal != i32(signal_number) || information.pid != 0 do return false
+	if signal_number == .SIGSEGV {
+		if information.code != darwin.SEGV_MAPERR && information.code != darwin.SEGV_ACCERR do return false
+	} else if signal_number == .SIGBUS {
+		if information.code != darwin.BUS_ADRALN && information.code != darwin.BUS_ADRERR &&
+		information.code != darwin.BUS_OBJERR do return false
+	} else {
+		return false
+	}
+
+	// XNU's arm64 sendsig can report the same si_code for a sent signal. Require an EL0 abort syndrome too.
+	exception_class_shift :: 26
+	instruction_abort :: 0x20
+	data_abort :: 0x24
+	exception_class := machine.exception.esr >> exception_class_shift
+	if uintptr(information.address) != uintptr(machine.exception.far) do return false
+	if exception_class == instruction_abort do return machine.thread.pc == machine.exception.far
+	return exception_class == data_abort
+}
+
+@(private)
+darwin_deliver_default_fault :: proc "contextless" (signal_number: darwin.Signal) {
+	// XNU can invoke a handler that it captured before the guard was removed.
+	current: darwin.Signal_Action
+	if darwin.sigaction(signal_number, nil, &current) == 0 {
+		can_repost := current.sa_handler == nil
+		if current.sa_handler == rawptr(darwin_fiber_signal_handler) {
+			default_action: darwin.Signal_Action
+			can_repost = darwin.sigaction(signal_number, &default_action, nil) == 0
+		}
+		// Repost even if no instruction will fault again.
+		if can_repost && darwin.kill(darwin.getpid(), i32(signal_number)) == 0 do return
+	}
+	// POSIX shells use this status if redelivery itself fails.
+	signal_exit_status_base :: 128
+	darwin._exit(signal_exit_status_base + i32(signal_number))
+}
+
+@(private)
+darwin_restore_fault_action :: proc "contextless" (index: int) {
+	signal_number := fault_signals[index]
+	current: darwin.Signal_Action
+	// Avoid overwriting a detected replacement. The application must keep dispositions
+	// stable because sigaction does not provide an atomic compare and replace.
+	if darwin.sigaction(signal_number, nil, &current) == 0 &&
+	current.sa_handler == rawptr(darwin_fiber_signal_handler) {
+		_ = darwin.sigaction(signal_number, &previous_fault_actions[index], nil)
+	}
+}
+
+@(private)
+platform_fault_guard_install :: proc(guard: ^Platform_Fault_Guard) -> bool {
+	if guard == nil do return false
+	if guard.installed do return true
+
+	caller_mask: darwin.Signal_Set
+	if darwin.pthread_sigmask(.SIG_SETMASK, nil, &caller_mask) != 0 do return false
+	fault_mask: darwin.Signal_Set
+
+	for signal_number in fault_signals {
+		// Darwin represents signal n at bit n - 1.
+		fault_mask |= darwin.Signal_Set(1) << (u32(signal_number) - 1)
+	}
+
+	if (caller_mask & fault_mask) != 0 do return false
+
+	sync.mutex_lock(&fault_disposition_lock)
+	defer sync.mutex_unlock(&fault_disposition_lock)
+
+	// Check both dispositions before changing either one.
+	for signal_number, index in fault_signals {
+		current: darwin.Signal_Action
+		if darwin.sigaction(signal_number, nil, &current) != 0 do return false
+		if fault_disposition_users == 0 {
+			if current.sa_handler != nil do return false
+			previous_fault_actions[index] = current
+		} else if current.sa_handler != rawptr(darwin_fiber_signal_handler) {
+			return false
+		}
+	}
+
+	if !fault_thread_key_created {
+		key: uint
+		if darwin.pthread_key_create(&key, nil) != 0 do return false
+		fault_thread_key.store(key, .Release)
+		fault_thread_key_created = true
+	}
+	key := fault_thread_key.load(.Relaxed)
+	if darwin.pthread_getspecific(key) != nil do return false
+
+	previous_stack: darwin.Signal_Stack
+	if darwin.sigaltstack(nil, &previous_stack) != 0 || (previous_stack.ss_flags & darwin.SS_ONSTACK) != 0 do return false
+
+	anonymous_descriptor :: i32(-1)
+	signal_stack := darwin.mmap(nil, darwin.SIGSTKSZ, darwin.PROT_READ | darwin.PROT_WRITE,
+		darwin.MAP_PRIVATE | darwin.MAP_ANON, anonymous_descriptor, 0)
+	if uintptr(signal_stack) == darwin.MAP_FAILED do return false
+
+	stack := darwin.Signal_Stack {ss_sp = signal_stack, ss_size = darwin.SIGSTKSZ}
+	if darwin.sigaltstack(&stack, nil) != 0 {
+		_ = darwin.munmap(signal_stack, darwin.SIGSTKSZ)
+		return false
+	}
+
+	guard.previous_stack = previous_stack
+	guard.caller_mask    = caller_mask
+	guard.signal_stack   = signal_stack
+	guard.active_slot    = &current_fiber_tls
+	defer if !guard.installed {
+		_ = darwin.pthread_setspecific(key, nil)
+		darwin_restore_fault_stack(guard)
+	}
+	if darwin.pthread_setspecific(key, guard) != 0 do return false
+
+	if fault_disposition_users == 0 {
+		action := darwin.Signal_Action {
+			sa_handler = rawptr(darwin_fiber_signal_handler),
+			// Block both fault signals while the handler edits the interrupted frame.
+			sa_mask  = fault_mask,
+			sa_flags = darwin.SA_ONSTACK | darwin.SA_SIGINFO | darwin.SA_RESTART,
+		}
+
+		for signal_number, index in fault_signals {
+			if darwin.sigaction(signal_number, &action, nil) != 0 {
+				for previous_index in 0..<index {
+					darwin_restore_fault_action(previous_index)
+				}
+
+				return false
+			}
+		}
+	}
+
+	fault_disposition_users += 1
+	guard.installed = true
+	return true
+}
+
+@(private)
+darwin_restore_fault_stack :: proc "contextless" (guard: ^Platform_Fault_Guard) {
+	// If XNU still owns this stack, keep the mapping live.
+	if darwin.sigaltstack(&guard.previous_stack, nil) == 0 {
+		_ = darwin.munmap(guard.signal_stack, darwin.SIGSTKSZ)
+	}
+	guard^ = {}
+}
+
+@(private)
+platform_fault_guard_uninstall :: proc(guard: ^Platform_Fault_Guard) {
+	if guard == nil || !guard.installed do return
+	key := fault_thread_key.load(.Acquire)
+	if darwin.pthread_getspecific(key) != rawptr(guard) do return
+	_ = darwin.pthread_setspecific(key, nil)
+
+	sync.mutex_lock(&fault_disposition_lock)
+	fault_disposition_users -= 1
+	if fault_disposition_users == 0 {
+		for _, index in fault_signals {
+			darwin_restore_fault_action(index)
+		}
+	}
+	sync.mutex_unlock(&fault_disposition_lock)
+	darwin_restore_fault_stack(guard)
+}

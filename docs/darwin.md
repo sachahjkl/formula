@@ -92,6 +92,25 @@ cmp one/formula many/formula
 Each successful `cmp` prints nothing and exits with status `0`.
 If a command fails, include the workflow run, macOS version, exact command and first diagnostic in the report.
 
+## Run the fiber and HTTP tests
+
+Run these commands from the archive directory. The server tests listen on the loopback interface.
+
+```sh
+unset FORMULA_ROOT FORMULA_TEST_FILTER FORMULA_TEST_TRAP
+./formula test tests/stdlib_fiber.fm --cache never
+./formula test tests/darwin/reactor_darwin.fm --cache never
+./formula test tests/darwin/fiber_fault_darwin.fm --cache never
+./formula test tests/stdlib_http_server.fm --cache never
+```
+
+The fault tests intentionally stop a child process with `SIGSEGV`. macOS can write a crash report for that child.
+If the process already handles `SIGSEGV` or `SIGBUS`, `fiber.scheduler_run` returns `false` and leaves those handlers in place.
+If the calling thread blocks either signal, the scheduler refuses to start. Keep its signal mask and the process handlers stable during the run.
+If the event queue fails, `fiber.scheduler_run` returns `false`. Destroy the scheduler before starting another run.
+Call `http.server_listen` once per server. A second call returns `.Invalid_Argument` and leaves the first listener open.
+After `http.server_shutdown`, join the server thread before calling `http.server_destroy`.
+
 ## Cross-compile from another host
 
 In the repository, use `--target darwin` or `--target darwin-arm64`.

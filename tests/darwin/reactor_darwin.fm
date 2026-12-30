@@ -1,0 +1,283 @@
+#module darwin_reactor
+
+#import "std:sync"
+#import "std:sys/darwin"
+#import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+#import "std:threads/fiber"
+
+// Bound each wait so a lost registration cannot hang the test.
+EVENT_TIMEOUT :: 2 * temporal.Second
+// Use a short deadline on a socket that has no data.
+EMPTY_TIMEOUT :: 10 * temporal.Millisecond
+// A single byte does not require the reader to handle partial reads.
+PAYLOAD :: u8('K')
+
+// Fill one kqueue batch and leave one more ready descriptor for the next poll.
+KQUEUE_READY_COUNT :: 64 + 1
+
+Batch_Wait :: struct {
+	descriptor: i32,
+	item:       ^fiber.Fiber,
+	status:     fiber.Wait_Status = .Error,
+}
+
+Batch :: struct {
+	waits:     [KQUEUE_READY_COUNT]Batch_Wait,
+	writer:    i32,
+	sent:      int,
+	all_armed: bool,
+}
+
+@(test)
+test_kqueue_ready_at_deadline_beyond_batch :: proc(t: ^testing.T) {
+	pair: [2]i32
+	if !testing.expect_value(t, darwin.socketpair(darwin.AF_UNIX, darwin.SOCK_STREAM, 0, &pair), 0) do return
+	defer _ = darwin.close(pair[0])
+	defer _ = darwin.close(pair[1])
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler)) do return
+	defer fiber.scheduler_destroy(&scheduler)
+	batch        := Batch {writer = pair[1]}
+	opened_count := 0
+	defer for wait in batch.waits[:opened_count] do _ = darwin.close(wait.descriptor)
+
+	wait_for_batch :: proc(data: rawptr) {
+		wait       := (^Batch_Wait)(data)
+		wait.status = fiber.fiber_wait_readable(uintptr(wait.descriptor), EVENT_TIMEOUT)
+		wait.item   = nil
+	}
+
+	for &wait in batch.waits {
+		// Duplicate only the reader to keep descriptor use below the default soft limit.
+		descriptor := darwin.fcntl(pair[0], darwin.F_DUPFD_CLOEXEC, 0)
+		if !testing.expect(t, descriptor >= 0) do return
+		wait.descriptor = descriptor
+		opened_count   += 1
+		wait.item       = fiber.scheduler_spawn(&scheduler, wait_for_batch, &wait)
+		if !testing.expect(t, wait.item != nil) do return
+	}
+
+	ready_at_deadline :: proc(data: rawptr) {
+		batch    := (^Batch)(data)
+		deadline := i64(temporal.monotonic_now())
+
+		for &wait in batch.waits {
+			// A failed arm finishes the fiber before this turn.
+			if wait.item == nil do return
+			wait.item.wait_deadline_ns = deadline
+		}
+
+		batch.all_armed = true
+		payload        := PAYLOAD
+		batch.sent      = darwin.sendto(batch.writer, &payload, size_of(payload), darwin.MSG_DONTWAIT, nil, 0)
+	}
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, ready_at_deadline, &batch) != nil) do return
+	if !testing.expect(t, fiber.scheduler_run(&scheduler)) do return
+	testing.expect(t, batch.all_armed)
+	testing.expect_value(t, batch.sent, size_of(PAYLOAD))
+
+	for wait in batch.waits do testing.expect_value(t, wait.status, fiber.Wait_Status.Ready)
+}
+
+Roundtrip :: struct {
+	pair: [2]i32,
+	readable, duplicate, writable, eof: fiber.Wait_Status,
+	sent, received:  int,
+	shutdown_result: i32,
+	payload:         u8,
+}
+
+read_roundtrip :: proc(data: rawptr) {
+	record         := (^Roundtrip)(data)
+	descriptor     := record.pair[0]
+	record.readable = fiber.fiber_wait_readable(uintptr(descriptor), EVENT_TIMEOUT)
+	if record.readable != .Ready do return
+	record.received = darwin.recvfrom(descriptor, &record.payload, size_of(u8), darwin.MSG_DONTWAIT, nil, nil)
+	record.eof      = fiber.fiber_wait_readable(uintptr(descriptor), EVENT_TIMEOUT)
+}
+
+read_duplicate :: proc(data: rawptr) {
+	record := (^Roundtrip)(data)
+	record.duplicate = fiber.fiber_wait_readable(uintptr(record.pair[0]), EVENT_TIMEOUT)
+}
+
+write_roundtrip :: proc(data: rawptr) {
+	record         := (^Roundtrip)(data)
+	record.writable = fiber.fiber_wait_writable(uintptr(record.pair[0]), EVENT_TIMEOUT)
+	if record.writable != .Ready do return
+	payload    := PAYLOAD
+	record.sent = darwin.sendto(record.pair[1], &payload, size_of(payload), darwin.MSG_DONTWAIT, nil, 0)
+	record.shutdown_result = darwin.shutdown(record.pair[1], darwin.SHUT_WR)
+}
+
+@(test)
+test_kqueue_socket_read_write_and_eof :: proc(t: ^testing.T) {
+	record := Roundtrip {readable = .Error, writable = .Error, eof = .Error, shutdown_result = -1}
+	if !testing.expect_value(t, darwin.socketpair(darwin.AF_UNIX, darwin.SOCK_STREAM, 0, &record.pair), 0) do return
+	defer _ = darwin.close(record.pair[0])
+	defer _ = darwin.close(record.pair[1])
+
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler), "initialize the reactor") do return
+	defer fiber.scheduler_destroy(&scheduler)
+	// Arm the first reader before attempting a second read and an independent write.
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, read_roundtrip, &record) != nil, "spawn reader") do return
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, read_duplicate, &record) != nil, "spawn duplicate reader") do return
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, write_roundtrip, &record) != nil, "spawn writer") do return
+	if !testing.expect(t, fiber.scheduler_run(&scheduler), "run the scheduler") do return
+
+	testing.expect_value(t, record.duplicate, fiber.Wait_Status.Error)
+	testing.expect_value(t, record.writable, fiber.Wait_Status.Ready)
+	testing.expect_value(t, record.sent, size_of(u8))
+	testing.expect_value(t, record.shutdown_result, 0)
+	testing.expect_value(t, record.readable, fiber.Wait_Status.Ready)
+	testing.expect_value(t, record.received, size_of(u8))
+	testing.expect_value(t, record.payload, PAYLOAD)
+	testing.expect_value(t, record.eof, fiber.Wait_Status.Closed)
+}
+
+Rearm :: struct {
+	pair: [2]i32,
+	timeout, readable: fiber.Wait_Status,
+	sent: int,
+}
+
+read_after_timeout :: proc(data: rawptr) {
+	record         := (^Rearm)(data)
+	descriptor     := uintptr(record.pair[0])
+	record.timeout  = fiber.fiber_wait_readable(descriptor, EMPTY_TIMEOUT)
+	payload        := PAYLOAD
+	record.sent     = darwin.sendto(record.pair[1], &payload, size_of(payload), darwin.MSG_DONTWAIT, nil, 0)
+	record.readable = fiber.fiber_wait_readable(descriptor, EVENT_TIMEOUT)
+}
+
+@(test)
+test_kqueue_rearm_after_read_timeout :: proc(t: ^testing.T) {
+	record := Rearm {timeout = .Error, readable = .Error}
+	if !testing.expect_value(t, darwin.socketpair(darwin.AF_UNIX, darwin.SOCK_STREAM, 0, &record.pair), 0) do return
+	defer _ = darwin.close(record.pair[0])
+	defer _ = darwin.close(record.pair[1])
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler), "initialize the reactor") do return
+	defer fiber.scheduler_destroy(&scheduler)
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, read_after_timeout, &record) != nil, "spawn timed reader") do return
+	if !testing.expect(t, fiber.scheduler_run(&scheduler), "run the scheduler") do return
+	testing.expect_value(t, record.timeout, fiber.Wait_Status.Timed_Out)
+	testing.expect_value(t, record.sent, size_of(u8))
+	testing.expect_value(t, record.readable, fiber.Wait_Status.Ready)
+}
+
+Reuse :: struct {
+	original, source, replacement: i32,
+	source_peer:       i32,
+	original_closed:   bool,
+	timeout, readable: fiber.Wait_Status,
+	sent: int,
+}
+
+read_reused_descriptor :: proc(data: rawptr) {
+	record        := (^Reuse)(data)
+	descriptor    := uintptr(record.original)
+	record.timeout = fiber.fiber_wait_readable(descriptor, EMPTY_TIMEOUT)
+	if record.replacement != record.original do return
+	record.readable = fiber.fiber_wait_readable(descriptor, EVENT_TIMEOUT)
+}
+
+replace_descriptor :: proc(data: rawptr) {
+	record := (^Reuse)(data)
+	if darwin.close(record.original) != 0 do return
+	record.original_closed = true
+	// Duplicate into the lowest free slot at or above the closed descriptor.
+	record.replacement = darwin.fcntl(record.source, darwin.F_DUPFD_CLOEXEC, record.original)
+	payload    := PAYLOAD
+	record.sent = darwin.sendto(record.source_peer, &payload, size_of(payload), darwin.MSG_DONTWAIT, nil, 0)
+}
+
+@(test)
+test_kqueue_descriptor_reuse_before_timeout :: proc(t: ^testing.T) {
+	original, source: [2]i32
+	if !testing.expect_value(t, darwin.socketpair(darwin.AF_UNIX, darwin.SOCK_STREAM, 0, &original), 0) do return
+	record := Reuse {original = original[0], replacement = -1, timeout = .Error, readable = .Error}
+	defer {
+		if !record.original_closed do _ = darwin.close(record.original)
+		if record.replacement >= 0 do _ = darwin.close(record.replacement)
+		_ = darwin.close(original[1])
+	}
+	if !testing.expect_value(t, darwin.socketpair(darwin.AF_UNIX, darwin.SOCK_STREAM, 0, &source), 0) do return
+	defer _ = darwin.close(source[0])
+	defer _ = darwin.close(source[1])
+	record.source      = source[0]
+	record.source_peer = source[1]
+
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler), "initialize the reactor") do return
+	defer fiber.scheduler_destroy(&scheduler)
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, read_reused_descriptor, &record) != nil, "spawn timed reader") do return
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, replace_descriptor, &record) != nil, "spawn descriptor replacement") do return
+	if !testing.expect(t, fiber.scheduler_run(&scheduler), "run the scheduler") do return
+
+	testing.expect_value(t, record.replacement, record.original)
+	testing.expect_value(t, record.sent, size_of(u8))
+	testing.expect_value(t, record.timeout, fiber.Wait_Status.Timed_Out)
+	testing.expect_value(t, record.readable, fiber.Wait_Status.Ready)
+}
+
+Wake_Poll :: struct {
+	queue:   i32,
+	entered: sync.Sema,
+	event:   darwin.Kevent64,
+	count:   i32,
+}
+
+poll_for_wake :: proc "contextless" (data: rawptr) {
+	poll    := (^Wake_Poll)(data)
+	timeout := darwin.Timespec {tv_sec = i64(EVENT_TIMEOUT) / i64(temporal.Second)}
+	sync.sema_post(&poll.entered)
+	poll.count = darwin.kevent64(poll.queue, nil, 0, ([^]darwin.Kevent64)(&poll.event), 1, 0, &timeout)
+}
+
+@(test)
+test_kqueue_permanent_error_stops_the_scheduler :: proc(t: ^testing.T) {
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler)) do return
+	defer fiber.scheduler_destroy(&scheduler)
+	// Keep the real queue open for destruction. An invalid descriptor makes kevent64 return EBADF.
+	queue := scheduler.reactor.descriptor
+	defer scheduler.reactor.descriptor = queue
+	invalid_descriptor :: i32(-1)
+	scheduler.reactor.descriptor = invalid_descriptor
+	resumed := false
+	wait_for_timer :: proc(data: rawptr) {
+		fiber.fiber_sleep(EVENT_TIMEOUT)
+		(^bool)(data)^ = true
+	}
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, wait_for_timer, &resumed) != nil) do return
+	testing.expect(t, !fiber.scheduler_run(&scheduler))
+	testing.expect(t, !resumed && scheduler.stopping.load(.Acquire))
+}
+
+@(test)
+test_kqueue_stop_wakes_and_clears_user_event :: proc(t: ^testing.T) {
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler), "initialize the reactor") do return
+	defer fiber.scheduler_destroy(&scheduler)
+	poll  := Wake_Poll {queue = scheduler.reactor.descriptor}
+	flags := darwin.fcntl(poll.queue, darwin.F_GETFD)
+	testing.expect(t, flags >= 0 && flags & darwin.FD_CLOEXEC != 0, "queue closes on exec")
+
+	worker, started := threads.thread_spawn(poll_for_wake, &poll)
+	if !testing.expect(t, started, "start poll worker") do return
+	entered := sync.sema_wait_with_timeout(&poll.entered, EVENT_TIMEOUT)
+	// The trigger must remain pending if the worker has not entered the system call yet.
+	fiber.scheduler_stop(&scheduler)
+	if !testing.expect(t, threads.thread_join(&worker), "join poll worker") do return
+	testing.expect(t, entered, "worker reached the poll")
+	testing.expect_value(t, poll.count, 1)
+	testing.expect_value(t, poll.event.filter, darwin.EVFILT_USER)
+
+	immediate: darwin.Timespec
+	remaining := darwin.kevent64(poll.queue, nil, 0, ([^]darwin.Kevent64)(&poll.event), 1, 0, &immediate)
+	testing.expect_value(t, remaining, 0)
+}

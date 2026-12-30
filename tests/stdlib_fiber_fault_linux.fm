@@ -1,0 +1,363 @@
+#+build linux
+#module stdlib_fiber_fault_linux
+
+#import "base:intrinsics"
+#import "base:target"
+#import "std:os"
+#import "std:sync"
+#import "std:sys/abi"
+#import "std:sys/linux"
+#import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+#import "std:threads/fiber"
+
+#if target.ARCH == .amd64 {
+	FAULT_SIGNALS :: [4]linux.Signal {.SIGSEGV, .SIGFPE, .SIGBUS, .SIGILL}
+	// Leave room for the kernel signal frame on machines with extended registers.
+	TEST_SIGNAL_STACK_BYTES :: 32 * 1024
+	// Bound worker coordination and child cleanup on a loaded test host.
+	TEST_TIMEOUT :: 3 * temporal.Second
+
+	same_stack :: proc(left, right: linux.Sig_Alt_Stack) -> bool {
+		return left.stack_pointer == right.stack_pointer && left.flags == right.flags && left.size == right.size
+	}
+
+	same_action :: proc(left, right: linux.Sig_Action) -> bool {
+		return left.handler == right.handler && left.flags == right.flags && left.restorer == right.restorer &&
+		left.mask == right.mask
+	}
+
+	mark_fiber :: proc(data: rawptr) {
+		(^bool)(data)^ = true
+	}
+
+	@(test)
+	linux_fiber_restores_signal_state :: proc(t: ^testing.T) {
+		// Linux represents signal n at bit n - 1.
+		blocked := linux.Sig_Set(1) << (u32(linux.Signal.SIGUSR1) - 1)
+		previous_mask: linux.Sig_Set
+		if !testing.expect(t, linux.rt_sigprocmask(.SIG_BLOCK, &blocked, &previous_mask) == .NONE) do return
+		defer _ = linux.rt_sigprocmask(.SIG_SETMASK, &previous_mask, nil)
+
+		before: [len(FAULT_SIGNALS)]linux.Sig_Action
+
+		for signal_number, index in FAULT_SIGNALS {
+			if !testing.expect(t, linux.rt_sigaction(signal_number, nil, &before[index]) == .NONE) do return
+		}
+
+		defer for signal_number, index in FAULT_SIGNALS {
+			_ = linux.rt_sigaction(signal_number, &before[index], nil)
+		}
+
+		region, allocated := linux.memory_allocate(TEST_SIGNAL_STACK_BYTES)
+		if !testing.expect(t, allocated) do return
+		defer _ = linux.memory_free(region)
+
+		previous: linux.Sig_Alt_Stack
+		// Use a normal enabled stack on every supported Linux kernel.
+		alternate := linux.Sig_Alt_Stack {
+			stack_pointer = raw_data(region),
+			size = uintptr(len(region)),
+		}
+		if !testing.expect(t, linux.sigaltstack(&alternate, &previous) == .NONE) do return
+		defer _ = linux.sigaltstack(&previous, nil)
+
+		scheduler: fiber.Scheduler
+		if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, os.heap_allocator())) do return
+		defer fiber.scheduler_destroy(&scheduler)
+		ran := false
+		if !testing.expect(t, fiber.scheduler_spawn(&scheduler, mark_fiber, &ran) != nil) do return
+		testing.expect(t, fiber.scheduler_run(&scheduler))
+		testing.expect(t, ran)
+
+		after_mask: linux.Sig_Set
+		testing.expect(t, linux.rt_sigprocmask(.SIG_SETMASK, nil, &after_mask) == .NONE)
+		testing.expect_value(t, after_mask, previous_mask | blocked)
+
+		after_stack: linux.Sig_Alt_Stack
+		testing.expect(t, linux.sigaltstack(nil, &after_stack) == .NONE)
+		testing.expect(t, same_stack(after_stack, alternate))
+
+		for signal_number, index in FAULT_SIGNALS {
+			after: linux.Sig_Action
+			testing.expect(t, linux.rt_sigaction(signal_number, nil, &after) == .NONE)
+			testing.expect(t, same_action(after, before[index]))
+		}
+	}
+
+	@(test)
+	linux_fiber_refuses_an_existing_disposition :: proc(t: ^testing.T) {
+		before: [len(FAULT_SIGNALS)]linux.Sig_Action
+
+		for signal_number, index in FAULT_SIGNALS {
+			if !testing.expect(t, linux.rt_sigaction(signal_number, nil, &before[index]) == .NONE) do return
+		}
+
+		defer for signal_number, index in FAULT_SIGNALS {
+			_ = linux.rt_sigaction(signal_number, &before[index], nil)
+		}
+
+		// Put the collision last to catch installation before all dispositions are checked.
+		collision := FAULT_SIGNALS[len(FAULT_SIGNALS) - 1]
+		ignored: linux.Sig_Action
+		ignored.special = .SIG_IGN
+		if !testing.expect(t, linux.rt_sigaction(collision, &ignored, nil) == .NONE) do return
+		installed: linux.Sig_Action
+		if !testing.expect(t, linux.rt_sigaction(collision, nil, &installed) == .NONE) do return
+
+		before_stack: linux.Sig_Alt_Stack
+		if !testing.expect(t, linux.sigaltstack(nil, &before_stack) == .NONE) do return
+		defer _ = linux.sigaltstack(&before_stack, nil)
+
+		scheduler: fiber.Scheduler
+		if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, os.heap_allocator())) do return
+		defer fiber.scheduler_destroy(&scheduler)
+		ran := false
+		if !testing.expect(t, fiber.scheduler_spawn(&scheduler, mark_fiber, &ran) != nil) do return
+		testing.expect(t, !fiber.scheduler_run(&scheduler))
+		testing.expect(t, !ran)
+
+		after_stack: linux.Sig_Alt_Stack
+		testing.expect(t, linux.sigaltstack(nil, &after_stack) == .NONE)
+		testing.expect(t, same_stack(after_stack, before_stack))
+
+		for signal_number, index in FAULT_SIGNALS {
+			after: linux.Sig_Action
+			testing.expect(t, linux.rt_sigaction(signal_number, nil, &after) == .NONE)
+			expected := signal_number == collision ?installed: before[index]
+			testing.expect(t, same_action(after, expected))
+		}
+	}
+
+	Overlap :: struct {
+		worker_entered:    sync.Sema,
+		main_left:         sync.Sema,
+		worker_actions:    [len(FAULT_SIGNALS)]linux.Sig_Action,
+		main_saw_worker:   bool,
+		worker_kept_guard: bool,
+		worker_ran:        bool,
+		worker_fault:      fiber.Fiber_Fault_Kind,
+	}
+
+	wait_for_worker :: proc(data: rawptr) {
+		state := (^Overlap)(data)
+		state.main_saw_worker = sync.sema_wait_with_timeout(&state.worker_entered, TEST_TIMEOUT)
+	}
+
+	check_guard_after_peer_exits :: proc(data: rawptr) {
+		state := (^Overlap)(data)
+
+		for signal_number, index in FAULT_SIGNALS {
+			if linux.rt_sigaction(signal_number, nil, &state.worker_actions[index]) != .NONE ||
+			state.worker_actions[index].handler == nil do return
+		}
+
+		sync.sema_post(&state.worker_entered)
+		if !sync.sema_wait_with_timeout(&state.main_left, TEST_TIMEOUT) do return
+
+		for signal_number, index in FAULT_SIGNALS {
+			current: linux.Sig_Action
+			if linux.rt_sigaction(signal_number, nil, &current) != .NONE ||
+			!same_action(current, state.worker_actions[index]) do return
+		}
+
+		state.worker_kept_guard = true
+		// x86_div reaches the hardware fault handler. The dividend fits in its low word.
+		dividend :: u64(1)
+		_, _ = intrinsics.x86_div(dividend, 0, 0)
+	}
+
+	record_worker_fault :: proc(fault: fiber.Fiber_Fault, data: rawptr) {
+		(^Overlap)(data).worker_fault = fault.kind
+	}
+
+	run_overlap_worker :: proc "contextless" (data: rawptr) {
+		state := (^Overlap)(data)
+		push_context () {
+			scheduler: fiber.Scheduler
+			if !fiber.scheduler_init(&scheduler, {}, os.heap_allocator()) do return
+			defer fiber.scheduler_destroy(&scheduler)
+			if fiber.scheduler_spawn(&scheduler, check_guard_after_peer_exits, state, record_worker_fault) == nil do return
+			state.worker_ran = fiber.scheduler_run(&scheduler)
+		}
+	}
+
+	@(test)
+	linux_fiber_keeps_the_other_thread_guarded :: proc(t: ^testing.T) {
+		before: [len(FAULT_SIGNALS)]linux.Sig_Action
+
+		for signal_number, index in FAULT_SIGNALS {
+			if !testing.expect(t, linux.rt_sigaction(signal_number, nil, &before[index]) == .NONE) do return
+		}
+
+		defer for signal_number, index in FAULT_SIGNALS {
+			_ = linux.rt_sigaction(signal_number, &before[index], nil)
+		}
+
+		scheduler: fiber.Scheduler
+		if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, os.heap_allocator())) do return
+		defer fiber.scheduler_destroy(&scheduler)
+		state: Overlap
+		if !testing.expect(t, fiber.scheduler_spawn(&scheduler, wait_for_worker, &state) != nil) do return
+		worker, started := threads.thread_spawn(run_overlap_worker, &state)
+		if !testing.expect(t, started) do return
+		main_ran := fiber.scheduler_run(&scheduler)
+		sync.sema_post(&state.main_left)
+		if !testing.expect(t, threads.thread_join(&worker)) do return
+
+		testing.expect(t, main_ran && state.worker_ran)
+		testing.expect(t, state.main_saw_worker && state.worker_kept_guard)
+		testing.expect(t, state.worker_fault == .Divide_By_Zero)
+
+		for signal_number, index in FAULT_SIGNALS {
+			after: linux.Sig_Action
+			testing.expect(t, linux.rt_sigaction(signal_number, nil, &after) == .NONE)
+			testing.expect(t, same_action(after, before[index]))
+		}
+	}
+
+	send_fault_signal :: proc(_: rawptr) {
+		_ = linux.tgkill(linux.getpid(), linux.gettid(), .SIGILL)
+	}
+
+	// The illegal instruction must run with a stack pointer outside the fiber mapping.
+	fault_on_other_stack :: #asm(stack_pointer: uintptr)[
+		stack_pointer = % rax,
+		#volatile,
+		#clobber memory,
+	] {
+		mov % rsp, % rax
+		ud2
+	}
+
+	fault_outside_fiber_stack :: proc(data: rawptr) {
+		fault_on_other_stack(uintptr(data))
+	}
+
+	Fault_Mask_Case :: enum { None, Blocked, Nested }
+
+	fault_in_user_handler :: proc "c" (_: linux.Signal) {
+		// The zero page is unmapped. Force the hardware fault inside the handler.
+		zero_page: ^u8
+		intrinsics.volatile_store(zero_page, u8(1))
+	}
+
+	// The kernel needs a restorer for an amd64 handler installed without libc.
+	user_signal_return :: proc #abi(abi.Naked)() {
+		_ = intrinsics.syscall(linux.SYS_RT_SIGRETURN)
+	}
+
+	fault_on_zero_page :: proc(_: rawptr) {
+		fault_in_user_handler(.SIGUSR1)
+	}
+
+	send_user_signal :: proc(_: rawptr) {
+		_ = linux.tgkill(linux.getpid(), linux.gettid(), .SIGUSR1)
+	}
+
+	run_signal_child :: proc(entry: fiber.Fiber_Proc, mask_case: Fault_Mask_Case) -> ! {
+		// PR_SET_DUMPABLE=0 prevents this deliberately faulting child from writing a core dump.
+		set_dumpable :: i32(4)
+		if linux.prctl(set_dumpable, 0, 0, 0, 0) != .NONE do linux.exit_group(1)
+		stack, allocated := linux.memory_allocate(TEST_SIGNAL_STACK_BYTES)
+		if !allocated do linux.exit_group(1)
+		stack_pointer := uintptr(raw_data(stack)) + uintptr(len(stack))
+
+		if mask_case == .Nested {
+			// Use the fiber stack and let the kernel block SIGUSR1 during its handler.
+			action := linux.Sig_Action {
+				flags    = linux.SA_RESTORER,
+				restorer = rawptr(user_signal_return),
+			}
+			action.handler = rawptr(fault_in_user_handler)
+			if linux.rt_sigaction(.SIGUSR1, &action, nil) != .NONE do linux.exit_group(1)
+		}
+
+		// A caller-owned blocked signal also detects a recovery that clears the whole mask.
+		caller_signal := linux.Signal.SIGUSR2
+		if mask_case == .Blocked do caller_signal = .SIGSEGV
+		// Linux represents signal n at bit n - 1.
+		expected := linux.Sig_Set(1) << (u32(caller_signal) - 1)
+		if mask_case != .None && linux.rt_sigprocmask(.SIG_SETMASK, &expected, nil) != .NONE do linux.exit_group(1)
+
+		scheduler: fiber.Scheduler
+		if !fiber.scheduler_init(&scheduler, {}, os.heap_allocator()) do linux.exit_group(1)
+		fault := fiber.Fiber_Fault_Kind.None
+		if mask_case == .None {
+			if fiber.scheduler_spawn(&scheduler, entry, rawptr(stack_pointer)) == nil do linux.exit_group(1)
+		} else if fiber.scheduler_spawn(&scheduler, entry, &fault, record_child_fault) == nil {
+			linux.exit_group(1)
+		}
+		if fiber.scheduler_run(&scheduler) != (mask_case != .Blocked) do linux.exit_group(1)
+
+		if mask_case != .None {
+			after: linux.Sig_Set
+			if linux.rt_sigprocmask(.SIG_SETMASK, nil, &after) != .NONE || after != expected do linux.exit_group(1)
+		}
+		if mask_case == .Nested && fault != .Access_Violation do linux.exit_group(1)
+		linux.exit_group(0)
+	}
+
+	record_child_fault :: proc(fault: fiber.Fiber_Fault, data: rawptr) {
+		(^fiber.Fiber_Fault_Kind)(data)^ = fault.kind
+	}
+
+	wait_for_child :: proc(child: linux.Pid, status: ^i32) -> bool {
+		start := linux.monotonic_nanoseconds()
+		if start < 0 do return false
+
+		for {
+			waited := linux.process_wait(i32(child), status, linux.WNOHANG)
+			if waited > 0 do return true
+			if waited < 0 && waited != linux.EINTR do return false
+			now := linux.monotonic_nanoseconds()
+			if now < start || now - start >= i64(TEST_TIMEOUT) do return false
+			linux.thread_yield()
+		}
+	}
+
+	run_fault_child :: proc(t: ^testing.T, entry: fiber.Fiber_Proc, status: ^i32, mask_case: Fault_Mask_Case = .None) -> bool {
+		child, error := linux.fork()
+		if !testing.expect(t, error == .NONE) do return false
+		if child == 0 do run_signal_child(entry, mask_case)
+
+		if !testing.expect(t, wait_for_child(child, status)) {
+			if linux.process_wait(i32(child), status, linux.WNOHANG) == 0 {
+				_ = linux.kill(child, .SIGKILL)
+				_ = wait_for_child(child, status)
+			}
+			return false
+		}
+		return true
+	}
+
+	expect_child_signal :: proc(t: ^testing.T, entry: fiber.Fiber_Proc, signal_number: linux.Signal, mask_case: Fault_Mask_Case = .None) {
+		status: i32
+		if !run_fault_child(t, entry, &status, mask_case) do return
+		// The low seven bits of the wait status identify the terminating signal.
+		wait_signal_mask :: i32(0x7f)
+		testing.expect_value(t, status & wait_signal_mask, i32(signal_number))
+	}
+
+	@(test)
+	linux_fiber_preserves_sent_signal_default :: proc(t: ^testing.T) {
+		expect_child_signal(t, send_fault_signal, .SIGILL)
+	}
+
+	@(test)
+	linux_fiber_rejects_a_fault_on_another_stack :: proc(t: ^testing.T) {
+		expect_child_signal(t, fault_outside_fiber_stack, .SIGILL)
+	}
+
+	@(test)
+	linux_fiber_refuses_a_blocked_fault_signal :: proc(t: ^testing.T) {
+		status: i32
+		if run_fault_child(t, fault_on_zero_page, &status, .Blocked) do testing.expect_value(t, status, i32(0))
+	}
+
+	@(test)
+	linux_fiber_rejects_a_nested_fault_with_a_temporary_mask :: proc(t: ^testing.T) {
+		expect_child_signal(t, send_user_signal, .SIGSEGV, .Nested)
+	}
+}

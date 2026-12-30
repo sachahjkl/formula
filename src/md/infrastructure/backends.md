@@ -122,6 +122,29 @@ The verifier counts all operands, including repeated uses of one value. A value 
 - **One rule, one copy: `std:lang/build_tags`.** The loader, the runner of tests and `formulatool modus-tests` read the tags with it. A tool that picks the files of a module picks the ones that the compiler loads: `modus_tests` collects the `@(test)` procedures of the test files whose name tags and `#+build` lines hold for its runs (`build_tags.name_is_test`, `tests/modus_collect_test_procs.fm`), and its staging omits the same test files.
 - **No file of this repository or of modus had a name that the new rules refuse**, and none was a test file by `_test_unix` or `_test_other` (checked on 2026-12-09 over 2,830 files).
 
+### The arm64 context switch
+
+Tower's local HTTP service needs a stackful scheduler on Apple Silicon. Formula's `#asm` accepts x86 syntax.
+Ordinary calls cannot replace their caller's stack. Apple marks the `ucontext` switching routines as unsupported.
+Do not generate executable memory at run time or require an external assembler to start the server.
+
+`intrinsics.arm64_swap_context` saves the current call and resumes a different call on the same thread.
+Both addresses refer to distinct, live `std:sys/abi.Arm64_Saved_Context` records.
+The call needs an arm64 scope. The interpreter cannot resume a native stack.
+The IR operation has call effects and no result. Its continuation is the first instruction after the switch.
+The selector owns the register numbers. The ABI record supplies the offsets. The encoder owns the instruction fields.
+
+Preserve x19 through x30, SP, the continuation, q8 through q15, FPCR and FPSR. Leave x18 to the system.
+Keep x30 and the continuation separate. A signal return needs the interrupted caller's frame and link registers.
+On first entry the stack is 16-byte aligned, the frame chain ends, and the trampoline cannot return.
+The scheduler owns the mapping and the lifetime of each record. No identifier or address persists across process launches.
+
+The checker applies the same proof to arm64 and amd64 code. A target selection alone does not establish a source guard.
+Use the declaration in `std:sys/abi` as the type identity. A local record with the same spelling can have a different layout.
+The register test links a Formula switch with an independent caller. The caller changes integer, vector and floating-point state on a second stack.
+It checks the state of each suspended call when that call resumes.
+Check the loaded link register before the caller can replace it. A correct return alone can hide a missing restore in the switch.
+
 ### The arm64 selector
 
 - **Apple Silicon is the first execution target.** The [Darwin port](darwin.md) continues from the verified allocation. Linux keeps the reach test.
@@ -558,7 +581,7 @@ Decided on 2026-12-11 (night mode).
 
   A fault is an internal error that names the procedure, the rule, the value and the register. Refused: a verifier that reads the intervals of the allocator, which would repeat its faults. It runs on arm64, where no program runs to show a wrong allocation; on amd64 the tests run the programs.
 - **A build for arm64 builds the image of an executable, or of an object with `--emit obj`** (`codegen.compile_image`) with the machine of arm64: each reachable procedure reaches its verifier, a foreign procedure has no stub, then the build stops with the exit code 3 and the error of the selection. A refusal of a stage is an internal error with the exit code 1, as on amd64. `code`, `measure` and `report` still stop before the generation: they read code that arm64 does not write.
-- **The switch of fibers on arm64 stops the program** (`library/threads/fiber/fiber_arm64.fm`): `fiber_swap_context` needs instructions of arm64, which no selection writes yet. A procedure that traps lets each program that imports `std:threads/fiber` (`std:net/http`, so `src/driver`) reach the allocation. The selection of arm64 replaces it.
+- **The [arm64 context switch](#the-arm64-context-switch)** runs on Darwin. The Linux arm64 target still stops after allocation verification.
 - **The step `arm64_reach`** builds for `linux-arm64` in debug and release. It builds `src/driver` with one thread and 16 threads to cover serial and parallel generation.
   Batch workers build each `tests/*.fm` with one thread. They skip error tests and files whose build tags exclude this target.
   Each build must reach instruction selection (exit 3), except for the refusals below.

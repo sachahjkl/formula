@@ -1,0 +1,343 @@
+#module fiber_fault
+
+#import "base:intrinsics"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:sys/darwin"
+#import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+#import "std:threads/fiber"
+
+Fault_Record :: struct {
+	fault: fiber.Fiber_Fault,
+	callback_count: int,
+	resumed:        bool,
+	survivor_ran:   bool,
+	guard_first:    uintptr,
+	guard_end:      uintptr,
+}
+
+capture_fault :: proc(fault: fiber.Fiber_Fault, data: rawptr) {
+	record      := (^Fault_Record)(data)
+	record.fault = fault
+	record.callback_count += 1
+}
+
+run_survivor :: proc(data: rawptr) {
+	record := (^Fault_Record)(data)
+	record.survivor_ran = true
+}
+
+write_unmapped_address :: proc(data: rawptr) {
+	record := (^Fault_Record)(data)
+	// The zero page is unmapped on Darwin. The volatile write must reach the processor.
+	zero_page: ^u8
+	intrinsics.volatile_store(zero_page, u8(1))
+	record.resumed = true
+}
+
+consume_stack :: proc(remaining: int) {
+	// Keep each frame smaller than a guard page so the next frame cannot jump over it.
+	frame_bytes :: 256
+	frame: [frame_bytes]u8
+	intrinsics.volatile_store(&frame[0], u8(1))
+	if remaining > 0 do consume_stack(remaining - 1)
+	// A store after the call keeps this frame live and prevents tail recursion.
+	intrinsics.volatile_store(&frame[len(frame) - 1], u8(1))
+}
+
+overflow_stack :: proc(data: rawptr) {
+	record := (^Fault_Record)(data)
+	active := fiber.current_fiber()
+	record.guard_first = uintptr(active.stack_base)
+	record.guard_end   = active.guard_page_end
+	// Exhaust the default fiber stack, with a bound if the expected fault does not occur.
+	depth_limit :: 1024
+	consume_stack(depth_limit)
+	record.resumed = true
+}
+
+@(test)
+isolate_hardware_faults :: proc(t: ^testing.T) {
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, os.heap_allocator()), "initialize the scheduler") do return
+	defer fiber.scheduler_destroy(&scheduler)
+
+	ordinary, overflow: Fault_Record
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, write_unmapped_address, &ordinary, capture_fault) != nil, "spawn an invalid write") do return
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, overflow_stack, &overflow, capture_fault) != nil, "spawn a stack overflow") do return
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, run_survivor, &overflow) != nil, "spawn a surviving fiber") do return
+	if !testing.expect(t, fiber.scheduler_run(&scheduler), "run with the hardware fault guard") do return
+
+	testing.expect_value(t, ordinary.callback_count, 1)
+	testing.expect_value(t, ordinary.fault.kind, fiber.Fiber_Fault_Kind.Access_Violation)
+	testing.expect_value(t, ordinary.fault.fault_address, uintptr(0))
+	testing.expect(t, !ordinary.resumed, "discard the faulted fiber")
+	testing.expect_value(t, overflow.callback_count, 1)
+	testing.expect_value(t, overflow.fault.kind, fiber.Fiber_Fault_Kind.Stack_Overflow)
+	testing.expect(t, overflow.fault.fault_address >= overflow.guard_first &&
+		overflow.fault.fault_address < overflow.guard_end, "the stack write reached the guard page")
+	testing.expect(t, !overflow.resumed && overflow.survivor_ran, "resume other fibers after stack overflow")
+}
+
+// A second scheduler can leave before the first thread needs its guard.
+Overlap :: struct {
+	entered, resume: sync.Sema,
+	held, completed: bool,
+	scheduler:       fiber.Scheduler,
+	fault: Fault_Record,
+}
+
+hold_guard :: proc(data: rawptr) {
+	work := (^Overlap)(data)
+	sync.sema_post(&work.entered)
+	// A failed setup on the main test thread must still release this worker.
+	WAIT_LIMIT :: 5 * temporal.Second
+	work.held = sync.sema_wait_with_timeout(&work.resume, WAIT_LIMIT)
+}
+
+run_guard :: proc "contextless" (data: rawptr) {
+	work := (^Overlap)(data)
+	push_context () {
+		push_context (allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
+			defer os.temp_allocator_destroy_thread()
+			work.completed = fiber.scheduler_run(&work.scheduler)
+		}
+	}
+}
+
+@(test)
+overlapping_schedulers_keep_the_last_signal_handler :: proc(t: ^testing.T) {
+	work: Overlap
+	if !testing.expect(t, fiber.scheduler_init(&work.scheduler, {}, os.heap_allocator())) do return
+	defer fiber.scheduler_destroy(&work.scheduler)
+	if !testing.expect(t, fiber.scheduler_spawn(&work.scheduler, hold_guard, &work) != nil) do return
+	if !testing.expect(t, fiber.scheduler_spawn(&work.scheduler, write_unmapped_address, &work.fault, capture_fault) != nil) do return
+	worker, started := threads.thread_spawn(run_guard, &work)
+	if !testing.expect(t, started) do return
+	defer {
+		sync.sema_post(&work.resume)
+		testing.expect(t, threads.thread_join(&worker))
+		testing.expect(t, work.completed && work.held)
+		testing.expect_value(t, work.fault.callback_count, 1)
+		testing.expect_value(t, work.fault.fault.kind, fiber.Fiber_Fault_Kind.Access_Violation)
+	}
+	// Bound the wait for a worker that fails to install its alternate stack.
+	START_LIMIT :: 5 * temporal.Second
+	if !testing.expect(t, sync.sema_wait_with_timeout(&work.entered, START_LIMIT)) do return
+	other: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&other, {}, os.heap_allocator())) do return
+	defer fiber.scheduler_destroy(&other)
+	second: Fault_Record
+	if !testing.expect(t, fiber.scheduler_spawn(&other, write_unmapped_address, &second, capture_fault) != nil) do return
+	testing.expect(t, fiber.scheduler_run(&other))
+	testing.expect_value(t, second.callback_count, 1)
+}
+
+@(test)
+restore_alternate_stack_and_dispositions :: proc(t: ^testing.T) {
+	// Darwin represents signal n at bit n - 1.
+	user_signal_mask :: darwin.Signal_Set(1) << (u32(darwin.Signal.SIGUSR1) - 1)
+	blocked := user_signal_mask
+	previous_mask, expected_mask: darwin.Signal_Set
+	if !testing.expect_value(t, darwin.pthread_sigmask(.SIG_BLOCK, &blocked, &previous_mask), i32(0)) do return
+	defer testing.expect_value(t, darwin.pthread_sigmask(.SIG_SETMASK, &previous_mask, nil), i32(0))
+	expected_mask = previous_mask | blocked
+
+	anonymous_descriptor :: i32(-1)
+	alternate := darwin.mmap(nil, darwin.SIGSTKSZ, darwin.PROT_READ | darwin.PROT_WRITE,
+		darwin.MAP_PRIVATE | darwin.MAP_ANON, anonymous_descriptor, 0)
+	if !testing.expect(t, uintptr(alternate) != darwin.MAP_FAILED, "map a caller-owned alternate stack") do return
+	defer _ = darwin.munmap(alternate, darwin.SIGSTKSZ)
+	stack := darwin.Signal_Stack {ss_sp = alternate, ss_size = darwin.SIGSTKSZ}
+	previous_stack: darwin.Signal_Stack
+	if !testing.expect_value(t, darwin.sigaltstack(&stack, &previous_stack), i32(0)) do return
+	defer testing.expect_value(t, darwin.sigaltstack(&previous_stack, nil), i32(0))
+
+	// A high mask bit makes inadvertent zeroing of the saved disposition visible.
+	default_action := darwin.Signal_Action {sa_mask = user_signal_mask, sa_flags = darwin.SA_RESTART}
+	previous_action: darwin.Signal_Action
+	if !testing.expect_value(t, darwin.sigaction(.SIGSEGV, &default_action, &previous_action), i32(0)) do return
+	defer testing.expect_value(t, darwin.sigaction(.SIGSEGV, &previous_action, nil), i32(0))
+
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, os.heap_allocator()), "initialize the scheduler") do return
+	defer fiber.scheduler_destroy(&scheduler)
+	record: Fault_Record
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, write_unmapped_address, &record, capture_fault) != nil, "spawn an invalid write") do return
+	if !testing.expect(t, fiber.scheduler_run(&scheduler), "run with a caller-owned alternate stack") do return
+	testing.expect_value(t, record.callback_count, 1)
+
+	current_mask: darwin.Signal_Set
+	if !testing.expect_value(t, darwin.pthread_sigmask(.SIG_SETMASK, nil, &current_mask), i32(0)) do return
+	testing.expect_value(t, current_mask, expected_mask)
+
+	current_stack: darwin.Signal_Stack
+	if !testing.expect_value(t, darwin.sigaltstack(nil, &current_stack), i32(0)) do return
+	testing.expect_value(t, current_stack.ss_sp, stack.ss_sp)
+	testing.expect_value(t, current_stack.ss_size, stack.ss_size)
+	testing.expect_value(t, current_stack.ss_flags, stack.ss_flags)
+
+	current_action: darwin.Signal_Action
+	if !testing.expect_value(t, darwin.sigaction(.SIGSEGV, nil, &current_action), i32(0)) do return
+	testing.expect_value(t, current_action.sa_handler, default_action.sa_handler)
+	testing.expect_value(t, current_action.sa_mask, default_action.sa_mask)
+	testing.expect_value(t, current_action.sa_flags, default_action.sa_flags)
+}
+
+existing_bus_handler :: proc "c" (signal_number: darwin.Signal) {
+	_ = signal_number
+}
+
+@(test)
+reject_existing_fault_handler :: proc(t: ^testing.T) {
+	original_segv, original_bus: darwin.Signal_Action
+	if !testing.expect_value(t, darwin.sigaction(.SIGSEGV, nil, &original_segv), i32(0)) do return
+	custom_bus := darwin.Signal_Action {sa_handler = rawptr(existing_bus_handler), sa_flags = darwin.SA_RESTART}
+	if !testing.expect_value(t, darwin.sigaction(.SIGBUS, &custom_bus, &original_bus), i32(0)) do return
+	defer testing.expect_value(t, darwin.sigaction(.SIGBUS, &original_bus, nil), i32(0))
+
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, os.heap_allocator()), "initialize the scheduler") do return
+	defer fiber.scheduler_destroy(&scheduler)
+	testing.expect(t, !fiber.scheduler_run(&scheduler), "reject an existing SIGBUS handler")
+
+	current: darwin.Signal_Action
+	if !testing.expect_value(t, darwin.sigaction(.SIGBUS, nil, &current), i32(0)) do return
+	testing.expect_value(t, current.sa_handler, custom_bus.sa_handler)
+	testing.expect_value(t, current.sa_flags, custom_bus.sa_flags)
+	if !testing.expect_value(t, darwin.sigaction(.SIGSEGV, nil, &current), i32(0)) do return
+	testing.expect_value(t, current.sa_handler, original_segv.sa_handler)
+	testing.expect_value(t, current.sa_mask, original_segv.sa_mask)
+	testing.expect_value(t, current.sa_flags, original_segv.sa_flags)
+}
+
+send_segv_to_current_thread :: proc(data: rawptr) {
+	_ = data
+	_ = darwin.pthread_kill(darwin.pthread_self(), .SIGSEGV)
+}
+
+CHILD_VARIABLE :: "FORMULA_DARWIN_FIBER_FAULT_CHILD"
+
+wait_for_fault_child :: proc(child: i32, information: ^darwin.Signal_Info) -> bool {
+	// Bound the wait even if a faulting instruction keeps repeating.
+	wait_limit :: 5 * temporal.Second
+	start := darwin.clock_gettime_nsec_np(darwin.CLOCK_MONOTONIC)
+
+	for {
+		// Leave the child waitable so process_close can reap it.
+		options := darwin.WEXITED | darwin.WNOHANG | darwin.WNOWAIT
+		result  := darwin.waitid(darwin.P_PID, u32(child), information, options)
+		if result == 0 {
+			if information.pid == child do return true
+		} else if darwin.__error()^ != darwin.EINTR {
+			return false
+		}
+		now := darwin.clock_gettime_nsec_np(darwin.CLOCK_MONOTONIC)
+		if now < start || now - start >= u64(wait_limit) {
+			// A successful poll with no exit still owns this child's identifier.
+			if result == 0 && child > 0 do _ = darwin.kill(child, darwin.SIGKILL)
+			return false
+		}
+		_ = darwin.sched_yield()
+	}
+}
+
+run_fault_child :: proc(t: ^testing.T, filter_environment: string, information: ^darwin.Signal_Info) -> bool {
+	executable, path_error := os.executable_path()
+	if !testing.expect_value(t, path_error, os.Error.None) do return false
+	defer memory.free(executable, context.allocator)
+	command     := [1]string {executable}
+	environment := [2]string {CHILD_VARIABLE + "=1", filter_environment}
+	child, start_error := os.process_start({command = command[:], env = environment[:]})
+	if !testing.expect_value(t, start_error, os.Error.None) do return false
+	defer _ = os.process_close(&child)
+
+	return testing.expect(t, wait_for_fault_child(child.pid, information), "wait for the fault-test child")
+}
+
+@(test)
+sent_signal_terminates_process :: proc(t: ^testing.T) {
+	if os.get_env(CHILD_VARIABLE) != "1" {
+		information: darwin.Signal_Info
+		if !run_fault_child(t, testing.TEST_FILTER_VARIABLE + "=sent_signal_terminates_process", &information) do return
+		// A normal exit from the fallback is distinct from a terminating signal.
+		testing.expect(t, information.code != darwin.CLD_EXITED)
+		testing.expect_value(t, information.status, i32(darwin.Signal.SIGSEGV))
+		return
+	}
+
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, os.heap_allocator()), "initialize the scheduler") do return
+	defer fiber.scheduler_destroy(&scheduler)
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, send_segv_to_current_thread, nil) != nil, "spawn a fiber that sends SIGSEGV") do return
+	testing.expect(t, fiber.scheduler_run(&scheduler), "run with the hardware fault guard")
+}
+
+@(test)
+reject_blocked_fault_signal :: proc(t: ^testing.T) {
+	if os.get_env(CHILD_VARIABLE) != "1" {
+		information: darwin.Signal_Info
+		if !run_fault_child(t, testing.TEST_FILTER_VARIABLE + "=reject_blocked_fault_signal", &information) do return
+		testing.expect_value(t, information.code, darwin.CLD_EXITED)
+		testing.expect_value(t, information.status, i32(0))
+		return
+	}
+
+	// Darwin represents signal n at bit n - 1.
+	expected := darwin.Signal_Set(1) << (u32(darwin.Signal.SIGSEGV) - 1)
+	if !testing.expect_value(t, darwin.pthread_sigmask(.SIG_SETMASK, &expected, nil), i32(0)) do return
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, os.heap_allocator())) do return
+	defer fiber.scheduler_destroy(&scheduler)
+	record: Fault_Record
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, write_unmapped_address, &record, capture_fault) != nil) do return
+	testing.expect(t, !fiber.scheduler_run(&scheduler), "reject a run with SIGSEGV blocked")
+	testing.expect_value(t, record.callback_count, 0)
+	after: darwin.Signal_Set
+	if !testing.expect_value(t, darwin.pthread_sigmask(.SIG_SETMASK, nil, &after), i32(0)) do return
+	testing.expect_value(t, after, expected)
+}
+
+fault_in_user_handler :: proc "c" (_: darwin.Signal) {
+	// The zero page is unmapped. Force the hardware fault inside the handler.
+	zero_page: ^u8
+	intrinsics.volatile_store(zero_page, u8(1))
+}
+
+send_user_signal :: proc(_: rawptr) {
+	_ = darwin.pthread_kill(darwin.pthread_self(), .SIGUSR1)
+}
+
+@(test)
+reject_nested_fault_with_temporary_mask :: proc(t: ^testing.T) {
+	if os.get_env(CHILD_VARIABLE) != "1" {
+		information: darwin.Signal_Info
+		if !run_fault_child(t, testing.TEST_FILTER_VARIABLE + "=reject_nested_fault_with_temporary_mask", &information) do return
+		testing.expect(t, information.code != darwin.CLD_EXITED)
+		testing.expect_value(t, information.status, i32(darwin.Signal.SIGSEGV))
+		return
+	}
+
+	// Keep an unrelated caller signal blocked to detect a recovery that clears the whole mask.
+	// Darwin represents signal n at bit n - 1.
+	expected := darwin.Signal_Set(1) << (u32(darwin.Signal.SIGUSR2) - 1)
+	if !testing.expect_value(t, darwin.pthread_sigmask(.SIG_SETMASK, &expected, nil), i32(0)) do return
+	// Use the fiber stack and let XNU block SIGUSR1 during its handler.
+	action := darwin.Signal_Action {sa_handler = rawptr(fault_in_user_handler)}
+	if !testing.expect_value(t, darwin.sigaction(.SIGUSR1, &action, nil), i32(0)) do return
+
+	scheduler: fiber.Scheduler
+	if !testing.expect(t, fiber.scheduler_init(&scheduler, {}, os.heap_allocator())) do return
+	defer fiber.scheduler_destroy(&scheduler)
+	record: Fault_Record
+	if !testing.expect(t, fiber.scheduler_spawn(&scheduler, send_user_signal, &record, capture_fault) != nil) do return
+	if !testing.expect(t, fiber.scheduler_run(&scheduler)) do return
+	testing.expect_value(t, record.callback_count, 1)
+	testing.expect_value(t, record.fault.kind, fiber.Fiber_Fault_Kind.Access_Violation)
+	after: darwin.Signal_Set
+	if !testing.expect_value(t, darwin.pthread_sigmask(.SIG_SETMASK, nil, &after), i32(0)) do return
+	testing.expect_value(t, after, expected)
+}

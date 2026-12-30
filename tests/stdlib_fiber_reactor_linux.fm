@@ -1,0 +1,436 @@
+#+build linux
+#module stdlib_fiber_reactor
+
+#import "base:intrinsics"
+#import "base:target"
+#import "std:bytes"
+#import "std:os"
+#import "std:sys/abi"
+#import "std:sys/linux"
+#import "std:temporal"
+#import "std:testing"
+#import "std:text/strconv"
+#import "std:threads"
+#import "std:threads/fiber"
+
+// Bound waits for data that the test writes without relying on a timer.
+READY_LIMIT :: temporal.Second
+// Bound waits on empty pipes, which must report a timeout.
+EMPTY_LIMIT :: 50 * temporal.Millisecond
+
+Pipe_Wait :: struct {
+	read\  _descriptor: i32,
+	write\ _descriptor: i32,
+	status: fiber.Wait_Status = .Error,
+	wrote:  bool,
+}
+
+wait_for_pipe :: proc(data: rawptr) {
+	wait       := (^Pipe_Wait)(data)
+	wait.status = fiber.fiber_wait_readable(uintptr(wait.read_descriptor), READY_LIMIT)
+}
+
+write_pipe :: proc "contextless" (wait: ^Pipe_Wait) {
+	byte         := u8.[1]
+	count, error := linux.write(wait.write_descriptor, byte[:])
+	wait.wrote    = count == len(byte) && error == .NONE
+}
+
+// Fill one epoll batch and leave one more ready descriptor for the next poll.
+EPOLL_READY_COUNT :: 256 + 1
+// Bound each wait if the scheduler loses a registration.
+BATCH_WATCHDOG :: 2 * temporal.Second
+
+Batch_Wait :: struct {
+	descriptor: i32,
+	item:       ^fiber.Fiber,
+	status:     fiber.Wait_Status = .Error,
+}
+
+Batch :: struct {
+	waits:     [EPOLL_READY_COUNT]Batch_Wait,
+	pipe:      Pipe_Wait,
+	all_armed: bool,
+}
+
+@(test)
+ready_at_deadline_beyond_epoll_batch :: proc(test: ^testing.T) {
+	reader, writer, opened := linux.pipe_open(linux.O_NONBLOCK | linux.O_CLOEXEC)
+	if !testing.expect(test, opened) do return
+	defer _ = linux.file_close(reader)
+	defer _ = linux.file_close(writer)
+	scheduler: fiber.Scheduler
+	if !testing.expect(test, fiber.scheduler_init(&scheduler)) do return
+	defer fiber.scheduler_destroy(&scheduler)
+	batch        := Batch {pipe = {read_descriptor = reader, write_descriptor = writer}}
+	opened_count := 0
+	defer for wait in batch.waits[:opened_count] do _ = linux.file_close(wait.descriptor)
+
+	wait_for_batch :: proc(data: rawptr) {
+		wait       := (^Batch_Wait)(data)
+		wait.status = fiber.fiber_wait_readable(uintptr(wait.descriptor), BATCH_WATCHDOG)
+		wait.item   = nil
+	}
+
+	for &wait in batch.waits {
+		// epoll distinguishes registrations by both descriptor and open file description.
+		descriptor, error := linux.fcntl_dupfd(reader, linux.F_DUPFD_CLOEXEC, 0)
+		if !testing.expect_value(test, error, linux.Errno.NONE) do return
+		wait.descriptor = descriptor
+		opened_count   += 1
+		wait.item       = fiber.scheduler_spawn(&scheduler, wait_for_batch, &wait)
+		if !testing.expect(test, wait.item != nil) do return
+	}
+
+	ready_at_deadline :: proc(data: rawptr) {
+		batch    := (^Batch)(data)
+		deadline := i64(temporal.monotonic_now())
+
+		for &wait in batch.waits {
+			// A failed arm finishes the fiber before this turn.
+			if wait.item == nil do return
+			wait.item.wait_deadline_ns = deadline
+		}
+
+		batch.all_armed = true
+		write_pipe(&batch.pipe)
+	}
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, ready_at_deadline, &batch) != nil) do return
+	if !testing.expect(test, fiber.scheduler_run(&scheduler)) do return
+	testing.expect(test, batch.all_armed && batch.pipe.wrote)
+
+	for wait in batch.waits do testing.expect_value(test, wait.status, fiber.Wait_Status.Ready)
+}
+
+@(test)
+duplicate_wait_keeps_first_owner :: proc(test: ^testing.T) {
+	reader, writer, opened := linux.pipe_open(linux.O_NONBLOCK | linux.O_CLOEXEC)
+	if !testing.expect(test, opened) do return
+	defer _ = linux.file_close(reader)
+	defer _ = linux.file_close(writer)
+	scheduler: fiber.Scheduler
+	if !testing.expect(test, fiber.scheduler_init(&scheduler)) do return
+	defer fiber.scheduler_destroy(&scheduler)
+
+	first  := Pipe_Wait {read_descriptor = reader, write_descriptor = writer}
+	second := Pipe_Wait {read_descriptor = reader, write_descriptor = writer}
+	try_duplicate :: proc(data: rawptr) {
+		wait := (^Pipe_Wait)(data)
+		write_pipe(wait)
+		wait_for_pipe(data)
+	}
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, wait_for_pipe, &first) != nil) do return
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, try_duplicate, &second) != nil) do return
+	testing.expect(test, fiber.scheduler_run(&scheduler))
+	testing.expect(test, second.wrote)
+	testing.expect_value(test, first.status, fiber.Wait_Status.Ready)
+	testing.expect_value(test, second.status, fiber.Wait_Status.Error)
+}
+
+@(test)
+finished_waiter_keeps_next_owner :: proc(test: ^testing.T) {
+	reader, writer, opened := linux.pipe_open(linux.O_NONBLOCK | linux.O_CLOEXEC)
+	if !testing.expect(test, opened) do return
+	defer _ = linux.file_close(reader)
+	defer _ = linux.file_close(writer)
+	scheduler: fiber.Scheduler
+	if !testing.expect(test, fiber.scheduler_init(&scheduler)) do return
+	defer fiber.scheduler_destroy(&scheduler)
+
+	first  := Pipe_Wait {read_descriptor = reader, write_descriptor = writer}
+	second := Pipe_Wait {read_descriptor = reader, write_descriptor = writer}
+	read_and_yield :: proc(data: rawptr) {
+		wait_for_pipe(data)
+		wait := (^Pipe_Wait)(data)
+		byte: [1]u8
+		_, _ = linux.read(wait.read_descriptor, byte[:])
+		fiber.fiber_yield()
+	}
+
+	write_then_wait :: proc(data: rawptr) {
+		wait := (^Pipe_Wait)(data)
+		write_pipe(wait)
+		// The first yield lets the scheduler deliver the event, and the second lets the first waiter drain it.
+		fiber.fiber_yield()
+		fiber.fiber_yield()
+		wait_for_pipe(data)
+	}
+
+	write_after_finish :: proc(data: rawptr) {
+		// Let the second waiter arm before the first waiter exits.
+		fiber.fiber_yield()
+		fiber.fiber_yield()
+		fiber.fiber_yield()
+		write_pipe((^Pipe_Wait)(data))
+	}
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, read_and_yield, &first) != nil) do return
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, write_then_wait, &second) != nil) do return
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, write_after_finish, &first) != nil) do return
+	testing.expect(test, fiber.scheduler_run(&scheduler))
+	testing.expect(test, first.wrote && second.wrote)
+	testing.expect_value(test, first.status, fiber.Wait_Status.Ready)
+	testing.expect_value(test, second.status, fiber.Wait_Status.Ready)
+}
+
+Reuse_Wait :: struct {
+	old_pipe: Pipe_Wait,
+	replacement_descriptor: i32,
+	replaced:      bool,
+	timed_out:     bool,
+	reused_status: fiber.Wait_Status = .Error,
+}
+
+@(test)
+stale_event_after_timeout_and_descriptor_reuse :: proc(test: ^testing.T) {
+	reader, writer, opened := linux.pipe_open(linux.O_NONBLOCK | linux.O_CLOEXEC)
+	if !testing.expect(test, opened) do return
+	defer _ = linux.file_close(reader)
+	defer _ = linux.file_close(writer)
+	// Keep the old open file description alive so epoll can still report its event.
+	alias, alias_error := linux.fcntl_dupfd(reader, linux.F_DUPFD_CLOEXEC, 0)
+	if !testing.expect(test, alias_error == .NONE) do return
+	defer _ = linux.file_close(alias)
+	replacement, replacement_writer, replacement_opened := linux.pipe_open(linux.O_NONBLOCK | linux.O_CLOEXEC)
+	if !testing.expect(test, replacement_opened) do return
+	defer _ = linux.file_close(replacement)
+	defer _ = linux.file_close(replacement_writer)
+	scheduler: fiber.Scheduler
+	if !testing.expect(test, fiber.scheduler_init(&scheduler)) do return
+	defer fiber.scheduler_destroy(&scheduler)
+
+	state := Reuse_Wait {
+		old_pipe = {read_descriptor = reader, write_descriptor = writer},
+		replacement_descriptor = replacement,
+	}
+	wait_twice :: proc(data: rawptr) {
+		wait       := (^Reuse_Wait)(data)
+		descriptor := uintptr(wait.old_pipe.read_descriptor)
+		wait.timed_out = fiber.fiber_wait_readable(descriptor, EMPTY_LIMIT) == .Timed_Out
+		write_pipe(&wait.old_pipe)
+		wait.reused_status = fiber.fiber_wait_readable(descriptor, EMPTY_LIMIT)
+	}
+
+	replace_reader :: proc(data: rawptr) {
+		wait         := (^Reuse_Wait)(data)
+		wait.replaced = linux.descriptor_duplicate(wait.replacement_descriptor, wait.old_pipe.read_descriptor) >= 0
+	}
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, wait_twice, &state) != nil) do return
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, replace_reader, &state) != nil) do return
+	testing.expect(test, fiber.scheduler_run(&scheduler))
+	testing.expect(test, state.replaced && state.timed_out && state.old_pipe.wrote)
+	testing.expect_value(test, state.reused_status, fiber.Wait_Status.Timed_Out)
+}
+
+@(test)
+rejects_descriptor_above_c_int :: proc(test: ^testing.T) {
+	reader, writer, opened := linux.pipe_open(linux.O_NONBLOCK | linux.O_CLOEXEC)
+	if !testing.expect(test, opened) do return
+	defer _ = linux.file_close(reader)
+	defer _ = linux.file_close(writer)
+	scheduler: fiber.Scheduler
+	if !testing.expect(test, fiber.scheduler_init(&scheduler)) do return
+	defer fiber.scheduler_destroy(&scheduler)
+
+	wait := Pipe_Wait {read_descriptor = reader, write_descriptor = writer}
+	try_wide_descriptor :: proc(data: rawptr) {
+		wait := (^Pipe_Wait)(data)
+		write_pipe(wait)
+		// Set a bit that an unchecked conversion to C int discards.
+		above_c_int_bits :: uintptr(max(u32)) + 1
+		wide       := above_c_int_bits | uintptr(wait.read_descriptor)
+		wait.status = fiber.fiber_wait_readable(wide, READY_LIMIT)
+	}
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, try_wide_descriptor, &wait) != nil) do return
+	testing.expect(test, fiber.scheduler_run(&scheduler))
+	testing.expect(test, wait.wrote)
+	testing.expect_value(test, wait.status, fiber.Wait_Status.Error)
+}
+
+@(test)
+descriptor_zero_is_ready_and_retires :: proc(test: ^testing.T) {
+	reader, writer, opened := linux.pipe_open(linux.O_NONBLOCK | linux.O_CLOEXEC)
+	if !testing.expect(test, opened) do return
+	defer _ = linux.file_close(reader)
+	defer _ = linux.file_close(writer)
+
+	// Replace stdin only in the test process and never read its original contents.
+	standard_input :: i32(0)
+	saved, error := linux.fcntl_dupfd(standard_input, linux.F_DUPFD_CLOEXEC, 0)
+	if !testing.expect(test, error == .NONE || error == .EBADF) do return
+	defer {
+		if error == .NONE {
+			_ = linux.descriptor_duplicate(saved, standard_input)
+			_ = linux.file_close(saved)
+		} else {
+			_ = linux.file_close(standard_input)
+		}
+	}
+	if !testing.expect(test, linux.descriptor_duplicate(reader, standard_input) == i64(standard_input)) do return
+	scheduler: fiber.Scheduler
+	if !testing.expect(test, fiber.scheduler_init(&scheduler)) do return
+	defer fiber.scheduler_destroy(&scheduler)
+
+	wait := Pipe_Wait {read_descriptor = standard_input, write_descriptor = writer}
+	write_and_wait :: proc(data: rawptr) {
+		write_pipe((^Pipe_Wait)(data))
+		wait_for_pipe(data)
+	}
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, write_and_wait, &wait) != nil) do return
+	testing.expect(test, fiber.scheduler_run(&scheduler))
+	testing.expect(test, wait.wrote)
+	testing.expect_value(test, wait.status, fiber.Wait_Status.Ready)
+
+	event := linux.Epoll_Event {events = linux.EPOLLIN}
+	queue := scheduler.reactor.epoll_descriptor
+	// ADD proves the previous registration is absent, even if it would otherwise be disabled.
+	if !testing.expect_value(test, linux.epoll_ctl(queue, linux.EPOLL_CTL_ADD, standard_input, &event), linux.Errno.NONE) do return
+	if !testing.expect_value(test, linux.epoll_ctl(queue, linux.EPOLL_CTL_DEL, standard_input, nil), linux.Errno.NONE) do return
+
+	byte: [1]u8
+	count, read_error := linux.read(standard_input, byte[:])
+	if !testing.expect(test, count == len(byte) && read_error == .NONE) do return
+	wait_for_empty :: proc(data: rawptr) {
+		wait       := (^Pipe_Wait)(data)
+		wait.status = fiber.fiber_wait_readable(uintptr(wait.read_descriptor), EMPTY_LIMIT)
+	}
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, wait_for_empty, &wait) != nil) do return
+	testing.expect(test, fiber.scheduler_run(&scheduler))
+	testing.expect_value(test, wait.status, fiber.Wait_Status.Timed_Out)
+	testing.expect_value(test, linux.epoll_ctl(queue, linux.EPOLL_CTL_ADD, standard_input, &event), linux.Errno.NONE)
+}
+
+@(test)
+permanent_poll_failure_stops_scheduler :: proc(test: ^testing.T) {
+	scheduler: fiber.Scheduler
+	if !testing.expect(test, fiber.scheduler_init(&scheduler)) do return
+	defer fiber.scheduler_destroy(&scheduler)
+	queue := scheduler.reactor.epoll_descriptor
+	defer scheduler.reactor.epoll_descriptor = queue
+	// epoll_wait rejects a negative descriptor without touching a live file.
+	invalid_descriptor :: i32(-1)
+	scheduler.reactor.epoll_descriptor = invalid_descriptor
+	resumed := false
+	wait_for_timer :: proc(data: rawptr) {
+		fiber.fiber_sleep(EMPTY_LIMIT)
+		(^bool)(data)^ = true
+	}
+	if !testing.expect(test, fiber.scheduler_spawn(&scheduler, wait_for_timer, &resumed) != nil) do return
+	testing.expect(test, !fiber.scheduler_run(&scheduler))
+	testing.expect(test, !resumed && scheduler.stopping.load(.Acquire))
+}
+
+#if target.ARCH == .amd64 {
+	// Bound both the worker's observation and the I/O wait.
+	INTERRUPT_WATCHDOG :: 2 * temporal.Second
+	// Leave time for child startup and for the worker and I/O watchdogs to expire.
+	CHILD_WATCHDOG :: 3 * INTERRUPT_WATCHDOG
+	interrupt_received: Atomic(bool)
+
+	test_interrupt_handler :: proc "c" (_: linux.Signal) {
+		interrupt_received.store(true, .Release)
+	}
+
+	// Linux amd64 requires a userspace signal return trampoline.
+	test_interrupt_return :: proc #abi(abi.Naked)() {
+		_ = intrinsics.syscall(linux.SYS_RT_SIGRETURN)
+	}
+
+	interrupt_epoll :: proc "contextless" (data: rawptr) {
+		wait := (^Pipe_Wait)(data)
+		// In this child, the process leader runs the scheduler.
+		descriptor, error := linux.open("/proc/self/syscall", {.CLOEXEC})
+		if error != .NONE do return
+		defer _ = linux.file_close(descriptor)
+		// Only the decimal syscall number and its following space need to fit.
+		syscall_prefix_bytes :: 32
+		decimal_radix :: 10
+		buffer: [syscall_prefix_bytes]u8
+		deadline := linux.monotonic_nanoseconds() + i64(INTERRUPT_WATCHDOG)
+
+		for linux.monotonic_nanoseconds() < deadline {
+			count := linux.read_bytes_at(descriptor, buffer[:], 0)
+			if count < 0 && count != linux.EINTR && count != linux.EAGAIN do return
+			if count > 0 {
+				separator := bytes.index_byte(buffer[:int(count)], ' ')
+				if separator > 0 {
+					number, parsed := strconv.parse_i64(transmute(string) buffer[:separator], decimal_radix)
+					if parsed && number == i64(linux.SYS_EPOLL_PWAIT) {
+						leader := linux.getpid()
+						if linux.tgkill(leader, leader, .SIGUSR1) != .NONE do return
+						break
+					}
+				}
+			}
+			linux.thread_yield()
+		}
+
+		// Publish readiness only after the signal interrupts the empty poll.
+		for linux.monotonic_nanoseconds() < deadline {
+			if interrupt_received.load(.Acquire) {
+				write_pipe(wait)
+				return
+			}
+			linux.thread_yield()
+		}
+	}
+
+	run_interrupted_poll_child :: proc() -> bool {
+		action := linux.Sig_Action {
+			flags    = linux.SA_RESTORER,
+			restorer = rawptr(test_interrupt_return),
+		}
+		action.handler = rawptr(test_interrupt_handler)
+		if linux.rt_sigaction(.SIGUSR1, &action, nil) != .NONE do return false
+		// Signal number 1 maps to bit 0 in the kernel mask.
+		mask := linux.Sig_Set(u64(1) << (uint(linux.Signal.SIGUSR1) - 1))
+		if linux.rt_sigprocmask(.SIG_UNBLOCK, &mask, nil) != .NONE do return false
+		reader, writer, opened := linux.pipe_open(linux.O_NONBLOCK | linux.O_CLOEXEC)
+		if !opened do return false
+		defer _ = linux.file_close(reader)
+		defer _ = linux.file_close(writer)
+		scheduler: fiber.Scheduler
+		if !fiber.scheduler_init(&scheduler, {}, os.heap_allocator()) do return false
+		defer fiber.scheduler_destroy(&scheduler)
+		wait := Pipe_Wait {read_descriptor = reader, write_descriptor = writer}
+		wait_for_interrupt :: proc(data: rawptr) {
+			wait       := (^Pipe_Wait)(data)
+			wait.status = fiber.fiber_wait_readable(uintptr(wait.read_descriptor), INTERRUPT_WATCHDOG)
+		}
+		if fiber.scheduler_spawn(&scheduler, wait_for_interrupt, &wait) == nil do return false
+		worker, started := threads.thread_spawn(interrupt_epoll, &wait)
+		if !started do return false
+		ran := fiber.scheduler_run(&scheduler)
+		return threads.thread_join(&worker) && ran && wait.wrote && wait.status == .Ready
+	}
+
+	@(test)
+	interrupted_poll_keeps_waiting :: proc(test: ^testing.T) {
+		child, error := linux.fork()
+		if !testing.expect_value(test, error, linux.Errno.NONE) do return
+		if child == 0 do linux.exit_group(run_interrupted_poll_child() ?0: 1)
+
+		deadline := linux.monotonic_nanoseconds() + i64(CHILD_WATCHDOG)
+		status: i32
+
+		for linux.monotonic_nanoseconds() < deadline {
+			waited := linux.process_wait(i32(child), &status, linux.WNOHANG)
+			if waited > 0 {
+				testing.expect_value(test, status, 0)
+				return
+			}
+			if waited < 0 && waited != linux.EINTR do break
+			linux.thread_yield()
+		}
+
+		_        = linux.kill(child, .SIGKILL)
+		deadline = linux.monotonic_nanoseconds() + i64(CHILD_WATCHDOG)
+
+		for linux.monotonic_nanoseconds() < deadline {
+			waited := linux.process_wait(i32(child), &status, linux.WNOHANG)
+			if waited > 0 || (waited < 0 && waited != linux.EINTR) do break
+			linux.thread_yield()
+		}
+
+		testing.expect(test, false, "interrupted poll child did not exit")
+	}
+}

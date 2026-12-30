@@ -18,6 +18,8 @@ A mandatory diagnostic identifies a failed language constraint, independent of i
 the offending name and its location. Assign the ID at the reporting site. Related forms
 of one error share an ID. Never derive it from a message, line number or table index.
 Keep IDs after a wording change. Never reuse a retired ID.
+E7103 identifies a native stack switch in the interpreter. It cannot resume another stack.
+E7077 describes a host read. Its guidance about host access cannot fix a stack switch.
 Type queries use E4135 for the same argument count error in a type, a directive or an expression.
 This retires E6011 and E6014. E6012 and E6013 still distinguish an invalid index type from an invalid position.
 
