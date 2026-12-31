@@ -91,6 +91,17 @@ Dyld allocates the block with `malloc`. Section alignment alone cannot guarantee
 Reserve extra space inside each over-aligned slot. Round the address returned by the resolver inside that space.
 The descriptor names the start of the slot, so the object and the executable use the same address calculation.
 
+## Recognize a Mach-O prefix
+
+Trame checks application resources for embedded native code. Trame owns the distribution policy.
+Keep prefix recognition in `std:binary/macho` so Trame can check the bytes it already has.
+`has_magic` checks the first four bytes for thin 32-bit and 64-bit headers and universal headers with 32-bit or 64-bit offsets.
+Accept either byte order. Reject shorter input and ignore all bytes after the prefix.
+The universal prefix `ca fe ba be` also starts Java class files. A match does not validate a Mach-O file.
+Use Apple's [loader.h](https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h)
+and [fat.h](https://github.com/apple-oss-distributions/cctools/blob/main/include/mach-o/fat.h) for the constants.
+Keep this check separate from executable inspection, which requires a complete thin little-endian 64-bit executable.
+
 ## Inspect a linked executable
 
 Trame checks each installed application before it ships. The compiler emits classic dyld bind opcodes.
