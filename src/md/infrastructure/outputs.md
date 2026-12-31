@@ -72,6 +72,12 @@ For system imports, `commands.link_linux_executable` resolves the libraries and 
 Windows uses `pe.windows_file`. Relocatable objects use `elf.object_file` or `pe.object_file`.
 Modus modules use `std:binary/modus`.
 
+The Linux amd64 ELF object writer keeps the image constants in one section.
+If a constant holds an absolute address, emit `.data.rel.ro` and `.rela.data.rel.ro`.
+The linker can then apply load-time relocations and protect the constants with RELRO.
+A PC-relative jump table needs no load-time relocation. It alone leaves `.rodata` and `.rela.rodata` unchanged.
+Reclassify the section in place. Keep section indices, offsets within the image and relocation addends.
+
 The line table names instructions inside a source procedure. Its last line stops at the end of that procedure.
 Alignment bytes, foreign stubs and the C startup code have no Formula source line.
 A single DWARF sequence for all of `.text` assigned the last line to the return address in the C startup code.
