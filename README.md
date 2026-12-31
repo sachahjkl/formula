@@ -154,7 +154,7 @@ On either system, omit `--smoke` to keep the window open.
 
 <!-- formulatool readme -->
 
-The [standard library](https://formula.modus.systems/ref/) contains **183 modules**.
+The [standard library](https://formula.modus.systems/ref/) contains **202 modules**.
 
 On 2026-12-16, Formula 0.21.0 (`2a5cff8`) used **1.050×** the user CPU cycles of C across **32 programs**.
 This is the geometric mean of the per-program ratios, using the best of 5 runs on Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz with clang version 18.1.8.

@@ -8,13 +8,11 @@
 
 #import "std:collections"
 #import "std:crypto"
-#import "std:crypto/ed25519"
 #import "std:memory"
 net :: #import "std:net/address"
 #import "std:net/socket"
 #import "std:net/tls"
 #import "std:net/websocket"
-#import "std:os"
 #import "std:strings"
 #import "std:text/strconv"
 #import "std:temporal"
@@ -32,13 +30,11 @@ Server_Error :: enum u8 {
 	Accept_Failed    = 6,
 }
 
-// Optional TLS 1.3 server credentials (Ed25519 certificate + key) for HTTPS serving.
+// Each connection fiber calls accept once. Keep the state alive until server_serve returns.
+// Transfer the socket to an open server TLS stream only on success.
 Server_Tls_Config :: struct {
-	enabled:         bool,
-	certificate_der: []u8,
-	server_seed:     ed25519.Seed,
-	entropy:         [64]u8,
-	has_entropy:     bool,
+	accept: proc(state: rawptr, stream: ^tls.Tls_Stream, tcp: socket.Tcp_Stream) -> tls.Tls_Error,
+	state: rawptr,
 }
 
 // Callback invoked on the scheduler stack when a request fiber faults.
@@ -57,7 +53,7 @@ Server_Options :: struct {
 	read_body\ _timeout: temporal.Duration, // timeout for request body reads (<= 0 defaults to 30s)
 	write\     _timeout: temporal.Duration, // timeout for response writes (<= 0 defaults to 30s)
 	idle\      _timeout: temporal.Duration, // keep-alive idle timeout between requests (<= 0 defaults to 60s)
-	tls:      Server_Tls_Config,
+	tls:      ^Server_Tls_Config, // nil serves plaintext HTTP
 	on_fault: Server_Fault_Callback,
 	on_fault_data: rawptr,
 }
@@ -99,11 +95,11 @@ Response_Writer :: struct {
 WebSocket_Connection :: struct {
 	stream:     socket.Tcp_Stream,
 	tls_stream: ^tls.Tls_Stream,
-	server_connection: ^Server_Connection,
-	is_tls:    bool,
-	is_client: bool,
-	open:      bool,
-	stopped:   Atomic(bool),
+	@(private) server_connection: ^Server_Connection,
+	is_tls:     bool,
+	is_client:  bool,
+	open:       bool,
+	stopped:    Atomic(bool),
 	write_timeout: temporal.Duration,
 	read_buffer:   [8192]u8,
 	read_filled:   int,
@@ -112,12 +108,12 @@ WebSocket_Connection :: struct {
 // The server must also own connections whose suspended handlers cannot run deferred cleanup.
 @(private)
 Server_Connection :: struct {
-	server:         ^Http_Server,
-	previous, next: ^Server_Connection,
-	stream:         socket.Tcp_Stream, // Borrowed once TLS takes ownership.
+	server:       ^Http_Server,
+	previous:     ^Server_Connection,
+	next:         ^Server_Connection,
+	stream:       socket.Tcp_Stream,
 	peer:         net.Socket_Address,
 	tls_stream:   ^tls.Tls_Stream,
-	tls_backing:  []u8,
 	is_tls:       bool,
 	headers_sent: bool,
 	upgraded:     bool,
@@ -137,7 +133,7 @@ Http_Server :: struct {
 	listening:    bool,
 	claimed:      Atomic(bool),
 	stopping:     Atomic(bool),
-	connections:  ^Server_Connection,
+	@(private) connections: ^Server_Connection,
 	active_connections: int,
 	total_requests:     u64,
 	isolated_faults:    u64,
@@ -189,18 +185,33 @@ fiber_tcp_write_all :: proc(
 }
 
 @(private)
-conn_read_some :: proc(conn: ^Server_Connection, buffer: []u8, timeout: temporal.Duration) -> (int, socket.Socket_Error) {
-	if conn.is_tls && conn.tls_stream != nil {
-		n, tls_err := tls.tls_read(conn.tls_stream, buffer)
-		if tls_err == .Closed do return 0, .Closed
-		if tls_err != .None do return 0, .Io_Error
-		return n
+tls_read_some :: proc(stream: ^tls.Tls_Stream, buffer: []u8, timeout: temporal.Duration) -> (int, socket.Socket_Error) {
+	if stream == nil do return 0, .Closed
+	tcp, uses_tcp := stream.transport.(socket.Tcp_Stream)
+	if uses_tcp && timeout > 0 {
+		error := socket.tcp_set_option_duration(tcp, .Receive_Timeout, timeout)
+		if error != .None do return 0, error
 	}
+	count, error := tls.tls_read(stream, buffer)
+	if error == .Closed do return 0, .Closed
+	if error != .None do return 0, .Io_Error
+	return count
+}
+
+@(private)
+conn_read_some :: proc(conn: ^Server_Connection, buffer: []u8, timeout: temporal.Duration) -> (int, socket.Socket_Error) {
+	if conn.is_tls do return tls_read_some(conn.tls_stream, buffer, timeout)
 	return fiber_tcp_read_some(conn.stream, buffer, timeout)
 }
 
 @(private)
-tls_write_all :: proc "contextless" (stream: ^tls.Tls_Stream, data: []u8) -> socket.Socket_Error {
+tls_write_all :: proc(stream: ^tls.Tls_Stream, data: []u8, timeout: temporal.Duration = 0) -> socket.Socket_Error {
+	if stream == nil do return .Closed
+	tcp, uses_tcp := stream.transport.(socket.Tcp_Stream)
+	if uses_tcp && timeout > 0 {
+		error := socket.tcp_set_option_duration(tcp, .Send_Timeout, timeout)
+		if error != .None do return error
+	}
 	written := 0
 
 	for written < len(data) {
@@ -214,9 +225,7 @@ tls_write_all :: proc "contextless" (stream: ^tls.Tls_Stream, data: []u8) -> soc
 
 @(private)
 conn_write_all :: proc(conn: ^Server_Connection, data: []u8, timeout: temporal.Duration) -> socket.Socket_Error {
-	if conn.is_tls && conn.tls_stream != nil {
-		return tls_write_all(conn.tls_stream, data)
-	}
+	if conn.is_tls do return tls_write_all(conn.tls_stream, data, timeout)
 	return fiber_tcp_write_all(conn.stream, data, timeout)
 }
 
@@ -398,21 +407,16 @@ server_upgrade_websocket :: proc(
 		stream     = conn.stream,
 		tls_stream = conn.tls_stream,
 		server_connection = conn,
-		is_tls    = conn.is_tls,
-		is_client = false,
-		open      = true,
+		is_tls     = conn.is_tls,
+		is_client  = false,
+		open       = true,
 		write_timeout = conn.server.options.write_timeout,
 	}, true
 }
 
 @(private)
 ws_read_raw :: proc(ws: ^WebSocket_Connection, buffer: []u8, timeout: temporal.Duration) -> (int, socket.Socket_Error) {
-	if ws.is_tls && ws.tls_stream != nil {
-		n, tls_err := tls.tls_read(ws.tls_stream, buffer)
-		if tls_err == .Closed do return 0, .Closed
-		if tls_err != .None do return 0, .Io_Error
-		return n
-	}
+	if ws.is_tls do return tls_read_some(ws.tls_stream, buffer, timeout)
 	if fiber.current_fiber() != nil {
 		return fiber_tcp_read_some(ws.stream, buffer, timeout)
 	}
@@ -421,9 +425,7 @@ ws_read_raw :: proc(ws: ^WebSocket_Connection, buffer: []u8, timeout: temporal.D
 
 @(private)
 ws_write_raw :: proc(ws: ^WebSocket_Connection, data: []u8) -> socket.Socket_Error {
-	if ws.is_tls && ws.tls_stream != nil {
-		return tls_write_all(ws.tls_stream, data)
-	}
+	if ws.is_tls do return tls_write_all(ws.tls_stream, data, ws.write_timeout)
 	if fiber.current_fiber() != nil {
 		return fiber_tcp_write_all(ws.stream, data, ws.write_timeout)
 	}
@@ -437,38 +439,62 @@ websocket_write_frame :: proc(ws: ^WebSocket_Connection, opcode: websocket.Opcod
 		fin      = true,
 		opcode   = opcode,
 		masked   = ws.is_client,
-		mask_key = ws.is_client ? [4]u8 {0x5A, 0xC3, 0x19, 0xE7}: [4]u8 {},
 		payload  = payload,
 	}
-	needed := websocket.websocket_encoded_len(len(payload), frame.masked)
-	stack_wire: [4096]u8
-	if needed <= len(stack_wire) {
-		wire, err := websocket.websocket_encode_frame(stack_wire[:], frame)
-		if err != .None do return false
-		return ws_write_raw(ws, wire) == .None
-	}
-	conn      := ws.server_connection
-	allocator := os.heap_allocator()
-	if conn != nil {
-		if len(conn.websocket_write_buffer) != 0 do return false
-		allocator = conn.server.allocator
-	}
-	heap_wire, alloc_err := memory.make_slice(u8, needed, allocator)
-	if alloc_err != .None do return false
-	// A suspended server write can lose its stack before the defer runs.
-	if conn != nil do conn.websocket_write_buffer = heap_wire
-	defer {
-		if conn != nil do conn.websocket_write_buffer = nil
-		memory.free_slice(heap_wire, allocator)
-	}
-	wire, err := websocket.websocket_encode_frame(heap_wire, frame)
-	if err != .None do return false
-	return ws_write_raw(ws, wire) == .None
+	if ws.is_client do crypto.rand_bytes(frame.mask_key[:])
+	return websocket_write_raw_frame(ws, frame)
 }
 
-// Reads the next non-Ping RFC 6455 frame into `payload_buffer` (automatically replies Pong to Ping).
+// Write a prepared frame. A client must supply a fresh unpredictable mask for every frame.
+// Large frames use the supplied allocator on the client and the server allocator on the server.
+websocket_write_raw_frame :: proc(ws: ^WebSocket_Connection, frame: websocket.Frame, allocator: Allocator = context.allocator) -> bool {
+	if ws == nil || !ws.open || frame.masked != ws.is_client do return false
+	needed := websocket.websocket_encoded_len(len(frame.payload), frame.masked)
+	stack_wire: [4096]u8
+	buffer := stack_wire[:]
+	conn := ws.server_connection
+	frame_allocator := allocator
+	if needed > len(stack_wire) {
+		if conn != nil {
+			if len(conn.websocket_write_buffer) != 0 do return false
+			frame_allocator = conn.server.allocator
+		}
+		buffer = memory.make_slice(u8, needed, frame_allocator) or { return false }
+		// A suspended write can lose its stack before the defer runs.
+		if conn != nil do conn.websocket_write_buffer = buffer
+	}
+	defer if needed > len(stack_wire) {
+		if conn != nil do conn.websocket_write_buffer = nil
+		memory.free_slice(buffer, frame_allocator)
+	}
+	wire := websocket.websocket_encode_frame(buffer, frame) or { return false }
+	sent := ws_write_raw(ws, wire) == .None
+	if !sent || frame.opcode == .Close do ws.open = false
+	return sent
+}
+
+// Read the next non-Ping frame. Reply to Ping and Close frames automatically.
 @(require_results)
 websocket_read_frame :: proc(
+	ws: ^WebSocket_Connection,
+	payload_buffer: []u8,
+	timeout: temporal.Duration = 30 * temporal.Second,
+) -> (frame: websocket.Frame, ok: bool) {
+	for {
+		received, valid := websocket_read_raw_frame(ws, payload_buffer, timeout)
+		if !valid do return {}, false
+		if received.opcode == .Ping {
+			if !websocket_write_frame(ws, .Pong, received.payload) do return {}, false
+			continue
+		}
+		if received.opcode == .Close do _ = websocket_write_frame(ws, .Close, received.payload)
+		return received, true
+	}
+}
+
+// Read one frame including control frames. The caller handles Ping and Close.
+@(require_results)
+websocket_read_raw_frame :: proc(
 	ws: ^WebSocket_Connection,
 	payload_buffer: []u8,
 	timeout: temporal.Duration = 30 * temporal.Second,
@@ -479,18 +505,15 @@ websocket_read_frame :: proc(
 		if ws.read_filled > 0 {
 			decoded, consumed, dec_err := websocket.websocket_decode_frame(ws.read_buffer[:ws.read_filled], payload_buffer)
 			if dec_err == .None {
+				if decoded.masked == ws.is_client {
+					ws.open = false
+					return {}, false
+				}
 				remaining := ws.read_filled - consumed
 				if remaining > 0 {
 					_ = memory.bytes_copy(ws.read_buffer[:remaining], ws.read_buffer[consumed:ws.read_filled])
 				}
 				ws.read_filled = remaining
-				if decoded.opcode == .Ping {
-					_ = websocket_write_frame(ws, .Pong, decoded.payload)
-					continue
-				}
-				if decoded.opcode == .Close {
-					ws.open = false
-				}
 				return decoded, true
 			}
 			if dec_err != .Incomplete {
@@ -513,10 +536,18 @@ websocket_read_frame :: proc(
 	return {}, false
 }
 
-// Thread-safe wakeup that aborts any blocked `websocket_read_frame` immediately.
+// Stop further reads and wake a reader blocked on TCP.
+// A custom transport must arrange its own wakeup.
 websocket_stop :: proc(ws: ^WebSocket_Connection) {
 	if ws == nil do return
 	ws.stopped.store(true, .Release)
+	if ws.is_tls {
+		if ws.tls_stream != nil {
+			tcp, uses_tcp := ws.tls_stream.transport.(socket.Tcp_Stream)
+			if uses_tcp do _ = socket.shutdown(tcp, .Both)
+		}
+		return
+	}
 	_ = socket.shutdown(ws.stream, .Both)
 }
 
@@ -559,6 +590,7 @@ server_init :: proc(
 	location := #caller_location,
 ) -> Server_Error {
 	if server == nil || handler == nil do return .Invalid_Argument
+	if options.tls != nil && options.tls.accept == nil do return .Invalid_Argument
 	server^ = {}
 	server.allocator    = allocator
 	server.location     = location
@@ -608,7 +640,7 @@ server_local_address :: proc(server: ^Http_Server) -> (net.Socket_Address, socke
 	return socket.tcp_local_address(server.listener)
 }
 
-// Wake the serving thread. It can still be using the listener until it returns.
+// Request shutdown from any thread. Wait for server_serve to return before releasing credentials.
 server_shutdown :: proc(server: ^Http_Server) {
 	if server == nil do return
 	server.stopping.store(true, .Release)
@@ -693,8 +725,10 @@ server_accept_fiber :: proc(user_data: rawptr) {
 		}
 		accepted += 1
 		if server.active_connections >= server.options.max_connections {
-			// A rejected socket has no connection owner. Do not suspend with it on this stack.
-			_, _ = socket.tcp_write_nonblocking(client, transmute([]u8) string("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 19\r\n\r\nService Unavailable"))
+			if server.options.tls == nil {
+				// The accept fiber cannot suspend with an untracked socket.
+				_, _ = socket.tcp_write_nonblocking(client, transmute([]u8) string("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 19\r\n\r\nService Unavailable"))
+			}
 			socket.tcp_close(&client)
 			continue
 		}
@@ -713,8 +747,8 @@ server_accept_fiber :: proc(user_data: rawptr) {
 			peer   = peer,
 			request_arena = memory.growing_arena_make(server.allocator),
 		}
-		if conn.next != nil { conn.next.previous = conn }
-		server.connections         = conn
+		if conn.next != nil do conn.next.previous = conn
+		server.connections = conn
 		server.active_connections += 1
 		if fiber.scheduler_spawn(&server.scheduler, server_connection_fiber, conn, server_connection_fault_handler, server.location) == nil {
 			server_connection_cleanup(conn)
@@ -726,22 +760,24 @@ server_accept_fiber :: proc(user_data: rawptr) {
 server_connection_cleanup :: proc(conn: ^Server_Connection) {
 	if conn == nil do return
 	server := conn.server
-	if conn.previous == nil { server.connections = conn.next } else { conn.previous.next = conn.next }
-	if conn.next != nil { conn.next.previous = conn.previous }
+	if conn.previous == nil {
+		server.connections = conn.next
+	} else {
+		conn.previous.next = conn.next
+	}
+	if conn.next != nil do conn.next.previous = conn.previous
 	server.active_connections -= 1
 	if conn.tls_stream != nil {
+		// During a failed handshake the connection still owns the socket.
+		if !conn.is_tls do conn.tls_stream.transport = nil
 		tls.tls_close(conn.tls_stream)
-	} else {
-		socket.tcp_close(&conn.stream)
+		memory.free_ptr(conn.tls_stream, server.allocator, server.location)
+		conn.tls_stream = nil
 	}
-	if len(conn.tls_backing) > 0 {
-		memory.free_slice(conn.tls_backing, server.allocator, server.location)
-	}
-	if len(conn.websocket_write_buffer) > 0 {
-		memory.free_slice(conn.websocket_write_buffer, server.allocator, server.location)
-	}
+	socket.tcp_close(&conn.stream)
+	if len(conn.websocket_write_buffer) > 0 do memory.free_slice(conn.websocket_write_buffer, server.allocator, server.location)
 	memory.destroy(&conn.request_arena, server.location)
-	memory.free(conn, server.allocator, server.location)
+	memory.free_ptr(conn, server.allocator, server.location)
 }
 
 // Runs on the scheduler stack whenever a connection fiber faults (panic, assert, bounds, SIGSEGV, SIGFPE, stack overflow).
@@ -752,13 +788,13 @@ server_connection_fault_handler :: proc(fault: fiber.Fiber_Fault, user_data: raw
 	server := conn.server
 	if server != nil {
 		server.isolated_faults += 1
-		if !conn.headers_sent && conn.stream.handle.open {
+		if !conn.headers_sent && (server.options.tls == nil || conn.is_tls) {
 			fallback := "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 21\r\n\r\nInternal Server Error"
-			_         = socket.tcp_set_nonblocking(conn.stream, false)
-			_         = socket.tcp_set_timeout(conn.stream, 1 * temporal.Second)
-			if conn.is_tls && conn.tls_stream != nil {
-				_ = tls_write_all(conn.tls_stream, transmute([]u8) fallback)
-			} else {
+			if conn.is_tls {
+				_ = tls_write_all(conn.tls_stream, transmute([]u8) fallback, temporal.Second)
+			} else if conn.stream.handle.open {
+				_ = socket.tcp_set_nonblocking(conn.stream, false)
+				_ = socket.tcp_set_timeout(conn.stream, temporal.Second)
 				_ = socket.tcp_write_all(conn.stream, transmute([]u8) fallback)
 			}
 		}
@@ -795,43 +831,27 @@ server_connection_fiber :: proc(user_data: rawptr) {
 	server := conn.server
 	opts   := &server.options
 
-	// Optional TLS 1.3 server handshake.
-	if opts.tls.enabled {
-		_ = socket.tcp_set_nonblocking(conn.stream, false)
-		_ = socket.tcp_set_timeout(conn.stream, opts.read_header_timeout)
-		backing, b_err := memory.make_slice(u8, size_of(tls.Tls_Stream), server.allocator, server.location)
-		if b_err != .None do return
-		conn.tls_backing = backing
-		entropy         := opts.tls.entropy
-		if !opts.tls.has_entropy {
-			crypto.rand_bytes(entropy[:])
-		}
-		defer crypto.wipe(entropy[:])
-		// Transfer ownership before the handshake so a failed handshake also closes through TLS.
-		tls_stream     := (^tls.Tls_Stream)(raw_data(backing))
-		tls_stream.tcp  = conn.stream
-		conn.tls_stream = tls_stream
-		if tls.tls_accept(tls_stream, conn.stream, opts.tls.server_seed, opts.tls.certificate_der, entropy) != .None {
-			return
-		}
+	if opts.tls != nil {
+		if opts.tls.accept == nil do return
+		if socket.tcp_set_nonblocking(conn.stream, false) != .None do return
+		if socket.tcp_set_timeout(conn.stream, opts.read_header_timeout) != .None do return
+		conn.tls_stream = memory.new(tls.Tls_Stream, server.allocator, server.location) or { return }
+		if opts.tls.accept(opts.tls.state, conn.tls_stream, conn.stream) != .None do return
+		if !tls.tls_connected(conn.tls_stream, .Server, conn.stream) do return
+		conn.stream = {}
 		conn.is_tls = true
 	}
 
-	// Header storage survives the per-request reset and is reclaimed even if the stack faults.
-	connection_memory := memory.allocator(&conn.request_arena)
-	raw_buf, raw_err  := memory.make_slice(u8, opts.max_header_bytes, connection_memory, server.location)
-	if raw_err != .None do return
-
-	header_slots, hdr_err := memory.make_slice(Header, opts.max_header_count, connection_memory, server.location)
-	if hdr_err != .None do return
-
+	// Keep the headers and any pipelined bytes across request arena resets.
+	req_alloc        := memory.allocator(&conn.request_arena)
+	raw_buf          := memory.make_slice(u8, opts.max_header_bytes, req_alloc, server.location) or { return }
+	header_slots     := memory.make_slice(Header, opts.max_header_count, req_alloc, server.location) or { return }
 	buffered         := 0
 	requests_on_conn := 0
 	arena_mark       := memory.growing_arena_mark(&conn.request_arena)
 
 	for !server.stopping.load(.Acquire) {
 		memory.growing_arena_reset(&conn.request_arena, arena_mark)
-		req_alloc        := memory.allocator(&conn.request_arena)
 		conn.headers_sent = false
 		conn.upgraded     = false
 

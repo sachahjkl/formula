@@ -1,0 +1,475 @@
+#+build linux, windows, darwin
+#module standard_tls_loopback
+
+#import "base:target"
+#import "std:crypto/aes"
+#import "std:crypto/ed25519"
+#import "std:encoding/base"
+#import "std:format"
+#import "std:memory"
+#import "std:net/address"
+#import "std:net/http"
+#import "std:net/socket"
+#import "std:net/tls"
+#import "std:net/tls/openssl"
+#import "std:os"
+#import "std:services/clock"
+#import "std:services/crypto"
+#import "std:services/network"
+#import "std:services/random"
+#import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+#import "std:threads/fiber"
+
+HOSTED :: target.OS != .Linux || #config(THREADS_PTHREAD, false)
+
+@(test)
+reject_plaintext_at_record_header :: proc(test: ^testing.T) {
+	request := transmute([]u8) string("GET /")
+	for count in 0..<tls.RECORD_HEADER_SIZE {
+		_, partial := tls.record_peek_length(request[:count])
+		testing.expect_value(test, partial, tls.Tls_Error.Incomplete)
+	}
+	_, invalid := tls.record_peek_length(request)
+	testing.expect_value(test, invalid, tls.Tls_Error.Invalid_Record)
+	header := [5]u8 {u8(tls.Content_Type.Handshake), 3, 1, 0, 7}
+	total, incomplete := tls.record_peek_length(header[:])
+	testing.expect(test, incomplete == .Incomplete && total == 12)
+}
+
+stop_during_handshake :: proc(state: rawptr, _: ^tls.Tls_Stream, _: socket.Tcp_Stream) -> tls.Tls_Error {
+	http.server_shutdown((^http.Http_Server)(state))
+	fiber.fiber_yield()
+	return .Handshake_Failure
+}
+
+@(test)
+shutdown_closes_pending_tls_connections :: proc(test: ^testing.T) {
+	server: http.Http_Server
+	config := http.Server_Tls_Config {accept = stop_during_handshake, state = &server}
+	options := http.Server_Options {listen_address = {address = address.IP4_LOOPBACK}, tls = &config, max_connections = 1}
+	if !testing.expect_value(test, http.server_init(&server, options, echo), http.Server_Error.None) do return
+	defer http.server_destroy(&server)
+	if !testing.expect_value(test, http.server_listen(&server), http.Server_Error.None) do return
+	bound, failure := http.server_local_address(&server)
+	if !testing.expect_value(test, failure, socket.Socket_Error.None) do return
+	// Queue both peers before the accept fiber runs. The second exceeds the connection cap.
+	first, first_error := socket.tcp_connect(bound)
+	if !testing.expect_value(test, first_error, socket.Socket_Error.None) do return
+	defer socket.tcp_close(&first)
+	second, second_error := socket.tcp_connect(bound)
+	if !testing.expect_value(test, second_error, socket.Socket_Error.None) do return
+	defer socket.tcp_close(&second)
+	if !testing.expect_value(test, http.server_serve(&server), http.Server_Error.None) do return
+	if !testing.expect_value(test, server.active_connections, 0) do return
+	peers := [2]socket.Tcp_Stream {first, second}
+	for peer in peers {
+		if !testing.expect_value(test, socket.tcp_set_timeout(peer, temporal.Second), socket.Socket_Error.None) do return
+		data: [1]u8
+		count, read_error := socket.tcp_read(peer, data[:])
+		testing.expect(test, count == 0 && read_error == .Closed)
+	}
+}
+
+serve :: proc "contextless" (state: rawptr) {
+	push_context () {
+		push_context (allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
+			_ = http.server_serve((^http.Http_Server)(state))
+			os.temp_allocator_destroy_thread()
+		}
+	}
+}
+
+echo :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, state: rawptr) {
+	if request.path == "/fault" do panic("Failure in a TLS handler")
+	if request.path == "/sealed" && request.method == .Post {
+		_ = http.response_write(response, request.body)
+		return
+	}
+	if request.path == "/redirect" || request.path == "/wrong-name" || request.path == "/destination" {
+		bound := http.server_local_address((^http.Http_Server)(state)) or { return }
+		if request.path == "/destination" {
+			host, _ := http.header_get(request.headers, "Host")
+			marker, _ := http.header_get(request.headers, "X-Marker")
+			_, cookie := http.header_get(request.headers, "Cookie")
+			_, authorization := http.header_get(request.headers, "Authorization")
+			_, proxy := http.header_get(request.headers, "Proxy-Authorization")
+			if cookie || authorization || proxy || marker != "sent" || host != format.temp("localhost:{}", bound.port) {
+				_ = http.response_write_text(response, .Bad_Request, "headers")
+				return
+			}
+			_ = http.response_write_text(response, .Ok, "redirected")
+			return
+		}
+		host := "localhost" if request.path == "/redirect" else "127.0.0.1"
+		_ = http.response_set_header(response, "Location", format.temp("//{}:{}/destination", host, bound.port))
+		_ = http.response_write_text(response, .Found, "redirect")
+		return
+	}
+	if request.path == "/stop" {
+		if !http.response_begin_stream(response, .Ok, "text/plain") do return
+		if !http.response_end_stream(response) do return
+		http.server_shutdown((^http.Http_Server)(state))
+		fiber.fiber_yield()
+		return
+	}
+	if request.path != "/echo" {
+		_ = http.response_write_text(response, .Ok, "secure")
+		return
+	}
+	connection, upgraded := http.server_upgrade_websocket(request, response)
+	if !upgraded do return
+	defer http.websocket_connection_destroy(&connection)
+	payload: [4096]u8
+	frame, received := http.websocket_read_frame(&connection, payload[:], 3 * temporal.Second)
+	if !received || !frame.masked || frame.opcode != .Text do return
+	if !http.websocket_write_frame(&connection, .Text, frame.payload) do return
+	frame, received = http.websocket_read_frame(&connection, payload[:], 3 * temporal.Second)
+	if !received || !frame.masked || frame.opcode != .Binary do return
+	// A handler can switch to a small scratch arena between frames.
+	scratch: [16]u8
+	arena := memory.arena_make(scratch[:])
+	push_context (allocator = memory.fixed_arena_allocator(&arena)) {
+		if !http.websocket_write_frame(&connection, .Binary, frame.payload) do return
+	}
+	_, _ = http.websocket_read_frame(&connection, payload[:], 3 * temporal.Second)
+}
+
+Closing_Server :: struct {
+	listener: socket.Tcp_Listener,
+	credentials: ^network.Native_Credentials,
+	notify: bool,
+	sent: bool,
+	negotiated_http: bool,
+}
+
+accept_loopback :: proc(server: ^Closing_Server, stream: ^tls.Tls_Stream) -> bool {
+	source: random.System_Secure_Random
+	// Other local clients can contact this listener. Bound the number of rejected connections.
+	for _ in 0..<8 {
+		ready, failure := socket.poll_readable(server.listener, 3 * temporal.Second)
+		if !ready || failure != .None do return false
+		tcp, _, accept_error := socket.tcp_accept(server.listener)
+		if accept_error != .None do return false
+		entropy: [64]u8
+		filled, entropy_error := random.secure_bytes(&source, entropy[:])
+		if entropy_error != .None || filled != len(entropy) || socket.tcp_set_timeout(tcp, 3 * temporal.Second) != .None {
+			socket.tcp_close(&tcp)
+			return false
+		}
+		error := tls.tls_accept(stream, tcp, server.credentials.seed, server.credentials.certificate, entropy, alpn = "http/1.1")
+		if error == .None do return true
+		socket.tcp_close(&tcp)
+		if error != .Invalid_Record do return false
+	}
+	return false
+}
+
+serve_until_close :: proc "contextless" (state: rawptr) {
+	push_context () {
+		server := (^Closing_Server)(state)
+		stream: tls.Tls_Stream
+		if !accept_loopback(server, &stream) do return
+		defer tls.tls_close(&stream)
+		server.negotiated_http = transmute(string) stream.server.negotiated_alpn[:stream.server.negotiated_alpn_length] == "http/1.1"
+		request: [1024]u8
+		count, received := tls.tls_read(&stream, request[:])
+		if received != .None || count <= 0 do return
+		body := transmute([]u8) string("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nready")
+		written, result := tls.tls_write(&stream, body)
+		server.sent = result == .None && written == len(body)
+		// Simulate a transport that ends before the native server can send close_notify.
+		if !server.notify do stream.open = false
+	}
+}
+
+check_close_delimited_body :: proc(test: ^testing.T, credentials: ^network.Native_Credentials, roots: ^tls.Trust_Store, backend: http.Client_Tls = nil) {
+	listener, failure := socket.tcp_listen(address.socket_address(address.IP4_LOOPBACK, 0))
+	if !testing.expect_value(test, failure, socket.Socket_Error.None) do return
+	defer socket.listener_close(&listener)
+	endpoint, error := socket.tcp_local_address(listener)
+	if !testing.expect_value(test, error, socket.Socket_Error.None) do return
+	url := format.temp("https://localhost:{}/", endpoint.port)
+	for notify in [true, false] {
+		if backend != nil && !notify do break
+		// A local HTTP request can reach the listener before the next TLS client.
+		plain, connected := socket.tcp_connect(endpoint)
+		if !testing.expect_value(test, connected, socket.Socket_Error.None) do return
+		defer socket.tcp_close(&plain)
+		if !testing.expect_value(test, socket.tcp_set_timeout(plain, temporal.Second), socket.Socket_Error.None) do return
+		if !testing.expect_value(test, socket.tcp_write_all(plain, transmute([]u8) string("GET /")), socket.Socket_Error.None) do return
+		server := Closing_Server {listener = listener, credentials = credentials, notify = notify}
+		worker, started := threads.thread_spawn(serve_until_close, &server)
+		if !testing.expect(test, started) do return
+		response: http.Client_Response
+		status: http.Client_Error
+		if backend == nil {
+			response, status = network.https_get(url, roots)
+		} else {
+			response, status = http.http_request(.Get, url, options = {tls_backend = backend, timeout_milliseconds = 3000})
+		}
+		defer http.response_destroy(&response)
+		if !testing.expectf(test, threads.thread_join(&worker) && server.sent,
+			"Cannot deliver the close-delimited response (notify {}, client result {})", notify, status) do return
+		data: [1]u8
+		count, read_error := socket.tcp_read(plain, data[:])
+		testing.expect(test, count == 0 && read_error == .Closed)
+		testing.expectf(test, server.negotiated_http, "The native server did not negotiate http/1.1")
+		if notify {
+			testing.expect_value(test, status, http.Client_Error.None)
+			testing.expect(test, string(response.body) == "ready")
+		} else {
+			testing.expect_value(test, status, http.Client_Error.Transport_Error)
+			testing.expect_value(test, len(response.body), 0)
+		}
+	}
+}
+
+check_client :: proc(test: ^testing.T, port: u16, roots: ^tls.Trust_Store, label: string) {
+	url := format.temp("https://localhost:{}/", port)
+	response, result := network.https_get(url, roots)
+	defer http.response_destroy(&response)
+	if !testing.expectf(test, result == .None, "{} HTTPS: {}", label, result) do return
+	testing.expect(test, response.status == .Ok && string(response.body) == "secure")
+
+	wrong_name := format.temp("https://127.0.0.1:{}/", port)
+	mismatch, rejected := network.https_get(wrong_name, roots)
+	defer http.response_destroy(&mismatch)
+	testing.expect_value(test, rejected, http.Client_Error.Tls_Handshake_Failed)
+	untrusted := tls.trust_store_init()
+	defer tls.trust_store_destroy(&untrusted)
+	unverified, unknown := network.https_get(url, &untrusted)
+	defer http.response_destroy(&unverified)
+	testing.expect_value(test, unknown, http.Client_Error.Tls_Handshake_Failed)
+
+	websocket_url := format.temp("wss://localhost:{}/echo", port)
+	connection, failure := network.wss_connect(websocket_url, roots = roots)
+	if !testing.expectf(test, failure == .None, "{} WSS: {}", label, failure) do return
+	defer network.wss_close(&connection)
+	if !testing.expect(test, network.wss_write(&connection, .Text, transmute([]u8) "ping")) do return
+	payload: [4096]u8
+	frame, received := network.wss_read(&connection, payload[:], 3 * temporal.Second)
+	testing.expect(test, received && frame.opcode == .Text && string(frame.payload) == "ping")
+
+	// The encoded frame needs a temporary allocation. The caller has changed its context.
+	scratch: [16]u8
+	arena := memory.arena_make(scratch[:])
+	message := [4096]u8 {0 = 5, 4095 = 255}
+	sent := false
+	push_context (allocator = memory.fixed_arena_allocator(&arena)) {
+		sent = network.wss_write(&connection, .Binary, message[:])
+	}
+	if !testing.expect(test, sent, "Cannot send a large frame with the WebSocket allocator") do return
+	frame, received = network.wss_read(&connection, payload[:], 3 * temporal.Second)
+	testing.expect(test, received && frame.opcode == .Binary && len(frame.payload) == len(message) && payload == message)
+}
+
+check_application_crypto :: proc(test: ^testing.T, port: u16, roots: ^tls.Trust_Store) {
+	path, configured := os.lookup_env("FORMULA_AWS_LC_LIBRARY", context.temp_allocator)
+	if !configured do return
+	provider: crypto.Aws_Lc_Provider
+	if !testing.expect_value(test, crypto.load_aws_lc(&provider, path), crypto.Error.None) do return
+	defer testing.expect_value(test, crypto.close_aws_lc(&provider), crypto.Error.None)
+	#provide {crypto.Crypto = &provider} {
+		key: aes.Key_256
+		if !testing.expect(test, random.secure_fill(key[:])) do return
+		message := [5]u8 {1, 0, 3, 0, 5}
+		ciphertext, plaintext: [5]u8
+		nonce, tag, status := crypto.encrypt(ciphertext[:], key, nil, message[:])
+		if !testing.expect_value(test, status, crypto.Error.None) do return
+		url := format.temp("https://localhost:{}/sealed", port)
+		response, failure := network.https_request(.Post, url, ciphertext[:], roots = roots)
+		defer http.response_destroy(&response)
+		if !testing.expect_value(test, failure, http.Client_Error.None) do return
+		if !testing.expect_value(test, response.status, http.Status.Ok) do return
+		opened := crypto.decrypt(plaintext[:], key, nonce, nil, response.body, tag)
+		testing.expect(test, opened == .None && plaintext == message)
+	}
+}
+
+check_redirects :: proc(test: ^testing.T, port: u16, backend: http.Client_Tls, roots: ^tls.Trust_Store) {
+	headers := http.Header.[
+		{"Host", "original.invalid"}, {"Authorization", "test"}, {"cookie", "name=value"},
+		{"Proxy-Authorization", "test"}, {"X-Marker", "sent"},
+	]
+	options := http.Client_Options {
+		headers = headers[:], tls_backend = backend, tls_trust_store = roots,
+		tls_server_name = "localhost", timeout_milliseconds = 3000,
+	}
+	from_ip := format.temp("https://127.0.0.1:{}/redirect", port)
+	response, result := http.http_request_follow(.Get, from_ip, options = options)
+	defer http.response_destroy(&response)
+	testing.expect_value(test, result, http.Client_Error.None)
+	testing.expect(test, response.status == .Ok && string(response.body) == "redirected")
+	// The override is valid for the first host only. The IP has no certificate.
+	from_name := format.temp("https://localhost:{}/wrong-name", port)
+	rejected, status := http.http_request_follow(.Get, from_name, options = options)
+	defer http.response_destroy(&rejected)
+	testing.expect_value(test, status, http.Client_Error.Tls_Handshake_Failed)
+}
+
+check_broken_transport :: proc(test: ^testing.T, endpoint: address.Socket_Address, shared: ^openssl.Context) {
+	for write in [true, false] {
+		tcp, connected := socket.tcp_connect(endpoint)
+		if !testing.expect_value(test, connected, socket.Socket_Error.None) do return
+		stream: tls.Tls_Stream
+		if socket.tcp_set_timeout(tcp, 3 * temporal.Second) != .None ||
+			openssl.connect_with_context(shared, &stream, tcp, "localhost") != .None {
+			socket.tcp_close(&tcp)
+			testing.expect(test, false, "Cannot start the OpenSSL connection")
+			return
+		}
+		defer tls.tls_close(&stream)
+		// A connection can lose its write side before either a write or close_notify.
+		if !testing.expect_value(test, socket.shutdown(tcp, .Send), socket.Socket_Error.None) do return
+		if write {
+			count, error := tls.tls_write(&stream, transmute([]u8) string("request"))
+			testing.expect_value(test, count, 0)
+			testing.expect_value(test, error, tls.Tls_Error.Transport_Error)
+			testing.expect(test, !stream.open)
+		}
+	}
+}
+
+check_server :: proc(test: ^testing.T, config: ^http.Server_Tls_Config, roots: ^tls.Trust_Store, name: string) {
+	tracker := memory.tracking_allocator_make(context.allocator, context.allocator)
+	defer memory.tracking_allocator_destroy(&tracker)
+	defer {
+		testing.expect_value(test, tracker.live_count, 0)
+		testing.expect_value(test, tracker.bad_free_count, 0)
+	}
+	server: http.Http_Server
+	options := http.Server_Options {
+		listen_address = {address = address.IP4_LOOPBACK},
+		tls = config,
+		max_connections = 8,
+		read_header_timeout = 3 * temporal.Second,
+		write_timeout = 3 * temporal.Second,
+		idle_timeout = 3 * temporal.Second,
+	}
+	initialized := http.server_init(&server, options, echo, &server, memory.tracking_allocator(&tracker))
+	if !testing.expect_value(test, initialized, http.Server_Error.None) do return
+	defer http.server_destroy(&server)
+	if !testing.expect_value(test, http.server_listen(&server), http.Server_Error.None) do return
+	bound, failure := http.server_local_address(&server)
+	if !testing.expect(test, failure == .None && bound.port != 0) do return
+	worker, started := threads.thread_spawn(serve, &server)
+	if !testing.expect(test, started) do return
+	defer {
+		http.server_shutdown(&server)
+		_ = threads.thread_join(&worker)
+		testing.expect_value(test, server.isolated_faults, u64(1))
+		testing.expect_value(test, server.active_connections, 0)
+	}
+
+	check_redirects(test, bound.port, http.Native_Tls{}, roots)
+	system: network.System_Network
+	source: random.System_Secure_Random
+	#provide {network.Resolver = &system, network.Dialer = &system, random.Secure_Random = &source} {
+		client: network.Native_Client
+		time: clock.System_Clock
+		#provide {network.Tls_Client = &client, clock.Clock = &time} {
+			url := format.temp("https://localhost:{}/fault", bound.port)
+			response, failure := network.https_get(url, roots)
+			defer http.response_destroy(&response)
+			testing.expect_value(test, failure, http.Client_Error.None)
+			testing.expect_value(test, response.status, http.Status.Internal_Server_Error)
+			check_client(test, bound.port, roots, format.temp("Formula to {}", name))
+		}
+		#if HOSTED {
+			if openssl.available() {
+				shared, loaded := openssl.context_init(trust_store = roots, alpn = "h2")
+				if !testing.expect_value(test, loaded, tls.Tls_Error.None) do return
+				defer openssl.context_destroy(&shared)
+				check_redirects(test, bound.port, openssl.backend_with_context(&shared), nil)
+				check_broken_transport(test, bound, &shared)
+				openssl_client: network.OpenSSL_Client
+				#provide {network.Tls_Client = &openssl_client} {
+					check_client(test, bound.port, roots, format.temp("OpenSSL to {}", name))
+					check_application_crypto(test, bound.port, roots)
+				}
+			}
+		}
+		// Stop inside a live handler so the scheduler cannot return to its cleanup.
+		#provide {network.Tls_Client = &client, clock.Clock = &time} {
+			url := format.temp("https://localhost:{}/stop", bound.port)
+			response, failure := network.https_get(url, roots)
+			defer http.response_destroy(&response)
+			testing.expect_value(test, failure, http.Client_Error.None)
+			testing.expect_value(test, response.status, http.Status.Ok)
+		}
+	}
+}
+
+write_pem :: proc(path, label: string, der: []u8) -> bool {
+	buffer: [2048]u8
+	encoded := base.base64_encode_into(buffer[:], der) or { return false }
+	pem := format.temp("-----BEGIN {}-----\n{}\n-----END {}-----\n", label, string(encoded), label)
+	return os.write_entire_file(path, transmute([]u8) pem) == .None
+}
+
+@(test)
+verified_https_and_websocket :: proc(test: ^testing.T) {
+	seed: ed25519.Seed
+	for index in 0..<len(seed) do seed[index] = u8(index + 1)
+	buffer: [1024]u8
+	certificate, generated := tls.x509_make_self_signed_ed25519(buffer[:], seed, "localhost", "localhost", "200101000000Z", "491231235959Z")
+	if !testing.expect_value(test, generated, tls.Tls_Error.None) do return
+	roots := tls.trust_store_init()
+	defer tls.trust_store_destroy(&roots)
+	if !testing.expect_value(test, tls.trust_store_add_der(&roots, certificate), tls.Tls_Error.None) do return
+
+	credentials := network.Native_Credentials {seed = seed, certificate = certificate}
+	config := network.server_tls(network.Native_Server, &credentials)
+	check_server(test, &config, &roots, "Formula")
+	system: network.System_Network
+	source: random.System_Secure_Random
+	client: network.Native_Client
+	time: clock.System_Clock
+	#provide {network.Resolver = &system, network.Dialer = &system, network.Tls_Client = &client, random.Secure_Random = &source, clock.Clock = &time} {
+		check_close_delimited_body(test, &credentials, &roots)
+	}
+	#if HOSTED {
+		available := openssl.available()
+		if _, required := os.lookup_env("FORMULA_REQUIRE_OPENSSL", context.temp_allocator); required {
+			testing.expectf(test, available, "The TLS loopback test requires OpenSSL")
+		}
+		if available {
+			hosted: network.OpenSSL_Client
+			#provide {network.Resolver = &system, network.Dialer = &system, network.Tls_Client = &hosted} {
+				check_close_delimited_body(test, &credentials, &roots)
+				shared, loaded := openssl.context_init(trust_store = &roots, alpn = "h2")
+				if !testing.expect_value(test, loaded, tls.Tls_Error.None) do return
+				defer openssl.context_destroy(&shared)
+				check_close_delimited_body(test, &credentials, nil, openssl.backend_with_context(&shared))
+			}
+			check_openssl_server(test, &roots, seed, certificate)
+		}
+	}
+}
+
+check_openssl_server :: proc(test: ^testing.T, roots: ^tls.Trust_Store, seed: ed25519.Seed, certificate: []u8) {
+	directory, created := os.make_directory_temp("", "formula-tls-*")
+	if !testing.expect_value(test, created, os.Error.None) do return
+	defer memory.free(directory)
+	defer _ = os.remove_all(directory)
+	chain := format.temp("{}/chain.pem", directory)
+	key := format.temp("{}/key.pem", directory)
+	if !testing.expect(test, write_pem(chain, "CERTIFICATE", certificate)) do return
+	// RFC 8410: the PKCS #8 structure wraps the same test seed as the native server.
+	private_key := [48]u8 {0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20}
+	_ = memory.bytes_copy(private_key[16:], seed[:])
+	if !testing.expect(test, write_pem(key, "PRIVATE KEY", private_key[:])) do return
+	server_context, loaded := openssl.server_context_init(chain, key)
+	if !testing.expect_value(test, loaded, tls.Tls_Error.None) do return
+	defer openssl.server_context_destroy(&server_context)
+	config := network.server_tls(network.OpenSSL_Server, &server_context)
+	check_server(test, &config, roots, "OpenSSL")
+
+	private_key[16] = 0
+	if !testing.expect(test, write_pem(key, "PRIVATE KEY", private_key[:])) do return
+	invalid, mismatch := openssl.server_context_init(chain, key)
+	defer openssl.server_context_destroy(&invalid)
+	testing.expect_value(test, mismatch, tls.Tls_Error.Bad_Certificate)
+}

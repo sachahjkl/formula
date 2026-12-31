@@ -1,0 +1,120 @@
+#module network
+
+#import "std:crypto"
+#import "std:crypto/ed25519"
+#import "std:net/http"
+#import "std:net/socket"
+#import "std:net/tls"
+#import "std:net/tls/openssl"
+#import "std:services/clock"
+#import "std:services/random"
+#import "std:temporal"
+
+// Verify the server name and chain before transferring the transport to the stream.
+// The caller keeps the transport on failure. A nil trust store selects the provider's default roots.
+// On macOS, the Formula client requires explicit roots. OpenSSL uses its configured CA locations.
+Tls_Client :: interface {
+	connect_tls :: proc(stream: ^tls.Tls_Stream, transport: tls.Transport, host, alpn: string, roots: ^tls.Trust_Store, allocator: Allocator) -> tls.Tls_Error
+}
+
+// Authenticate the server to a peer on one accepted transport.
+// Only a successful handshake transfers the transport to the stream.
+Tls_Server :: interface {
+	accept_tls :: proc(stream: ^tls.Tls_Stream, transport: tls.Transport, credentials: Server_Credentials) -> tls.Tls_Error
+}
+
+// OpenSSL owns the handshake and the random source. Each stream owns its session.
+OpenSSL_Client :: struct {}
+
+// Use a preloaded OpenSSL server context for the handshake.
+OpenSSL_Server :: struct {}
+
+// Use a Formula TLS handshake with fresh entropy from Secure_Random.
+Native_Server :: struct {}
+
+// The Formula client reads Clock and Secure_Random on each connection.
+Native_Client :: struct {
+	cipher_suite: tls.Cipher_Suite = .Tls_Aes_128_Gcm_Sha256,
+}
+
+// Supply an Ed25519 seed and its matching DER certificate for the Formula server.
+Native_Credentials :: struct {
+	seed: ed25519.Seed,
+	certificate: []u8,
+}
+
+// Keep the credentials alive until every session closes.
+Server_Credentials :: union {
+	^openssl.Server_Context,
+	^Native_Credentials,
+}
+
+// Select the complete client handshake for the bound provider.
+connect_tls :: proc { connect_openssl, connect_native }
+
+// Use a new verified OpenSSL session with the selected roots.
+connect_openssl :: proc(
+	_: ^OpenSSL_Client, stream: ^tls.Tls_Stream, transport: tls.Transport,
+	host, alpn: string, roots: ^tls.Trust_Store, allocator: Allocator,
+) -> tls.Tls_Error {
+	tcp, valid := transport.(socket.Tcp_Stream)
+	if !valid do return .Invalid_Argument
+	push_context (allocator = allocator) {
+		return openssl.connect(stream, tcp, host, alpn, true, true, roots)
+	}
+}
+
+// Verify the peer with the Formula protocol implementation.
+connect_native :: proc(
+	client: ^Native_Client, stream: ^tls.Tls_Stream, transport: tls.Transport,
+	host, alpn: string, roots: ^tls.Trust_Store, allocator: Allocator,
+) -> tls.Tls_Error #requires(clock.Clock, random.Secure_Random) {
+	now_unix, _ := temporal.instant_to_unix_seconds(clock.Clock.now())
+	if now_unix <= 0 do return .Handshake_Failure
+	entropy: [64]u8
+	defer crypto.wipe(entropy[:])
+	if !random.secure_fill(entropy[:]) do return .Handshake_Failure
+	return tls.tls_connect_verified_with_entropy(stream, transport, host, entropy, roots, now_unix, alpn, client.cipher_suite, allocator)
+}
+
+// Select the complete server handshake for the bound provider.
+accept_tls :: proc { accept_openssl, accept_native }
+
+// Accept with the loaded OpenSSL server credentials.
+accept_openssl :: proc(_: ^OpenSSL_Server, stream: ^tls.Tls_Stream, transport: tls.Transport, credentials: Server_Credentials) -> tls.Tls_Error {
+	tcp, uses_tcp := transport.(socket.Tcp_Stream)
+	if !uses_tcp do return .Invalid_Argument
+	server, valid := credentials.(^openssl.Server_Context)
+	if !valid do return .Invalid_Argument
+	return openssl.accept_with_context(server, stream, tcp)
+}
+
+// Authenticate the server with the supplied Ed25519 credential.
+accept_native :: proc(_: ^Native_Server, stream: ^tls.Tls_Stream, transport: tls.Transport, credentials: Server_Credentials) -> tls.Tls_Error #requires(random.Secure_Random) {
+	server, valid := credentials.(^Native_Credentials)
+	if !valid || server == nil do return .Invalid_Argument
+	entropy: [64]u8
+	defer crypto.wipe(entropy[:])
+	if !random.secure_fill(entropy[:]) do return .Handshake_Failure
+	return tls.tls_accept(stream, transport, server.seed, server.certificate, entropy)
+}
+
+// Bind a fresh provider in each HTTP connection fiber. Keep the credentials at a
+// stable address until server_serve returns. Native handshakes use system entropy.
+server_tls :: proc($Provider: typeid, credentials: ^$Identity) -> http.Server_Tls_Config {
+	accept :: proc(state: rawptr, stream: ^tls.Tls_Stream, tcp: socket.Tcp_Stream) -> tls.Tls_Error {
+		if state == nil do return .Invalid_Argument
+		server: Provider
+		#if Provider == OpenSSL_Server {
+			#provide { Tls_Server = &server } {
+				return Tls_Server.accept_tls(stream, tcp, (^Identity)(state))
+			}
+		} else {
+			source: random.System_Secure_Random
+			#provide { Tls_Server = &server, random.Secure_Random = &source } {
+				return Tls_Server.accept_tls(stream, tcp, (^Identity)(state))
+			}
+		}
+	}
+	return {accept = accept, state = credentials}
+}

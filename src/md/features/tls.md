@@ -29,11 +29,32 @@ A Formula program must connect to public HTTPS servers (Let's Encrypt, GitHub, C
    - `Trust_Store` holds allocator-backed parsed root certificates loaded from DER or PEM bundles (`std:encoding/base`). Unparseable or exotic legacy root entries inside system bundles are skipped so one unsupported CA does not block loading the rest.
    - Linux (`trust_store_linux.fm`): probes `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, standard distro bundles (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/ssl/cert.pem`), and falls back to `SSL_CERT_DIR` / `/etc/ssl/certs`.
    - Windows (`trust_store_windows.fm`): dynamically loads `crypt32.dll` via `std:sys/dynlib` and enumerates the `"ROOT"` system store (`CertOpenSystemStoreA`, `CertEnumCertificatesInStore`, `CertFreeCertificateContext`, `CertCloseStore`), reading raw DER certificates directly. Dynamic loading avoids adding a static import requirement on `crypt32.dll`.
-   - Other (`trust_store_other.fm`): returns `.Unsupported_Platform`; freestanding callers pass explicit PEM or DER roots.
-4. **Socket transport & opt-in OpenSSL backend (`transport.fm`, `openssl_{linux,windows,other}.fm`)**:
-   - `Tls_Stream` overlaps `Client_State`, `Server_State`, and `external_storage` via `#raw_union`, decrypts application records in-place inside `rx_wire`, and chunks outgoing writes in 4 KiB records (`size_of(Tls_Stream) == 28760 B`, down from ~125 KiB).
-   - `std:net/tls/openssl` provides a reusable `openssl.Context` (`context_init`, `context_destroy`, `backend_with_context`) that loads `libssl` and OS CA roots once and shares one `SSL_CTX` across connections via `tls.External_Backend.user_data`.
-   - `tls_connect` and `tls_connect_verified` accept an optional `trust_store: ^Trust_Store` and `backend: Tls_Backend`, automatically supplying the current Unix timestamp from `std:temporal`.
+   - Other (`trust_store_other.fm`): returns `.Unsupported_Platform`. The Formula client needs explicit PEM or DER roots on macOS and freestanding targets.
+4. **Record transport and OpenSSL backend (`transport.fm`, `openssl/`)**:
+   - `Tls_Stream` overlaps `Client_State`, `Server_State`, and `external_storage` via `#raw_union`, decrypts application records in-place inside `rx_wire`, and chunks outgoing writes in 4 KiB records.
+   - `std:net/tls/openssl` provides a reusable `openssl.Context` (`context_init`, `context_destroy`, `backend_with_context`) that loads `libssl` and trust roots once and shares one `SSL_CTX` across connections via `tls.External_Backend.user_data`. On macOS and Linux, OpenSSL selects its default CA locations when the caller supplies no roots.
+   - `tls_connect_verified` checks the clock, chain and host. A nil store loads system roots on Linux and Windows. An empty store trusts no peer.
+   - [Typed TLS services](security_services.md) select a complete handshake. Only a successful handshake transfers the socket. OpenSSL server sessions borrow a context that owns the credentials and libraries.
+   - Store one tagged transport in each session. The Formula record layer uses TCP
+     or `io.Read_Writer` for encrypted bytes. I/O callbacks use the caller's context.
+     The freestanding protocol state machines keep their contextless API.
+   - The native transport API returns `.Invalid_Argument` for ALPN names longer
+     than 64 bytes before starting a handshake. The client and server states
+     each have 64 bytes for the name. Truncation changes the protocol identifier.
+   - Check the record type before waiting for a payload. A local HTTP client
+     can contact a TLS listener. Reading the length from the last two bytes of
+     `GET /` gives a spurious payload length of 8,239 bytes.
+   - Only an authenticated `close_notify` ends a live stream cleanly. If the
+     transport ends first, an HTTP body delimited by close can be incomplete.
+     Stop I/O on the first failure. The session still owns the transport until
+     `tls_close` releases it.
+
+## ClientHello size
+
+OpenSSL 3.5 sends a ClientHello larger than 1 KiB with its default groups.
+Use the full 4 KiB server reassembly buffer without a second copy.
+The ClientHello ends at a record boundary before the key change (RFC 8446, section 5.1).
+Read its fields, update the transcript and copy its session ID before reusing the buffer for the server certificate.
 
 ## Client version policy
 
@@ -50,6 +71,11 @@ trust policy, not part of the certificate DER. Compare the leaf's
 notBefore time with the cutoff even when an intermediate issued the
 leaf. A path through another accepted root remains eligible.
 
+OpenSSL cannot import this policy through the DER API. Omit roots with
+a cutoff when importing a Formula store. If no eligible root remains,
+fail context creation. Never substitute the system store. A reusable
+client context fixes its roots at creation. Reject a second store on a request.
+
 ## Mozilla trust input
 
 Read an explicit NSS certdata file, without consulting the host.
@@ -64,6 +90,6 @@ cannot anchor a verified path. For example, NSS includes a P-521 root.
 
 ## Refused Alternatives
 
-- **Linking OpenSSL statically or requiring it by default in `std:net/tls`**: breaks freestanding / Modus / zero-dependency guarantees. Keeping `.Native` as the default and isolating `.OpenSSL` behind `std:sys/dynlib` in platform-suffixed files preserves zero C link dependencies while giving callers an audited system option when desired.
+- **A default engine or automatic retry**: the caller must know which implementation verifies the peer. Keep OpenSSL optional and load it with `std:sys/dynlib`. Select Formula explicitly for independent targets.
 - **Keeping a fixed 8-entry SAN array as the sole match source**: public CDN certificates (Cloudflare, Fastly, GitHub) routinely carry dozens of SANs; scanning `san_ext_der` directly has zero cap and zero allocation.
 - **Adding `crypt32.dll` to static Windows PE imports**: dynamic loading via `std:sys/dynlib` keeps `windows-exports` unchanged and only loads `crypt32.dll` when a program calls `trust_store_load_system`.

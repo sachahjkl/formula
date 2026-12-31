@@ -1118,6 +1118,136 @@ before returning from the operation. The compiler tracks each result separately.
 Returning a borrowed pointer, storing it globally or passing it to an unknown callback reports `E6456`.
 The caller remains responsible for pointers stored in the provider before binding.
 
+### Standard services
+
+Choose a provider at the entry point. The [history example](../examples/service_history/main.fm)
+reads a database, verifies its generations against a trusted digest and reports the elapsed time.
+The [integration test](../tests/standard_services.fm) calls the same procedure with a file in memory,
+a manual clock and captured output.
+
+| Module | Interface | Host provider | Test provider |
+|---|---|---|---|
+| `std:services/io` | `IO` | `System_IO` | `Buffer_IO` |
+| `std:services/filesystem` | `Filesystem` | `System_Filesystem` | `Memory_File` |
+| `std:services/clock` | `Clock` | `System_Clock` | `std:testing/simulation/clock` · `Manual_Clock` |
+| `std:services/environment` | `Environment` | `System_Environment` | `environment.Simulation` |
+| `std:services/process` | `Process` | `System_Process` | `process.Simulation` |
+| `std:services/random` | `Random` | `Splitmix64` | `random.Source` |
+| `std:services/random` | `Secure_Random` | `System_Secure_Random` | `random.Source` |
+| `std:services/logging` | `Logger` | `System_Logger` | `logging.Collector` |
+| `std:services/scheduler` | `Scheduler` | `System_Scheduler` | `scheduler.Timer` |
+| `std:services/network` | `Resolver` | `System_Network` | `network.Script` |
+| `std:services/network` | `Dialer` | `System_Network` | `network.Script` |
+| `std:services/network` | `Listener` | `System_Network` | `network.Script` |
+
+Import the qualified test providers from `std:testing/simulation/<module>`.
+For record and replay, bind `environment.Simulation` as `IO` and `filesystem.Filesystem`
+as `Filesystem`. The [transfer test](../tests/standard_simulation.fm) uses one trace
+for both providers. Replay starts with fresh state.
+
+The [source benchmark](../tools/formulatool/src/bench_source_runner/main.fm) reads arguments
+and captures child output. The [terminal example](../examples/term_demo/main.fm) delays
+worker steps and logs results. Cancellation takes effect after a running delay.
+The [HTTP example](../examples/http_server/src/main.fm) binds a listener on loopback.
+Use `network.http_get` for plain HTTP. It closes the stream after the request.
+
+Use `Random` for repeatable samples. For secrets, bind `System_Secure_Random` and check
+`secure_fill`. If it fails, discard the entire buffer. Never use a recorded source for real secrets.
+
+Use `IO.read`, `IO.write` and `IO.write_error` for standard streams.
+For a complete buffer, use the module procedures `write_all` and `write_all_error`.
+Keep explicit readers and writers for other streams.
+Use `buffer_io` to supply input and capture output and errors in separate buffers.
+Use `memory_file` for one file with caller-owned storage and one open handle at a time.
+The file has a fixed name and capacity. It does not support locking, durable writes, renaming or deletion.
+Open, use and close a file under the same binding. Use `read_entire_file` for regular files of known size.
+For elapsed time, subtract two monotonic readings. A negative reading indicates failure.
+Clock resolution gives the unit of a reading. Hardware precision can differ.
+Direct calls to `std:os` still use the host.
+
+In PowerShell, run these commands from the repository root:
+
+```powershell
+$digest = formula source freeze examples/service_clock --portable --database -o build/clock.fms
+if ($LASTEXITCODE -eq 0) { formula run examples/service_history main build/clock.fms $digest }
+```
+
+### TLS and application cryptography
+
+Select each implementation at the application entry point. The compiler reports a missing provider
+when it checks that entry point. A failed operation never selects a different implementation.
+
+| Module | Service | Hosted provider | Formula provider |
+|---|---|---|---|
+| `std:services/network` | `Tls_Client` | `OpenSSL_Client` | `Native_Client` |
+| `std:services/network` | `Tls_Server` | `OpenSSL_Server` | `Native_Server` |
+| `std:services/crypto` | `Crypto` | `Aws_Lc_Provider` | `Formula_Provider` |
+
+Use OpenSSL for HTTPS and secure WebSockets on Linux, Windows and macOS.
+Bind `Resolver`, `Dialer` and `Tls_Client` before calling `network.https_get` or `network.https_request`.
+Both check the certificate chain and the host in the URL. Pass a trust store to select the roots.
+With a nil store, OpenSSL uses its default CA locations on Linux and macOS and the Windows root store on Windows.
+An empty store trusts no peer.
+OpenSSL excludes roots with a local distrust date. Use the Formula client to apply the date to each leaf.
+Release the response with `http.response_destroy`.
+For a failed handshake, bind `std:testing/simulation/network`'s `Script` to either TLS service.
+It counts attempts and returns the configured error without sending data.
+
+On Linux, the dynamic loader must find `libssl.so.3` or `libssl.so.1.1`.
+The development shell supplies the OpenSSL directory to a locally built compiler.
+The packaged Nix compiler has a fixed library path. It does not include OpenSSL.
+Add the OpenSSL library directory to the application's runtime search path.
+For a local test, use `LD_LIBRARY_PATH=/absolute/path/to/openssl/lib ./app`.
+
+On Apple Silicon, OpenSSL loads `/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib` by default.
+For another installation, build with `--define FORMULA_DARWIN_OPENSSL_LIBRARY=/absolute/path/to/libssl.3.dylib`.
+An application bundle can use `@executable_path/../Frameworks/libssl.3.dylib`.
+Ship its matching `libcrypto` dependency. OpenSSL does not read the macOS Keychain.
+
+For the Formula client, also bind `clock.Clock` and `random.Secure_Random`.
+On Linux, Windows and macOS, use `clock.System_Clock` and `random.System_Secure_Random`.
+On macOS, pass explicit roots to the Formula client.
+On Modus, the system clock reports uptime. Supply a trusted wall clock, explicit roots and a dialer
+that returns an `io.Read_Writer`. The Formula client and server exchange TLS records over this stream.
+The [in-memory test](../tests/standard_tls_transport.fm) checks both directions with short reads and writes.
+Keep the stream state alive until close. Set its deadlines in the transport.
+
+For secure WebSockets, bind `random.Secure_Random` for the nonce and for each frame mask.
+Open the connection with `network.wss_connect`. Use `network.wss_read` and `network.wss_write` for frames.
+Keep the connection allocator alive until close. Large outgoing frames use it for temporary storage.
+Keep a secure source bound for automatic replies and `network.wss_close`.
+If a mask is incomplete, the client stops sending frames. Always call `network.wss_close` to release the connection.
+
+The low-level `std:net/http` client requires `tls_backend = openssl.backend()` or
+`tls_backend = http.Native_Tls{}` for HTTPS and WSS. Plain HTTP and WS need no TLS provider.
+The native transport accepts ALPN names of up to 64 bytes. OpenSSL accepts up to 255 bytes.
+
+For a server, load the PEM chain and unencrypted PEM key with `openssl.server_context_init`.
+Check the result. Create `config := network.server_tls(network.OpenSSL_Server, &server_context)`.
+Set `http.Server_Options.tls` to `&config`. Keep both values alive until `http.server_serve` returns.
+Then call `openssl.server_context_destroy`. The [loopback test](../tests/standard_tls_loopback.fm)
+also shows how to use `network.Native_Server` with a DER certificate and its Ed25519 seed.
+On Linux, build programs that use both dynamic libraries and `std:threads` with `--define THREADS_PTHREAD=true`.
+
+On Linux, Windows and macOS, pass a trusted path to the AWS-LC shared library to `crypto.load_aws_lc`.
+On macOS, use the `libcrypto.dylib` from AWS-LC. The OpenSSL library with the same name cannot replace it.
+The loader supports standard exports and exports with the `AWS_LC_` prefix.
+If the platform cannot confirm that AWS-LC supplies every required symbol, loading returns `.Unavailable`.
+Check the result before binding `crypto.Crypto` to the loaded provider.
+Keep the provider at its original address. Call `crypto.close_aws_lc` after the last operation.
+Use `crypto.encrypt` and `crypto.decrypt` for AES-256-GCM. Keep the nonce and tag with the ciphertext.
+With random nonces, limit each key to 2³² encryptions across all senders.
+Use `crypto.Crypto.sign` and `crypto.Crypto.verify` for Ed25519.
+To call the loaded provider directly, use `crypto.aws_lc_sign(&provider, seed, message)`.
+The [provider](../library/services/crypto/aws_lc.fm) resolves the C functions once.
+The `#provide` block selects the provider for service calls without loading another library.
+The [provider tests](../tests/standard_crypto.fm) use `FORMULA_AWS_LC_LIBRARY` for the library path.
+With that path set, the [loopback test](../tests/standard_tls_loopback.fm) also sends ciphertext from AWS-LC over HTTPS with OpenSSL.
+
+For encryption and direct Formula server handshakes, bind `random.Secure_Random` to `random.System_Secure_Random`.
+The HTTP server binds the system source in each connection fiber when you select `network.Native_Server`.
+Recorded bytes are for tests only. `formula upgrade` verifies Minisign 2 signatures independently.
+
 ### Reflection and specialization
 
 Use the same `type_info(T)` query at runtime and in `#run`. Check for `nil` before inspecting an unknown `typeid`.

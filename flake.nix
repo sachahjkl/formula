@@ -121,7 +121,10 @@
         ];
       };
       FORMULA_LINUX_INTERPRETER = linuxInterpreter;
-      FORMULA_LINUX_LIBRARY_PATH = linuxLibraryPath;
+      # Only Formula programs built in the test environment need to find OpenSSL.
+      FORMULA_LINUX_LIBRARY_PATH = "${linuxLibraryPath}:${pkgs.lib.makeLibraryPath [pkgs.openssl]}";
+      FORMULA_AWS_LC_LIBRARY = "${pkgs.lib.getLib pkgs.aws-lc}/lib/libcrypto-awslc.so";
+      FORMULA_REQUIRE_OPENSSL = "1";
       # Library directory of the raylib of nixpkgs for examples/raylib, whose
       # API vendor/raylib/raylib_api.json holds (the check raylib-api).
       RAYLIB_LIB = "${pkgs.raylib}/lib";
@@ -181,6 +184,9 @@
         ./build/formula build tools/formulatool/build.fm --release --out build
         export RAYLIB_LIB=${pkgs.raylib}/lib
         ./build/formulatool check
+        export FORMULA_AWS_LC_LIBRARY=${shellArguments.FORMULA_AWS_LC_LIBRARY}
+        export FORMULA_REQUIRE_OPENSSL=${shellArguments.FORMULA_REQUIRE_OPENSSL}
+        export FORMULA_LINUX_LIBRARY_PATH=${shellArguments.FORMULA_LINUX_LIBRARY_PATH}
         ./build/formulatool test
         touch $out
       '';

@@ -1,22 +1,21 @@
 #module http
 
-// Thin Layer 3 host HTTP/1.1 and HTTPS client with UDP DNS host resolution
+// HTTP/1.1 and HTTPS client with host name resolution
 // built over `std:net/socket`, `std:net/tls`, `std:net/address`, and `std:os`.
-// Supports IPv4/IPv6 literals, localhost resolution, UDP DNS queries using
-// /etc/resolv.conf nameservers on Linux, streaming response bodies via
+// Supports IPv4 and IPv6 literals, localhost, DNS and streaming response bodies via
 // `Http_Stream` (`http_stream_open`, `http_stream_read`, `http_stream_close`)
 // with incremental chunked transfer decoding, and allocator-backed one-shot
 // helpers (`http_request`, `http_get`, `http_post`, `response_destroy`) using
-// the uniform `allocator: Allocator = context.allocator` contract. Compiles
-// cleanly to safe `.Unsupported` stubs on freestanding and Modus targets.
+// the uniform `allocator: Allocator = context.allocator` contract.
+// Native connections return `.Unsupported` on freestanding and Modus targets.
+// `http_request_over` and `https_request_over` use the buffered client over caller-owned streams.
 
 #import "base:target"
 #import "std:collections"
 #import "std:compress/deflate"
 #import "std:compress/gzip"
 #import "std:compress/zlib"
-#import "std:crypto"
-#import "std:crypto/sha256"
+#import "std:io"
 #import "std:memory"
 net :: #import "std:net/address"
 #import "std:os"
@@ -44,26 +43,38 @@ Client_Error :: enum u8 {
 	Out_Of_Memory       = 13,
 }
 
-// Configuration options for `http_stream_open`, `http_request`, `http_get`, and `http_post`.
-// Zero value selects sensible defaults (15 second timeout, 16 MiB response limit,
-// AES-128-GCM TLS 1.3 cipher suite, OS-seeded entropy).
-Client_Options :: struct {
-	headers: []Header, // extra or overriding request headers
-	timeout_milliseconds: i32, // socket send/receive timeout in milliseconds (<= 0 defaults to 15000)
-	max_response_bytes:   int, // maximum buffered body length in `http_request` (<= 0 defaults to 16 MiB)
-	verify_tls_hostname:  bool, // when true (or when peer verification is active), verifies peer certificate hostname
-	insecure_skip_verify: bool, // when true, disables CA chain verification (for self-signed/dev endpoints only)
-	tls_trust_store:      ^tls.Trust_Store, // optional custom root CA store; nil loads the OS CA store automatically
-	tls_backend:      tls.External_Backend, // optional external TLS backend (e.g. `openssl.backend()`); zero uses pure-Formula TLS
-	tls_server_name:  string, // optional explicit SNI/verification hostname override for HTTPS connections
-	tls_cipher_suite: tls.Cipher_Suite, // preferred TLS 1.3 cipher suite (zero selects AES-128-GCM-SHA256)
-	tls\   _entropy:  [64]u8, // optional caller-supplied TLS entropy when `has_tls_entropy` is true
-	has_tls_entropy:  bool, // when true, uses `tls_entropy` instead of reading host entropy
-	compressed:       bool, // when true, sends `Accept-Encoding: gzip, deflate` and transparently decompresses `http_request` responses
+// Selects the native client TLS engine and its preferred TLS 1.3 cipher suite.
+Native_Tls :: struct {
+	cipher_suite: tls.Cipher_Suite = .Tls_Aes_128_Gcm_Sha256,
 }
 
-// Buffered HTTP/1.1 response returned by `http_request`, `http_get`, and `http_post`,
-// with all header and body storage owned by `allocator`. Release with `response_destroy`.
+// Selects the implementation for HTTPS and WSS. The zero value refuses TLS connections.
+Client_Tls :: union {
+	Native_Tls,
+	tls.External_Backend,
+}
+
+// Configuration options for `http_stream_open`, `http_request`, `http_get`, and `http_post`.
+// The default timeout is 15 seconds. The default response limit is 16 MiB.
+Client_Options :: struct {
+	headers: []Header, // extra or overriding request headers
+	timeout_milliseconds: i32, // socket send and receive timeout in milliseconds
+	max_response_bytes: int, // maximum buffered body length in `http_request`
+	tls_trust_store: ^tls.Trust_Store, // nil selects the TLS provider's default roots
+	tls_backend: Client_Tls, // required for HTTPS and WSS
+	tls_server_name: string, // optional SNI and verification name override
+	compressed: bool, // request gzip or deflate and decode the response
+}
+
+// Options for `http_request_over` and `https_request_over`. The caller sets transport deadlines.
+Borrowed_Client_Options :: struct {
+	headers: []Header, // extra or overriding request headers
+	max_response_bytes: int, // maximum buffered body length (<= 0 defaults to 16 MiB)
+	compressed: bool, // request gzip or deflate and decode the response
+}
+
+// Buffered HTTP/1.1 response. The allocator owns the header and body storage.
+// Release the response with `response_destroy`.
 Client_Response :: struct {
 	status:      Status, // 3-digit HTTP status code
 	reason:      string, // reason phrase from the status line
@@ -103,6 +114,12 @@ Chunk_Decode_Phase :: enum u8 {
 	Finished       = 5,
 }
 
+@(private)
+Borrowed_Client_Transport :: struct {
+	connection: io.Read_Writer,
+	at_eof: bool,
+}
+
 // Open streaming HTTP/1.1 or HTTPS response handle returned by `http_stream_open`.
 // Read decoded body chunks incrementally with `http_stream_read` (suitable for
 // live Server-Sent Events streams fed into `Sse_Parser`) and close with
@@ -114,10 +131,10 @@ Http_Stream :: struct {
 	allocator:   Allocator, // allocator owning `raw_headers` and `headers_backing`
 	raw_headers: []u8, // backing buffer for `reason`, `headers`, and initial `pending`
 	headers_backing: []Header, // backing allocation for `headers`
-	tcp:         socket.Tcp_Stream, // underlying TCP stream
-	tls_stream:  ^tls.Tls_Stream, // heap-backed TLS 1.3 stream when `is_https` is true
-	tls_backing: []u8, // OS virtual memory backing `tls_stream`
+	tcp:         socket.Tcp_Stream, // plaintext TCP stream
+	tls_stream:  ^tls.Tls_Stream, // allocated client TLS stream when `is_https` is true
 	is_https:    bool, // true when using TLS 1.3 transport
+	@(private) borrowed_transport: ^Borrowed_Client_Transport, // set only during a borrowed request
 	open:        bool, // true while transport is open
 	done:        bool, // true once complete response body has been delivered
 	is_chunked:  bool, // true when response uses chunked transfer coding
@@ -138,7 +155,7 @@ Http_Stream :: struct {
 // Default timeout in milliseconds applied when `Client_Options.timeout_milliseconds <= 0`.
 DEFAULT_CLIENT_TIMEOUT_MS :: i32(15000)
 
-// Default maximum response body size in bytes applied when `Client_Options.max_response_bytes <= 0`.
+// Default maximum response body size in bytes when the configured limit is zero or negative.
 DEFAULT_MAX_RESPONSE_BYTES :: 16 * 1024 * 1024
 
 @(private)
@@ -288,10 +305,10 @@ dns_query_a :: proc(
 	return {}, .Dns_Failed
 }
 
-// Resolves `host` to an `address.Ip_Address`. Accepts IPv4 literals, IPv6 literals,
-// localhost (mapping to 127.0.0.1), and hostnames resolved via UDP DNS queries
-// to nameservers parsed from /etc/resolv.conf on Linux (falling back to public
-// resolvers when unavailable).
+// Resolves `host` to an `address.Ip_Address`. IP literals and localhost need no DNS query.
+// On macOS, the system resolver controls the lookup and its timeout. Run the call on a worker.
+// On Linux, check /etc/hosts before querying the servers in /etc/resolv.conf.
+// `timeout_milliseconds` applies to individual UDP queries.
 @(require_results)
 resolve_host :: proc(
 	host: string,
@@ -311,7 +328,16 @@ resolve_host :: proc(
 	if os_addr, os_ok := resolve_host_os(host); os_ok {
 		return os_addr
 	}
+	#if target.OS == .Darwin {
+		// A public DNS retry can disclose a private name after a VPN lookup fails.
+		return {}, .Dns_Failed
+	} else {
+		return resolve_host_dns(host, timeout_milliseconds)
+	}
+}
 
+@(private)
+resolve_host_dns :: proc(host: string, timeout_milliseconds: i32) -> (net.Ip_Address, Client_Error) {
 	nameservers: [8]net.Ip4
 	nameserver_count := 0
 	search_domains: [4]string
@@ -394,37 +420,74 @@ resolve_host :: proc(
 // ============================================================================
 
 @(private)
-client_fill_entropy :: proc(destination: ^[64]u8) {
-	#if target.OS == .Linux || target.OS == .Windows {
-		crypto.rand_bytes(destination[:])
-		return
+client_tcp_connect :: proc(host: string, port: u16, timeout_milliseconds: i32) -> (socket.Tcp_Stream, Client_Error) {
+	resolved_ip, dns_error := resolve_host(host, timeout_milliseconds)
+	if dns_error != .None do return {}, dns_error
+
+	endpoint := net.Socket_Address {address = resolved_ip, port = port}
+	tcp, connect_error := socket.tcp_connect(endpoint)
+	if connect_error == .Unsupported do return {}, .Unsupported
+	if connect_error != .None do return {}, .Connect_Failed
+	if socket.tcp_set_timeout(tcp, temporal.from_milliseconds(i64(timeout_milliseconds))) != .None {
+		socket.tcp_close(&tcp)
+		return {}, .Transport_Error
+	}
+	return tcp, .None
+}
+
+@(private)
+client_tls_open :: proc(
+	host: string,
+	port: u16,
+	timeout_milliseconds: i32,
+	options: Client_Options,
+	allocator: Allocator,
+	location: Source_Place,
+) -> (^tls.Tls_Stream, Client_Error) {
+	native, use_native := options.tls_backend.(Native_Tls)
+	external, use_external := options.tls_backend.(tls.External_Backend)
+	if !use_native && (!use_external || external.connect == nil) do return nil, .Tls_Handshake_Failed
+	if allocator.procedure == nil do return nil, .Invalid_Argument
+
+	stream, allocation_error := memory.new(tls.Tls_Stream, allocator, location)
+	if allocation_error != .None do return nil, .Out_Of_Memory
+	tcp, connect_error := client_tcp_connect(host, port, timeout_milliseconds)
+	if connect_error != .None {
+		memory.free_ptr(stream, allocator, location)
+		return nil, connect_error
+	}
+
+	server_name := options.tls_server_name if len(options.tls_server_name) > 0 else host
+	handshake_error: tls.Tls_Error
+	if use_native {
+		handshake_error = tls.tls_connect_verified(stream, tcp, server_name, options.tls_trust_store,
+			"http/1.1", native.cipher_suite, allocator, location)
 	} else {
-		// Deterministic fallback seeded from monotonic clock and stack address on non-OS targets.
-		seed_material: [32]u8
-		t1 := u64(os.monotonic_nanoseconds())
-		t2 := u64(uintptr(destination))
-
-		for index in 0..<8 {
-			seed_material[index]      = u8((t1 >> u64(index * 8)) & 0xFF)
-			seed_material[8 + index]  = u8((t2 >> u64(index * 8)) & 0xFF)
-			seed_material[16 + index] = u8(((t1 ~ t2) >> u64(index * 8)) & 0xFF)
-			seed_material[24 + index] = u8(((t1 + u64(index) * 0x9E3779B97F4A7C15) >> u64((index & 7) * 8)) & 0xFF)
-		}
-
-		first_half       := sha256.hash(seed_material[:])
-		seed_material[0] ~= 0xA5
-		second_half      := sha256.hash(seed_material[:])
-
-		for index in 0..<32 {
-			destination[index]      = first_half[index]
-			destination[32 + index] = second_half[index]
+		push_context (allocator = allocator) {
+			handshake_error = external.connect(external.user_data, stream, tcp, server_name,
+				"http/1.1", true, true, options.tls_trust_store)
 		}
 	}
+	if handshake_error != .None || !tls.tls_connected(stream, .Client, tcp) {
+		// A failed handshake can leave a socket alias in the TLS stream.
+		stream.transport = nil
+		tls.tls_close(stream)
+		socket.tcp_close(&tcp)
+		memory.free_ptr(stream, allocator, location)
+		if handshake_error == .Out_Of_Memory do return nil, .Out_Of_Memory
+		return nil, .Tls_Handshake_Failed
+	}
+	return stream, .None
 }
 
 @(private)
 stream_transport_write_all :: proc(stream: ^Http_Stream, data: []u8) -> Client_Error {
 	if len(data) == 0 do return .None
+	if stream.borrowed_transport != nil {
+		written, err := io.write_all(stream.borrowed_transport.connection, data)
+		if err != .None || written != len(data) do return .Transport_Error
+		return .None
+	}
 	if stream.is_https {
 		written, err := tls.tls_write(stream.tls_stream, data)
 		if err != .None || written != len(data) do return .Transport_Error
@@ -438,6 +501,21 @@ stream_transport_write_all :: proc(stream: ^Http_Stream, data: []u8) -> Client_E
 
 @(private)
 stream_transport_read :: proc(stream: ^Http_Stream, buffer: []u8) -> (bytes_read: int, closed: bool, err: Client_Error) {
+	if borrowed := stream.borrowed_transport; borrowed != nil {
+		if borrowed.at_eof do return 0, true
+		count, read_error := io.read(borrowed.connection, buffer)
+		if count < 0 || count > len(buffer) do return 0, false, .Transport_Error
+		switch read_error {
+		case .None:
+		case .EOF, .Closed:
+			borrowed.at_eof = true
+		case .Unexpected_EOF:
+			return 0, false, .Incomplete_Response
+		case:
+			return 0, false, .Transport_Error
+		}
+		return count, count == 0
+	}
 	if stream.is_https {
 		count, tls_err := tls.tls_read(stream.tls_stream, buffer)
 		if tls_err == .Closed do return 0, true
@@ -714,6 +792,7 @@ http_stream_open :: proc(
 	if strings.ascii_equal_fold(parsed_url.scheme, "http") {
 		is_https = false
 	} else if strings.ascii_equal_fold(parsed_url.scheme, "https") {
+		if len(parsed_url.userinfo) != 0 do return {}, .Invalid_Url
 		is_https = true
 	} else {
 		return {}, .Unsupported_Scheme
@@ -727,132 +806,53 @@ http_stream_open :: proc(
 	timeout := options.timeout_milliseconds
 	if timeout <= 0 do timeout = DEFAULT_CLIENT_TIMEOUT_MS
 
-	resolved_ip, dns_err := resolve_host(parsed_url.host, timeout)
-	if dns_err != .None do return {}, dns_err
-
-	endpoint         := net.Socket_Address {address = resolved_ip, port = port}
-	tcp, connect_err := socket.tcp_connect(endpoint)
-	if connect_err == .Unsupported do return {}, .Unsupported
-	if connect_err != .None do return {}, .Connect_Failed
-	_ = socket.tcp_set_timeout(tcp, temporal.from_milliseconds(i64(timeout)))
-
-	result: Http_Stream
-	result.allocator = allocator
-	result.tcp       = tcp
-	result.is_https  = is_https
-	result.open      = true
-
+	result := Http_Stream {allocator = allocator, is_https = is_https, open = true}
 	if is_https {
-		tls_mem, mem_ok := os.memory_allocate(size_of(tls.Tls_Stream))
-		if !mem_ok {
-			socket.tcp_close(&result.tcp)
-			return {}, .Out_Of_Memory
-		}
-		result.tls_backing = tls_mem
-		result.tls_stream  = (^tls.Tls_Stream)(raw_data(tls_mem))
-
-		entropy: [64]u8
-		if options.has_tls_entropy {
-			entropy = options.tls_entropy
-		} else {
-			client_fill_entropy(&entropy)
-		}
-
-		suite := options.tls_cipher_suite
-		if u16(suite) == 0 do suite = .Tls_Aes_128_Gcm_Sha256
-
-		server_name := options.tls_server_name
-		if len(server_name) == 0 {
-			server_name = parsed_url.host
-		}
-
-		tls_err := tls.Tls_Error.None
-		if options.tls_backend.connect != nil {
-			tls_err = options.tls_backend.connect(
-				options.tls_backend.user_data,
-				result.tls_stream,
-				result.tcp,
-				server_name,
-				"http/1.1",
-				!options.insecure_skip_verify,
-				options.verify_tls_hostname || !options.insecure_skip_verify,
-				options.tls_trust_store,
-			)
-		} else {
-			hs_buf, hs_ok := os.memory_allocate(tls.HANDSHAKE_BUFFER_CAPACITY)
-			if !hs_ok {
-				crypto.wipe(entropy[:])
-				http_stream_close(&result, location)
-				return {}, .Out_Of_Memory
-			}
-			defer _ = os.memory_free(hs_buf)
-
-			owned_store: tls.Trust_Store
-			has_owned_store := false
-			defer if has_owned_store do tls.trust_store_destroy(&owned_store, location)
-
-			active_store: ^tls.Trust_Store = nil
-			now_unix: i64 = 0
-			if !options.insecure_skip_verify {
-				if options.tls_trust_store != nil {
-					active_store = options.tls_trust_store
-				} else {
-					loaded, load_err := tls.trust_store_load_system(allocator, location)
-					if load_err != .None {
-						crypto.wipe(entropy[:])
-						http_stream_close(&result, location)
-						return {}, .Tls_Handshake_Failed
-					}
-					owned_store     = loaded
-					has_owned_store = true
-					active_store    = &owned_store
-				}
-				now_unix, _ = temporal.instant_to_unix_seconds(temporal.instant_now())
-			}
-
-			tls_err = tls.tls_connect(
-				result.tls_stream,
-				result.tcp,
-				server_name,
-				entropy,
-				suite,
-				"http/1.1",
-				options.verify_tls_hostname || active_store != nil,
-				active_store,
-				now_unix,
-				hs_buf,
-			)
-		}
-		crypto.wipe(entropy[:])
-		if tls_err != .None {
-			http_stream_close(&result)
-			return {}, .Tls_Handshake_Failed
-		}
+		tls_stream, connect_error := client_tls_open(parsed_url.host, port, timeout, options, allocator, location)
+		if connect_error != .None do return {}, connect_error
+		result.tls_stream = tls_stream
+	} else {
+		tcp, connect_error := client_tcp_connect(parsed_url.host, port, timeout)
+		if connect_error != .None do return {}, connect_error
+		result.tcp = tcp
 	}
 
-	// Serialize and transmit the request in a scoped builder so its storage is
-	// released before response header allocation begins.
+	exchange_error := stream_exchange(&result, method, parsed_url, port, body, options.headers, options.compressed, location)
+	if exchange_error != .None {
+		http_stream_close(&result, location)
+		return {}, exchange_error
+	}
+	return result
+}
+
+@(private)
+stream_exchange :: proc(
+	stream: ^Http_Stream,
+	method: Method,
+	parsed_url: net.Url,
+	port: u16,
+	body: []u8,
+	request_headers: []Header,
+	compressed: bool,
+	location: Source_Place,
+) -> Client_Error {
+	allocator := stream.allocator
+	// Release the request builder before allocating the response headers.
 	{
 		wire_builder := strings.builder_make(256, allocator, location)
 		defer strings.destroy(&wire_builder, location)
-		send_headers := options.headers
+		send_headers := request_headers
 		extra_stack: [64]Header
-		if options.compressed && !header_list_has(options.headers, "Accept-Encoding") && len(options.headers) < len(extra_stack) {
-			for h, i in options.headers { extra_stack[i] = h }
+		if compressed && !header_list_has(request_headers, "Accept-Encoding") && len(request_headers) < len(extra_stack) {
+			for header, index in request_headers { extra_stack[index] = header }
 
-			extra_stack[len(options.headers)] = Header {name = "Accept-Encoding", value = "gzip, deflate"}
-			send_headers = extra_stack[:len(options.headers) + 1]
+			extra_stack[len(request_headers)] = Header {name = "Accept-Encoding", value = "gzip, deflate"}
+			send_headers = extra_stack[:len(request_headers) + 1]
 		}
-		wire_err := build_request_wire(&wire_builder, method, parsed_url, port, is_https, send_headers, body)
-		if wire_err != .None {
-			http_stream_close(&result, location)
-			return {}, wire_err
-		}
-		send_err := stream_transport_write_all(&result, transmute([]u8) strings.to_string(&wire_builder))
-		if send_err != .None {
-			http_stream_close(&result, location)
-			return {}, send_err
-		}
+		wire_err := build_request_wire(&wire_builder, method, parsed_url, port, stream.is_https, send_headers, body)
+		if wire_err != .None do return wire_err
+		send_err := stream_transport_write_all(stream, transmute([]u8) strings.to_string(&wire_builder))
+		if send_err != .None do return send_err
 	}
 
 	// Read raw response bytes until the "\r\n\r\n" header terminator arrives.
@@ -861,61 +861,48 @@ http_stream_open :: proc(
 	header_end := -1
 
 	for header_end < 0 {
-		count, is_closed, read_err := stream_transport_read(&result, result.read_scratch[:])
-		if read_err != .None {
-			http_stream_close(&result, location)
-			return {}, read_err
-		}
-		if is_closed || count <= 0 {
-			http_stream_close(&result, location)
-			return {}, .Incomplete_Response
-		}
-		if header_buffer.count + count > MAX_RESPONSE_HEADER_BYTES {
-			http_stream_close(&result, location)
-			return {}, .Malformed_Response
-		}
-		if collections.append_slice(&header_buffer, result.read_scratch[:count], location) != .None {
-			http_stream_close(&result, location)
-			return {}, .Out_Of_Memory
+		count, is_closed, read_err := stream_transport_read(stream, stream.read_scratch[:])
+		if read_err != .None do return read_err
+		if is_closed || count <= 0 do return .Incomplete_Response
+		if header_buffer.count + count > MAX_RESPONSE_HEADER_BYTES do return .Malformed_Response
+		if collections.append_slice(&header_buffer, stream.read_scratch[:count], location) != .None {
+			return .Out_Of_Memory
 		}
 		header_end = find_header_terminator(collections.to_slice(&header_buffer))
 	}
 
 	raw_received := collections.to_slice(&header_buffer)
 	status, reason, headers, headers_backing, body_start, has_cl, cl_value, parse_err := parse_response_headers_only(raw_received[:header_end + 4], allocator, location)
-	if parse_err != .None {
-		http_stream_close(&result, location)
-		return {}, parse_err
-	}
+	if parse_err != .None do return parse_err
 
-	// Transfer header buffer ownership to `result` so slices remain valid until `http_stream_close`.
+	// Keep the backing allocation for the header strings and any bytes read ahead.
 	if header_buffer.data != nil && header_buffer.capacity > 0 {
-		result.raw_headers = header_buffer.data[:header_buffer.capacity]
+		stream.raw_headers = header_buffer.data[:header_buffer.capacity]
 	}
 	header_buffer = {}
-	result.headers_backing = headers_backing
-	result.status  = status
-	result.reason  = reason
-	result.headers = headers
+	stream.headers_backing = headers_backing
+	stream.status  = status
+	stream.reason  = reason
+	stream.headers = headers
 	if body_start < len(raw_received) {
-		result.pending        = raw_received[body_start:]
-		result.pending_offset = 0
+		stream.pending        = raw_received[body_start:]
+		stream.pending_offset = 0
 	}
 
 	status_code    := u16(status)
 	body_forbidden := method == .Head || (status_code >= 100 && status_code < 200) || status_code == 204 || status_code == 304
 	if body_forbidden {
-		result.done = true
+		stream.done = true
 	} else if response_has_chunked_encoding(headers) {
-		result.is_chunked  = true
-		result.chunk_phase = .Read_Size_Line
+		stream.is_chunked  = true
+		stream.chunk_phase = .Read_Size_Line
 	} else if has_cl {
-		result.has_content_length = true
-		result.content_length     = cl_value
-		if cl_value == 0 do result.done = true
+		stream.has_content_length = true
+		stream.content_length     = cl_value
+		if cl_value == 0 do stream.done = true
 	}
 
-	return result
+	return .None
 }
 
 @(private)
@@ -1066,17 +1053,20 @@ http_stream_read :: proc(stream: ^Http_Stream, buffer: []u8) -> (bytes_read: int
 // and any owned response header buffers. Safe to call more than once.
 http_stream_close :: proc(stream: ^Http_Stream, location := #caller_location) {
 	if stream == nil do return
-	if stream.is_https && stream.tls_stream != nil {
+	stream_release_buffers(stream, location)
+	if stream.tls_stream != nil {
 		tls.tls_close(stream.tls_stream)
-		if len(stream.tls_backing) > 0 {
-			_ = os.memory_free(stream.tls_backing)
-		}
-		stream.tls_stream  = nil
-		stream.tls_backing = nil
-		stream.tcp         = {}
+		memory.free_ptr(stream.tls_stream, stream.allocator, location)
+		stream.tls_stream = nil
 	} else {
 		socket.tcp_close(&stream.tcp)
 	}
+	stream.open = false
+	stream.done = true
+}
+
+@(private)
+stream_release_buffers :: proc(stream: ^Http_Stream, location: Source_Place) {
 	if stream.allocator.procedure != nil {
 		if len(stream.long_chunk_line) > 0 {
 			memory.free_slice(stream.long_chunk_line, stream.allocator, location)
@@ -1095,8 +1085,6 @@ http_stream_close :: proc(stream: ^Http_Stream, location := #caller_location) {
 	stream.reason         = ""
 	stream.pending        = nil
 	stream.pending_offset = 0
-	stream.open = false
-	stream.done = true
 }
 
 // ============================================================================
@@ -1120,7 +1108,82 @@ http_request :: proc(
 	if open_err != .None do return {}, open_err
 	defer http_stream_close(&stream, location)
 
-	max_bytes := options.max_response_bytes
+	return stream_buffer_response(&stream, options.max_response_bytes, options.compressed, location)
+}
+
+// Sends one synchronous plaintext HTTP/1.1 request over the connected `connection`.
+// The absolute `http://` URL gives the request target and Host header. Other schemes
+// return `.Unsupported_Scheme` before I/O. This procedure does not resolve a name or open a socket.
+// The caller sets deadlines and keeps the connection alive during the call.
+// This procedure never closes or retains the connection. It can read past the response boundary.
+// The connection must deliver writes without a separate flush. Non-EOF I/O failures
+// return `.Transport_Error`, except `.Unexpected_EOF`, which returns `.Incomplete_Response`.
+// Release the returned response with `response_destroy`.
+@(require_results)
+http_request_over :: proc(
+	connection: io.Read_Writer,
+	method: Method,
+	url: string,
+	body: []u8 = nil,
+	options: Borrowed_Client_Options = {},
+	allocator: Allocator = context.allocator,
+	location := #caller_location,
+) -> (response: Client_Response, err: Client_Error) {
+	if len(url) == 0 || allocator.procedure == nil || io.Stream(connection).procedure == nil {
+		return {}, .Invalid_Argument
+	}
+	parsed_url, url_error := net.parse_url(url)
+	if url_error != .None || len(parsed_url.host) == 0 do return {}, .Invalid_Url
+	if !strings.ascii_equal_fold(parsed_url.scheme, "http") do return {}, .Unsupported_Scheme
+	port := parsed_url.port if parsed_url.has_port else u16(80)
+
+	borrowed := Borrowed_Client_Transport {connection = connection}
+	stream := Http_Stream {allocator = allocator, open = true, borrowed_transport = &borrowed}
+	defer stream_release_buffers(&stream, location)
+	exchange_error := stream_exchange(&stream, method, parsed_url, port, body, options.headers, options.compressed, location)
+	if exchange_error != .None do return {}, exchange_error
+	return stream_buffer_response(&stream, options.max_response_bytes, options.compressed, location)
+}
+
+// Sends one HTTPS request over an authenticated open client TLS stream.
+// The absolute `https://` URL gives the request target and Host header.
+// The caller sets deadlines and keeps the stream alive during the call.
+// This procedure never closes or retains the stream. It can read past the response boundary.
+// Release the returned response with `response_destroy`.
+@(require_results)
+https_request_over :: proc(
+	stream: ^tls.Tls_Stream,
+	method: Method,
+	url: string,
+	body: []u8 = nil,
+	options: Borrowed_Client_Options = {},
+	allocator: Allocator = context.allocator,
+	location := #caller_location,
+) -> (Client_Response, Client_Error) {
+	if !tls.tls_connected(stream, .Client) || len(url) == 0 || allocator.procedure == nil {
+		return {}, .Invalid_Argument
+	}
+	parsed_url, url_error := net.parse_url(url)
+	if url_error != .None || len(parsed_url.host) == 0 || len(parsed_url.userinfo) != 0 do return {}, .Invalid_Url
+	if !strings.ascii_equal_fold(parsed_url.scheme, "https") do return {}, .Unsupported_Scheme
+	port := parsed_url.port if parsed_url.has_port else u16(443)
+
+	response_stream := Http_Stream {allocator = allocator, open = true, is_https = true, tls_stream = stream}
+	defer stream_release_buffers(&response_stream, location)
+	exchange_error := stream_exchange(&response_stream, method, parsed_url, port, body, options.headers, options.compressed, location)
+	if exchange_error != .None do return {}, exchange_error
+	return stream_buffer_response(&response_stream, options.max_response_bytes, options.compressed, location)
+}
+
+@(private)
+stream_buffer_response :: proc(
+	stream: ^Http_Stream,
+	max_response_bytes: int,
+	compressed: bool,
+	location: Source_Place,
+) -> (response: Client_Response, err: Client_Error) {
+	allocator := stream.allocator
+	max_bytes := max_response_bytes
 	if max_bytes <= 0 do max_bytes = DEFAULT_MAX_RESPONSE_BYTES
 
 	body_buffer := collections.array_make(u8, 0, allocator, location)
@@ -1128,7 +1191,7 @@ http_request :: proc(
 	chunk: [2048]u8
 
 	for {
-		count, done, read_err := http_stream_read(&stream, chunk[:])
+		count, done, read_err := http_stream_read(stream, chunk[:])
 		if read_err != .None do return {}, read_err
 		if count > 0 {
 			if body_buffer.count + count > max_bytes do return {}, .Buffer_Too_Small
@@ -1158,8 +1221,8 @@ http_request :: proc(
 	stream.reason  = ""
 	stream.pending = nil
 	body_buffer    = {}
-	// Transparent gzip / deflate decompression when `options.compressed` is enabled.
-	if options.compressed && len(result.body) > 0 {
+	// Transparent gzip / deflate decompression when requested.
+	if compressed && len(result.body) > 0 {
 		if enc, has_enc := header_get(result.headers, "Content-Encoding"); has_enc {
 			enc_trimmed  := trim_ows(enc)
 			decoded: []u8 = nil

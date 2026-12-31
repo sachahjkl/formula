@@ -93,10 +93,20 @@ Fiber :: struct {
 	fiber_context:    Context,
 }
 
+// A controlled run advances logical time without waiting on host descriptors.
+// Choose an index in the ready slice. An invalid index stops the run before dispatch.
+// The callback borrows the queue. It must not change the scheduler or retain the slice.
+Schedule_Control :: struct {
+	now: i64,
+	data: rawptr,
+	choose: proc(data: rawptr, now: i64, ready: []^Fiber) -> int,
+}
+
 // Configuration for `scheduler_init`.
 Scheduler_Options :: struct {
 	stack_bytes: int, // usable stack size per fiber (<= 0 defaults to DEFAULT_STACK_BYTES)
 	max_fibers:  int, // upper bound on live fibers (<= 0 defaults to 4096)
+	control: ^Schedule_Control, // borrowed until scheduler_destroy; nil selects the native reactor
 }
 
 // Single-threaded cooperative fiber scheduler with integrated OS readiness poller.
@@ -113,6 +123,7 @@ Scheduler :: struct {
 	next_identifier: u64,
 	active_count:    int,
 	stopping:        Atomic(bool),
+	@(private) control: ^Schedule_Control,
 	reactor:         Platform_Reactor,
 	fault_guard:     Platform_Fault_Guard,
 }
@@ -162,7 +173,7 @@ fiber_entry_trampoline :: proc "c" () -> ! {
 	intrinsics.trap()
 }
 
-// Initializes the reactor. The thread that calls `scheduler_run` owns the fault guard.
+// Initializes the reactor for a native run. The thread that calls `scheduler_run` owns the fault guard.
 @(require_results)
 scheduler_init :: proc(
 	scheduler: ^Scheduler,
@@ -172,6 +183,8 @@ scheduler_init :: proc(
 ) -> bool {
 	if scheduler == nil do return false
 	scheduler^ = {}
+	if options.control != nil && (options.control.choose == nil || options.control.now < 0) do return false
+	scheduler.control = options.control
 	scheduler.allocator = allocator
 	scheduler.location  = location
 	stack_bytes        := options.stack_bytes > 0 ?options.stack_bytes: DEFAULT_STACK_BYTES
@@ -185,7 +198,7 @@ scheduler_init :: proc(
 	scheduler.fibers.allocator = allocator
 	scheduler.ready_queue.allocator = allocator
 	scheduler.free_stacks.allocator = allocator
-	if !platform_reactor_init(&scheduler.reactor) {
+	if scheduler.control == nil && !platform_reactor_init(&scheduler.reactor) {
 		scheduler_destroy(scheduler, location)
 		return false
 	}
@@ -214,7 +227,7 @@ scheduler_destroy :: proc(scheduler: ^Scheduler, location := #caller_location) {
 	collections.destroy(&scheduler.fibers, location)
 	collections.queue_destroy(&scheduler.ready_queue, location)
 	collections.destroy(&scheduler.free_stacks, location)
-	platform_reactor_destroy(&scheduler.reactor)
+	if scheduler.control == nil do platform_reactor_destroy(&scheduler.reactor)
 	scheduler^ = {}
 }
 
@@ -222,7 +235,7 @@ scheduler_destroy :: proc(scheduler: ^Scheduler, location := #caller_location) {
 scheduler_stop :: proc(scheduler: ^Scheduler) {
 	if scheduler == nil do return
 	scheduler.stopping.store(true, .Release)
-	platform_reactor_wake(&scheduler.reactor)
+	if scheduler.control == nil do platform_reactor_wake(&scheduler.reactor)
 }
 
 // Spawns a new fiber scheduled on `scheduler` and returns its pointer (or nil if at capacity / OOM).
@@ -302,7 +315,12 @@ fiber_sleep :: proc(duration: temporal.Duration) {
 		return
 	}
 	scheduler := active.scheduler
-	active.wait_deadline_ns = fiber_deadline(duration)
+	if scheduler.control != nil {
+		now := temporal.Monotonic_Instant(scheduler.control.now)
+		active.wait_deadline_ns = i64(temporal.monotonic_advance(now, duration))
+	} else {
+		active.wait_deadline_ns = fiber_deadline(duration)
+	}
 	active.wait_descriptor  = 0
 	active.wait_status      = .Ready
 	active.state      = .Sleeping
@@ -333,6 +351,7 @@ fiber_wait_io :: proc(descriptor: uintptr, state: Fiber_State, timeout: temporal
 	active := current_fiber_tls
 	if active == nil || active.scheduler == nil do return .Error
 	scheduler := active.scheduler
+	if scheduler.control != nil do return .Error
 	active.wait_descriptor  = descriptor
 	active.wait_deadline_ns = fiber_deadline(timeout)
 	active.wait_status      = .Error
@@ -349,7 +368,8 @@ fiber_wait_io :: proc(descriptor: uintptr, state: Fiber_State, timeout: temporal
 	return active.wait_status
 }
 
-// Runs until completion or `scheduler_stop`. Returns false on nesting, guard failure or a permanent poll error.
+// Runs until completion or `scheduler_stop`. An invalid controlled choice also requests a stop.
+// Returns false on nesting, guard failure, a permanent poll error or a stalled controlled run.
 scheduler_run :: proc(scheduler: ^Scheduler) -> bool {
 	if scheduler == nil || current_fiber_tls != nil || scheduler.fault_guard.installed do return false
 	if !platform_fault_guard_install(&scheduler.fault_guard) do return false
@@ -362,7 +382,22 @@ scheduler_run :: proc(scheduler: ^Scheduler) -> bool {
 
 		for _ in 0..<turns {
 			if scheduler.stopping.load(.Acquire) do break
-			next := collections.queue_pop_front(&scheduler.ready_queue) or_break
+			next: ^Fiber
+			if scheduler.control != nil {
+				// Controlled dispatch removes from the back, so the queue head stays at zero.
+				queue := &scheduler.ready_queue
+				ready := queue.data[:queue.count]
+				choice := scheduler.control.choose(scheduler.control.data, scheduler.control.now, ready)
+				if choice < 0 || choice >= len(ready) {
+					scheduler.stopping.store(true, .Release)
+					return true
+				}
+				next = ready[choice]
+				last := collections.queue_pop_back(queue) or_break
+				if choice < queue.count do ready[choice] = last
+			} else {
+				next = collections.queue_pop_front(&scheduler.ready_queue) or_break
+			}
 
 			next.state        = .Running
 			current_fiber_tls = next
@@ -382,33 +417,45 @@ scheduler_run :: proc(scheduler: ^Scheduler) -> bool {
 		if scheduler.active_count == 0 || scheduler.stopping.load(.Acquire) do break
 		if scheduler.ready_queue.count == scheduler.active_count do continue
 
-		// Poll without blocking if a runnable fiber remains.
-		now_ns     := os.monotonic_nanoseconds()
-		timeout_ms := scheduler.ready_queue.count > 0 ?i32(0): i32(-1)
-
-		for item in collections.to_slice(&scheduler.fibers) {
-			if timeout_ms == 0 do break
-			if item == nil do continue
-			if item.state != .Sleeping && item.state != .Waiting_Read && item.state != .Waiting_Write do continue
-			if item.wait_deadline_ns <= 0 do continue
-			remaining_ns := item.wait_deadline_ns - now_ns
-			if remaining_ns <= 0 {
-				timeout_ms = 0
-				break
+		after_ns: i64
+		if scheduler.control != nil {
+			// A ready fiber can run at the current logical time.
+			if scheduler.ready_queue.count > 0 do continue
+			for item in collections.to_slice(&scheduler.fibers) {
+				if item == nil || item.state != .Sleeping do continue
+				deadline := item.wait_deadline_ns
+				if deadline > 0 && (after_ns == 0 || deadline < after_ns) do after_ns = deadline
 			}
-			// A positive remainder needs one more millisecond. Clamp before the signed poll conversion.
-			ms := i32(min(1 + (remaining_ns - 1) / i64(temporal.Millisecond), i64(max(i32))))
-			if timeout_ms < 0 || ms < timeout_ms do timeout_ms = ms
-		}
+			if after_ns == 0 do return false
+			scheduler.control.now = after_ns
+		} else {
+			// Poll without blocking if a runnable fiber remains.
+			now_ns     := os.monotonic_nanoseconds()
+			timeout_ms := scheduler.ready_queue.count > 0 ?i32(0): i32(-1)
 
-		if !platform_reactor_poll(scheduler, timeout_ms) {
-			// A broken reactor cannot resume a suspended stack. Refuse further admissions.
-			scheduler.stopping.store(true, .Release)
-			return false
-		}
+			for item in collections.to_slice(&scheduler.fibers) {
+				if timeout_ms == 0 do break
+				if item == nil do continue
+				if item.state != .Sleeping && item.state != .Waiting_Read && item.state != .Waiting_Write do continue
+				if item.wait_deadline_ns <= 0 do continue
+				remaining_ns := item.wait_deadline_ns - now_ns
+				if remaining_ns <= 0 {
+					timeout_ms = 0
+					break
+				}
+				// A positive remainder needs one more millisecond. Clamp before the signed poll conversion.
+				ms := i32(min(1 + (remaining_ns - 1) / i64(temporal.Millisecond), i64(max(i32))))
+				if timeout_ms < 0 || ms < timeout_ms do timeout_ms = ms
+			}
 
-		// Readiness wins when the event and the deadline arrive together.
-		after_ns := os.monotonic_nanoseconds()
+			if !platform_reactor_poll(scheduler, timeout_ms) {
+				// A broken reactor cannot resume a suspended stack. Refuse further admissions.
+				scheduler.stopping.store(true, .Release)
+				return false
+			}
+			// Readiness wins when the event and the deadline arrive together.
+			after_ns = os.monotonic_nanoseconds()
+		}
 
 		for item in collections.to_slice(&scheduler.fibers) {
 			if item == nil do continue
@@ -442,7 +489,7 @@ scheduler_wake_fiber_io :: proc(scheduler: ^Scheduler, item: ^Fiber, status: Wai
 scheduler_reclaim_fiber :: proc(scheduler: ^Scheduler, item: ^Fiber, discard_stack: bool) {
 	if scheduler == nil || item == nil do return
 	// A fault can interrupt registration. The reactor checks the owner even for descriptor zero.
-	if discard_stack {
+	if discard_stack && scheduler.control == nil {
 		platform_reactor_disarm(&scheduler.reactor, item.wait_descriptor, item)
 	}
 	if item.stack_base != nil {

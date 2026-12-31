@@ -760,6 +760,9 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
 - Use `#provide {Clock = &state}` around a block. Each initializer runs once before the new bindings take effect.
 - Omit the contract for inferred requirements. Use `#requires(Clock)` to expose a requirement and `#requires()` to require a closed scope.
 - Keep borrowed state alive for the entire call. Use `formula inspect examples/service_clock --services` to inspect the checked calls.
+- For HTTPS, bind `Resolver`, `Dialer` and `Tls_Client`. Select `OpenSSL_Client` or `Native_Client` explicitly.
+- For application cryptography, check `crypto.load_aws_lc` before binding the provider. Close it after the last call.
+- See the [service guide](https://formula.modus.systems/guide/#typed-services) and the [provider table](https://github.com/sachahjkl/formula/blob/master/docs/README.md#standard-services).
 
 ### Implicit Context and `#run`
 
@@ -1123,7 +1126,28 @@ Host OS:
 - `std:net/http`: [https://formula.modus.systems/ref/std/net/http/](https://formula.modus.systems/ref/std/net/http/)
 - `std:net/socket`: [https://formula.modus.systems/ref/std/net/socket/](https://formula.modus.systems/ref/std/net/socket/)
 - `std:net/tls`: [https://formula.modus.systems/ref/std/net/tls/](https://formula.modus.systems/ref/std/net/tls/)
+- `std:net/tls/openssl`: [https://formula.modus.systems/ref/std/net/tls/openssl/](https://formula.modus.systems/ref/std/net/tls/openssl/)
 - `std:os`: [https://formula.modus.systems/ref/std/os/](https://formula.modus.systems/ref/std/os/)
+- `std:services/clock`: [https://formula.modus.systems/ref/std/services/clock/](https://formula.modus.systems/ref/std/services/clock/)
+- `std:services/crypto`: [https://formula.modus.systems/ref/std/services/crypto/](https://formula.modus.systems/ref/std/services/crypto/)
+- `std:services/environment`: [https://formula.modus.systems/ref/std/services/environment/](https://formula.modus.systems/ref/std/services/environment/)
+- `std:services/filesystem`: [https://formula.modus.systems/ref/std/services/filesystem/](https://formula.modus.systems/ref/std/services/filesystem/)
+- `std:services/io`: [https://formula.modus.systems/ref/std/services/io/](https://formula.modus.systems/ref/std/services/io/)
+- `std:services/logging`: [https://formula.modus.systems/ref/std/services/logging/](https://formula.modus.systems/ref/std/services/logging/)
+- `std:services/network`: [https://formula.modus.systems/ref/std/services/network/](https://formula.modus.systems/ref/std/services/network/)
+- `std:services/process`: [https://formula.modus.systems/ref/std/services/process/](https://formula.modus.systems/ref/std/services/process/)
+- `std:services/random`: [https://formula.modus.systems/ref/std/services/random/](https://formula.modus.systems/ref/std/services/random/)
+- `std:services/scheduler`: [https://formula.modus.systems/ref/std/services/scheduler/](https://formula.modus.systems/ref/std/services/scheduler/)
+- `std:testing/faults`: [https://formula.modus.systems/ref/std/testing/faults/](https://formula.modus.systems/ref/std/testing/faults/)
+- `std:testing/simulation/allocation`: [https://formula.modus.systems/ref/std/testing/simulation/allocation/](https://formula.modus.systems/ref/std/testing/simulation/allocation/)
+- `std:testing/simulation/clock`: [https://formula.modus.systems/ref/std/testing/simulation/clock/](https://formula.modus.systems/ref/std/testing/simulation/clock/)
+- `std:testing/simulation/environment`: [https://formula.modus.systems/ref/std/testing/simulation/environment/](https://formula.modus.systems/ref/std/testing/simulation/environment/)
+- `std:testing/simulation/filesystem`: [https://formula.modus.systems/ref/std/testing/simulation/filesystem/](https://formula.modus.systems/ref/std/testing/simulation/filesystem/)
+- `std:testing/simulation/logging`: [https://formula.modus.systems/ref/std/testing/simulation/logging/](https://formula.modus.systems/ref/std/testing/simulation/logging/)
+- `std:testing/simulation/network`: [https://formula.modus.systems/ref/std/testing/simulation/network/](https://formula.modus.systems/ref/std/testing/simulation/network/)
+- `std:testing/simulation/process`: [https://formula.modus.systems/ref/std/testing/simulation/process/](https://formula.modus.systems/ref/std/testing/simulation/process/)
+- `std:testing/simulation/random`: [https://formula.modus.systems/ref/std/testing/simulation/random/](https://formula.modus.systems/ref/std/testing/simulation/random/)
+- `std:testing/simulation/scheduler`: [https://formula.modus.systems/ref/std/testing/simulation/scheduler/](https://formula.modus.systems/ref/std/testing/simulation/scheduler/)
 - `std:sys/dynlib`: [https://formula.modus.systems/ref/std/sys/dynlib/](https://formula.modus.systems/ref/std/sys/dynlib/)
 - `std:sys/linux`: [https://formula.modus.systems/ref/std/sys/linux/](https://formula.modus.systems/ref/std/sys/linux/)
 - `std:sys/modus`: [https://formula.modus.systems/ref/std/sys/modus/](https://formula.modus.systems/ref/std/sys/modus/)

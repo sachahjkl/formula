@@ -1,0 +1,211 @@
+#module service_process
+
+#import "std:memory"
+#import "std:os"
+#import "std:temporal"
+#import "std:testing"
+#import "std:testing/faults"
+#import "std:testing/simulation/allocation"
+#import "std:testing/simulation/process"
+
+@(test)
+launch_checks_all_scripted_inputs :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	command, env, unset := string.["formula", "check", "a b.fm"], string.["OPTION=", "PATH=/test"], string.["HOME"]
+	description := os.Process_Desc {
+		command = command[:], env = env[:], unset_env = unset[:], working_dir = "/project", stdin = os.stdin,
+		kill_tree = true, kill_with_parent = true,
+	}
+	input := transmute([]u8) string("a\x00b")
+	steps := process.Step.[{.description, .input, start_error = .Not_Found}]
+	simulation := process.make(steps[:], heap)
+	defer process.destroy(&simulation)
+	for difference in 0..<7 {
+		changed := description
+		stdin   := input
+		switch difference {
+		case 0: changed.command = {"other", "check", "a b.fm"}
+		case 1: changed.command = {"formula", "check", "a", "b.fm"}
+		case 2: changed.env = {"OPTION=present", "PATH=/test"}
+		case 3: changed.unset_env = {"PATH"}
+		case 4: changed.working_dir = "/other"
+		case 5: stdin = transmute([]u8) string("a\x00c")
+		case:
+			changed.kill_with_parent = false
+		}
+		handle, error := process.start(&simulation, changed, stdin)
+		testing.expect(test, error == .Invalid_Command && handle.pid == 0)
+		testing.expect(test, !process.complete(&simulation))
+	}
+	_, unsafe_handle := process.start(&simulation, {command = command[:], stdin = {kind = .Handle}})
+	testing.expect_value(test, unsafe_handle, .Invalid_File)
+	handle, error := process.start(&simulation, description, input)
+	testing.expect(test, error == .Not_Found && handle.pid == 0 && process.complete(&simulation))
+}
+
+@(private)
+timed_run :: proc(test: ^testing.T, session: ^faults.Session) {
+	heap  := os.heap_allocator()
+	long  := os.Process_Desc {command = {"formula", "build", "main.fm"}, kill_tree = true}
+	short := os.Process_Desc {command = {"formula", "check", "main.fm"}, stderr = os.null_file}
+	steps := process.Step.[
+		{description = long, duration = 10 * temporal.Second,
+			output = {stdout_bytes = transmute([]u8) string("build complete")},
+			terminated = {exit_code = 137, stdout_bytes = transmute([]u8) string("checking"), stderr_bytes = transmute([]u8) string("terminated")}},
+		{description = short, duration = 2 * temporal.Second,
+			output = {exit_code = 1, stderr_bytes = transmute([]u8) string("hidden")}},
+	]
+	simulation := process.make(steps[:], heap)
+	defer process.destroy(&simulation)
+	simulation.fault_session = session
+	first, first_error := process.start(&simulation, long)
+	if !testing.expect_value(test, first_error, .None) do return
+	defer if !first.closed do _ = process.close(&simulation, &first)
+	_, premature := process.capture(&simulation, &first, heap)
+	testing.expect_value(test, premature, .Timeout)
+	poll, poll_error := process.wait(&simulation, &first, 0)
+	testing.expect(test, poll_error == .Timeout && !poll.exited && poll.pid == 1 && process.elapsed(&simulation) == 0)
+	waited, wait_error := process.wait(&simulation, &first, 3 * temporal.Second)
+	testing.expect(test, wait_error == .Timeout && !waited.exited && process.elapsed(&simulation) == 3 * temporal.Second)
+
+	second, second_error := process.start(&simulation, short)
+	if !testing.expect_value(test, second_error, .None) do return
+	defer if !second.closed do _ = process.close(&simulation, &second)
+	finished, finish_error := process.wait(&simulation, &second)
+	testing.expect(test, finish_error == .None && finished.exited && !finished.success && finished.exit_code == 1)
+	testing.expect_value(test, process.elapsed(&simulation), 5 * temporal.Second)
+	captured, capture_error := process.capture(&simulation, &second, heap)
+	defer os.process_output_destroy(captured, heap)
+	testing.expect(test, capture_error == .None && captured.exit_code == 1 && len(captured.stderr_bytes) == 0)
+	testing.expect_value(test, process.close(&simulation, &second), .None)
+
+	testing.expect_value(test, process.kill(&simulation, &first), .None)
+	terminated, kill_error := process.wait(&simulation, &first, 0)
+	testing.expect(test, kill_error == .None && terminated.exited && !terminated.success && terminated.exit_code == 137)
+	killed, killed_error := process.capture(&simulation, &first, heap)
+	defer os.process_output_destroy(killed, heap)
+	testing.expect(test, killed_error == .None && killed.exit_code == 137)
+	testing.expect_value(test, string(killed.stdout_bytes), "checking")
+	testing.expect_value(test, string(killed.stderr_bytes), "terminated")
+	testing.expect_value(test, process.elapsed(&simulation), 5 * temporal.Second)
+	testing.expect_value(test, process.close(&simulation, &first), .None)
+	testing.expect_value(test, process.close(&simulation, &first), .None)
+	testing.expect(test, process.complete(&simulation))
+}
+
+@(test)
+logical_time_and_termination_replay :: proc(test: ^testing.T) {
+	trace := faults.make(os.heap_allocator(), 18)
+	defer faults.destroy(&trace)
+	record := faults.Session {recording = &trace, seed = 18}
+	timed_run(test, &record)
+	status, position := faults.complete(&record)
+	if !testing.expect(test, status == .OK && position == 13) do return
+	replay := faults.Session {replay = &trace, seed = 18}
+	timed_run(test, &replay)
+	status, position = faults.complete(&replay)
+	testing.expect(test, status == .OK && position == len(faults.events(&trace)))
+}
+
+@(test)
+capture_replay_checks_channel_boundaries_and_cleans_up :: proc(test: ^testing.T) {
+	heap  := os.heap_allocator()
+	trace := faults.make(heap)
+	defer faults.destroy(&trace)
+	description := os.Process_Desc {command = {"formula", "--version"}}
+	steps := process.Step.[{.description, output = {stdout_bytes = transmute([]u8) string("ab"),
+		stderr_bytes = transmute([]u8) string("c")}}]
+	record := faults.Session {recording = &trace}
+	first  := process.make(steps[:], heap)
+	defer process.destroy(&first)
+	first.fault_session = &record
+	reference, error := process.run(&first, description, allocator = heap)
+	if !testing.expect_value(test, error, .None) do return
+	defer os.process_output_destroy(reference, heap)
+	status, position := faults.complete(&record)
+	if !testing.expect(test, status == .OK && position == 4 && process.complete(&first)) do return
+
+	changed := process.Step.[{.description, output = {stdout_bytes = transmute([]u8) string("a"),
+		stderr_bytes = transmute([]u8) string("bc")}}]
+	replay := faults.Session {replay = &trace}
+	second := process.make(changed[:], heap)
+	defer process.destroy(&second)
+	second.fault_session = &replay
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	output, replay_error := process.run(&second, description, allocator = memory.tracking_allocator(&tracker))
+	testing.expect(test, replay_error == .IO_Error && output.stdout_bytes == nil && output.stderr_bytes == nil)
+	status, position = faults.complete(&replay)
+	testing.expect(test, status == .Outcome_Diverged && position == 2 && process.complete(&second))
+	testing.expect(test, tracker.live_count == 0 && tracker.allocation_count == 2 && tracker.bad_free_count == 0)
+}
+
+@(test)
+close_releases_child_after_recording_failure :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	trace_memory := allocation.make(heap, heap)
+	defer allocation.destroy(&trace_memory)
+	trace := faults.make(allocation.allocator(&trace_memory))
+	defer faults.destroy(&trace)
+	record := faults.Session {recording = &trace}
+	description := os.Process_Desc {command = {"formula", "check", "main.fm"}}
+	steps := process.Step.[{.description}]
+	simulation := process.make(steps[:], heap)
+	defer process.destroy(&simulation)
+	simulation.fault_session = &record
+	handle, error := process.start(&simulation, description)
+	if !testing.expect_value(test, error, .None) do return
+	trace_memory.capacity = 0
+	_, wait_error := process.wait(&simulation, &handle)
+	testing.expect_value(test, wait_error, .IO_Error)
+	testing.expect_value(test, process.close(&simulation, &handle), .IO_Error)
+	status, position := faults.complete(&record)
+	testing.expect(test, status == .Out_Of_Memory && position == 1)
+	testing.expect(test, handle.closed && !handle.running && process.complete(&simulation))
+}
+
+@(test)
+replay_checks_argument_boundaries_before_launch :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	trace := faults.make(heap)
+	defer faults.destroy(&trace)
+	record := faults.Session {recording = &trace}
+	replay := faults.Session {replay = &trace}
+	expected := os.Process_Desc {command = {"formula", "a", "bc"}}
+	changed  := os.Process_Desc {command = {"formula", "ab", "c"}}
+	origin   := process.Step.[{description = expected}]
+	variant  := process.Step.[{description = changed}]
+	first, second := process.make(origin[:], heap), process.make(variant[:], heap)
+	defer process.destroy(&first)
+	defer process.destroy(&second)
+	first.fault_session = &record
+	second.fault_session = &replay
+	_, error := process.run(&first, expected, allocator = heap)
+	if !testing.expect_value(test, error, .None) do return
+	handle, divergence := process.start(&second, changed)
+	status, position := faults.complete(&replay)
+	testing.expect(test, divergence == .IO_Error && handle.pid == 0 && !process.complete(&second))
+	testing.expect(test, status == .Request_Diverged && position == 0)
+}
+
+@(test)
+many_children_keep_distinct_handles :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	description := os.Process_Desc {command = {"formula", "--version"}}
+	steps: [160]process.Step
+	handles: [len(steps)]os.Process
+	for &step in steps do step = {description = description}
+	simulation := process.make(steps[:], heap)
+	defer process.destroy(&simulation)
+	for &handle, index in handles {
+		child, error := process.start(&simulation, description)
+		if !testing.expect(test, error == .None && child.pid == i32(index + 1)) do return
+		handle = child
+	}
+	for &handle in handles {
+		state, error := process.wait(&simulation, &handle, 0)
+		if !testing.expect(test, error == .None && state.success && state.pid == int(handle.pid)) do return
+		testing.expect_value(test, process.close(&simulation, &handle), .None)
+	}
+	testing.expect(test, process.complete(&simulation))
+}

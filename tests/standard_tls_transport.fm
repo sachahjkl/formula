@@ -1,0 +1,272 @@
+#module standard_tls_transport
+
+#import "std:crypto/ed25519"
+#import "std:io"
+#import "std:memory"
+#import "std:net/address"
+#import "std:net/http"
+#import "std:net/socket"
+#import "std:net/tls"
+#import "std:services/clock"
+#import "std:services/network"
+#import "std:services/random"
+#import "std:temporal"
+#import "std:testing"
+clocks :: #import "std:testing/simulation/clock"
+peers :: #import "std:testing/simulation/network"
+samples :: #import "std:testing/simulation/random"
+
+HOST :: "service.invalid"
+VALID_TIME :: i64(1_704_067_200)
+REQUEST :: "GET /status HTTP/1.1\r\nHost: service.invalid\r\nConnection: close\r\nUser-Agent: formula-http/1.0\r\n\r\n"
+REPLY :: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready"
+
+Exchange :: enum { Https, Frames, Short_Mask, Invalid_Upgrade, Peer_Close, Short_Write_Mask, Short_Close_Mask }
+
+@(test)
+verified_exchange_without_sockets :: proc(test: ^testing.T) {
+	run_exchange(test, .Https)
+}
+
+@(test)
+websocket_without_sockets :: proc(test: ^testing.T) {
+	for mode in Exchange.[.Frames, .Short_Mask, .Invalid_Upgrade, .Peer_Close, .Short_Write_Mask, .Short_Close_Mask] {
+		run_exchange(test, mode)
+	}
+}
+
+// Generate the peer records with the freestanding protocol. Replay each side through
+// the services with short transfers. The transport must see only these records.
+run_exchange :: proc(test: ^testing.T, mode: Exchange) {
+	seed := ed25519.Seed {0 = 7}
+	client_entropy := [64]u8 {0 = 1, 1 = u8(mode), 32 = 3}
+	server_entropy := [64]u8 {0 = 2, 32 = 4}
+	certificate_buffer: [1024]u8
+	certificate, generated := tls.x509_make_self_signed_ed25519(certificate_buffer[:], seed, HOST, HOST, "230101000000Z", "250101000000Z")
+	if !testing.expect_value(test, generated, tls.Tls_Error.None) do return
+	roots := tls.trust_store_init()
+	defer tls.trust_store_destroy(&roots)
+	if !testing.expect_value(test, tls.trust_store_add_der(&roots, certificate), tls.Tls_Error.None) do return
+	client: tls.Client_State
+	server: tls.Server_State
+	tls.client_init(&client, client_entropy, HOST, .Tls_Aes_128_Gcm_Sha256, "http/1.1", true)
+	defer tls.client_wipe(&client)
+	tls.client_set_trust_roots(&client, tls.trust_store_certificates(&roots), VALID_TIME)
+	if !testing.expect_value(test, tls.server_init(&server, server_entropy, seed, certificate), tls.Tls_Error.None) do return
+	defer tls.server_wipe(&server)
+	hello_buffer, flight_buffer, finished_buffer, plaintext: [4096]u8
+	hello, initial := tls.client_write_client_hello(&client, hello_buffer[:])
+	if !testing.expect_value(test, initial, tls.Tls_Error.None) do return
+	flight, first := tls.server_process_record(&server, hello, flight_buffer[:], plaintext[:])
+	if !testing.expect_value(test, first, tls.Tls_Error.None) do return
+	remaining := flight.response
+	finished: []u8
+	for len(remaining) > 0 {
+		result, error := tls.client_process_record(&client, remaining, finished_buffer[:], plaintext[:])
+		if !testing.expect(test, error == .None && result.consumed > 0) do return
+		remaining = remaining[result.consumed:]
+		if len(result.response) > 0 do finished = result.response
+	}
+	_, final := tls.server_process_record(&server, finished, flight_buffer[len(flight.response):], plaintext[:])
+	if !testing.expect_value(test, final, tls.Tls_Error.None) do return
+	if mode != .Https {
+		check_websocket(test, mode, &client, &server, hello, flight.response, finished, &roots, client_entropy[:])
+		return
+	}
+	request_buffer, reply_buffer, client_close_buffer, server_close_buffer: [256]u8
+	request, sent := tls.client_write_application_data(&client, request_buffer[:], transmute([]u8) string(REQUEST))
+	reply, answered := tls.server_write_application_data(&server, reply_buffer[:], transmute([]u8) string(REPLY))
+	client_close, ended := tls.client_write_close_notify(&client, client_close_buffer[:])
+	server_close, stopped := tls.server_write_close_notify(&server, server_close_buffer[:])
+	if !testing.expect(test, sent == .None && answered == .None && ended == .None && stopped == .None) do return
+
+	client_steps := peers.Step.[
+		{.Send, hello, 0, 7}, {.Receive, flight.response, 0, 3}, {.Send, finished, 0, 5},
+		{.Send, request, 0, 9}, {.Receive, reply, 0, 4}, {.Send, client_close, 0, 2},
+	]
+	check_client(test, client_steps[:], &roots, client_entropy[:])
+
+	server_steps := peers.Step.[
+		{.Receive, hello, 0, 3}, {.Send, flight.response, 0, 9}, {.Receive, finished, 0, 2},
+		{.Receive, request, 0, 7}, {.Send, reply, 0, 3}, {.Send, server_close, 0, 5},
+	]
+	credentials := network.Native_Credentials {seed = seed, certificate = certificate}
+	check_server(test, server_steps[:], &credentials, server_entropy[:])
+}
+
+check_websocket :: proc(
+	test: ^testing.T, mode: Exchange, client: ^tls.Client_State, server: ^tls.Server_State,
+	hello, flight, finished: []u8, roots: ^tls.Trust_Store, entropy: []u8,
+) {
+	// RFC 6455 section 1.3 gives the nonce, its base64 form and the server's reply.
+	request :: "GET /chat HTTP/1.1\r\nHost: service.invalid\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	accept :: "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+	reply :: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n" + accept
+	invalid :: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" + accept
+	close_payload :: "\x03\xe9bye"
+	response := reply
+	switch mode {
+	case .Frames, .Short_Mask: response = reply + "\x89\x01!\x81\x02ok"
+	case .Peer_Close: response = reply + "\x88\x05" + close_payload
+	case .Invalid_Upgrade: response = invalid
+	case .Https, .Short_Write_Mask, .Short_Close_Mask:
+	}
+	request_buffer, reply_buffer, close_buffer: [256]u8
+	sent, initial := tls.client_write_application_data(client, request_buffer[:], transmute([]u8) string(request))
+	received, answered := tls.server_write_application_data(server, reply_buffer[:], transmute([]u8) response)
+	if !testing.expect(test, initial == .None && answered == .None) do return
+	steps := [9]peers.Step {
+		{.Send, hello, 0, 7}, {.Receive, flight, 0, 3}, {.Send, finished, 0, 5},
+		{.Send, sent, 0, 3}, {.Receive, received, 0, 4},
+	}
+	count := 5
+	frame_buffers: [3][64]u8
+	// The masks "1234", "abcd" and "WXYZ" cover Pong, text and Close respectively.
+	complete_frames := string.["\x8a\x811234\x10", "\x81\x82abcd\x09\x0b", "\x88\x82WXYZ\x54\xb0"]
+	// Use a different status and a reason so the reply cannot match a local Close.
+	close_reply := string.["\x88\x851234\x32\xdb\x51\x4d\x54"]
+	frames: []string
+	if mode == .Frames do frames = complete_frames[:]
+	if mode == .Peer_Close do frames = close_reply[:]
+	for frame, index in frames {
+		wire, error := tls.client_write_application_data(client, frame_buffers[index][:], transmute([]u8) frame)
+		if !testing.expect_value(test, error, tls.Tls_Error.None) do return
+		steps[count] = {.Send, wire, 0, 4}
+		count += 1
+	}
+	last, closed := tls.client_write_close_notify(client, close_buffer[:])
+	if !testing.expect_value(test, closed, tls.Tls_Error.None) do return
+	steps[count] = {.Send, last, 0, 2}
+	peer, valid := peers.make(steps[:count + 1])
+	if !testing.expect(test, valid) do return
+	defer check_closed(test, &peer)
+
+	dialer := peers.Script {host = HOST, endpoint = address.socket_address(address.IP4_LOOPBACK, 443)}
+	provider: network.Native_Client
+	wall := clocks.manual_clock(0)
+	clocks.jump_wall(&wall, temporal.instant_from_unix_seconds(VALID_TIME))
+	initial_bytes: [80]u8
+	_ = memory.bytes_copy(initial_bytes[:16], transmute([]u8) string("the sample nonce"))
+	_ = memory.bytes_copy(initial_bytes[16:], entropy)
+	source := samples.recorded(initial_bytes[:])
+	#provide {network.Resolver = &dialer, network.Dialer = &dialer, network.Tls_Client = &provider, random.Secure_Random = &source, clock.Clock = &wall} {
+		connection, status := network.wss_connect("wss://service.invalid/chat", roots = roots, stream = peers.read_writer(&peer))
+		if mode == .Invalid_Upgrade {
+			testing.expect_value(test, status, http.Client_Error.Malformed_Response)
+			return
+		}
+		if !testing.expect_value(test, status, http.Client_Error.None) do return
+		// In the peer Close case, spare masks let the script detect a second Close.
+		masks := samples.recorded(transmute([]u8) string("1234abcdWXYZ"))
+		if mode == .Short_Mask || mode == .Short_Write_Mask || mode == .Short_Close_Mask {
+			masks = samples.recorded(transmute([]u8) string("123"))
+		}
+		#provide {random.Secure_Random = &masks} {
+			if mode == .Short_Close_Mask {
+				network.wss_close(&connection)
+				// Closing must request a mask even when it cannot send a frame.
+				probe: [1]u8
+				count, _ := samples.read(&masks, probe[:])
+				testing.expect_value(test, count, 0)
+				return
+			}
+			defer network.wss_close(&connection)
+			if mode == .Short_Write_Mask {
+				testing.expect(test, !network.wss_write(&connection, .Text, transmute([]u8) string("hi")))
+				return
+			}
+			payload: [16]u8
+			frame, ok := network.wss_read(&connection, payload[:])
+			if mode == .Peer_Close {
+				testing.expect(test, ok && frame.opcode == .Close && string(frame.payload) == close_payload)
+				return
+			}
+			if mode == .Short_Mask {
+				testing.expect(test, !ok)
+				return
+			}
+			testing.expect(test, ok && frame.opcode == .Text && string(frame.payload) == "ok")
+			testing.expect(test, network.wss_write(&connection, .Text, transmute([]u8) string("hi")))
+		}
+	}
+}
+
+check_closed :: proc(test: ^testing.T, peer: ^peers.Transport) {
+	result, index, offset := peers.complete(peer)
+	testing.expectf(test, result == .OK, "TLS script: {} at step {}, byte {}", result, index, offset)
+	buffer: [1]u8
+	_, status := peers.receive(peer, buffer[:])
+	testing.expect_value(test, status, socket.Socket_Error.Closed)
+}
+
+check_client :: proc(test: ^testing.T, steps: []peers.Step, roots: ^tls.Trust_Store, entropy: []u8) {
+	dialer := peers.Script {host = HOST, endpoint = address.socket_address(address.IP4_LOOPBACK, 443)}
+	client: network.Native_Client
+	wall := clocks.manual_clock(0)
+	// Deliver the whole flight at once. The client can stop reading at the expired leaf.
+	expired := peers.Step.[steps[0], steps[1]]
+	expired[1].max_transfer = 0
+	for now in i64.[VALID_TIME, 0, 1_767_225_600] {
+		clocks.jump_wall(&wall, temporal.instant_from_unix_seconds(now))
+		source := samples.recorded(entropy)
+		expected := steps
+		if now == 0 do expected = nil
+		if now > VALID_TIME do expected = expired[:]
+		peer, valid := peers.make(expected)
+		if !testing.expect(test, valid) do return
+		#provide {network.Resolver = &dialer, network.Dialer = &dialer, network.Tls_Client = &client, random.Secure_Random = &source, clock.Clock = &wall} {
+			response, failure := network.https_get("https://service.invalid/status", roots, stream = peers.read_writer(&peer))
+			defer http.response_destroy(&response)
+			if now == VALID_TIME {
+				testing.expect_value(test, failure, http.Client_Error.None)
+				testing.expect(test, response.status == .Ok && string(response.body) == "ready")
+			} else {
+				testing.expect_value(test, failure, http.Client_Error.Tls_Handshake_Failed)
+			}
+		}
+		check_closed(test, &peer)
+	}
+}
+
+check_server :: proc(test: ^testing.T, steps: []peers.Step, credentials: ^network.Native_Credentials, entropy: []u8) {
+	peer, valid := peers.make(steps)
+	if !testing.expect(test, valid) do return
+	transport := peers.read_writer(&peer)
+	server: network.Native_Server
+	source := samples.recorded(entropy)
+	stream: tls.Tls_Stream
+	#provide {network.Tls_Server = &server, random.Secure_Random = &source} {
+		accepted := network.Tls_Server.accept_tls(&stream, transport, credentials)
+		if !testing.expect_value(test, accepted, tls.Tls_Error.None) do return
+	}
+	testing.expect(test, tls.tls_connected(&stream, .Server, transport))
+	other: peers.Transport
+	testing.expect(test, !tls.tls_connected(&stream, .Server, peers.read_writer(&other)))
+	testing.expect(test, !tls.tls_connected(&stream, .Client, transport))
+	buffer: [256]u8
+	count, received := tls.tls_read(&stream, buffer[:])
+	testing.expect(test, received == .None && string(buffer[:count]) == REQUEST)
+	written, sent := tls.tls_write(&stream, transmute([]u8) string(REPLY))
+	testing.expect(test, sent == .None && written == len(REPLY))
+	tls.tls_close(&stream)
+	tls.tls_close(&stream)
+	check_closed(test, &peer)
+}
+
+@(test)
+openssl_requires_a_socket :: proc(test: ^testing.T) {
+	peer, valid := peers.make(nil)
+	if !testing.expect(test, valid) do return
+	client: network.OpenSSL_Client
+	server: network.OpenSSL_Server
+	stream: tls.Tls_Stream
+	transport := peers.read_writer(&peer)
+	#provide {network.Tls_Client = &client, network.Tls_Server = &server} {
+		connected := network.Tls_Client.connect_tls(&stream, transport, HOST, "", nil, context.allocator)
+		testing.expect(test, connected != .None)
+		testing.expect(test, network.Tls_Server.accept_tls(&stream, transport, nil) != .None)
+	}
+	testing.expect(test, !stream.open)
+	testing.expect_value(test, io.close(transport), io.Error.None)
+	check_closed(test, &peer)
+}

@@ -6,7 +6,7 @@
 //    custom request/response headers, Transfer-Encoding: chunked with extensions
 //    and trailers, close-delimited EOF bodies, and live incremental SSE streaming.
 // 2. Loopback TLS 1.3 mock HTTPS server testing `http_get` over `https://localhost:<port>/secure`
-//    for both AES-128-GCM-SHA256 and ChaCha20-Poly1305-SHA256 with hostname verification.
+//    for AES-128-GCM-SHA256, AES-256-GCM-SHA384, and ChaCha20-Poly1305-SHA256.
 // 3. Loopback UDP mock DNS server verifying `dns_query_a` and `resolve_host`.
 
 #import "std:crypto/ed25519"
@@ -296,6 +296,7 @@ Https_Mock_Context :: struct {
 	listener:    socket.Tcp_Listener,
 	server_seed: ed25519.Seed,
 	cert_len:    int,
+	redirect_to: string,
 	ok: bool,
 }
 
@@ -305,7 +306,14 @@ g_https_req\  _buf: [2048]u8
 g_https_resp\ _buf: [2048]u8
 
 mock_https_server_worker :: proc "contextless" (user_data: rawptr) {
-	ctx := (^Https_Mock_Context)(user_data)
+	push_context () {
+		mock_https_server((^Https_Mock_Context)(user_data))
+	}
+}
+
+mock_https_server :: proc(ctx: ^Https_Mock_Context) {
+	ready, poll_error := socket.poll_readable(ctx.listener, temporal.from_milliseconds(5000))
+	if poll_error != .None || !ready do return
 	accepted, _, acc_err := socket.tcp_accept(ctx.listener)
 	if acc_err != .None do return
 	_ = socket.tcp_set_timeout(accepted, temporal.from_milliseconds(5000))
@@ -351,14 +359,21 @@ mock_https_server_worker :: proc "contextless" (user_data: rawptr) {
 		{name = "Content-Type", value = "text/plain"},
 		{name = "X-Tls", value = "1.3"},
 	}
-	wire_resp, w_err := http.write_response(g_https_resp_buf[:], .Ok, resp_headers[:], transmute([]u8) string("encrypted https ok!"))
+	status := http.Status.Ok
+	body := transmute([]u8) string("encrypted https ok!")
+	if len(ctx.redirect_to) > 0 {
+		status = .Found
+		resp_headers[0] = {name = "Location", value = ctx.redirect_to}
+		body = nil
+	}
+	wire_resp, w_err := http.write_response(g_https_resp_buf[:], status, resp_headers[:], body)
 	if w_err != .None do return
 	written, tw_err := tls.tls_write(&g_https_server_stream, wire_resp)
 	if tw_err != .None || written != len(wire_resp) do return
 	ctx.ok = true
 }
 
-run_https_get_suite :: proc(suite: tls.Cipher_Suite) -> bool {
+run_https_get_suite :: proc(backend: http.Native_Tls, downgrade := false) -> bool {
 	seed: ed25519.Seed
 
 	for i in 0..<32 do seed[i] = u8(0x60 + i)
@@ -378,31 +393,37 @@ run_https_get_suite :: proc(suite: tls.Cipher_Suite) -> bool {
 		server_seed = seed,
 		cert_len    = len(der),
 	}
-	worker, spawn_ok := threads.thread_spawn(mock_https_server_worker, rawptr(&ctx))
-	if !spawn_ok do return false
-
-	slab: [32768]u8
+	slab: [256 * 1024]u8
 	arena := memory.arena_make(slab[:])
 	alloc := memory.arena_allocator(&arena)
 	url   := format_local_url("https", "localhost", bound.port, "/secure", alloc)
-	if len(url) == 0 {
-		_ = threads.thread_join(&worker)
-		return false
+	if len(url) == 0 do return false
+	if downgrade {
+		ctx.redirect_to = format_local_url("HtTp", "localhost", bound.port, "/plain", alloc)
+		if len(ctx.redirect_to) == 0 do return false
 	}
 
 	store := tls.trust_store_init(alloc)
 	defer tls.trust_store_destroy(&store)
-	if tls.trust_store_add_der(&store, der) != .None {
-		_ = threads.thread_join(&worker)
-		return false
+	if tls.trust_store_add_der(&store, der) != .None do return false
+
+	worker, spawn_ok := threads.thread_spawn(mock_https_server_worker, rawptr(&ctx))
+	if !spawn_ok do return false
+
+	options := http.Client_Options {
+		timeout_milliseconds = 1000,
+		tls_trust_store = &store,
+		tls_backend = backend,
+	}
+	if downgrade {
+		response, request_error := http.http_request_follow(.Get, url, options = options, allocator = alloc)
+		http.response_destroy(&response)
+		joined := threads.thread_join(&worker)
+		ready, poll_error := socket.poll_readable(listener, temporal.from_milliseconds(1))
+		return joined && ctx.ok && request_error == .Unsupported_Scheme && poll_error == .None && !ready
 	}
 
-	resp, err := http.http_get(url, http.Client_Options {
-			timeout_milliseconds = 5000,
-			verify_tls_hostname  = true,
-			tls_trust_store      = &store,
-			tls_cipher_suite     = suite,
-		}, alloc)
+	resp, err := http.http_get(url, options, alloc)
 	defer http.response_destroy(&resp)
 	joined := threads.thread_join(&worker)
 	if !joined || !ctx.ok || err != .None do return false
@@ -414,15 +435,131 @@ run_https_get_suite :: proc(suite: tls.Cipher_Suite) -> bool {
 }
 
 test_http_client_loopback_https_tls13 :: proc() -> int {
-	if !run_https_get_suite(.Tls_Aes_128_Gcm_Sha256) do return -1
-	if !run_https_get_suite(.Tls_Aes_256_Gcm_Sha384) do return -2
-	if !run_https_get_suite(.Tls_Chacha20_Poly1305_Sha256) do return -3
+	if !run_https_get_suite(http.Native_Tls{}) do return -1
+	if !run_https_get_suite(http.Native_Tls {cipher_suite = .Tls_Aes_256_Gcm_Sha384}) do return -2
+	if !run_https_get_suite(http.Native_Tls {cipher_suite = .Tls_Chacha20_Poly1305_Sha256}) do return -3
 	return 1
 }
 
 @(test)
 test_test_http_client_loopback_https_tls13 :: proc(t: ^testing.T) {
 	testing.expect_value(t, test_http_client_loopback_https_tls13(), 1)
+}
+
+@(test)
+test_https_redirect_refuses_plaintext :: proc(t: ^testing.T) {
+	testing.expect_value(t, run_https_get_suite(http.Native_Tls{}, downgrade = true), true)
+}
+
+@(test)
+test_secure_client_requires_tls_engine :: proc(t: ^testing.T) {
+	listener, listen_error := socket.tcp_listen(address.socket_address(address.IP4_LOOPBACK, 0))
+	testing.expect_value(t, listen_error, .None)
+	if listen_error != .None do return
+	defer socket.listener_close(&listener)
+
+	bound, address_error := socket.tcp_local_address(listener)
+	testing.expect_value(t, address_error, .None)
+	if address_error != .None do return
+
+	slab: [4096]u8
+	arena := memory.arena_make(slab[:])
+	allocator := memory.arena_allocator(&arena)
+	https_url := format_local_url("https", "localhost", bound.port, "/", allocator)
+	wss_url := format_local_url("wss", "localhost", bound.port, "/", allocator)
+
+	selections := [2]http.Client_Options {{}, {tls_backend = tls.External_Backend{}}}
+	for options in selections {
+		response, request_error := http.http_get(https_url, options, allocator)
+		http.response_destroy(&response)
+		testing.expect_value(t, request_error, .Tls_Handshake_Failed)
+
+		connection, upgrade_error := http.websocket_connect(wss_url, options, allocator)
+		http.websocket_connection_destroy(&connection, allocator)
+		testing.expect_value(t, upgrade_error, .Tls_Handshake_Failed)
+	}
+
+	ready, poll_error := socket.poll_readable(listener, temporal.from_milliseconds(1))
+	testing.expect_value(t, poll_error, .None)
+	testing.expect_value(t, ready, false)
+}
+
+Failing_Tls_Context :: struct {
+	calls: int,
+	verified: bool,
+	attach_socket: bool,
+}
+
+fail_client_tls :: proc(
+	user_data: rawptr,
+	stream: ^tls.Tls_Stream,
+	tcp: socket.Tcp_Stream,
+	server_name: string,
+	alpn: string,
+	verify_peer: bool,
+	verify_hostname: bool,
+	trust_store: ^tls.Trust_Store,
+) -> tls.Tls_Error {
+	state := (^Failing_Tls_Context)(user_data)
+	state.calls += 1
+	state.verified = verify_peer && verify_hostname && server_name == "test.localhost" && alpn == "http/1.1" && trust_store == nil
+	if state.attach_socket do stream.transport = tcp
+	return .Handshake_Failure
+}
+
+@(test)
+test_secure_client_stops_after_provider_failure :: proc(t: ^testing.T) {
+	listener, listen_error := socket.tcp_listen(address.socket_address(address.IP4_LOOPBACK, 0))
+	testing.expect_value(t, listen_error, .None)
+	if listen_error != .None do return
+	defer socket.listener_close(&listener)
+
+	bound, address_error := socket.tcp_local_address(listener)
+	testing.expect_value(t, address_error, .None)
+	if address_error != .None do return
+
+	slab: [256 * 1024]u8
+	arena := memory.arena_make(slab[:])
+	allocator := memory.arena_allocator(&arena)
+	state: Failing_Tls_Context
+	backend := tls.External_Backend {user_data = rawptr(&state), connect = fail_client_tls}
+	options := http.Client_Options {
+		timeout_milliseconds = 1000,
+		tls_backend = backend,
+		tls_server_name = "test.localhost",
+	}
+
+	schemes := [2]string {"https", "wss"}
+	for scheme in schemes {
+		url := format_local_url(scheme, "localhost", bound.port, "/", allocator)
+		if scheme == "https" {
+			response, request_error := http.http_get(url, options, allocator)
+			http.response_destroy(&response)
+			testing.expect_value(t, request_error, .Tls_Handshake_Failed)
+		} else {
+			state.attach_socket = true
+			connection, upgrade_error := http.websocket_connect(url, options, allocator)
+			http.websocket_connection_destroy(&connection, allocator)
+			testing.expect_value(t, upgrade_error, .Tls_Handshake_Failed)
+		}
+
+		ready, poll_error := socket.poll_readable(listener, temporal.from_milliseconds(1000))
+		testing.expect_value(t, poll_error, .None)
+		testing.expect_value(t, ready, true)
+		if poll_error != .None || !ready do return
+		peer, _, accept_error := socket.tcp_accept(listener)
+		testing.expect_value(t, accept_error, .None)
+		if accept_error != .None do return
+		defer socket.tcp_close(&peer)
+		_ = socket.tcp_set_timeout(peer, temporal.from_milliseconds(1000))
+		data: [1]u8
+		count, read_error := socket.tcp_read(peer, data[:])
+		testing.expect_value(t, count, 0)
+		testing.expect_value(t, read_error, .Closed)
+		testing.expect_value(t, state.verified, true)
+		state.verified = false
+	}
+	testing.expect_value(t, state.calls, 2)
 }
 
 // ============================================================================

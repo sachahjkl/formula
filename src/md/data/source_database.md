@@ -366,6 +366,12 @@ Discard temporary data after each file. Do not reconstruct text or resolve symbo
 Selective inspection checks only the index and the records needed to reach and decode the selected syntax.
 The generic catalog does not verify the semantics of its opaque payloads.
 
+The storage library uses a file operation table so simulation does not add a compiler or service dependency.
+A supplied provider owns every operation on its handle, including rollback. Only a nil provider uses native I/O.
+Indexed reads, selective reads and catalog-tail reads share positional I/O and reject invalid transfer counts.
+Keep the provider and its state alive with the selective index for later slot reads.
+Opening the selective index reads only generation metadata and the root key. Catalog tails require authenticated input.
+
 ## Indexed edit measurements
 
 Freeze the release driver from 372c9413 in version 2. Compare two release compilers on this same input.

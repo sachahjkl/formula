@@ -1,0 +1,192 @@
+#module environment
+
+// Isolate environment variables, script standard input and capture or redirect output in tests.
+//
+// ```formula
+// #module example
+//
+// #import "std:testing/simulation/environment"
+//
+// main :: proc() -> int {
+// 	state := environment.make(context.allocator)
+// 	defer environment.destroy(&state)
+// 	assert(environment.set_env(&state, "MODE", "") == .None)
+// 	value, found := environment.lookup_env(&state, "MODE")
+// 	assert(found && value == "")
+// 	return 0
+// }
+// ```
+
+#import "std:collections"
+#import "std:io"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing/faults"
+
+// Identifies a variable lookup or change in the trace.
+Operation :: enum u32 {
+	Lookup,
+	Set,
+	Unset,
+}
+
+// Keep the state at a stable address while stream handles borrow it. Serialize callers in a deterministic order.
+// The provider never reads or changes the host environment or standard streams.
+// Check faults.complete after each run. A trace error can follow a completed transfer or environment change.
+Simulation :: struct {
+	fault_session: ^faults.Session,
+	// Borrow the program name and arguments until the last command line read.
+	arguments: []string,
+	arguments_error: os.Error,
+	@(private) variables: collections.Map(string, string),
+	@(private) input: io.Slice_Reader,
+	@(private) output, errors: collections.Array(u8),
+	@(private) input_source, output_target, error_target: os.File_Kind,
+}
+
+// Start with an empty environment and empty captures. Keep input alive and unchanged until destroy.
+make :: proc(allocator: Allocator, input: []u8 = nil) -> Simulation {
+	assert(allocator.procedure != nil)
+	return {
+		variables = {.allocator}, input = io.slice_reader_make(input), output = {.allocator}, errors = {.allocator},
+		input_source = .Stdin, output_target = .Stdout, error_target = .Stderr,
+	}
+}
+
+// Releases the stored variables and stream buffers.
+destroy :: proc(simulation: ^Simulation) {
+	for entry in simulation.variables.entries {
+		if entry.state != .Occupied do continue
+		memory.free_string(entry.key, simulation.variables.allocator)
+		memory.free_string(entry.value, simulation.variables.allocator)
+	}
+	collections.map_destroy(&simulation.variables)
+	collections.array_destroy(&simulation.output)
+	collections.array_destroy(&simulation.errors)
+	simulation^ = {}
+}
+
+@(private)
+valid_key :: proc "contextless" (key: string) -> bool {
+	return key != "" && strings.index_byte(key, '=') < 0 && strings.index_byte(key, 0) < 0
+}
+
+@(private)
+start_operation :: proc(simulation: ^Simulation, request: faults.Request) -> (action: faults.Action, error: os.Error) {
+	if simulation == nil || simulation.variables.allocator.procedure == nil do return {}, .Invalid_Argument
+	action, accepted := faults.begin(simulation.fault_session, request)
+	if !accepted do return {}, .IO_Error
+	if action.kind != .None && (action.kind != .Fail || action.error == 0 ||
+	action.error > u32(os.Error.Out_Of_Memory) || action.count != 0) {
+		faults.reject_rule(simulation.fault_session)
+		return {}, .Invalid_Argument
+	}
+	return action
+}
+
+// Names compare byte for byte. An empty value is present. The caller owns the returned value.
+lookup :: proc(simulation: ^Simulation, key: string, allocator: Allocator = context.allocator, location := #caller_location) ->
+	(value: string, found: bool, error: os.Error) {
+	request := faults.Request {operation = u32(Operation.Lookup), domain = .Environment, path = key}
+	action := start_operation(simulation, request) or_return
+	if action.kind == .Fail {
+		error = os.Error(action.error)
+	} else if !valid_key(key) || allocator.procedure == nil {
+		error = .Invalid_Argument
+	} else {
+		// The simulation only uses exact string keys. Keep borrowed entries out of map callbacks.
+		for entry in simulation.variables.entries {
+			if entry.state != .Occupied || entry.key != key do continue
+			owned, failure := strings.clone(entry.value, allocator, location)
+			value = owned
+			error = io.error_from_allocator(os.Error, failure)
+			found = error == .None
+			break
+		}
+	}
+	if !faults.finish(simulation.fault_session, request, action, {
+		value = i64(found), error = u32(error), data = transmute([]u8) value,
+	}) {
+		memory.free_string(value, allocator, location)
+		return "", false, .IO_Error
+	}
+	return value, found, error
+}
+
+// Return a caller-owned value and preserve lookup faults.
+lookup_variable :: proc(simulation: ^Simulation, key: string, allocator: Allocator) -> (string, bool, os.Error) {
+	return lookup(simulation, key, allocator)
+}
+
+// Copy the scripted arguments without consulting the host command line.
+command_line_arguments :: proc(simulation: ^Simulation, allocator: Allocator) -> ([]string, os.Error) {
+	if simulation == nil || allocator.procedure == nil do return nil, .Invalid_Argument
+	if simulation.arguments_error != .None do return nil, simulation.arguments_error
+	result, failure := memory.make_slice(string, len(simulation.arguments), allocator)
+	if failure != .None do return nil, io.error_from_allocator(os.Error, failure)
+	for argument, index in simulation.arguments {
+		result[index], failure = strings.clone(argument, allocator)
+		if failure != .None {
+			for item in result[:index] do memory.free_string(item, allocator)
+			memory.free_slice(result, allocator)
+			return nil, io.error_from_allocator(os.Error, failure)
+		}
+	}
+	return result, .None
+}
+
+// Match the os.lookup_env result shape. Use lookup when the caller must distinguish a failure from absence.
+lookup_env :: proc(simulation: ^Simulation, key: string, allocator: Allocator = context.allocator, location := #caller_location) -> (string, bool) {
+	value, found, _ := lookup(simulation, key, allocator, location)
+	return value, found
+}
+
+@(private)
+store :: proc(simulation: ^Simulation, key, value: string) -> os.Error {
+	variables := &simulation.variables
+	owned, failure := strings.clone(value, variables.allocator)
+	if failure != .None do return io.error_from_allocator(os.Error, failure)
+	if slot := collections.get_ptr(variables, key); slot != nil {
+		memory.free_string(slot^, variables.allocator)
+		slot^ = owned
+		return .None
+	}
+	name, name_failure := strings.clone(key, variables.allocator)
+	if name_failure == .None {
+		name_failure = collections.map_set(variables, name, owned)
+		if name_failure == .None do return .None
+	}
+	memory.free_string(name, variables.allocator)
+	memory.free_string(owned, variables.allocator)
+	return io.error_from_allocator(os.Error, name_failure)
+}
+
+@(private)
+change :: proc(simulation: ^Simulation, operation: Operation, key, value: string) -> os.Error {
+	request := faults.Request {operation = u32(operation), domain = .Environment, path = key, data = transmute([]u8) value}
+	action := start_operation(simulation, request) or_return
+	error: os.Error
+	if action.kind == .Fail {
+		error = os.Error(action.error)
+	} else if !valid_key(key) || strings.index_byte(value, 0) >= 0 {
+		error = .Invalid_Argument
+	} else if operation == .Set {
+		error = store(simulation, key, value)
+	} else if name, stored, removed := collections.remove_kv(&simulation.variables, key); removed {
+		memory.free_string(name, simulation.variables.allocator)
+		memory.free_string(stored, simulation.variables.allocator)
+	}
+	if !faults.finish(simulation.fault_session, request, action, {error = u32(error)}) do return .IO_Error
+	return error
+}
+
+// Stores a variable in the simulation. An empty value keeps the key present.
+set_env :: proc(simulation: ^Simulation, key, value: string) -> os.Error {
+	return change(simulation, .Set, key, value)
+}
+
+// Removes the variable from the simulation.
+unset_env :: proc(simulation: ^Simulation, key: string) -> os.Error {
+	return change(simulation, .Unset, key, "")
+}

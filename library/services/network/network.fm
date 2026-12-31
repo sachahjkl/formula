@@ -1,0 +1,182 @@
+#module network
+
+// Resolve a host and bind a nonblocking TCP listener. Port zero selects a free port.
+//
+// ```formula
+// #module example
+//
+// #import "std:services/network"
+//
+// main :: proc() {
+// 	system: network.System_Network
+// 	#provide { network.Resolver = &system, network.Listener = &system } {
+// 		bound, error := network.listen_host("localhost", 0)
+// 		assert(error == .None && bound.port != 0)
+// 		network.Listener.stop()
+// 	}
+// }
+// ```
+
+#import "std:io"
+#import "std:net/address"
+#import "std:net/http"
+#import "std:net/socket"
+#import "std:strings"
+#import "std:temporal"
+
+// Resolve a name or an IP literal. An unknown name returns `.Invalid_Address`.
+Resolver :: interface {
+	resolve :: proc(host: string) -> (address.Ip_Address, socket.Socket_Error)
+}
+
+// Open one stream per call. A custom stream must keep its callback state outside Connection.
+Dialer :: interface {
+	dial :: proc(endpoint: address.Socket_Address, connection: ^Connection) -> socket.Socket_Error
+}
+
+// Own one nonblocking listener. Accept returns `.Would_Block` when the queue is empty.
+// Stop releases the listener. Accepted streams remain owned by the caller.
+Listener :: interface {
+	listen :: proc(endpoint: address.Socket_Address, backlog: i32) -> (address.Socket_Address, socket.Socket_Error)
+	accept :: proc(connection: ^Connection) -> (address.Socket_Address, socket.Socket_Error)
+	stop :: proc()
+}
+
+// Start with an empty connection for TCP or supply a custom stream in caller storage.
+// Close the stream with `io.close(connection.stream)` after a successful dial or accept.
+// Keep a TCP connection at a stable address while using its I/O adapter.
+Connection :: struct {
+	stream: io.Read_Writer,
+	@(private) tcp: socket.Tcp_Stream,
+}
+
+// Use the host resolver and TCP stack. The timeout applies to each read and write after connection.
+System_Network :: struct {
+	timeout: temporal.Duration = 3 * temporal.Second,
+	@(private) listener: socket.Tcp_Listener,
+}
+
+// Resolve a literal, localhost or a DNS name using the standard HTTP resolver.
+resolve :: proc(_: ^System_Network, host: string) -> (address.Ip_Address, socket.Socket_Error) {
+	value, error := http.resolve_host(host)
+	if error == .Timed_Out do return {}, .Timed_Out
+	if error != .None do return {}, .Invalid_Address
+	return value, .None
+}
+
+@(private)
+transfer :: proc(state: rawptr, mode: io.Stream_Mode, buffer: []u8, offset: i64, origin: io.Seek_From) -> (i64, io.Error) {
+	stream := (^socket.Tcp_Stream)(state)
+	count: int
+	error: socket.Socket_Error
+	switch mode {
+	case .Read, .Read_Byte:
+		count, error = socket.tcp_read(stream^, buffer)
+		if error == .Closed do return i64(count), .EOF
+	case .Write, .Write_Byte:
+		count, error = socket.tcp_write(stream^, buffer)
+	case .Close, .Destroy:
+		socket.tcp_close(stream)
+		return 0, .None
+	case:
+		return 0, .Unsupported
+	}
+	if error == .Closed do return i64(count), .Closed
+	if error != .None do return i64(count), .IO_Error
+	return i64(count), .None
+}
+
+// Transfer an open TCP stream to an empty connection. Close it if setting the deadline fails.
+// A TCP dialer uses this operation to expose its socket to a TLS provider.
+attach_tcp :: proc(connection: ^Connection, stream: socket.Tcp_Stream, timeout: temporal.Duration) -> socket.Socket_Error {
+	if connection == nil || connection.tcp.handle.open || io.Stream(connection.stream).procedure != nil ||
+		!stream.handle.open do return .Connect_Failed
+	connection.tcp = stream
+	error := socket.tcp_set_timeout(stream, timeout)
+	if error != .None {
+		socket.tcp_close(&connection.tcp)
+		return error
+	}
+	connection.stream = io.stream_to_read_writer({procedure = transfer, data = &connection.tcp})
+	return .None
+}
+
+// Connect to one resolved TCP endpoint.
+dial :: proc(system: ^System_Network, endpoint: address.Socket_Address, connection: ^Connection) -> socket.Socket_Error {
+	if connection == nil || connection.tcp.handle.open || io.Stream(connection.stream).procedure != nil do return .Connect_Failed
+	stream, error := socket.tcp_connect(endpoint)
+	if error != .None do return error
+	return attach_tcp(connection, stream, system.timeout)
+}
+
+// Return the actual bound address. Release the socket on any setup failure.
+listen :: proc(system: ^System_Network, endpoint: address.Socket_Address, backlog: i32) -> (address.Socket_Address, socket.Socket_Error) {
+	if system.listener.handle.open do return {}, .Bind_Failed
+	listener, error := socket.tcp_listen(endpoint, backlog)
+	if error != .None do return {}, error
+	bound, failure := socket.tcp_local_address(listener)
+	if failure == .None do failure = socket.listener_set_nonblocking(&listener, true)
+	if failure != .None {
+		socket.listener_close(&listener)
+		return {}, failure
+	}
+	system.listener = listener
+	return bound, .None
+}
+
+// Accept a queued connection and apply the same blocking I/O policy as dial.
+accept :: proc(system: ^System_Network, connection: ^Connection) -> (address.Socket_Address, socket.Socket_Error) {
+	if connection == nil || connection.tcp.handle.open || io.Stream(connection.stream).procedure != nil do return {}, .Accept_Failed
+	stream, peer, error := socket.tcp_accept_nonblocking(system.listener)
+	if error != .None do return {}, error
+	error = socket.tcp_set_nonblocking(stream, false)
+	if error != .None {
+		socket.tcp_close(&stream)
+		return {}, error
+	}
+	return peer, attach_tcp(connection, stream, system.timeout)
+}
+
+// Release the bound socket.
+stop :: proc(system: ^System_Network) {
+	socket.listener_close(&system.listener)
+}
+
+// Transfer ownership to a native server such as `http.Http_Server`.
+take_listener :: proc(system: ^System_Network) -> socket.Tcp_Listener {
+	listener := system.listener
+	system.listener = {}
+	return listener
+}
+
+// Resolve the bind address before acquiring a listener.
+listen_host :: proc(host: string, port: u16, backlog: i32 = 128) -> (address.Socket_Address, socket.Socket_Error) #requires(Resolver, Listener) {
+	value, error := Resolver.resolve(host)
+	if error != .None do return {}, error
+	return Listener.listen({value, port}, backlog)
+}
+
+@(private)
+dial_host :: proc(connection: ^Connection, parsed: address.Url, default_port: u16) -> http.Client_Error #requires(Resolver, Dialer) {
+	value, failure := Resolver.resolve(parsed.host)
+	if failure == .Timed_Out do return .Timed_Out
+	if failure != .None do return .Dns_Failed
+	port := parsed.port if parsed.has_port else default_port
+	error := Dialer.dial({value, port}, connection)
+	if error == .Timed_Out do return .Timed_Out
+	if error != .None do return .Connect_Failed
+	return .None
+}
+
+// Get a plain HTTP response. Release it with `http.response_destroy`.
+// For simulation, supply the caller's scripted stream. TCP opens its own stream.
+// Reject other schemes before resolution. Close the stream even if HTTP decoding fails.
+http_get :: proc(url: string, allocator: Allocator = context.allocator, stream: io.Read_Writer = {}) -> (http.Client_Response, http.Client_Error) #requires(Resolver, Dialer) {
+	parsed, invalid := address.parse_url(url)
+	if invalid != .None || len(parsed.host) == 0 do return {}, .Invalid_Url
+	if !strings.ascii_equal_fold(parsed.scheme, "http") do return {}, .Unsupported_Scheme
+	connection := Connection {stream = stream}
+	if error := dial_host(&connection, parsed, 80); error != .None do return {}, error
+	defer { _ = io.close(connection.stream) }
+	return http.http_request_over(connection.stream, .Get, url, nil, {}, allocator)
+}

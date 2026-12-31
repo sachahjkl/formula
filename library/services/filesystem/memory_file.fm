@@ -1,0 +1,150 @@
+#module filesystem
+
+#import "base:intrinsics"
+#import "std:io"
+#import "std:os"
+
+// One existing file with caller-owned storage and at most one open handle.
+// Keep the path and storage alive. Serialize access and do not copy an open provider.
+Memory_File :: struct {
+	@(private) path: string,
+	@(private) storage: []u8,
+	@(private) length: int,
+	@(private) position: int,
+	@(private) flags: os.File_Flags,
+	@(private) token: uintptr,
+}
+
+// Uses the first length bytes as file contents. The storage length sets the capacity.
+// An empty path or a length outside the storage makes open return Invalid_Argument.
+memory_file :: proc(path: string, storage: []u8, length: int) -> Memory_File {
+	return {.path, .storage, .length}
+}
+
+// Each opening needs a fresh identity, including after a close on the same provider.
+@(private)
+last_token: uintptr
+
+// Reserve an opaque identity for a simulated file provider. Zero means exhaustion.
+reserve_identity :: proc() -> uintptr {
+	previous := intrinsics.atomic_load_explicit(&last_token, .Relaxed)
+	for previous != ~uintptr(0) {
+		current, stored := intrinsics.atomic_compare_exchange_strong_explicit(&last_token, previous, previous + 1, .Relaxed, .Relaxed)
+		if stored do return previous + 1
+		previous = current
+	}
+	return 0
+}
+
+@(private)
+valid_handle :: proc(disk: ^Memory_File, file: os.File) -> bool {
+	return disk.token != 0 && file.kind == .Handle && file.descriptor == -1 && uintptr(file.handle) == disk.token
+}
+
+// Opens the existing file. A second open fails with Already_Exists.
+memory_open :: proc(disk: ^Memory_File, path: string, flags: os.File_Flags) -> (os.File, os.Error) {
+	if disk.path == "" || disk.length < 0 || disk.length > len(disk.storage) do return {}, .Invalid_Argument
+	if path != disk.path do return {}, .Not_Found
+	allowed: os.File_Flags = {.Read, .Write, .Create, .Trunc, .Excl}
+	if flags & allowed != flags do return {}, .Unsupported
+	if (!(.Read in flags) && !(.Write in flags)) || ((.Create in flags || .Trunc in flags) && !(.Write in flags)) ||
+	(.Excl in flags && !(.Create in flags)) do return {}, .Invalid_Argument
+	if disk.token != 0 || .Excl in flags do return {}, .Already_Exists
+	token := reserve_identity()
+	if token == 0 do return {}, .IO_Error
+	disk.token = token
+	disk.position = 0
+	disk.flags = flags
+	if .Trunc in flags do disk.length = 0
+	return {descriptor = -1, handle = rawptr(token), kind = .Handle}, .None
+}
+
+// Invalidates all copies of the handle.
+memory_close :: proc(disk: ^Memory_File, file: os.File) -> os.Error {
+	if !valid_handle(disk, file) do return .Invalid_File
+	disk.token = 0
+	return .None
+}
+
+// Reads without changing the current position.
+memory_read_at :: proc(disk: ^Memory_File, file: os.File, destination: []u8, offset: i64) -> (int, os.Error) {
+	if !valid_handle(disk, file) do return 0, .Invalid_File
+	if !(.Read in disk.flags) do return 0, .Permission_Denied
+	if offset < 0 do return 0, .Invalid_Argument
+	if len(destination) == 0 do return 0, .None
+	if offset >= i64(disk.length) do return 0, .EOF
+	return copy(destination, disk.storage[int(offset):disk.length]), .None
+}
+
+// Advances by the number of bytes read.
+memory_read :: proc(disk: ^Memory_File, file: os.File, destination: []u8) -> (int, os.Error) {
+	count, failure := memory_read_at(disk, file, destination, i64(disk.position))
+	disk.position += count
+	return count, failure
+}
+
+// Writes the prefix that fits. Returns IO_Error if any bytes did not fit.
+memory_write :: proc(disk: ^Memory_File, file: os.File, source: []u8) -> (int, os.Error) {
+	if !valid_handle(disk, file) do return 0, .Invalid_File
+	if !(.Write in disk.flags) do return 0, .Permission_Denied
+	count := copy(disk.storage[disk.position:], source)
+	if count > 0 {
+		for index in disk.length..<disk.position do disk.storage[index] = 0
+		disk.position += count
+		if disk.position > disk.length do disk.length = disk.position
+	}
+	if count < len(source) do return count, .IO_Error
+	return count, .None
+}
+
+// Accepts positions from zero through the storage capacity, including past the file end.
+memory_seek :: proc(disk: ^Memory_File, file: os.File, offset: i64, origin: io.Seek_From) -> (i64, os.Error) {
+	if !valid_handle(disk, file) do return 0, .Invalid_File
+	base: i64
+	switch origin {
+	case .Start:
+	case .Current: base = i64(disk.position)
+	case .End: base = i64(disk.length)
+	case: return 0, .Invalid_Argument
+	}
+	if offset < -base || offset > i64(len(disk.storage)) - base do return 0, .Invalid_Argument
+	disk.position = int(base + offset)
+	return i64(disk.position), .None
+}
+
+// Returns the current length in bytes.
+memory_file_size :: proc(disk: ^Memory_File, file: os.File) -> (i64, os.Error) {
+	if !valid_handle(disk, file) do return 0, .Invalid_File
+	return i64(disk.length), .None
+}
+
+// Changes the length without moving the position. New bytes are zero.
+memory_truncate :: proc(disk: ^Memory_File, file: os.File, length: i64) -> os.Error {
+	if !valid_handle(disk, file) do return .Invalid_File
+	if !(.Write in disk.flags) do return .Permission_Denied
+	if length < 0 || length > i64(len(disk.storage)) do return .Invalid_Argument
+	for index in disk.length..<int(length) do disk.storage[index] = 0
+	disk.length = int(length)
+	return .None
+}
+
+// Memory storage has no durability guarantee.
+memory_sync :: proc(disk: ^Memory_File, file: os.File) -> os.Error {
+	if !valid_handle(disk, file) do return .Invalid_File
+	return .Unsupported
+}
+
+// Memory files do not support locking.
+memory_try_lock_exclusive :: proc(disk: ^Memory_File, file: os.File) -> bool {
+	return false
+}
+
+// A memory file has a fixed name.
+memory_rename :: proc(disk: ^Memory_File, path, target: string) -> os.Error {
+	return .Unsupported
+}
+
+// The caller owns the file and its storage.
+memory_remove :: proc(disk: ^Memory_File, path: string) -> os.Error {
+	return .Unsupported
+}

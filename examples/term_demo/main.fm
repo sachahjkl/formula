@@ -5,9 +5,14 @@
 // targets, each job with its own spinner, ending at different times. In a
 // pipe the same lines come with no escape sequence and no live region.
 // `formula build examples/term_demo -o build/term_demo` builds it.
+// Set TERM_DEMO_LOG to include job results on standard error.
 
 #import "std:io"
+#import "std:log"
 #import "std:os"
+#import "std:services/environment"
+#import "std:services/logging"
+#import "std:services/scheduler"
 #import "std:strings"
 #import "std:temporal"
 #import "std:term"
@@ -18,6 +23,8 @@
 
 // The fake work of one job: its worker raises done, and the region reads it.
 Worker :: struct {
+	target: string,
+	log_results: bool,
 	duration: temporal.Duration, // the time of the whole job
 	total:    i64,
 	done:     Atomic(i64),
@@ -32,16 +39,36 @@ Demo :: struct {
 // The time of each job, in the order of showcase.JOB_LABELS: they end at different times.
 JOB_DURATIONS :: [4]temporal.Duration {3300 * temporal.Millisecond, 4500 * temporal.Millisecond, 2500 * temporal.Millisecond, 5700 * temporal.Millisecond}
 
-work :: proc(data: rawptr) {
-	worker := (^Worker)(data)
-	start  := temporal.monotonic_now()
+// Publish only completed steps, including when a group stops early.
+run_job :: proc(worker: ^Worker) #requires(scheduler.Scheduler, logging.Logger) {
 	step   := worker.duration / temporal.Duration(worker.total)
 
 	for done in 1..=worker.total {
-		threads.sleep(step)
+		if !scheduler.Scheduler.delay(step) {
+			logging.write(.Warning, "cancelled", []log.Field {log.field("target", worker.target), log.field("steps", done - 1)})
+			return
+		}
 		worker.done.store(done, .Release)
 	}
+	logging.write(.Info, "completed", []log.Field {log.field("target", worker.target), log.field("steps", worker.total)})
+}
 
+work :: proc "contextless" (signal: ^threads.Task_Cancellation, data: rawptr) -> int {
+	if threads.task_cancelled(signal) do return 0
+	push_context context_default() {
+		worker := (^Worker)(data)
+		run_worker(worker, .Info if worker.log_results else .Silent)
+	}
+	return 0
+}
+
+run_worker :: proc(worker: ^Worker, lowest_level: log.Level) {
+	timer: scheduler.System_Scheduler
+	sink := logging.System_Logger {.lowest_level}
+	start := temporal.monotonic_now()
+	#provide {scheduler.Scheduler = &timer, logging.Logger = &sink} {
+		run_job(worker)
+	}
 	worker.spent = temporal.monotonic_since(start)
 	worker.finished.store(true, .Release)
 }
@@ -62,12 +89,27 @@ render :: proc(user_data: rawptr, elapsed: temporal.Duration, capabilities: styl
 	_ = showcase.job_lines(jobs[:], elapsed, capabilities, writer)
 }
 
+read_environment :: proc(facts: ^showcase.Facts, allocator: Allocator) -> (log_results, ok: bool) #requires(environment.Environment) {
+	term_name, _, failure := environment.Environment.lookup_variable("TERM", allocator)
+	if failure != .None do return false, false
+	facts.term = term_name
+	_, disabled, color_error := environment.Environment.lookup_variable("NO_COLOR", allocator)
+	if color_error != .None do return false, false
+	facts.no_color = disabled
+	_, enabled, log_error := environment.Environment.lookup_variable("TERM_DEMO_LOG", allocator)
+	return enabled, log_error == .None
+}
+
 main :: proc() -> int {
 	allocator    := os.heap_allocator()
 	capabilities := term.detect(.Output)
 	facts        := showcase.Facts {colors = capabilities.colors, width = capabilities.width, output_terminal = os.stream_is_terminal(.Output), error_terminal = os.stream_is_terminal(.Error)}
-	facts.term, _ = os.lookup_env("TERM", allocator)
-	_, facts.no_color = os.lookup_env("NO_COLOR", allocator)
+	inputs: environment.System_Environment
+	log_results, valid: bool
+	#provide {environment.Environment = &inputs} {
+		log_results, valid = read_environment(&facts, context.temp_allocator)
+	}
+	if !valid do return 1
 	text := strings.builder_make(0, allocator)
 	_     = showcase.parts(facts, capabilities, strings.builder_to_writer(&text), allocator)
 	_     = os.write_standard_output(strings.to_string(&text))
@@ -75,25 +117,25 @@ main :: proc() -> int {
 	demo: Demo
 	durations := JOB_DURATIONS
 
-	for &worker, index in demo.workers do worker = Worker { duration = durations[index], total = 100 }
+	for &worker, index in demo.workers {
+		worker = Worker { target = showcase.JOB_LABELS[index], .log_results, duration = durations[index], total = 100 }
+	}
 
 	// The result of the program is the region: on the standard output, the lines of the jobs reach a pipe with the rest of the showcase.
 	region: term.Region
 	term.region_start(&region, {render = render, user_data = &demo, stream = .Output}, allocator)
-	workers: [4]^threads.Thread
-
-	for &worker, index in demo.workers {
-		workers[index] = threads.create_and_start_with_data(rawptr(&worker), work, name = showcase.JOB_LABELS[index])
-	}
-
-	for worker in workers {
-		threads.join(worker)
-		threads.destroy(worker)
-	}
+	tasks := [
+		threads.Task {entry = work, data = &demo.workers[0]},
+		threads.Task {entry = work, data = &demo.workers[1]},
+		threads.Task {entry = work, data = &demo.workers[2]},
+		threads.Task {entry = work, data = &demo.workers[3]},
+	]
+	completed := threads.task_group_run(tasks[:])
 
 	// Each job keeps its line with done and its time, under the heading: the region keeps its last frame.
 	term.region_stop(&region, .Keep)
 	term.region_destroy(&region)
+	if !completed do return 1
 
 	strings.clear(&text)
 	_, _ = strings.builder_write_string(&text, "\n")

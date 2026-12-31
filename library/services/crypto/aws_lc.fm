@@ -1,0 +1,164 @@
+#module crypto
+
+implementation :: #import "std:crypto"
+#import "std:crypto/aes"
+#import "std:crypto/ed25519"
+#import "std:strings"
+#import "std:sys/dynlib"
+
+// Own a dynamically loaded AWS-LC library. Keep the provider at its original
+// address until closed. Share it across calls only while no thread can close it.
+Aws_Lc_Provider :: struct {
+	@(private) owner: ^Aws_Lc_Provider,
+	@(private) library: dynlib.Library,
+	@(private) functions: Aws_Lc_Functions,
+}
+
+@(private)
+Aws_Lc_Functions :: struct {
+	EVP_aead_aes_256_gcm: proc "c" () -> rawptr,
+	EVP_AEAD_CTX_new: proc "c" (algorithm: rawptr, key: ^u8, key_size, tag_size: uintptr) -> rawptr,
+	EVP_AEAD_CTX_free: proc "c" (session: rawptr),
+	EVP_AEAD_CTX_seal_scatter: proc "c" (session: rawptr, output, tag: ^u8, tag_size: ^uintptr, tag_capacity: uintptr, nonce: ^u8, nonce_size: uintptr,
+		input: ^u8, input_size: uintptr, extra: ^u8, extra_size: uintptr, additional_data: ^u8, additional_size: uintptr) -> i32,
+	EVP_AEAD_CTX_open_gather: proc "c" (session: rawptr, output, nonce: ^u8, nonce_size: uintptr, input: ^u8, input_size: uintptr,
+		tag: ^u8, tag_size: uintptr, additional_data: ^u8, additional_size: uintptr) -> i32,
+	ED25519_keypair_from_seed: proc "c" (public_key, private_key, seed: ^u8),
+	ED25519_sign: proc "c" (signature, message: ^u8, message_size: uintptr, private_key: ^u8) -> i32,
+	ED25519_verify: proc "c" (message: ^u8, message_size: uintptr, signature, public_key: ^u8) -> i32,
+	ERR_set_mark: proc "c" () -> i32,
+	ERR_pop_to_mark: proc "c" () -> i32,
+	ERR_clear_error: proc "c" (),
+}
+
+// Load a trusted AWS-LC library at the caller's path into an empty provider.
+// Resolve every operation from that library. Keep either the prefixed or the unprefixed export set.
+@(require_results)
+load_aws_lc :: proc(provider: ^Aws_Lc_Provider, path: string, allocator: Allocator = context.allocator) -> Error {
+	if provider == nil || provider.library != nil || len(path) == 0 || strings.index_byte(path, 0) >= 0 do return .Invalid_Input
+	library, loaded := dynlib.load_library(path, allocator = allocator)
+	if !loaded do return .Unavailable
+	installed := false
+	defer if !installed do _ = dynlib.unload_library(library)
+	prefixed := aws_lc_symbol(library, true, "awslc_api_version_num") != nil
+	if !prefixed && aws_lc_symbol(library, false, "awslc_api_version_num") == nil do return .Unavailable
+
+	functions: Aws_Lc_Functions
+	#for field in type_info(Aws_Lc_Functions).fields {
+		address := aws_lc_symbol(library, prefixed, field.name)
+		if address == nil do return .Unavailable
+		functions.(field) = transmute(type_of(functions.(field))) address
+	}
+	if functions.EVP_aead_aes_256_gcm() == nil do return .Unavailable
+
+	provider^ = {owner = provider, library = library, functions = functions}
+	installed = true
+	return .None
+}
+
+// Close a provider after all calls have finished. Closing an empty provider succeeds.
+@(require_results)
+close_aws_lc :: proc(provider: ^Aws_Lc_Provider) -> Error {
+	if provider == nil || provider.library == nil do return .None
+	if provider.owner != provider do return .Invalid_Input
+	library := provider.library
+	provider^ = {}
+	return .None if dynlib.unload_library(library) else .Provider_Failed
+}
+
+@(private)
+aws_lc_symbol :: proc(library: dynlib.Library, prefixed: bool, $name: string) -> rawptr {
+	address, _ := dynlib.local_symbol_address(library, "AWS_LC_" + name if prefixed else name)
+	return address
+}
+
+@(private)
+restore_error_queue :: proc(functions: Aws_Lc_Functions, marked: bool) {
+	if marked {
+		_ = functions.ERR_pop_to_mark()
+	} else {
+		functions.ERR_clear_error()
+	}
+}
+
+// Encrypt with AWS-LC AES-256-GCM. Supply a unique nonce for this key.
+aws_lc_seal :: proc(provider: ^Aws_Lc_Provider, ciphertext: []u8, key: aes.Key_256, nonce: aes.Nonce, additional_data, plaintext: []u8) -> (aes.Tag, Error) {
+	if provider == nil || provider.owner != provider || provider.library == nil do return {}, .Unavailable
+	status := check_buffers(ciphertext, additional_data, plaintext)
+	if status != .None do return {}, status
+	functions := provider.functions
+	marked := functions.ERR_set_mark() == 1
+	defer restore_error_queue(functions, marked)
+	session := functions.EVP_AEAD_CTX_new(functions.EVP_aead_aes_256_gcm(), &key[0], len(key), aes.GCM_TAG_SIZE)
+	if session == nil do return {}, .Provider_Failed
+	defer functions.EVP_AEAD_CTX_free(session)
+
+	tag: aes.Tag
+	tag_size: uintptr
+	empty: u8
+	output := &empty if len(plaintext) == 0 else (^u8)(raw_data(ciphertext))
+	input := &empty if len(plaintext) == 0 else (^u8)(raw_data(plaintext))
+	additional := &empty if len(additional_data) == 0 else (^u8)(raw_data(additional_data))
+	sealed := functions.EVP_AEAD_CTX_seal_scatter(session, output, &tag[0], &tag_size, len(tag), &nonce[0], len(nonce),
+		input, uintptr(len(plaintext)), nil, 0, additional, uintptr(len(additional_data)))
+	if sealed != 1 || tag_size != len(tag) {
+		implementation.wipe(ciphertext[:len(plaintext)])
+		return {}, .Provider_Failed
+	}
+	return tag, .None
+}
+
+// Authenticate the ciphertext with AWS-LC. Clear the output prefix if authentication fails.
+aws_lc_open :: proc(provider: ^Aws_Lc_Provider, plaintext: []u8, key: aes.Key_256, nonce: aes.Nonce, additional_data, ciphertext: []u8, tag: aes.Tag) -> Error {
+	if provider == nil || provider.owner != provider || provider.library == nil do return .Unavailable
+	status := check_buffers(plaintext, additional_data, ciphertext)
+	if status != .None do return status
+	functions := provider.functions
+	marked := functions.ERR_set_mark() == 1
+	defer restore_error_queue(functions, marked)
+	session := functions.EVP_AEAD_CTX_new(functions.EVP_aead_aes_256_gcm(), &key[0], len(key), aes.GCM_TAG_SIZE)
+	if session == nil do return .Provider_Failed
+	defer functions.EVP_AEAD_CTX_free(session)
+
+	empty: u8
+	output := &empty if len(ciphertext) == 0 else (^u8)(raw_data(plaintext))
+	input := &empty if len(ciphertext) == 0 else (^u8)(raw_data(ciphertext))
+	additional := &empty if len(additional_data) == 0 else (^u8)(raw_data(additional_data))
+	opened := functions.EVP_AEAD_CTX_open_gather(session, output, &nonce[0], len(nonce), input, uintptr(len(ciphertext)),
+		&tag[0], len(tag), additional, uintptr(len(additional_data)))
+	if opened != 1 {
+		implementation.wipe(plaintext[:len(ciphertext)])
+		return .Authentication_Failed
+	}
+	return .None
+}
+
+// Sign with AWS-LC Ed25519. The caller retains the seed.
+aws_lc_sign :: proc(provider: ^Aws_Lc_Provider, seed: ed25519.Seed, message: []u8) -> (ed25519.Signature, Error) {
+	if provider == nil || provider.owner != provider || provider.library == nil do return {}, .Unavailable
+	functions := provider.functions
+	marked := functions.ERR_set_mark() == 1
+	defer restore_error_queue(functions, marked)
+	public_key: ed25519.Public_Key
+	private_key: [64]u8
+	defer implementation.wipe_value(&private_key)
+	functions.ED25519_keypair_from_seed(&public_key[0], &private_key[0], &seed[0])
+
+	signature: ed25519.Signature
+	empty: u8
+	input := &empty if len(message) == 0 else (^u8)(raw_data(message))
+	if functions.ED25519_sign(&signature[0], input, uintptr(len(message)), &private_key[0]) != 1 do return {}, .Provider_Failed
+	return signature, .None
+}
+
+// Check the Ed25519 signature with the supplied public key in AWS-LC.
+aws_lc_verify :: proc(provider: ^Aws_Lc_Provider, public_key: ed25519.Public_Key, message: []u8, signature: ed25519.Signature) -> Error {
+	if provider == nil || provider.owner != provider || provider.library == nil do return .Unavailable
+	functions := provider.functions
+	marked := functions.ERR_set_mark() == 1
+	defer restore_error_queue(functions, marked)
+	empty: u8
+	input := &empty if len(message) == 0 else (^u8)(raw_data(message))
+	verified := functions.ED25519_verify(input, uintptr(len(message)), &signature[0], &public_key[0])
+	return .None if verified == 1 else .Authentication_Failed
+}

@@ -1,0 +1,86 @@
+#module network
+
+#import "std:crypto"
+#import "std:io"
+#import "std:memory"
+#import "std:net/address"
+#import "std:net/http"
+#import "std:net/tls"
+#import "std:net/websocket"
+#import "std:services/random"
+#import "std:strings"
+#import "std:temporal"
+
+// Own one secure client connection. Do not copy it. Release it with `wss_close`.
+WebSocket :: struct {
+	@(private) connection: http.WebSocket_Connection,
+	@(private) allocator: Allocator,
+}
+
+// Open a secure WebSocket. Keep the allocator and custom transport state alive until close.
+// Each operation that can send a frame needs a secure random source in its own scope.
+@(require_results)
+wss_connect :: proc(
+	url: string, headers: []http.Header = nil, roots: ^tls.Trust_Store = nil,
+	allocator: Allocator = context.allocator, stream: io.Read_Writer = {}, location := #caller_location,
+) -> (WebSocket, http.Client_Error) {
+	parsed := address.parse_url(url) or { return {}, .Invalid_Url }
+	if !strings.ascii_equal_fold(parsed.scheme, "wss") do return {}, .Unsupported_Scheme
+	nonce: [16]u8
+	defer crypto.wipe(nonce[:])
+	if !random.secure_fill(nonce[:]) do return {}, .Tls_Handshake_Failed
+	session := open_secure(parsed, roots, stream, allocator, location) or error { return {}, error }
+	connection, failure := http.wss_upgrade(session, url, nonce, headers)
+	if failure != .None {
+		tls.tls_close(session)
+		memory.free_ptr(session, allocator, location)
+		return {}, failure
+	}
+	return {connection = connection, allocator = allocator}, .None
+}
+
+// Send a masked client frame. If the random source fails, stop without sending the frame.
+wss_write :: proc(client: ^WebSocket, opcode: websocket.Opcode, payload: []u8) -> bool #requires(random.Secure_Random) {
+	if client == nil || !client.connection.open do return false
+	frame := websocket.Frame {fin = true, opcode = opcode, masked = true, payload = payload}
+	if !random.secure_fill(frame.mask_key[:]) {
+		client.connection.open = false
+		return false
+	}
+	return http.websocket_write_raw_frame(&client.connection, frame, client.allocator)
+}
+
+// Read a frame. Use a fresh mask for every automatic Pong or Close reply.
+@(require_results)
+wss_read :: proc(
+	client: ^WebSocket, payload: []u8, timeout: temporal.Duration = 30 * temporal.Second,
+) -> (websocket.Frame, bool) #requires(random.Secure_Random) {
+	if client == nil do return {}, false
+	for {
+		frame, received := http.websocket_read_raw_frame(&client.connection, payload, timeout)
+		if !received do return {}, false
+		if frame.opcode == .Ping {
+			if !wss_write(client, .Pong, frame.payload) do return {}, false
+			continue
+		}
+		if frame.opcode == .Close && !wss_write(client, .Close, frame.payload) do return {}, false
+		return frame, true
+	}
+}
+
+// Stop reads and wake a reader blocked on TCP. Custom transports supply their own wakeup.
+wss_stop :: proc(client: ^WebSocket) {
+	if client != nil do http.websocket_stop(&client.connection)
+}
+
+// Send Close if possible. Always release the TLS session and the transport.
+wss_close :: proc(client: ^WebSocket, code: websocket.Close_Code = .Normal_Closure, location := #caller_location) #requires(random.Secure_Random) {
+	if client == nil do return
+	if client.connection.open {
+		payload := [2]u8 {u8(u16(code) >> 8), u8(u16(code) & 0xff)}
+		_ = wss_write(client, .Close, payload[:])
+		client.connection.open = false
+	}
+	http.websocket_connection_destroy(&client.connection, client.allocator, location)
+	client.allocator = {}
+}

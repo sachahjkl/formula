@@ -6,7 +6,7 @@ The Darwin backend calls libSystem.
 
 ## Purpose
 
-- Replace external HTTP/WebSocket dependencies (`libcurl`) across Formula and Trame programs with pure-Formula code.
+- Share the HTTP and WebSocket protocols across Formula and Trame. Let the caller select the TLS implementation.
 - Serve thousands of concurrent HTTP/1.1 keep-alive, SSE, TLS 1.3, and WebSocket connections on lightweight guard-paged fiber stacks instead of 2 MiB OS threads.
 - Isolate faults on a request stack so the server can reclaim that request and continue serving other clients.
 
@@ -82,6 +82,19 @@ A permanent accept failure stops the scheduler so the serving thread can close t
   Every waiting socket must participate in the Windows poll. A fixed prefix can leave a ready socket waiting forever.
   Linux must retire the original wait before a descriptor can be reused. Descriptor zero is valid.
 
+## Host names on macOS
+
+HTTPS and WebSocket clients keep the original host for certificate checks.
+Only the connection uses the resolved address. Keep IP literals and localhost
+local. Ask `getaddrinfo` for other names so the system can apply its search
+domains, VPN configuration and per-interface DNS policy. A failure is final.
+Retrying a private name on a public resolver can disclose it.
+
+Use the first TCP address in system order that `Ip_Address` can represent.
+Skip IPv6 addresses with a scope identifier. Removing the scope can route a
+connection to the wrong interface. Copy the address before `freeaddrinfo`.
+The system controls the timeout for this blocking call. Run it on a worker.
+
 ## HTTP Security & Protocol Invariants (`std:net/http`)
 
 - A response head ends at the blank line. The caller chooses body framing from the headers, request method and status.
@@ -92,11 +105,47 @@ A permanent accept failure stops the scheduler so the serving thread can close t
 - **Per-request arena**: each HTTP request runs with a dedicated arena reset between keep-alive requests so steady-state memory stays flat and faulted fibers leak no request memory.
 - **Client**: `Http_Client` adds keep-alive connection pooling, bounded redirect following with cross-origin credential stripping, transparent gzip/deflate decoding, streaming uploads, and RFC 6455 `ws://` / `wss://` WebSocket client connections.
 
+## TLS selection
+
+Keep the wire parser usable during the cold bootstrap. Direct clients choose
+`Native_Tls` or an external backend. The [typed services](security_services.md)
+can resolve and dial separately, authenticate the original host and then call
+`https_request_over` or `wss_upgrade`. Both require an open client TLS stream.
+The caller supplies the transport and read deadlines on a target without sockets.
+HTTPS borrows the stream for one exchange. A successful client upgrade transfers
+it to the WebSocket. A failed upgrade leaves the stream with the caller.
+A server WebSocket borrows its transport for the duration of the handler.
+Keep frame encoding and buffering in HTTP. Expose one frame at a time to the
+typed client. It handles control frames in the caller's scope so it can obtain
+a fresh mask without retaining a provider or calling the host generator.
+
+Use the same URL parser for the redirect decision and the next request.
+An authority beginning with `//` inherits the scheme and can change the origin.
+Compare the scheme, host and effective port. On a new origin, remove the
+verification name override, Host, authorization and cookies. Never follow
+an HTTPS redirect to HTTP.
+
+One handshake callback serves a listener. The application owns the credentials.
+The server must never send plaintext on TLS overload, a handshake failure or a fault.
+Set the receive timeout for each HTTP phase and each WebSocket read.
+Set the send timeout separately so reads cannot extend it.
+If the socket rejects a timeout, stop the operation.
+Release live sessions before `server_serve` returns so the caller can then release credentials.
+
+## Borrowed HTTP streams
+
+`http_request_over` borrows a connected `io.Read_Writer` for one HTTP/1.1 exchange.
+It accepts only `http://` URLs. The URL gives the request target and Host header.
+The caller sets deadlines and closes the stream. This path shares framing, decompression
+and limits with the native client. It never dials, performs TLS or retains read-ahead bytes.
+The [network example](../../../examples/http_simulation/main.fm) uses a simulated connection.
+It exercises the production wire parser without adding a simulation dependency to HTTP.
+
 ## Refused Alternatives
 
 - **One OS thread per connection**: 2 MiB default stack per thread exhausts memory under thousands of idle keep-alive/WebSocket clients and lacks clean per-request fault recovery.
 - **State-machine callbacks everywhere (stackless coroutines)**: forces handlers, routers, TLS handshakes, and WebSocket loops to split across manual state enums; stackful fibers keep straightforward blocking-style handler code while still multiplexing on `epoll`/`WSAPoll`.
-- **External `libcurl` / `openssl` / `libuv`**: breaks Formula's zero-C-dependency freestanding and cross-compilation story.
+- **Mandatory external libraries**: keep independent builds possible. The entry point can select OpenSSL on a host with a compatible library.
 - **HTTP/2 in this pass**: HPACK and binary stream multiplexing add large surface area; HTTP/1.1 + TLS 1.3 + WebSocket covers current needs and is fuzzed thoroughly first.
 
 ## Fuzzing Strategy
