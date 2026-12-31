@@ -36,6 +36,6 @@ The example selects a fixed or manual clock at runtime. Both targets add the req
 Pass the address of an ordinary local variable directly to the factory. The factory must return the pair using its single pointer parameter.
 The caller cannot copy, modify or return the carrier. An ordinary string note with the same spelling does not enable the contract.
 
-The portable database test freezes and rebuilds this example with no text source present. To test rejection of a stale database, build the compiler on revision `a09b74a5` with only the parser attribute changes. Pass its absolute path as `FORMULA_SCOPED_DB_PRODUCER` when running `formula test tests/scoped_dispatch_database.fm`. The test freezes an escaping carrier with that producer and verifies that the new compiler refuses to build it.
+The portable database test freezes this example and rebuilds it after removing the source file. The rejection test encodes an unchecked escaping carrier in the current FMDB format. It removes the source file and verifies that the database build reports the same E6456 diagnostic as the text build and writes no executable.
 
 The compiler registers carrier types with their declarations. If none are registered, it skips the carrier checks. Otherwise, it indexes the types and dispatchers before scanning checked source nodes and verifying each pair. The existing lifetime work list checks each concrete target and borrowed parameter once.

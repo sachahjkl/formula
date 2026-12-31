@@ -21,4 +21,6 @@ An unbound template has no standalone IR. A source name selects all emitted vari
 
 A provider borrows local state. Follow aliases through synchronous calls and reject escapes.
 A private scoped carrier must pair a known callback with its matching state.
+Recheck the carrier when loading FMDB. A valid digest identifies the saved syntax without proving its lifetimes.
+Test this rule with unchecked syntax in the current format. An older format can fail before the checker sees the carrier.
 Task submission can transfer a local once. Cancellation cannot restore ownership because a worker can already have observed the state.
