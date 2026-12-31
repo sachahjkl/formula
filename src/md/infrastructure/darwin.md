@@ -256,3 +256,9 @@ This identifies the tested development build even after a user extracts the arch
 Run a build outside that directory with `FORMULA_ROOT` unset to detect accidental use of the checkout.
 Include the nested workspace and protocol fixtures in that archive. The native driver must reject Linux system calls
 for a Darwin child and accept the portable X11 protocol without a display or the Linux transport.
+
+Cross-compile the [security service](../features/security_services.md) tests with the compiler that produces the archive.
+Run both modes on the Mac. Check the signatures before any test loads a library.
+The host must supply Homebrew OpenSSL and AWS-LC. Do not copy a host library into the archive.
+The executable-relative test uses a sibling `Frameworks` directory to reproduce the bundle layout.
+Keep Homebrew OpenSSL available while testing invalid paths. Otherwise a fallback to that library can pass unnoticed.
