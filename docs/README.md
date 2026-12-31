@@ -369,6 +369,9 @@ For an indirect call, the callback signature supplies the defaults. Two callback
 
 A field initializer supplies the value when a literal omits that field.
 Names in a field initializer refer to the scope of the structure declaration.
+An untyped numeric default must fit the declared field type, including a distinct numeric type.
+This rule applies to numeric literals, untyped named constants, and arithmetic on these values.
+For example, `timeout: temporal.Duration = 3` sets a default of three nanoseconds.
 A local structure can use an enclosing constant, including a constant parameter. It cannot read a runtime variable.
 A named result starts at its declared initial value. A partial return sets the first results in order.
 In `(first, second: int = 44)`, the initializer applies to both names.

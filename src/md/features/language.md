@@ -976,6 +976,9 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   Once an operand reports an error, stop folding that expression. Trying a second representation can repeat the diagnostic.
   Only an actual wait leaves an initializer open for retry during declaration waves.
   Check and fold a field default in the scope that declares its record. Generated fields share that scope.
+  Complete an explicit distinct field type before checking a default that supplies a constant value.
+  The base type supplies the numeric range to the expression checker. This also works when a conditional selects the value.
+  The early layout request skips `---` and bare `{}`: neither supplies a constant value to fold.
   A local constant can hide a specialization parameter. A runtime local hides an outer constant but cannot supply a default.
   A module record sees only its own parameters and module names, even when a local declaration requests its layout.
   A field default that waits for a name suspends the enclosing record before inference or constant folding.
