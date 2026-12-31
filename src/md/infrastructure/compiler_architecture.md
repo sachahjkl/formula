@@ -292,6 +292,9 @@ The flag identifies a generic declaration. The checker still decides which argum
 - **The lexer** (`std:lang/lexer`) reads 8 bytes at a time with operations of 64-bit integers (SWAR): whitespace, names, comments and strings. It finds a keyword by a switch on its first byte. A token is its kind (`u16`), its start and its length (`u32`).
 - **Size line tables before writing offsets.** Count line feeds before allocating so a file needs one exact-size table and no scratch storage. Share byte counting with `std:strings` through `std:simd`. Both passes need exact masks: a borrow from an adjacent byte can otherwise add a false match. Read only complete blocks, then scan the remaining bytes.
   A file worker builds the table while its source is hot. The file owns it with the AST. Deferred files and failed allocations still use the lazy path before code generation shares the tables.
+  A clone borrows the immutable line offsets for as long as it borrows the source text. A splice that replaces the text clears the table in the edited copy.
+  Prepare missing tables for reachable symbols before choosing serial or parallel emission. Image generation disables lazy preparation, and parallel emission prevents writes to tables that workers share.
+  Without a table, each location lookup scans the source prefix again.
 - **The parser** (`std:lang/parser`) is a recursive descent with precedence climbing for expressions. Each file gets one flat array of `Ast_Node`, linked by `u32` indexes.
 - **Keep rare syntax data out of the common node.** A syntax node occupies 48 bytes. Keep notes, contracts, ABI expressions, modification blocks and attribute tokens in optional metadata in the same node array. A plain node needs no extra allocation. Cloning and relocation remap node references exactly once, never token indexes or contract bits. Grouped declarations share the source notes. Each cloned subtree owns its copy of those notes.
 - **No symbol lookup during the parse.** The grammar, with `::`, does not need one.
@@ -595,12 +598,19 @@ The flag identifies a generic declaration. The checker still decides which argum
   Follow the evaluated arguments of that expansion. Its original `Code` argument has no checked bindings at the call site.
   Follow only the selected `#if` branch and generated code for `#for` or `#insert`. Never re-evaluate a compile-time condition.
   Keep flat chains and long expression walks off the native call stack.
+  Visit the current item of a sequence directly. Save the remaining items first so child work still runs before the next sibling.
+  Stop before visiting the item if saving the continuation fails.
+  Borrow the checked node across dispatch and visit. Copy pending work before dispatch because a child can grow the stack.
+  Leave empty lists and absent value operands off the work stack. Keep empty conditions because they set the test result.
+  Schedule cleanup work only in a walk that can register cleanups. Every walk still finishes control transfers.
+  Carry the resolved instance through a call's argument list. Keep the runtime argument order before omitted defaults.
 - **Check a non-returning signature against its body.** Share the call classification between switch arms and normal completion.
   A closure, indirect call or expansion can have the same `-> !` contract as a direct call.
   Track a reachable return separately from the closing brace. Neither exit is valid for this signature.
   Preserve the type and arity errors of a return that already failed checking.
 - **Use checked coverage.** The checker knows the actual cases, guards and bindings of a switch.
   The normal completion check and closure analysis use this fact. The type alone cannot prove coverage.
+  Query coverage only if the search can still leave the switch without a match.
   Distinguish the path to the default from the existence of a default. Only the other cases can rule out the first path.
   Preserve the edge from an explicit jump even if no direct search can reach the default.
   See [switch completeness](../features/match.md#completeness).
