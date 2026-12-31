@@ -137,3 +137,7 @@ On the machine of the owner (16 threads, avx512f), with stage3_release:
 - **Deterministic per-case PRNG and bounded arenas.** Each `(target_index, seed)` initializes a SplitMix64 state so `--only <target> --seed S --count 1` replays the exact byte sequence independently of batch size. Each case runs inside a fixed 512 KiB `memory.Arena` reset between cases, which bounds decompression and allocation bombs while exercising out-of-memory error paths.
 - **Four input strategies (`seed % 4`).** Strategy 0 produces uniform random bytes biased toward short and power-of-two boundary lengths; Strategy 1 emits delimiter- and nesting-heavy UTF-8/ASCII structures; Strategy 2 prefixes real per-format magic headers with mutated payloads; Strategy 3 builds valid inputs or format skeletons, verifies round-trip invariants (`decode(encode(x)) == x`), and then mutates the valid bytes.
 - **Bisection and findings.** When a batch fails or times out, `formulatool` binary-searches `[low, high)` to isolate the exact failing seed, replays that seed with `--dump` (writing the raw bytes before invoking the parser), and records `build/fuzz_stdlib/findings/<target>-<seed>.bin` and `.txt` with the replay command.
+
+Append each new target to the list. Inserting a target changes the seed of every later target.
+For configuration, compare the ordered groups, keys and literal values after writing and reading both syntaxes.
+Ignore line numbers in that comparison. Group headers and comments change the position of a setting.

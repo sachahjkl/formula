@@ -154,7 +154,7 @@ On either system, omit `--smoke` to keep the window open.
 
 <!-- formulatool readme -->
 
-The [standard library](https://formula.modus.systems/ref/) contains **202 modules**.
+The [standard library](https://formula.modus.systems/ref/) contains **203 modules**.
 
 On 2026-12-16, Formula 0.21.0 (`2a5cff8`) used **1.050×** the user CPU cycles of C across **32 programs**.
 This is the geometric mean of the per-program ratios, using the best of 5 runs on Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz with clang version 18.1.8.
@@ -293,6 +293,7 @@ Both release archives include these examples:
 
 - [Hello](examples/hello/) prints a message. [Commands](examples/commands/) builds a table of procedures marked with `@(command)`.
 - [Assertions](examples/assert/) and [bounds checks](examples/bounds/) show how to handle failures at run time.
+- [Configuration](examples/config/) reads a setting by name and converts between dotted keys and absolute groups.
 - [OS services](examples/stdlib_os/) uses the standard library. The [Linux](examples/linux_system/) and [Windows](examples/windows_system/) examples call system APIs directly.
 - [Visualiser](examples/visualiser/) opens an interactive canvas. [EFI hello](examples/efi_hello/) builds a UEFI application.
 

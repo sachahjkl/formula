@@ -1,0 +1,378 @@
+#module config
+
+// Reads and writes ordered settings as UTF-8 text with LF or CRLF line endings.
+// An initial BOM is optional. Blank lines and lines that start with `#` after indentation are ignored.
+//
+// The first setting or header selects the syntax. Flat settings use `group.key = value`.
+// The flat writer emits an empty value as `group.key =` with no trailing space.
+// Grouped settings use absolute headers such as `:/network/tls`, followed by `key value` lines.
+// Use `:/` for the root. A grouped key alone has an empty value. Indentation has no meaning.
+// Names contain lowercase ASCII letters, digits, underscores, and hyphens. No path component is empty.
+// Outer whitespace is removed. Values retain internal whitespace, `#`, `=`, and backslashes.
+//
+// A parsed document owns its entries and text. Call `config.destroy` to release them.
+// Free emitted text with `memory.free_string` and the allocator passed to `config.emit`.
+//
+// ```formula
+// #module example
+//
+// #import "std:encoding/config"
+// #import "std:memory"
+//
+// main :: proc() -> int {
+// 	document, problem := config.parse("network.host = café #2\nnetwork.proxy =\n")
+// 	if problem.kind != .None do return 1
+// 	defer config.destroy(&document)
+// 	entry, found := config.find(&document, "network.host")
+// 	assert(found && entry.value == "café #2")
+// 	text, issue := config.emit(document.entries, .Flat)
+// 	if issue.kind != .None do return 1
+// 	defer memory.free_string(text)
+// 	assert(text == "network.host = café #2\nnetwork.proxy =\n")
+// 	grouped, grouped_issue := config.emit(document.entries, .Variables)
+// 	if grouped_issue.kind != .None do return 1
+// 	defer memory.free_string(grouped)
+// 	assert(grouped == ":/network\nhost café #2\nproxy\n")
+// 	return 0
+// }
+// ```
+
+#import "std:collections"
+#import "std:io"
+#import "std:memory"
+#import "std:strings"
+#import "std:text/utf8"
+
+// Syntax used to write a document.
+Style :: enum { Flat, Variables }
+
+// A setting with a dotted group, a leaf key, and a literal value.
+// The group is empty at the root. The line records the original input line.
+Entry :: struct {
+	group, key, value: string,
+	line: int,
+}
+
+// Owns settings in input order. Treat its entries as read-only.
+Document :: struct {
+	entries: []Entry,
+	@(private) text: []u8,
+	@(private) allocator: Allocator,
+	@(private) storage: collections.Array(Entry),
+	@(private) index: Path_Index,
+}
+
+// Reason that parsing or writing stopped.
+@(error)
+Error :: enum {
+	None,
+	Invalid_Text,
+	Expected_Assignment,
+	Invalid_Group,
+	Mixed_Syntax,
+	Invalid_Key,
+	Invalid_Value,
+	Duplicate_Key,
+	Out_Of_Memory,
+}
+
+// Identifies the input line or output entry (both start at 1). Success uses line 0.
+Problem :: struct {
+	kind: Error,
+	line: int,
+}
+
+@(private)
+Path_Key :: struct {
+	group: int,
+	leaf:  string,
+}
+
+@(private)
+Path_Index :: struct {
+	groups:  collections.Map(string, int),
+	entries: collections.Map(Path_Key, int),
+}
+
+@(private)
+make_index :: proc(allocator: Allocator, location: Source_Place) -> Path_Index {
+	return {
+		collections.map_make(string, int, 0, allocator, location),
+		collections.map_make(Path_Key, int, 0, allocator, location),
+	}
+}
+
+@(private)
+destroy_index :: proc(index: ^Path_Index, location: Source_Place) {
+	collections.map_destroy(&index.entries, location)
+	collections.map_destroy(&index.groups, location)
+}
+
+@(private)
+register_group :: proc(index: ^Path_Index, group: string, location: Source_Place) -> (int, Error) {
+	if group == "" do return 0
+	identifier, found := collections.map_get(&index.groups, group)
+	if found do return identifier
+	// A numeric group ID avoids hashing a long group for every leaf under its header.
+	identifier = collections.map_len(&index.groups) + 1
+	if collections.map_set(&index.groups, group, identifier, location) != .None do return 0, .Out_Of_Memory
+	return identifier
+}
+
+@(private)
+register_entry :: proc(index: ^Path_Index, path: Path_Key, position: int, location: Source_Place) -> Error {
+	if collections.map_has(&index.entries, path) do return .Duplicate_Key
+	if collections.map_set(&index.entries, path, position, location) != .None do return .Out_Of_Memory
+	return .None
+}
+
+@(private)
+valid_path :: proc(text: string, separator: u8) -> bool {
+	start := true
+
+	for character in transmute([]u8) text {
+		if separator != 0 && character == separator {
+			if start do return false
+			start = true
+			continue
+		}
+		if !(character >= 'a' && character <= 'z' || character >= '0' && character <= '9' || character == '_' || character == '-') {
+			return false
+		}
+		start = false
+	}
+
+	return !start
+}
+
+@(private)
+split_path :: proc(path: string) -> (group, leaf: string) {
+	dot := strings.last_index_byte(path, '.')
+	if dot < 0 do return "", path
+	return path[:dot], path[dot + 1:]
+}
+
+// Parses text into an independent document. On failure it returns an empty document.
+parse :: proc(text: string, allocator: Allocator = context.allocator, location := #caller_location) -> (Document, Problem) {
+	if text == "" do return {}, {}
+	document := Document {
+		allocator = allocator,
+		storage   = collections.array_make(Entry, 0, allocator, location),
+		index     = make_index(allocator, location),
+	}
+	success := false
+	defer if !success do destroy(&document, location)
+
+	owned, allocation_error := strings.clone(text, allocator, location)
+	if allocation_error != .None do return {}, { .Out_Of_Memory, 1 }
+	document.text = transmute([]u8) owned
+
+	input        := strings.trim_prefix(owned, "\xEF\xBB\xBF")
+	style        := Style.Flat
+	selected     := false
+	active_group := ""
+	active_identifier := 0
+	line := 0
+
+	for input != "" {
+		raw, rest, terminated := strings.cut_byte(input, '\n')
+		input = rest
+		line += 1
+		if terminated do raw = strings.trim_suffix(raw, "\r")
+		if !utf8.is_valid(raw) || strings.index_any(raw, "\x00\r") >= 0 do return {}, { .Invalid_Text, line }
+
+		body := strings.trim_space(raw)
+		if body == "" || body[0] == '#' do continue
+		if body[0] == ':' {
+			if !strings.has_prefix(body, ":/") do return {}, { .Invalid_Group, line }
+			if selected && style == .Flat do return {}, { .Mixed_Syntax, line }
+			selected     = true
+			style        = .Variables
+			active_group = body[2:]
+			if active_group != "" && !valid_path(active_group, '/') do return {}, { .Invalid_Group, line }
+			// The mutable bytes belong to this document. Every leaf under the header borrows this slice.
+			group_bytes := transmute([]u8) active_group
+
+			for character, offset in group_bytes {
+				if character == '/' do group_bytes[offset] = '.'
+			}
+
+			identifier, issue := register_group(&document.index, active_group, location)
+			if issue != .None do return {}, { issue, line }
+			active_identifier = identifier
+			continue
+		}
+		selected = true
+
+		group, identifier := active_group, active_identifier
+		key, value: string
+		if style == .Variables {
+			value  = body
+			key, _ = strings.fields_iterator(&value)
+			if !valid_path(key, 0) do return {}, { .Invalid_Key, line }
+		} else {
+			name, rest_value, found := strings.cut_byte(body, '=')
+			if !found do return {}, { .Expected_Assignment, line }
+			name = strings.trim_space(name)
+			if !valid_path(name, '.') do return {}, { .Invalid_Key, line }
+			group, key = split_path(name)
+			value      = rest_value
+			registered, issue := register_group(&document.index, group, location)
+			if issue != .None do return {}, { issue, line }
+			identifier = registered
+		}
+
+		issue := register_entry(&document.index, {identifier, key}, document.storage.count, location)
+		if issue != .None do return {}, { issue, line }
+		entry := Entry {group, key, strings.trim_space(value), line}
+		if collections.array_append(&document.storage, entry, location) != .None do return {}, { .Out_Of_Memory, line }
+	}
+
+	document.entries = collections.array_to_slice(&document.storage)
+	success = true
+	return document, {}
+}
+
+// Releases the document's storage and clears the document.
+destroy :: proc(document: ^Document, location := #caller_location) {
+	if document == nil do return
+	collections.array_destroy(&document.storage, location)
+	destroy_index(&document.index, location)
+	memory.free_slice(document.text, document.allocator, location)
+	document^ = {}
+}
+
+// Looks up a dotted path. The second result is true even when the value is empty.
+find :: proc(document: ^Document, dotted_path: string) -> (Entry, bool) {
+	if document == nil || !valid_path(dotted_path, '.') do return {}, false
+	group, leaf := split_path(dotted_path)
+	identifier  := 0
+	if group != "" {
+		found: bool
+		identifier, found = collections.map_get(&document.index.groups, group)
+		if !found do return {}, false
+	}
+	position, found := collections.map_get(&document.index.entries, {identifier, leaf})
+	if !found do return {}, false
+	return document.entries[position], true
+}
+
+@(private)
+write_entry :: proc(writer: $Writer, entry: Entry, style: Style, first, new_group: bool) -> io.Error {
+	prefix := style == .Flat && entry.group != ""
+	header, group_end: string
+	if style == .Variables && new_group {
+		header    = ":/" if first else "\n:/"
+		group_end = "\n"
+	}
+	if prefix do group_end = "."
+	separator := "" if entry.value == "" else " "
+	if style == .Flat do separator = " =" if entry.value == "" else " = "
+
+	#if Writer == ^io.Counting_Writer {
+		// The counter starts at zero for each entry and does not check overflow.
+		remaining := max(int) - len(header) - len(group_end) - len(separator) - 1
+		if group_end != "" {
+			if len(entry.group) > remaining do return .Out_Of_Memory
+			remaining -= len(entry.group)
+		}
+		if len(entry.key) > remaining || len(entry.value) > remaining - len(entry.key) do return .Out_Of_Memory
+	}
+
+	if header != "" {
+		_ = io.write_string(writer, header) or_return
+
+		for character in transmute([]u8) entry.group {
+			io.write_byte(writer, '/' if character == '.' else character) or_return
+		}
+	} else if prefix {
+		_ = io.write_string(writer, entry.group) or_return
+	}
+	_ = io.write_string(writer, group_end) or_return
+	_ = io.write_string(writer, entry.key) or_return
+	_ = io.write_string(writer, separator) or_return
+	_ = io.write_string(writer, entry.value) or_return
+	return io.write_byte(writer, '\n')
+}
+
+@(private)
+measure_output :: proc(entries: []Entry, style: Style, allocator: Allocator, location: Source_Place) -> (int, Problem) {
+	index := make_index(allocator, location)
+	defer destroy_index(&index, location)
+	total      := 0
+	previous   := ""
+	identifier := 0
+
+	for entry, position in entries {
+		line      := position + 1
+		new_group := position == 0 || entry.group != previous
+		if new_group {
+			if entry.group != "" && !valid_path(entry.group, '.') do return 0, { .Invalid_Group, line }
+			registered, issue := register_group(&index, entry.group, location)
+			if issue != .None do return 0, { issue, line }
+			identifier = registered
+			previous   = entry.group
+		}
+		if !valid_path(entry.key, 0) do return 0, { .Invalid_Key, line }
+		if !utf8.is_valid(entry.value) || strings.index_any(entry.value, "\x00\r\n") >= 0 ||
+		strings.trim_space(entry.value) != entry.value {
+			return 0, {.Invalid_Value, line}
+		}
+		issue := register_entry(&index, {identifier, entry.key}, position, location)
+		if issue != .None do return 0, { issue, line }
+
+		counter: io.Counting_Writer
+		if write_entry(&counter, entry, style, position == 0, new_group) != .None ||
+		counter.bytes_written > max(int) - total {
+			return 0, {.Out_Of_Memory, line}
+		}
+		total += counter.bytes_written
+	}
+
+	return total, {}
+}
+
+// Writes ordered settings in the selected style. Invalid entries return no text.
+// Free successful output with `memory.free_string` and the same allocator.
+emit :: proc(entries: []Entry, style: Style, allocator: Allocator = context.allocator, location := #caller_location) -> (string, Problem) {
+	if len(entries) == 0 do return "", {}
+	size, problem := measure_output(entries, style, allocator, location)
+	if problem.kind != .None do return "", problem
+	buffer, error := memory.allocate_bytes_non_zeroed(size, 1, allocator, location)
+	if error != .None do return "", { .Out_Of_Memory, len(entries) }
+
+	// Exact capacity lets the caller release the result as a string.
+	output   := io.slice_writer_make(buffer)
+	previous := ""
+
+	for entry, position in entries {
+		first := position == 0
+		if write_entry(&output, entry, style, first, first || entry.group != previous) != .None {
+			memory.free_slice(buffer, allocator, location)
+			return "", {.Out_Of_Memory, position + 1}
+		}
+		previous = entry.group
+	}
+
+	if io.slice_writer_remaining(&output) != 0 {
+		memory.free_slice(buffer, allocator, location)
+		return "", {.Out_Of_Memory, len(entries)}
+	}
+	return transmute(string) buffer, {}
+}
+
+// Explains how to correct a problem without quoting the input.
+message :: proc(kind: Error) -> string {
+	switch kind {
+	case .None: return ""
+	case .Invalid_Text: return "Use UTF-8 text with LF or CRLF line endings and remove NUL bytes."
+	case .Expected_Assignment: return "Write a flat setting as key = value."
+	case .Invalid_Group: return "Use valid names separated by / in a header or by dots in an entry group."
+	case .Mixed_Syntax: return "Use flat assignments throughout, or begin with an absolute :/ group header."
+	case .Invalid_Key: return "Use lowercase ASCII letters, digits, underscores, and hyphens in each key component."
+	case .Invalid_Value: return "Use UTF-8 text without NUL bytes, line breaks, or outer whitespace."
+	case .Duplicate_Key: return "Keep only one setting for each dotted key."
+	case .Out_Of_Memory: return "Use a smaller document or provide more memory."
+	}
+	return ""
+}

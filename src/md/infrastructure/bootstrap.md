@@ -53,6 +53,8 @@ Check the common files again after extraction. The README needs `docs/wordmark.s
 Keep links to bundled files relative. Link to the repository for files that only a checkout contains.
 Each listed example needs its build file. An incomplete checkout once produced a valid checksum for an archive without a license.
 Always run the extracted `stdlib_os` example. Its absence used to disable its own check.
+Ship the configuration example in both archives and the Nix package.
+Run it on both bundled files after extraction. Both must give the same provider name without loading a provider.
 Require `src/driver/main.fm` and check the extracted `src/driver` with its bundled compiler and library.
 An ordinary archive without the main file once passed the installed compiler tests.
 Share the version line parser with [the installer](../features/upgrade.md#verification-order). An expected commit must match the complete build metadata.

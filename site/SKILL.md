@@ -762,6 +762,7 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
 - Keep borrowed state alive for the entire call. Use `formula inspect examples/service_clock --services` to inspect the checked calls.
 - For HTTPS, bind `Resolver`, `Dialer` and `Tls_Client`. Select `OpenSSL_Client` or `Native_Client` explicitly.
 - For application cryptography, check `crypto.load_aws_lc` before binding the provider. Close it after the last call.
+- For [text settings](https://formula.modus.systems/guide/#service-settings), use `std:encoding/config`. Look up a dotted path with `config.find` in either syntax. Validate each value before selecting a provider.
 - See the [service guide](https://formula.modus.systems/guide/#typed-services) and the [provider table](https://github.com/sachahjkl/formula/blob/master/docs/README.md#standard-services).
 
 ### Implicit Context and `#run`
@@ -1071,6 +1072,7 @@ Freestanding core (no OS imports — pure `#run`, Linux, Windows, UEFI, Modus):
 - `std:crypto/slh_dsa`: [https://formula.modus.systems/ref/std/crypto/slh_dsa/](https://formula.modus.systems/ref/std/crypto/slh_dsa/)
 - `std:crypto/x25519`: [https://formula.modus.systems/ref/std/crypto/x25519/](https://formula.modus.systems/ref/std/crypto/x25519/)
 - `std:encoding/base`: [https://formula.modus.systems/ref/std/encoding/base/](https://formula.modus.systems/ref/std/encoding/base/)
+- `std:encoding/config`: [https://formula.modus.systems/ref/std/encoding/config/](https://formula.modus.systems/ref/std/encoding/config/)
 - `std:encoding/json`: [https://formula.modus.systems/ref/std/encoding/json/](https://formula.modus.systems/ref/std/encoding/json/)
 - `std:encoding/wire`: [https://formula.modus.systems/ref/std/encoding/wire/](https://formula.modus.systems/ref/std/encoding/wire/)
 - `std:format`: [https://formula.modus.systems/ref/std/format/](https://formula.modus.systems/ref/std/format/)

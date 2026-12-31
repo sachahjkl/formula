@@ -1175,6 +1175,21 @@ $digest = formula source freeze examples/service_clock --portable --database -o 
 if ($LASTEXITCODE -eq 0) { formula run examples/service_history main build/clock.fms $digest }
 ```
 
+### Service settings
+
+The [configuration example](../examples/config/) reads the same settings from two text formats.
+Run these commands from the repository root or the extracted archive:
+
+```sh
+formula run examples/config/src main examples/config/services.conf network.tls.provider
+formula run examples/config/src main examples/config/services.variables -- --flat
+```
+
+The first command prints `openssl`. The second prints all six settings as dotted keys.
+The application must validate each name and value before it loads a provider or binds a service.
+Use `-- --variables` to write absolute groups. Use `-- --prefs` to export Trame preferences.
+The [tests](../tests/config_example.fm) run the example with a file in memory and captured output.
+
 ### TLS and application cryptography
 
 Select each implementation at the application entry point. The compiler reports a missing provider
@@ -1509,6 +1524,7 @@ For string tags, use `reflect.struct_tag_lookup(field.struct_tag, key)` from `st
 | Compare snapshots | `collections.diff_sorted` streams added, removed and changed rows. Keys must increase strictly. Keep both slices alive. |
 | Reuse derived values | `collections.memo_refresh` checks a caller-owned dependency graph. Equal results stop invalidation. Check for cycles and inspect the first changed dependency. |
 | Physical units | With `std:math`, write `12 * math.metre / math.second`. Addition and subtraction require equal dimensions. `.value` holds the `f64` magnitude. |
+| Text settings | Use `config.parse` from `std:encoding/config`. Look up a dotted path with `config.find`. Write the ordered entries with `config.emit`. See [service settings](#service-settings). |
 | Binary records | Use `wire.measure`, `wire.write` and `wire.read` from `std:encoding/wire`. Set `wire.Magic` and `wire.Order` on unsigned fields. On a bounded array, `wire.Count` names an earlier count. Check errors before using results. |
 | Alternative formats | `io.cursor_choice` restores the cursor on soft failure. Call `io.cursor_cut` after a decisive prefix. The cursor keeps the furthest error. |
 | Record conversion | `reflect.migrate(old, defaults)` keeps defaults for new fields. Mark destination fields with `reflect.Rename` or `reflect.Convert`. Mark discarded source fields with `reflect.Drop`. |

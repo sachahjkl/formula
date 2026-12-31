@@ -257,6 +257,9 @@ The [Mac test archive](../../../docs/darwin.md) keeps the compiler next to its l
 Pass the complete Git revision as `FORMULA_COMMIT` on both hosts. Keep that input in `revision.txt` for local rebuilds.
 This identifies the tested development build even after a user extracts the archive outside the checkout.
 Run a build outside that directory with `FORMULA_ROOT` unset to detect accidental use of the checkout.
+Include the [configuration example](../../../examples/config/) with both input files.
+Convert one file with the native compiler and compare the result with the other file.
+This tests local library discovery, argument forwarding and file access together.
 Include the nested workspace and protocol fixtures in that archive. The native driver must reject Linux system calls
 for a Darwin child and accept the portable X11 protocol without a display or the Linux transport.
 

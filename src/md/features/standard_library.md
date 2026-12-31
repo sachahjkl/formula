@@ -117,7 +117,7 @@ This keeps a long sum independent of the call stack. Check each intermediate res
   - `crypto/`: `sha256`, `sha512`, `hmac`, `hkdf`, `chacha20poly1305`, `aes`, `x25519`, `ed25519`, `slh_dsa`, `minisign2`, `legacy/sha1`, `legacy/md5`
   - `hash/`: `blake3`, `fnv`, `tree`
   - `net/`: `address` (`#module address`), `socket`, `tls`, `http`, `websocket`
-  - `encoding/`: `base` (`#module base`), `json`
+  - `encoding/`: `base` (`#module base`), `config`, `csv`, `json`, `lex`, `wire`
   - `archive/`: `tar`, `zip`, `sevenz`
   - `compress/`: core (`compress.fm`), `deflate`, `zlib`, `gzip`, `lz4`, `bzip2`, `lzma`, `ppmd`, `xz`
   - `media/`: `audio`, `canvas`, `color`, `font` (TrueType + the vendored `plex` faces), `icons` (Material Symbols), `image` (core + `bmp`, `jpeg`, `png`, `ppm`, `qoi`), `vector` (shared coverage for glyphs and SVG paths)
@@ -249,6 +249,20 @@ Every Layer 1 module depends only on `base:builtin`, `base:intrinsics`, and lowe
   Enumeration advances one byte after an empty match and skips an empty match immediately after a nonempty one.
   Keep these rules identical for extraction and replacement. A single search bounds work by input bytes times states.
   Repeated searches can revisit a suffix when a longer alternative fails late.
+- **`std:encoding/config`**: Keep one ordered list of settings. A dotted key stands alone when a user moves a line.
+  An absolute `:/network/tls` header saves repetition when settings share a group. Indentation carries no state.
+  The first significant line selects one syntax for the file. A value keeps its internal spaces, `#`, `=` and backslashes.
+  Only a whole line can be a comment. Applications decide whether `0003` is text or a number.
+  Store a group once per header so a long path does not expand into a separate copy for each key.
+  The document owns its text. A caller can release the file buffer immediately after parsing.
+  A lookup by dotted name must distinguish an empty value from an absent key.
+  Reject duplicates across repeated groups. An editor must never disagree with the application about which value wins.
+  Both writers preserve entry order and values. Reject any entry that reading the output would change.
+  Use the same writer to count and fill the output. The caller can free the exact allocation as a string.
+  Write an empty value as `key =` or a bare grouped key. Neither form needs trailing whitespace.
+  Comments and alignment belong to the input. Preserving them requires a source editor.
+  Keep disk access and the Trame profile header in the [example](../../../examples/config/).
+  The codec needs neither a syntax tree nor a host service.
 - **`std:encoding/wire`**: Use field order and explicit byte order so a record has identical bytes on every host.
   A count names an earlier unsigned scalar. An array cannot supply a single count for the next field.
   Check the element count before conversion to the host integer type. Reject invalid field notes with `.Bad_Descriptor`.
