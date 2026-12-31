@@ -156,6 +156,14 @@ Infer this type before the first use. Apply the same constant reference rule whe
   A record namespace declaration or record parameter can also use a value as its qualifier. Check the qualifier's type, but do not evaluate it.
   Calls, writes and transfers inside that qualifier do not affect the surrounding execution. A field selection still evaluates its base.
   Constant initializers and array lengths use the same checked selection. The constant walk skips a checked static qualifier and reads the selected value.
+  An earlier parameter supplies the qualifier type for the same static selection in a signature length.
+  The same parameter hides a global with that name when the length uses the name without a selector.
+  A type query can inspect the parameter. An evaluated read still needs a constant value.
+  A visible local with the same name takes priority over the parameter.
+  Otherwise, the parameter takes priority over a promoted `using` field, as it does in the procedure body.
+  An ordinary field still needs a receiver value.
+  The checker and the constant fold share the signature bindings for that length, including nested `#if` and `#run` operands.
+  Keep these bindings within the length's syntax. Do not lend them to a separate declaration, procedure, or file.
   Prepare a static selection in a conditional operand only when the fold reaches that operand.
   A skipped operand can supply a type and report errors without reading the selected constant.
   The name filter identifies candidates only. A matching field still needs a constant receiver in these contexts.
