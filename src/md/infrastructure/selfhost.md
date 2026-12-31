@@ -160,6 +160,14 @@ Freeze the consumer history before selecting revisions. For each release, use it
 Follow the first parents of each consumer. Select the last commit at or before that time and keep its dependency pins.
 This tests the source a user had when the compiler shipped. A later migration can hide a break.
 
+For each new candidate, also replay the preceding qualified release on the same frozen consumer sources and dependencies.
+Record the compiler revision, executable digest and standard library root for each build step that invokes Formula.
+If a prerequisite uses a different compiler, record its result separately. Do not assign its diagnostic to the candidate.
+Check the tool and application prerequisites separately. A failed application prerequisite does not establish a tool build failure.
+
+Run the consumer's normal diagnostic policy first. If an optional rule stops the build, replay the same inputs with that rule disabled.
+Record the replay separately. It distinguishes a diagnostic policy change from a source program that the compiler rejects.
+
 The reconstruction on `workhorse` used 15 consumers and two builds per consumer: the tool and the application entry point.
 For Modus, the second build used `tools/modustool/build.fm`.
 An object build checks compilation only. Test linking and execution separately.
@@ -170,9 +178,20 @@ An object build checks compilation only. Test linking and execution separately.
 | 0.22.0 | `749b764b` | 2026-12-17 09:22:16 | 2 | 28 | 0 | Trame |
 | 0.23.0 | `f7f5bb66` | 2026-12-17 21:00:07 | 4 | 24 | 2 | Modus and Trame |
 
-For 0.23.0, Wren's JavaScript engine failed to build with E3168 at `src/wasm/wasi.fm:98:13`.
-Both extra builds with a prepared engine also failed. Keep those runs separate from the two blocked builds.
+For 0.22.0, E5087 rejects dropped error results, and Modus still uses the old `[?]T` and `#fields(T)` syntax.
+E5087 persists in 0.23.0 with optional analysis disabled. An explicit discard accepts the same call on all three releases.
+For 0.23.0, both Tower object builds pass a separate replay with `-Wno-A1016`.
+The original policy promotes A1016 to an error for an explicit success value. The replay does not replace the original failures.
+The Ardoise snapshot for 0.23.0 uses `Pool_Options.submission_capacity`, absent from its pinned Trame.
+The same field initializer fails on 0.22.0 and 0.23.0 with that pin.
+
+The 0.23.0 reconstruction stopped both Wren entries after the JavaScript engine failed with E3168 at `src/wasm/wasi.fm:98:13`.
+The engine derivation takes Formula from Wren's pinned Trame (`1893ef8e`), so this log does not show a 0.23.0 parser failure.
+A direct 0.23.0 tool build without a prepared engine reaches E5087 in Trame. Both extra builds with a prepared engine also failed.
+Keep those runs separate from the original entries.
 Only 0.21.0 passed all 30 builds. These releases do not meet the three-release requirement.
 
 Record a build of adapted sources separately, even if it keeps the original Git revision.
 Include the source diff and any change to a dependency pin. Repeated build modes and thread counts count as one release.
+To start a new sequence, qualify an immutable release on all consumers with the normal policy, including links and tests.
+Repeat the full check for each of the next two releases. Keep missing or skipped steps open.
