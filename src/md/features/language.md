@@ -155,6 +155,12 @@ Infer this type before the first use. Apply the same constant reference rule whe
   A layout or fixed-length query needs only the field type. It does not read the record or follow pointers at run time.
   A record namespace declaration or record parameter can also use a value as its qualifier. Check the qualifier's type, but do not evaluate it.
   Calls, writes and transfers inside that qualifier do not affect the surrounding execution. A field selection still evaluates its base.
+  Constant initializers and array lengths use the same checked selection. The constant walk skips a checked static qualifier and reads the selected value.
+  Prepare a static selection in a conditional operand only when the fold reaches that operand.
+  A skipped operand can supply a type and report errors without reading the selected constant.
+  The name filter identifies candidates only. A matching field still needs a constant receiver in these contexts.
+  A filter match does not bypass the rules for address constants or change the values that an array length accepts.
+  Resolve an alias through a value with the declaration dependency walk. Follow each checked static selector to its type, regardless of declaration order.
   Collect possible static names from templates and extensions before checking bodies. A worker copies the name filter with the program.
   A match only requests a type inquiry. Resolve the name in the requesting file, including its private extensions and promoted fields.
   Reuse the inquiry's consecutive field selections while checking the same chain. A repeated field name must not trigger a new walk of each prefix.
