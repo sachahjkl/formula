@@ -1,0 +1,137 @@
+#module ir
+
+#import "std:memory"
+#import "std:lang/parser"
+#import "../checker"
+
+Lower_Service_Provider :: struct {
+	outer: ^Lower_Service_Provider,
+	service: u32,
+	type_id: checker.Type_Id,
+	receiver: Value_Id,
+}
+
+lower_service_provider_add :: proc(lower: ^Lowerer, outer: ^Lower_Service_Provider, service: u32, type_id: checker.Type_Id, receiver: Value_Id, node: u32 = parser.NO_NODE) -> ^Lower_Service_Provider {
+	provider, ok := memory.arena_allocate(lower.arena, Lower_Service_Provider)
+	if !ok {
+		lower_reject(lower, node, .Storage)
+		return nil
+	}
+	provider^ = {.outer, .service, .type_id, .receiver}
+	return provider
+}
+
+lower_service_parameters :: proc(lower: ^Lowerer, receivers: []checker.Service_Receiver, first: u32, abi_type: checker.Type_Id) #no_bounds_check {
+	program := lower.program
+	signature := &program.types[abi_type]
+	if signature.field_count != first + u32(len(receivers)) {
+		lower_reject(lower)
+		return
+	}
+
+	for provider, index in receivers {
+		parameter := first + u32(index)
+		type_id := program.fields[signature.first_field + parameter].type_id
+		if type_id != provider.type_id || program.types[type_id].kind != .Pointer {
+			lower_reject(lower)
+			return
+		}
+		value := lower_emit(lower, .Parameter, .Integer_64) or { return }
+		lower.function.operand_a[value] = parameter
+		lower.service_providers = lower_service_provider_add(lower, lower.service_providers, provider.service, type_id, value)
+		if lower.failure.reason != .None do return
+	}
+}
+
+lower_service_receiver :: proc(lower: ^Lowerer, service: u32, type_id: checker.Type_Id, node: u32) -> Value_Id {
+	for provider := lower.service_providers; provider != nil; provider = provider.outer {
+		if provider.service != service do continue
+		if provider.type_id != type_id do return lower_fail(lower, node)
+		return provider.receiver
+	}
+	return lower_fail(lower, node)
+}
+
+@(cold)
+lower_service_run_reject :: proc(lower: ^Lowerer, node: u32) {
+	lower_reject(lower, node)
+	program := lower.program
+	if program.parallel_mode {
+		// Workers keep a private Program and replay failures on the checking thread.
+		program.parallel_abort = true
+		return
+	}
+	// Report a language error even while ordinary codegen diagnostics are suppressed.
+	saved_mode := program.codegen_mode
+	program.codegen_mode = .None
+	defer program.codegen_mode = saved_mode
+	nodes := program.files[lower.file_index].ast.nodes
+	syntax := nodes[node]
+	if syntax.kind == .Expr_Call {
+		checker.program_error(program, lower.file_index, nodes[syntax.a].token, "`#run` cannot evaluate a service operation", "E6437")
+	} else {
+		checker.program_error(program, lower.file_index, syntax.token, "`#run` cannot evaluate `#provide`", "E6447")
+	}
+}
+
+lower_service_provide :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
+	program := lower.program
+	if program.codegen_mode == .Run {
+		lower_service_run_reject(lower, node)
+		return
+	}
+	file := lower.file_index
+	source := program.files[file]
+	statement := source.ast.nodes[node]
+	outer := lower.service_providers
+	providers := outer
+
+	// Publish only after all initializers have run in the outer scope.
+	for binding := statement.a; binding != parser.NO_NODE; binding = source.ast.nodes[binding].next {
+		service := checker.service_binding_provider(program, lower.symbol_id, file, binding)
+		if service == 0 {
+			lower_reject(lower, binding)
+			return
+		}
+		initializer := source.ast.nodes[binding].b
+		provider_type := source.node_types[initializer]
+		if provider_type == checker.TYPE_INVALID || program.types[provider_type].kind != .Pointer {
+			lower_reject(lower, binding)
+			return
+		}
+		receiver := lower_expr_scalar(lower, initializer)
+		if lower.failure.reason != .None do return
+		if lower_block_terminated(lower, lower.current_block) do return
+		providers = lower_service_provider_add(lower, providers, service, provider_type, receiver, binding)
+		if lower.failure.reason != .None do return
+	}
+
+	lower.service_providers = providers
+	lower_stmt(lower, statement.b)
+	lower.service_providers = outer
+}
+
+lower_service_call :: proc(lower: ^Lowerer, node, service: u32, destination: Value_Id) -> Value_Id #no_bounds_check {
+	program := lower.program
+	if program.codegen_mode == .Run {
+		lower_service_run_reject(lower, node)
+		return NO_VALUE
+	}
+	callee := u32(0)
+	if checker.service_instance_has_targets(program, lower.symbol_id) {
+		callee = checker.service_instance_target(program, lower.symbol_id, {
+			site = {lower.file_index, node}, default_site = lower.service_default_site, .service,
+		})
+	}
+	if callee == 0 && lower.service_default_site.node == parser.NO_NODE do callee = checker.service_target(program, lower.file_index, node)
+	if callee == 0 do return lower_fail(lower, node)
+	implementation := &program.symbols[callee]
+	if !implementation.checked || implementation.body_check_failed do return lower_fail(lower, node)
+	signature := &program.types[implementation.type_id]
+	if signature.field_count == 0 do return lower_fail(lower, node)
+	receiver_type := program.fields[signature.first_field].type_id
+
+	receiver := lower_service_receiver(lower, service, receiver_type, node)
+	if lower.failure.reason != .None do return NO_VALUE
+	return lower_direct_call_into(lower, node, callee, destination, receiver)
+}

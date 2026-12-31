@@ -754,6 +754,13 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
   If a parameter default uses `or_return`, omitting the argument requires a compatible failure result in the calling procedure.
 - `#no_bounds_check` disables bounds checks for one statement or block.
 
+### Typed services
+
+- Declare each service as a module-level `interface`. Pass the provider pointer first in each implementation.
+- Use `#provide {Clock = &state}` around a block. Each initializer runs once before the new bindings take effect.
+- Omit the contract for inferred requirements. Use `#requires(Clock)` to expose a requirement and `#requires()` to require a closed scope.
+- Keep borrowed state alive for the entire call. Use `formula inspect examples/service_clock --services` to inspect the checked calls.
+
 ### Implicit Context and `#run`
 
 - `#add_context field: T = default` extends `Context`.

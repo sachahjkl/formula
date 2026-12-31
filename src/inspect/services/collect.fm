@@ -1,0 +1,234 @@
+#module services
+
+// Collect concrete provider types and checked static calls for service inspection.
+
+#import "../../checker"
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:slice"
+
+Report :: struct {
+	procedures: []Procedure,
+	calls: []Call,
+}
+
+Fact_Status :: enum { Unavailable, Unknown, Proven }
+
+Fact :: struct {
+	status: Fact_Status,
+	value: bool,
+}
+
+Effect_Facts :: struct {
+	blocking, allocates, requires_active: Fact,
+	unresolved_callback, unchecked_callback: Fact,
+}
+
+Context_Facts :: struct {
+	abi_has_context, uses_context, pushes_lexical_context, calls_indirect_context: Fact,
+}
+
+Procedure :: struct {
+	symbol: u32,
+	effects: Effect_Facts,
+	context_facts: Context_Facts,
+}
+
+Call :: struct {
+	caller, target, service: u32,
+	site, default_site: checker.Service_Site,
+}
+
+@(private = "file")
+Walk :: struct {
+	program: ^checker.Program,
+	caller: u32,
+	pending: collections.Stack(checker.Effect_Node),
+	defaults: collections.Map(checker.Effect_Default, bool),
+	calls: ^collections.Array(Call),
+}
+
+@(private = "file")
+push_list :: proc(walk: ^Walk, file: checker.File_Id, first: u32, default_site: checker.Effect_Place) -> bool {
+	nodes := walk.program.files[file].ast.nodes
+	for node := first; node != parser.NO_NODE; node = nodes[node].next {
+		if !collections.stack_push(&walk.pending, {file, node, default_site}) do return false
+	}
+	return true
+}
+
+@(private = "file")
+push_result_defaults :: proc(walk: ^Walk, type_id: checker.Type_Id, default_site: checker.Effect_Place = {}) -> bool {
+	program := walk.program
+	results := program.types[type_id].kind_data.procedure_returns
+	for index in results.first_field..<results.first_field + results.count {
+		field := &program.fields[index]
+		if .Has_Default in field.flags && !collections.stack_push(&walk.pending, {field.file_index, field.default_node, default_site}) do return false
+	}
+	return true
+}
+
+@(private = "file")
+push_expansion :: proc(walk: ^Walk, binding: u32, default_site: checker.Effect_Place) -> bool {
+	program := walk.program
+	instance := &program.expand_instances[binding - checker.EXPAND_SYMBOL_BASE]
+	for argument in program.expand_args[instance.first_arg:instance.first_arg + instance.arg_count] {
+		if argument.arg_node != parser.NO_NODE && !collections.stack_push(&walk.pending, {argument.arg_file, argument.arg_node, default_site}) do return false
+	}
+	return push_result_defaults(walk, instance.proc_type, default_site) &&
+		collections.stack_push(&walk.pending, {instance.body_file, instance.body_node, default_site})
+}
+
+@(private = "file")
+record_call :: proc(walk: ^Walk, item: checker.Effect_Node, binding: u32) -> bool {
+	site := checker.Service_Site {item.file, item.node}
+	default_site := checker.Service_Site {item.default_site.file, item.default_site.node}
+	target, service := checker.service_dispatch_target(walk.program, walk.caller, site, binding, default_site)
+	if target == 0 do return true
+	return collections.array_append(walk.calls, {caller = walk.caller, .target, .service, .site, .default_site}) == .None
+}
+
+@(private = "file")
+walk_body :: proc(walk: ^Walk, original: u32) -> bool {
+	program := walk.program
+	entry := &program.symbols[original]
+	file := program.files[entry.file_index]
+	if entry.decl_node == parser.NO_NODE do return true
+	body := file.ast.nodes[entry.decl_node].c
+	if !collections.stack_push(&walk.pending, {entry.file_index, body, {}}) || !push_result_defaults(walk, entry.type_id) do return false
+
+	for walk.pending.count > 0 {
+		walk.pending.count -= 1
+		site := walk.pending.items[walk.pending.count]
+		if site.node == parser.NO_NODE do continue
+		source := program.files[site.file]
+		if checker.has_expression_flag(source, site.node, .Unevaluated) do continue
+		node := source.ast.nodes[site.node]
+		if node.kind == .Expr_Run || node.kind == .Expr_Code || node.kind == .Expr_Proc_Lit || node.kind == .Decl_Proc do continue
+		if node.kind == .Stmt_Insert || node.kind == .Stmt_Comptime_For || node.kind == .Expr_Insert {
+			binding := source.node_symbols[site.node]
+			if binding == 0 do continue
+			generated := checker.File_Id(binding - 1)
+			tree := &program.files[generated].ast
+			if !push_list(walk, generated, tree.nodes[tree.root].a, site.default_site) do return false
+			continue
+		}
+		if node.kind == .Expr_Call || checker.is_iterator_expansion(source, site.node) {
+			binding := source.node_symbols[site.node]
+			if binding >= checker.EXPAND_SYMBOL_BASE && binding - checker.EXPAND_SYMBOL_BASE < program.expand_instance_count {
+				if !push_expansion(walk, binding, site.default_site) do return false
+				continue
+			}
+			if node.kind == .Expr_Call && (!record_call(walk, site, binding) ||
+				!checker.effect_call_defaults(program, site, &walk.pending, &walk.defaults)) do return false
+		}
+
+		mask := parser.node_child_mask(node.kind)
+		children := [4]u32 {node.a, node.b, node.c, node.d}
+		for child, index in children {
+			if mask & (parser.AST_CHILD_A << u8(index)) == 0 do continue
+			if !push_list(walk, site.file, child, site.default_site) do return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+call_less :: proc(left, right: Call) -> bool {
+	if left.caller != right.caller do return left.caller < right.caller
+	if left.default_site.file != right.default_site.file do return left.default_site.file < right.default_site.file
+	if left.default_site.node != right.default_site.node do return left.default_site.node < right.default_site.node
+	if left.site.file != right.site.file do return left.site.file < right.site.file
+	if left.site.node != right.site.node do return left.site.node < right.site.node
+	if left.target != right.target do return left.target < right.target
+	return left.service < right.service
+}
+
+@(private = "file")
+proven :: proc(value: bool) -> Fact {
+	return {.Proven, value}
+}
+
+@(private = "file")
+effect_facts :: proc(program: ^checker.Program, symbol: u32) -> Effect_Facts {
+	effects, available := checker.service_effect_observations(program, symbol)
+	if !available do return {}
+
+	facts: Effect_Facts
+	absence: Fact
+	if effects.callbacks_checked {
+		absence = {.Unknown, false} if effects.unresolved_callback else proven(false)
+		facts.unresolved_callback = proven(effects.unresolved_callback)
+		facts.unchecked_callback = proven(effects.flags & checker.EFFECT_UNCHECKED_CALLBACK != 0)
+	}
+	facts.blocking = proven(true) if effects.flags & parser.CONTRACT_BLOCKING != 0 else absence
+	facts.requires_active = proven(true) if effects.flags & parser.CONTRACT_REQUIRES_ACTIVE != 0 else absence
+	if effects.allocation_checked {
+		possible := effects.flags & parser.CONTRACT_ALLOCATES != 0
+		opaque := !effects.callbacks_checked || effects.unresolved_callback
+		facts.allocates = {.Unknown, false} if possible && opaque && !effects.declares_allocation else proven(possible)
+	}
+	return facts
+}
+
+@(private = "file")
+procedure_facts :: proc(program: ^checker.Program, symbol: u32) -> Procedure {
+	entry := &program.symbols[symbol]
+	if !program.semantic_check_passed || !entry.checked || entry.body_check_failed || entry.is_foreign || entry.is_asm ||
+	checker.service_instance_template(program, symbol) do return {.symbol}
+	return {
+		.symbol, effects = effect_facts(program, symbol),
+		context_facts = {
+			abi_has_context = proven(checker.abi_has_context(program, entry.abi_id)),
+			uses_context = proven(entry.uses_context),
+			pushes_lexical_context = proven(entry.has_push_context),
+			calls_indirect_context = proven(entry.calls_indirect_ctx),
+		},
+	}
+}
+
+// Reads checked choices from a live Program. The caller supplies an arena allocator for the report.
+// Its report-local IDs refer to that Program.
+collect :: proc(program: ^checker.Program, allocator: Allocator) -> (Report, bool) {
+	if !program.has_service_interfaces do return {}, true
+	calls := collections.Array(Call) { .allocator }
+	included, failure := memory.make_slice(bool, int(program.symbol_count), allocator)
+	if failure != .None do return {}, false
+	defer memory.free_slice(included, allocator)
+	walk := Walk { .program, calls = &calls, pending = { .allocator }, defaults = { .allocator } }
+	defer collections.stack_release(&walk.pending)
+	defer collections.map_destroy(&walk.defaults)
+
+	for symbol in u32(1)..<program.symbol_count {
+		entry := &program.symbols[symbol]
+		if entry.kind != .Proc || !entry.checked || entry.is_polymorphic || entry.is_expand || entry.is_asm ||
+			entry.is_foreign || entry.removed || entry.alias_target != 0 || checker.service_instance_template(program, symbol) do continue
+		original := checker.service_instance_original(program, symbol)
+		if original != symbol {
+			included[symbol] = true
+			included[original] = true
+		}
+		walk.caller = symbol
+		if !walk_body(&walk, original) do return {}, false
+		collections.map_clear(&walk.defaults)
+	}
+
+	sorted := collections.array_to_slice(&calls)
+	slice.sort_by(sorted, call_less)
+	unique := 0
+	for edge in sorted {
+		if unique > 0 && !call_less(sorted[unique - 1], edge) do continue
+		sorted[unique] = edge
+		unique += 1
+		included[edge.caller] = true
+		included[edge.target] = true
+		included[checker.service_instance_original(program, edge.target)] = true
+	}
+
+	procedures := collections.Array(Procedure) { .allocator }
+	for used, symbol in included {
+		if used && collections.array_append(&procedures, procedure_facts(program, u32(symbol))) != .None do return {}, false
+	}
+	return {procedures = collections.array_to_slice(&procedures), calls = sorted[:unique]}, true
+}

@@ -64,17 +64,23 @@ Threaded_Switch_Target :: struct {
 Lower_Defer :: struct {
 	previous:       u32,
 	file_index:     checker.File_Id,
-	stmt_node:      u32,
+	action: struct #raw_union {
+		stmt_node: u32,
+		old_context: Value_Id,
+	},
 	local_frame:    ^Lower_Local_Frame,
 	default_places: Lower_Default_Places,
 	scope_depth:    u32,
 	registration:   u32, // Scratch SSA variable plus one; zero for an unconditional defer.
 	// The restore of a `push_context`: `Context_Set(old_context)` instead of a statement.
 	restores_context: bool,
-	old\    _context: Value_Id,
-	// True for `defer #on_error`: runs only when leaving the procedure (or `#expand`) with an error result.
-	on_error: bool,
+	// An error-only defer runs only on an exit with an error result.
+	on_error:         bool,
+	service_providers: ^Lower_Service_Provider,
+	service_default_site: checker.Service_Site,
 }
+
+#assert(size_of(Lower_Defer) <= 72)
 
 Lower_Expand_Frame :: struct {
 	caller_loops: u32,
@@ -100,6 +106,8 @@ Lower_Local_Frame :: struct {
 
 Lowerer :: struct {
 	local_frame: ^Lower_Local_Frame,
+	service_providers: ^Lower_Service_Provider,
+	service_default_site: checker.Service_Site,
 	arena:       ^memory.Arena,
 	program:     ^checker.Program,
 	file_index:  checker.File_Id,
@@ -1437,6 +1445,18 @@ lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: boo
 			in_addr_of = false
 			in_lhs     = false
 			continue
+		case .Stmt_Provide:
+			if lower.program.codegen_mode == .Run {
+				lower_service_run_reject(lower, node)
+				return
+			}
+			for binding := n.a; binding != parser.NO_NODE; binding = nodes[binding].next {
+				lower_prescan_visit(lower, nodes[binding].b, false, false)
+			}
+			node       = n.b
+			in_addr_of = false
+			in_lhs     = false
+			continue
 		case .Stmt_Block:
 			tail := parser.NO_NODE
 			cur  := n.a
@@ -1844,6 +1864,7 @@ lower_prescan_visit :: proc(lower: ^Lowerer, start_node: u32, start_addr_of: boo
 lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32, max_values: u32, record_source_places: bool) -> (function: Ir_Function, failure: Lower_Failure) #no_bounds_check {
 	sym := &program.symbols[symbol_id]
 	ci  := &program.closures[sym.kind_data.procedure.closure_info_id - 1]
+	if ci.thunk_target_sym != 0 && program.has_service_interfaces && checker.service_instance_template(program, ci.thunk_target_sym) do return lower_refuse()
 	fpt := &program.types[sym.type_id]
 	ppt := &program.types[ci.plain_proc_type]
 	if fpt.is_c_vararg || ppt.is_c_vararg do return lower_refuse()
@@ -2136,7 +2157,16 @@ lowerer_make :: proc(arena: ^memory.Arena, program: ^checker.Program, function: 
 // The entry procedure of an executable takes `startup`, which runs before its body.
 lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32, max_values: u32 = 0, startup: ^Lower_Startup = nil, record_source_places: bool = false) -> (function: Ir_Function, failure: Lower_Failure) #no_bounds_check {
 	if symbol_id == 0 || symbol_id >= program.symbol_count do return lower_refuse()
-	sym := &program.symbols[symbol_id]
+	original := symbol_id
+	receivers: []checker.Service_Receiver
+	if program.has_service_interfaces {
+		if checker.service_instance_template(program, symbol_id) do return lower_refuse()
+		original = checker.service_instance_original(program, symbol_id)
+		receivers = checker.service_instance_receivers(program, symbol_id)
+		if len(receivers) != 0 && startup != nil do return lower_refuse()
+	}
+	abi_symbol := &program.symbols[symbol_id]
+	sym := &program.symbols[original]
 	if sym.kind != .Proc || !sym.checked || sym.is_foreign || sym.is_polymorphic || sym.is_asm || sym.is_expand do return lower_refuse()
 	if sym.kind_data.procedure.closure_info_id != 0 && program.closures[sym.kind_data.procedure.closure_info_id - 1].is_thunk {
 		return lower_closure_thunk_procedure(arena, program, symbol_id, max_values, record_source_places)
@@ -2173,12 +2203,14 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 		}
 	}
 
-	function = ir_function_init(arena, symbol_id, sym.type_id, sym.uses_context)
+	function = ir_function_init(arena, symbol_id, abi_symbol.type_id, abi_symbol.uses_context)
 	function.record_source_places = record_source_places
 	// Estimate from the source span to avoid reallocating the value columns as most bodies grow.
 	if sym.span_end > sym.span_start do ir_values_grow(&function, (sym.span_end - sym.span_start) / LOWER_SOURCE_BYTES_PER_VALUE) or { return lower_refuse(.Storage) }
 	lower, lower_ok := lowerer_make(arena, program, &function, sym.file_index, symbol_id, sym.type_id, (decl.flags & parser.NODE_FLAG_NO_BOUNDS_CHECK) != 0, max_values, sym.kind_data.procedure.first_local, sym.kind_data.procedure.local_count)
 	if !lower_ok do return lower_refuse(.Storage)
+	// The ABI belongs to the instance. Source positions belong to the declaration.
+	lower.position_owner = original
 
 	// Pre-scan body to detect address-taken and written locals.
 	lower_prescan_results(&lower, sym.type_id)
@@ -2264,6 +2296,11 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 			function.flags[param_v]     = na_flag
 			lower_write_variable(&lower, i, entry, param_v)
 		}
+	}
+
+	if len(receivers) != 0 {
+		lower_service_parameters(&lower, receivers, pt.field_count, abi_symbol.type_id)
+		if lower.failure.reason != .None do return Ir_Function {}, lower.failure
 	}
 
 	for parameter in relative_parameters.items[:relative_parameters.count] {

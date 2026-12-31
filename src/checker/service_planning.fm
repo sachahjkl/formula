@@ -1,0 +1,422 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:slice"
+#import "std:strings"
+
+@(private)
+Service_Pending_Plan :: struct {
+	plan: Service_Variant_Plan,
+	storage: memory.Growing_Arena,
+	analysis: ^Service_Analysis,
+}
+
+@(private)
+Service_Planning_Site :: struct {
+	caller: u32,
+	key: Service_Variant_Call_Key,
+	scope: u32,
+	lexical_target: u32,
+	can_specialize: bool,
+	local_context: bool,
+}
+
+@(private)
+Service_Planning_Key :: struct {
+	caller: u32,
+	call: Service_Variant_Call_Key,
+}
+
+@(private = "file")
+Service_Planning_Binding :: struct {
+	caller: u32,
+	location: Service_Site,
+}
+
+@(private = "file")
+Service_Planning_Resolver :: struct {
+	program: ^Program,
+	bindings: collections.Map(u64, Service_Planning_Binding),
+}
+
+@(private = "file")
+service_planning_binding_key :: proc(service: u32, type_id: Type_Id) -> u64 {
+	return u64(service) << 32 | u64(type_id)
+}
+
+@(private = "file")
+service_planning_resolve :: proc(data: rawptr, key: Service_Variant_Call_Key, provider: Type_Id) -> u32 {
+	resolver := (^Service_Planning_Resolver)(data)
+	binding, found := collections.map_get(&resolver.bindings, service_planning_binding_key(key.service, provider))
+	if !found do return 0
+	p := resolver.program
+	name := call_name(p, key.site.file, key.site.node)
+	target := service_binding_operation(p, binding.caller, binding.location.file, binding.location.node, name)
+	if target == 0 do return 0
+	entry := &p.symbols[target]
+	if !entry.checked || entry.body_check_failed || entry.is_foreign || entry.is_asm do return 0
+	return target
+}
+
+@(private = "file")
+service_planning_overrides :: proc(p: ^Program, graph: ^Service_Graph, site: Service_Planning_Site,
+	resolver: ^Service_Planning_Resolver) -> (receivers: []Service_Receiver, ok: bool) {
+	if site.scope == 0 do return nil, true
+	provided := graph.scopes.data[site.scope - 1].provided
+	result, failure := memory.make_slice_non_zeroed(Service_Receiver, len(provided), graph.allocator)
+	if failure != .None do return nil, false
+	count := 0
+
+	for service, position in provided {
+		if position != 0 && service == provided[position - 1] do continue
+		binding: Service_Site
+
+		for scope := site.scope; scope != 0; scope = graph.scopes.data[scope - 1].outer {
+			first := graph.scopes.data[scope - 1].bindings
+			if first.node == parser.NO_NODE do continue
+			source := p.files[first.file]
+			for node := first.node; node != parser.NO_NODE; node = source.ast.nodes[node].next {
+				if service_binding_provider(p, site.caller, first.file, node) != service do continue
+				binding = {first.file, node}
+				break
+			}
+			if binding.node != parser.NO_NODE do break
+		}
+
+		if binding.node == parser.NO_NODE {
+			location := service_planning_place(site.key)
+			program_error_named(p, location.file, error_place_node(location.node), "the checker cannot verify the provider binding for service ",
+				p.symbols[service].name, "", "E6454")
+			return nil, true
+		}
+		source := p.files[binding.file]
+		type_id := source.node_types[source.ast.nodes[binding.node].b]
+		if !type_id_valid(p, type_id) {
+			program_error_named(p, binding.file, error_place_node(binding.node), "the checker cannot verify the provider type for service ",
+				p.symbols[service].name, "", "E6454")
+			return nil, true
+		}
+		result[count] = {.service, .type_id}
+		count += 1
+		key := service_planning_binding_key(service, type_id)
+		if _, found := collections.map_get(&resolver.bindings, key); found do continue
+		if collections.map_set(&resolver.bindings, key, {caller = site.caller, location = binding}) != .None do return nil, false
+	}
+
+	return result[:count], true
+}
+
+@(private)
+service_planning_place :: proc(site: Service_Variant_Call_Key) -> Service_Site {
+	return site.site if site.default_site.node == parser.NO_NODE else site.default_site
+}
+
+@(private = "file")
+service_planning_unavailable :: proc(p: ^Program, site: Service_Planning_Site) {
+	location := service_planning_place(site.key)
+	if site.key.procedure != 0 {
+		program_error_named(p, location.file, error_place_node(location.node), "the call to ",
+			p.symbols[site.key.procedure].name, " needs service specialization at a supported direct call site", "E6453")
+	} else {
+		program_error(p, location.file, error_place_node(location.node),
+			"the service operation needs specialization outside its procedure's lexical provider scope", "E6453")
+	}
+}
+
+@(private = "file")
+service_planning_issue :: proc(p: ^Program, solution: ^Service_Solution, issue: Service_Variant_Issue) {
+	if issue.kind == .Missing_Provider {
+		program_error_named(p, issue.site.file, error_place_node(issue.site.node), "the specialized call has no provider for service ",
+			p.symbols[issue.service].name, "", "E6451")
+		if len(issue.path) != 0 && program_notes_wanted(p) {
+			allocator := context.temp_allocator
+			text := strings.builder_make(0, allocator)
+			defer strings.destroy(&text)
+			for step, index in issue.path {
+				if index != 0 do _, _ = strings.builder_write_string(&text, " → ")
+				write_contract_name(p, &text, step.procedure)
+			}
+			_, _ = strings.builder_write_string(&text, " → ")
+			write_contract_name(p, &text, issue.service)
+			last := issue.path[len(issue.path) - 1].site
+			file := p.files[last.file]
+			token := file.ast.nodes[last.node].token
+			location := file_location_of(p, last.file, file.ast.tokens[token].start)
+			program_note(p, .Note, strings.to_string(&text), "", file.path, location.line)
+		}
+		if issue.need.service != 0 do service_describe_need(p, solution, issue.need)
+	} else {
+		program_error_named(p, issue.site.file, error_place_node(issue.site.node), "the checker cannot verify the implementation of service ",
+			p.symbols[issue.service].name, "", "E6454")
+	}
+}
+
+@(private = "file")
+service_planning_candidates :: proc(graph: ^Service_Graph, solution: ^Service_Solution)
+	-> (candidates: []bool, failure: memory.Allocator_Error) {
+	allocator := graph.allocator
+	candidates = memory.make_slice(bool, len(solution.procedures), allocator) or_return
+	incoming := memory.make_slice(int, len(candidates), allocator) or_return
+	calls := collections.array_to_slice(&graph.calls)
+	previous := memory.make_slice_non_zeroed(int, len(calls), allocator) or_return
+	for call, index in calls {
+		previous[index] = incoming[call.callee]
+		incoming[call.callee] = index + 1
+	}
+
+	queue := collections.Array(u32) {.allocator}
+	for needs, procedure in solution.procedures {
+		if len(needs.required) == 0 do continue
+		candidates[procedure] = true
+		collections.array_append(&queue, u32(procedure)) or_return
+	}
+	for index := 0; index < queue.count; index += 1 {
+		for link := incoming[queue.data[index]]; link != 0; link = previous[link - 1] {
+			caller := calls[link - 1].caller
+			if candidates[caller] do continue
+			candidates[caller] = true
+			collections.array_append(&queue, caller) or_return
+		}
+	}
+	return
+}
+
+@(private = "file")
+service_planning_provider_entries :: proc(p: ^Program, resolver: ^Service_Planning_Resolver, incoming: []bool,
+	pairs: ^collections.Array(Service_Root_Provider) = nil) -> bool {
+	for entry in resolver.bindings.entries {
+		if entry.state != .Occupied do continue
+		service := &p.symbols[u32(entry.key >> 32)]
+		source := p.files[service.file_index]
+		for node := source.ast.nodes[service.decl_node].a; node != parser.NO_NODE; node = source.ast.nodes[node].next {
+			name := node_tok_text(p, service.file_index, source.ast.nodes[node].token)
+			binding := entry.value
+			target := service_binding_operation(p, binding.caller, binding.location.file, binding.location.node, name)
+			if target == 0 do continue
+			if incoming != nil do incoming[target] = true
+			if pairs != nil && collections.array_append(pairs, {binding = entry.key, .target}) != .None do return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+service_planning_uncovered :: proc(sites: []Service_Site, covered: []bool) -> bool {
+	for site, procedure in sites {
+		if site.node != parser.NO_NODE && !covered[procedure] do return true
+	}
+	return false
+}
+
+@(private = "file")
+service_planning_select_roots :: proc(graph: ^Service_Graph, solution: ^Service_Solution,
+	roots: ^collections.Array(Service_Variant_Root), edges: []Service_Variant_Edge, sites: []Service_Site,
+	resolver: ^Service_Planning_Resolver, pending: ^Service_Pending_Plan, covered: []bool)
+	-> (issue: Service_Variant_Issue, failure: memory.Allocator_Error) {
+	scratch := graph.allocator
+	allocator := memory.growing_arena_allocator(&pending.storage)
+	resolve := Service_Variant_Resolver {userdata = rawptr(resolver), procedure = service_planning_resolve}
+	mark := memory.growing_arena_mark(&pending.storage)
+	if roots.count != 0 {
+		pending.plan, issue, failure = service_plan_variants(solution, collections.array_to_slice(roots), edges, resolve, scratch, allocator)
+		if failure != .None || issue.kind != .None do return
+		for variant in pending.plan.variants do covered[variant.procedure] = true
+	}
+	if !service_planning_uncovered(sites, covered) do return
+
+	pairs := collections.Array(Service_Root_Provider) {allocator = scratch}
+	if !service_planning_provider_entries(resolver.program, resolver, nil, &pairs) do return {}, .Out_Of_Memory
+	providers := collections.array_to_slice(&pairs)
+	primary_count := roots.count
+	failed_root := service_complete_roots(solution, roots, edges, collections.array_to_slice(&graph.calls), sites, covered,
+		providers, resolve, scratch) or_return
+	if failed_root.procedure != 0 {
+		failed := [failed_root]
+		_, issue, failure = service_plan_variants(solution, failed, edges, resolve, scratch, allocator)
+		if failure == .None && issue.kind == .None do return {}, .Invalid_Argument
+		return
+	}
+	if roots.count == primary_count do return
+
+	memory.growing_arena_reset(&pending.storage, mark)
+	pending.plan, issue, failure = service_plan_variants(solution, collections.array_to_slice(roots), edges, resolve, scratch, allocator)
+	if failure != .None || issue.kind != .None do return
+	for &value in covered do value = false
+	for variant in pending.plan.variants do covered[variant.procedure] = true
+	return
+}
+
+@(private = "file")
+service_planning_validate :: proc(p: ^Program, graph: ^Service_Graph, procedures: []Service_Procedure, solution: ^Service_Solution,
+	plan: ^Service_Variant_Plan, sites: ^collections.Map(Service_Planning_Key, Service_Planning_Site)) -> bool {
+	latent, failure := memory.make_slice(bool, len(procedures), graph.allocator)
+	if failure != .None do return false
+	for variant in plan.variants {
+		procedure := procedures[variant.procedure]
+		for receiver in variant.receivers {
+			if len(solution.procedures[variant.procedure].required) == 0 do latent[variant.procedure] = true
+			if !procedure.has_bound do continue
+			_, allowed := slice.binary_search(procedure.bound, receiver.service)
+			if allowed do continue
+			bound := procedure.bound_site
+			program_error_named(p, bound.file, error_place_node(bound.node), "the #requires clause does not permit service ",
+				p.symbols[receiver.service].name, "", "E6450")
+			return true
+		}
+		for call in variant.calls {
+			callee := service_variant_at(plan, call.callee)
+			if len(callee.receivers) == 0 do continue
+			site, found := collections.map_get(sites, {variant.procedure, call.key})
+			if !found || site.can_specialize do continue
+			service_planning_unavailable(p, site)
+			return true
+		}
+	}
+	for reference in collections.array_to_slice(&graph.references) {
+		if !latent[reference.target] do continue
+		program_error_named(p, reference.site.file, error_place_node(reference.site.node), "the service-dependent procedure ",
+			p.symbols[reference.target].name, " cannot escape as a procedure value", "E6452")
+		return true
+	}
+	return true
+}
+
+@(private = "file")
+service_planning_entry :: proc(p: ^Program, symbol: u32, entry: u32) -> bool {
+	procedure := &p.symbols[symbol]
+	return symbol == entry || procedure.is_init || procedure.is_test || procedure.is_export
+}
+
+@(private)
+service_plan_graph :: proc(p: ^Program, graph: ^Service_Graph, procedures: []Service_Procedure,
+	effect_calls: ^collections.Stack(Effect_Call), pending: ^Service_Pending_Plan) -> bool {
+	allocator := graph.allocator
+	// The first solve checks declared bounds. A variant carries only the receivers its body can use.
+	for &procedure in procedures do procedure.expose_bound = false
+	solution, failure := service_solve(procedures, collections.array_to_slice(&graph.operations),
+		collections.array_to_slice(&graph.calls), allocator, allocator)
+	if failure != .None do return false
+	defer service_solution_destroy(&solution)
+	resolver := Service_Planning_Resolver {program = p, bindings = { .allocator }}
+	edges := collections.Array(Service_Variant_Edge) { .allocator }
+	roots := collections.Array(Service_Variant_Root) { .allocator }
+	sites := collections.Map(Service_Planning_Key, Service_Planning_Site) { .allocator }
+	overrides := collections.Map(u32, []Service_Receiver) { .allocator }
+	candidates, candidate_failure := service_planning_candidates(graph, &solution)
+	if candidate_failure != .None do return false
+	incoming, incoming_failure := memory.make_slice(bool, len(procedures), allocator)
+	if incoming_failure != .None do return false
+	root_sites, root_failure := memory.make_slice(Service_Site, len(procedures), allocator)
+	if root_failure != .None do return false
+	previous_errors := p.error_count
+
+	for site in collections.array_to_slice(&graph.planning) {
+		callee := site.key.procedure
+		target := callee if callee != 0 else site.lexical_target
+		default_operation := site.key.service != 0 && site.key.default_site.node != parser.NO_NODE
+		if default_operation && !site.can_specialize {
+			service_planning_unavailable(p, site)
+			continue
+		}
+		// Record a per-omission target even when no receiver specialization is necessary.
+		if !default_operation && target != 0 && !candidates[target] {
+			if callee == 0 && !site.can_specialize do service_planning_unavailable(p, site)
+			continue
+		}
+		if pending == nil || (!site.can_specialize && (target == 0 || len(solution.procedures[target].required) != 0)) {
+			service_planning_unavailable(p, site)
+			continue
+		}
+		types, cached := collections.map_get(&overrides, site.scope)
+		if !cached {
+			types = service_planning_overrides(p, graph, site, &resolver) or_return
+			if collections.map_set(&overrides, site.scope, types) != .None do return false
+		}
+		key := Service_Planning_Key {caller = site.caller, call = site.key}
+		checked_site := site
+		if previous, found := collections.map_get(&sites, key); found {
+			checked_site.can_specialize &= previous.can_specialize
+			checked_site.local_context &= previous.local_context
+		}
+		if collections.map_set(&sites, key, checked_site) != .None do return false
+		if collections.array_append(&edges, {caller = site.caller, key = site.key, overrides = types}) != .None do return false
+		if target != 0 do incoming[target] = true
+		location := service_planning_place(site.key)
+		previous := root_sites[site.caller]
+		if previous.node == parser.NO_NODE || location.file < previous.file ||
+			(location.file == previous.file && location.node < previous.node) {
+			root_sites[site.caller] = location
+		}
+	}
+
+	if p.error_count != previous_errors || edges.count == 0 do return true
+	if !service_planning_provider_entries(p, &resolver, incoming) do return false
+	entry := resolve_symbol_alias(p, lookup_module_symbol(p, 0, "main"))
+	for location, symbol in root_sites {
+		if location.node == parser.NO_NODE || len(solution.procedures[symbol].required) != 0 do continue
+		if incoming[symbol] && !service_planning_entry(p, u32(symbol), entry) do continue
+		if collections.array_append(&roots, {procedure = u32(symbol), site = location}) != .None do return false
+	}
+	pending.storage = memory.growing_arena_make(context.temp_allocator)
+	covered, coverage_failure := memory.make_slice(bool, len(procedures), allocator)
+	if coverage_failure != .None do return false
+	issue, failure := service_planning_select_roots(graph, &solution, &roots, collections.array_to_slice(&edges),
+		root_sites, &resolver, pending, covered)
+	if failure != .None do return false
+	if issue.kind != .None {
+		service_planning_issue(p, &solution, issue)
+		memory.free_slice(issue.path, memory.growing_arena_allocator(&pending.storage))
+		return true
+	}
+	if !service_planning_validate(p, graph, procedures, &solution, &pending.plan, &sites) do return false
+	if p.error_count != previous_errors do return true
+	for edge in collections.array_to_slice(&edges) {
+		if covered[edge.caller] do continue
+		// An unused library procedure has no caller to supply its receivers.
+		if len(solution.procedures[edge.caller].required) != 0 && !service_planning_entry(p, edge.caller, entry) do continue
+		site, _ := collections.map_get(&sites, {caller = edge.caller, call = edge.key})
+		service_planning_unavailable(p, site)
+		return true
+	}
+	return service_analysis_begin(p, pending, effect_calls, &sites)
+}
+
+@(private)
+service_publish_plan :: proc(p: ^Program, pending: ^Service_Pending_Plan) -> bool {
+	effects := p.contract_effects
+	if pending.analysis != nil && len(pending.analysis.effects) != 0 {
+		analysis := pending.analysis
+		if analysis.base_count == p.symbol_count {
+			effects = analysis.effects
+		} else {
+			count := int(p.symbol_count + analysis.count - analysis.base_count)
+			failure: memory.Allocator_Error
+			effects, failure = memory.make_slice(u32, count, memory.arena_allocator(p.arena))
+			if failure != .None {
+				storage_error(p, p.place_file, p.place_token, "the checker cannot store the service instance effects", "E5004")
+				return false
+			}
+			_ = copy(effects, p.contract_effects)
+		}
+	}
+	result := service_instances_publish(p, &pending.plan)
+	if result.kind == .None {
+		p.contract_effects = effects
+		service_analysis_publish(p, pending)
+		return true
+	}
+	if result.kind == .Storage {
+		storage_error(p, p.place_file, p.place_token, "the checker cannot store the service instances", "E5004")
+		return false
+	}
+	if result.procedure != 0 {
+		procedure := &p.symbols[result.procedure]
+		program_error_named(p, procedure.file_index, error_place_node(procedure.decl_node), "the procedure ",
+			procedure.name, " has a form that cannot be specialized for services", "E6453")
+	} else {
+		program_error(p, p.place_file, p.place_token, "the checker cannot publish service specialization for this program", "E6453")
+	}
+	return false
+}

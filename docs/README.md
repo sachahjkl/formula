@@ -1052,6 +1052,72 @@ If a field's type depends on the size or a member of `Context`, the compiler rep
 A pointer to `Context` has a known size during preparation.
 A declaration introduced by `#if #run`, `#insert` or a later workspace round causes E5112.
 
+### Typed services
+
+Declare a service at module scope. Give each operation a name and a procedure type.
+The [clock example](../examples/service_clock/main.fm) uses two instances of one provider type.
+
+```formula
+#module service_clock
+
+Clock :: interface {
+    now :: proc() -> int
+}
+
+Fixed_Clock :: struct { tick: int }
+
+now :: proc(state: ^Fixed_Clock) -> int {
+    return state.tick
+}
+
+elapsed :: proc(start: int) -> int #requires(Clock) {
+    return clock.now() - start
+}
+
+main :: proc() #requires() {
+    fixed := Fixed_Clock {tick = 12}
+    #provide {Clock = &fixed} {
+        assert(elapsed(7) == 5)
+    }
+}
+```
+
+Declare the implementation in the provider type's module. Its first parameter receives the provider pointer.
+The remaining parameters and results must match the interface. An interface cannot hold a runtime value.
+Supply every argument. Use the interface parameter names for named arguments.
+The provider's own defaults do not apply. Interface arguments and results cannot declare defaults.
+Use `Clock.now()` or `clock.now()`. A local variable or import with that name takes precedence over the shorthand.
+
+The compiler infers service requirements through calls. A trailing `#requires(Clock)` exposes a requirement to callers.
+Use `#requires()` when the caller must supply no providers. The example satisfies its need locally.
+Each initializer runs once, in source order, before any binding in that list takes effect.
+A nested block can replace a binding. Deferred calls retain their lexical bindings.
+
+Direct calls pass the provider pointer through intermediate procedures.
+An omitted argument of an ordinary procedure can call a service operation or a service-dependent procedure directly.
+The default uses the caller's providers. Names in the default resolve at its declaration.
+Nested omitted arguments use the same provider scope. An explicit argument skips the default.
+For example, `sample :: proc(value: int = clock.now()) -> int { return value }` reads the caller's clock when you call `sample()`.
+Two providers of the same type share the same code, even when their states differ.
+If a calendar provider calls `Clock.now()`, bind a clock too.
+A calendar that returns a stored date can run without a clock.
+Run `formula ir examples/service_clock elapsed` to see the concrete procedure and its provider parameter.
+Run `formula inspect examples/service_clock --services` for JSON with the checked procedures, provider types and static calls.
+Procedure identifiers belong to one report. Do not compare identifiers across revisions.
+For a frozen `.fms` or FMDB file, run `formula inspect app.fms --services --syntax-digest <digest>` with the trusted digest from the capture.
+Use the target and mode of the capture. If you froze the file with `--release`, pass `--release` to inspection too.
+Inspection checks the recorded syntax with project execution disabled.
+Unsupported specializations, including variadic procedures, report `E6453`.
+Global initializers cannot borrow providers from a block in `main`.
+Compile-time execution rejects service calls and provider blocks.
+Keep the provider alive throughout the block. The selected operation borrows the provider pointer.
+It can read or update fields and pass a borrow to a checked synchronous helper.
+It can return copies of arrays, records, unions and tuples made entirely of scalar values.
+A helper can return a view to the operation. Copy its contents into caller storage
+before returning from the operation. The compiler tracks each result separately.
+Returning a borrowed pointer, storing it globally or passing it to an unknown callback reports `E6456`.
+The caller remains responsible for pointers stored in the provider before binding.
+
 ### Reflection and specialization
 
 Use the same `type_info(T)` query at runtime and in `#run`. Check for `nil` before inspecting an unknown `typeid`.

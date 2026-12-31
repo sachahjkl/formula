@@ -66,6 +66,7 @@ The [bootstrap chain](infrastructure/bootstrap_seed.md) starts from hexadecimal 
 - [features/simplify.md](features/simplify.md): checked, opt-in rewrites of current source idioms
 - [features/scope_cost.md](features/scope_cost.md): local reference collection and loop declaration order.
 - [features/structured_source.md](features/structured_source.md): proposed structured input, content-addressed definitions, divergent history, virtual views and checked edits for people and agents.
+- [features/typed_services.md](features/typed_services.md): service contracts, specialization and provider ownership.
 - [features/source_architecture.md](features/source_architecture.md): target module boundaries, extraction order, worked transactions and qualification gates.
 - [features/semantic_dependencies.md](features/semantic_dependencies.md): reverse token dependencies and invalidation for literals, bindings and call signatures.
 - [features/contract_cost.md](features/contract_cost.md): parallel effect discovery and ordered handling of indirect calls.
