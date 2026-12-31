@@ -733,6 +733,8 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **Lookup order belongs to each reference form.** A bare name checks local bindings, `using` fields and local constants before module declarations. A selector checks compile-time scope and import forms before field access. After lookup, both forms share declaration typing. A failed lookup or instantiation stops before the checker records the node type. A declaration with an unresolved type still reaches the common recording step.
   A local type alias and an outer value can have the same name. Select the nearest visible declaration before deciding whether the name denotes a type or a value.
   Use the same selection for an expression, a conversion, `typeid_of`, `size_of` and `align_of`. Record the reference on the selected declaration only.
+  If a type query finds no published value or type for a named constant, request its type from declaration inference.
+  Record the inferred type on the operand. Do not publish a value or replace a failure of the declaration.
   For example, inside a block with `Item :: [2]u8`, `size_of(Item)` is 2 even when an outer constant is `Item :: i64(42)`.
   An inner value can also hide an outer alias. Leaving the block restores the outer declaration.
   Capture the visible bindings at the declaration of a nested procedure. Its own type parameters take precedence over captured values.
