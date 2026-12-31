@@ -491,6 +491,14 @@ A build never stops with no reason. Each refusal of the code generator and of a 
   - A guess in the code generator now writes no field of the program (`checker.suppress_begin`), as the code generator keeps no error of a guess (`program.codegen_mode != .None`).
   - `tests/stress/codegen_guesses.fm` builds 400 programs, 8 at once on 16 threads: master failed it in 2 runs of 4.
 - An error of the code generator is given on the main thread while no worker runs (`checker.codegen_error_message`).
+- **A native value read can require a constant that has a type but no value.** Report the constant where lowering demands its value.
+  Keep the symbol and source place in the procedure failure. The ordered emission step reports it on the main thread.
+  Do not evaluate the declaration again. A type inquiry, an omitted body, or an argument that replaces its default makes no value request.
+  The checker can use the declaration's type without publishing a value. It checks operand types, conversions and bounds before lowering.
+  The interpreter uses the same failure for an actual scalar read. A probe or pending dependency can defer the run.
+  A missing value at a settled read stops the run and uses the existing E6321 diagnostic. It cannot satisfy an assertion.
+  When a logical operator's left IR value proves a short circuit, do not lower the right operand even without the checker's `.Short_Circuit` annotation.
+  This does not change the reachability roots or edges.
 
 ## Refused forms
 
