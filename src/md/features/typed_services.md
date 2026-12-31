@@ -17,6 +17,12 @@ Pass state pointers after ordinary parameters. Two instances of one type share c
 Use the same concrete target for reachability, effects, inspection and lowering.
 An unbound template has no standalone IR. A source name selects all emitted variants.
 
+## Inspection
+
+Report the qualified provider type. The checker can assign a different type index when the worker count changes.
+No call refers to that index. Keep it out of the report so identical inputs produce identical bytes.
+Keep procedure and service identifiers for links within the report.
+
 ## Ownership
 
 A provider borrows local state. Follow aliases through synchronous calls and reject escapes.

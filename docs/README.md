@@ -1106,7 +1106,8 @@ If a calendar provider calls `Clock.now()`, bind a clock too.
 A calendar that returns a stored date can run without a clock.
 Run `formula ir examples/service_clock elapsed` to see the concrete procedure and its provider parameter.
 Run `formula inspect examples/service_clock --services` for JSON with the checked procedures, provider types and static calls.
-Procedure identifiers belong to one report. Do not compare identifiers across revisions.
+Read the qualified type of each receiver in `provider_type`. Changing `--threads` leaves the report unchanged.
+Use procedure and service identifiers only within one report.
 For a frozen `.fms` or FMDB file, run `formula inspect app.fms --services --syntax-digest <digest>` with the trusted digest from the capture.
 Use the target and mode of the capture. If you froze the file with `--release`, pass `--release` to inspection too.
 Inspection checks the recorded syntax with project execution disabled.
