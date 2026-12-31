@@ -17,6 +17,14 @@ Keep the inline scope storage at the end of the record. The counts guard the arr
 On amd64 the reset writes 2,000 bytes instead of 29,392. On the 230,779-procedure corpus, three alternating checks on one core used
 1.91 billion user cycles at the median with separate storage and 1.98 billion with a full reset. The compiler source gave overlapping ranges.
 
+## Completion work
+
+Dispatch node visits and lists in the walk that owns the pending stack.
+A list schedules its remainder before it visits the current statement or expression.
+Visit the sole child of a transparent node directly when the parent needs no truth result or continuation.
+Bare identifiers, scalar literals and `context` need no visit unless the walk requests their truth.
+Control operations still use the pending stack so a branch, call or cleanup cannot change the order of visits.
+
 ## Defaults of fields and named results
 
 A named result is a local. Initialize it once on entry, before the body can read it.
