@@ -20,6 +20,16 @@ its value unknown. The constant keeps no value, even through nested conversions
 or references to the constant. A condition that needs this value cannot select
 a compile-time branch. Keep diagnostics for invalid paths, operands, and types.
 
+After type checking, the restricted scalar folder can read a known bit set
+as an integer of the same size with `transmute`. Use the integer's signedness
+to interpret the bits and keep both words of a 128-bit set. If the set is
+unknown, the result stays unknown. This fold lets inspection check assertions
+without the interpreter.
+
+If the backing type or destination specifies big-endian byte order, inspection
+leaves the result unknown. The scalar mask alone does not establish which
+bytes the target will read. Do not execute project code to resolve the value.
+
 Built-in rule packs ship with the compiler and can inspect the resulting
 checked syntax. Project rule callbacks are native code, so the default provider
 does not register them.
