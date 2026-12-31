@@ -153,6 +153,11 @@ Infer this type before the first use. Apply the same constant reference rule whe
   For a bare operand, direct queries and their aliases use the same binding as a value reference.
   A winning local variable takes priority over a `using` field. The field takes priority over local constants and module declarations.
   A layout or fixed-length query needs only the field type. It does not read the record or follow pointers at run time.
+  A record namespace declaration or record parameter can also use a value as its qualifier. Check the qualifier's type, but do not evaluate it.
+  Calls, writes and transfers inside that qualifier do not affect the surrounding execution. A field selection still evaluates its base.
+  Collect possible static names from templates and extensions before checking bodies. A worker copies the name filter with the program.
+  A match only requests a type inquiry. Resolve the name in the requesting file, including its private extensions and promoted fields.
+  Reuse the inquiry's consecutive field selections while checking the same chain. A repeated field name must not trigger a new walk of each prefix.
 - **Nested procedure specialization.** A procedure literal keeps the constants, procedure names, static locals, and polymorphic bindings visible at its declaration. A specialization uses that scope for parameter types and its body, including when an expected procedure type selects it. Its own parameters can shadow those bindings. Specialization does not capture runtime locals or add names from the caller.
 
 - **Four call forms.** The default form takes the context when the procedure needs it ([context.md](context.md), "How the context travels"); `"formula"` names it. `"contextless"` refuses any use of the incoming context. A failed check there calls the handler of the default context ([context.md](context.md), "A check with no context"). Procedure values keep their calling convention. The compiler can adapt a known contextless procedure to a Formula closure and preserve the effect check at its entry. `"c"` uses the AMD64 System V C ABI on non-Windows targets and the Win64 ABI when `--define TARGET_OS=Windows`, so one binding works on both Linux and Windows. `"win64"` always uses the Microsoft x64 convention (for example UEFI).
