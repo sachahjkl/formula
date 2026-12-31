@@ -9,6 +9,13 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
 
 ## Decisions
 
+- **Use the checked selector base to distinguish a namespace from a field.**
+  If a selector has a base with no checked value type, its binding names the selected declaration.
+  The base can be an expression with a computed value. Lower the declaration without evaluating that expression.
+  The reachability walk retains the declaration and skips the base.
+  If a second selector projects a field from the selected constant, derive its address from the constant's storage.
+  Use the same storage for an indexed read or an address of that field.
+
 - **Read a primitive compound assignment target after the right operand.**
   Resolve the place once before evaluating the right operand.
   For an SSA local, read the binding in the block where evaluation finishes.
