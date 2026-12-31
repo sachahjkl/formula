@@ -372,6 +372,9 @@ Indexed reads, selective reads and catalog-tail reads share positional I/O and r
 Keep the provider and its state alive with the selective index for later slot reads.
 Opening the selective index reads only generation metadata and the root key. Catalog tails require authenticated input.
 
+Select the catalog input by type. An in-memory catalog borrows byte ranges. A file reader checks the file size and owns each range.
+A runtime choice made `formula explain` report file access for both paths. The allocator can still have unknown effects.
+
 ## Indexed edit measurements
 
 Freeze the release driver from 372c9413 in version 2. Compare two release compilers on this same input.

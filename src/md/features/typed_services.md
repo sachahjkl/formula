@@ -24,3 +24,10 @@ A private scoped carrier must pair a known callback with its matching state.
 Recheck the carrier when loading FMDB. A valid digest identifies the saved syntax without proving its lifetimes.
 Test this rule with unchecked syntax in the current format. An older format can fail before the checker sees the carrier.
 Task submission can transfer a local once. Cancellation cannot restore ownership because a worker can already have observed the state.
+Recheck the worker and the state together after an FMDB edit. The transfer site can stay unchanged while either identity changes.
+
+## Source readers
+
+Keep the table of source paths closed when the caller supplies a reader.
+Use the ordinary loader for import resolution and diagnostics. Read in source order so a fault occurs at the same request on replay.
+If a read fails, stop before parsing partial contents. Never retry through the host filesystem.
