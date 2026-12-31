@@ -30,6 +30,9 @@ Check ownership on each target. A platform file can become the first source with
 when build tags remove other files. Keep the shared `std:os` overview in `doc.fm` so it
 takes precedence over the first operation. The Direct3D 12 drivers share one example
 in `doc.fm` so selecting the Windows driver cannot hide the example.
+Keep the `std:sys/darwin` overview and deployment version example in `doc.fm` too.
+The site and coverage check select Darwin for `std:sys/darwin` and `std:sys/darwin/metal`
+so a Linux host includes their native declarations. Keep both modules' examples runnable on the host.
 
 In `std:sys/allocators`, `defaults.fm` shows the initial context on Linux and Windows.
 When the target omits those defaults, `memory.fm` supplies a separate overview and example.

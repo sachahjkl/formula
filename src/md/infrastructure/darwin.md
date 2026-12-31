@@ -101,6 +101,7 @@ The universal prefix `ca fe ba be` also starts Java class files. A match does no
 Use Apple's [loader.h](https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h)
 and [fat.h](https://github.com/apple-oss-distributions/cctools/blob/main/include/mach-o/fat.h) for the constants.
 Keep this check separate from executable inspection, which requires a complete thin little-endian 64-bit executable.
+The runnable prefix example uses incomplete files so it shows exactly what recognition accepts.
 
 ## Inspect a linked executable
 
@@ -196,6 +197,8 @@ A null buffer counts mounts. A non-null buffer returns at most the number of who
 The mount table can change between calls. The caller owns buffer sizing and retry decisions.
 Use `MNT_NOWAIT` alone to list cached records without refreshing mounted filesystems.
 Keep volume selection and access policy outside the bindings.
+Document the unit, lifetime and return convention at each binding. LibSystem calls return
+errors in different ways: some set errno, while POSIX spawn and pthread calls return the error number.
 
 Timed waits use `__ulock_wait2`. macOS 13 lacks `os_sync_wait_on_address`.
 With `ULF_NO_ERRNO`, [XNU](https://github.com/apple-oss-distributions/xnu/blob/xnu-8792.81.2/bsd/kern/sys_ulock.c) returns a waiter count on success and a negative errno on failure.
