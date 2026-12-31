@@ -987,6 +987,8 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **A constant string slice in a module constant must satisfy `0 <= low <= high <= len(text)`.** The evaluator reports the offending bound, even if no code uses the constant. An invalid bound leaves the constant with no type and cannot reach lowering. Speculative string folding still returns no value for an invalid bound. Slices evaluated at run time keep their bounds checks. Seed 131549 found that `WORD[22:5]` left a module constant without a type or a diagnostic.
 - **An untyped number keeps its context until inference ends.** A variable can get its type from a later operand.
   Keep the number untyped across unary operators, arithmetic, `min`, `max`, `clamp` and conditional expressions.
+  When a constant supplies a distinct numeric type, resolve its base before using it to convert another operand.
+  Complete distinct wrappers when the base layout is ready. Leave other layout dependencies to the normal layout walk.
   Apply the default type only when the complete expression still has no concrete type.
   Applying it to the first operand made `2.0 * scale` fail at file scope when `scale` had type `f32`.
   The inferred type is a result, not an instruction to convert the operands.
