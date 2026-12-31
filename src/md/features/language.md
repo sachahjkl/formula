@@ -23,6 +23,10 @@ The layout of `Maybe(T)` follows the rules for the single-variant union `union {
 Big-endian integers store the most significant byte first, including in constant records and arrays.
 A numeric conversion uses the integer value, including its sign, when it reads such an element.
 
+A bare `{}` field default takes its type from the destination. It has no element or bound to check.
+Do not open a nested layout walk for it. The record's layout walk follows the field type and rejects value cycles.
+The record inherits the destination's default writes after that layout completes.
+
 ## Expression checking costs
 
 The Build View can replay checking in a fresh workspace on its worker. Reuse
