@@ -12,6 +12,7 @@ Status: **Decided on 2026-12-09 (the recommendation that the owner approved), im
 - **A `#simd` type of 16 bytes is one `Vector_128` value**, for each lane type: 8-, 16-, 32- and 64-bit integers, `bool` (a byte), `f32` and `f64`. 32 and 64 bytes are `Vector_256` and `Vector_512` where the machine has registers of that width (`Machine.vector_bytes`: `--cpu x86-64-v3` and `v4` on amd64), with the lane types that the selector has today. This is the one machine fact of the lowering ([backends.md](backends.md), "The machine fact that stays in the lowering").
 - **Each vector operation carries its lane type** (`operand_c` of `Vector_Value`, `Vector_Broadcast`, `Vector_Mask`). The selector reads the lane width there, never from the vector type: one `Vector_128` holds sixteen bytes or two `f64`.
 - **A mask has the lanes of the mask type** of the checker (`simd_mask_vector_type`: `u8`, `u16`, `u32` or `u64` lanes of the width of the compared lanes), each lane all ones or zero, as the AST backend writes it.
+- **Wasm integer equality subtracts one from the `ne` result.** For a 64-bit lane, zero-extend the `i32` result before subtracting so equality sets all 64 bits. `simd_extract_msbs` needs the top bit, not the scalar truth value.
 
 ## Two forms
 
