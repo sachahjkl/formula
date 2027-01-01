@@ -34,6 +34,8 @@ The implicit Formula context travels in x28. Preserve the caller's value across 
 Copy all sources on an edge before overwriting a source that another copy needs.
 The same constraint applies to argument registers. Every implicit call must respect the allocator's live values.
 Check the range of a branch or address before encoding it. Reject an unsupported operation before publishing the image.
+ARM64 keeps a dense switch and its branch table together in text. A table entry is a branch instruction.
+The amd64 ELF and COFF relocation test expects data references. Check each ARM64 destination and both bounds by execution.
 
 An atomic access remains observable to all IR passes. A second flag distinguishes it from ordinary volatile memory.
 An aligned atomic load uses acquire and an aligned atomic store uses release, even for a relaxed request.
