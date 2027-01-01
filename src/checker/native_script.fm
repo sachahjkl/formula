@@ -1,56 +1,222 @@
 #module checker
 
 #import "std:collections"
-#import "std:io"
 #import "std:lang/parser"
+#import "std:memory"
 #import "std:strings"
 
 NATIVE_SCRIPT_ENTRY :: "__fm_impure_entry"
 
-// Keep the generated entry in the same module as the selected statements.
-native_script_source :: proc(p: ^Program, allocator: Allocator) -> (string, io.Error) {
-	module_name := p.modules[0].name
-	if module_name == "" do module_name = "main"
-	builder := strings.builder_make(0, allocator)
+// The host borrows target syntax until the native entry has been checked and emitted.
+Native_Script :: struct {
+	discovery: ^Program,
+	entry:     ^Source_File,
+	parts:     collections.Array(Native_Script_Part),
+	places:    []u32, // One plus the host file for each required source position.
+}
 
-	_ = strings.builder_write_string(&builder, "#module ") or_return
-	_ = strings.builder_write_string(&builder, module_name) or_return
-	_ = strings.builder_write_string(&builder, "\n" + NATIVE_SCRIPT_ENTRY + " :: proc() -> int {\n") or_return
+Native_Script_Part :: struct {
+	file: File_Id,
+	ast:  parser.Ast,
+}
 
-	// Generated declaration files already appear in the program's file order.
-	for source in p.files[:p.file_count] {
+// Keep the entry in the root module and use its inserts to order the selected statements.
+native_script_prepare :: proc(p: ^Program) -> (ok: bool) {
+	script    := p.native_script
+	discovery := script.discovery
+	allocator := memory.arena_allocator(p.arena)
+	script.parts.allocator = allocator
+	entry    := strings.builder_make(0, allocator)
+	selected := collections.Array(u32) {.allocator}
+	header   := discovery.modules[0].name
+	if header == "" do header = "main"
+	defer if !ok && !p.table_full && p.error_count == 0 {
+		storage_error(p, NO_FILE, 0, "cannot prepare the --impure entry procedure", "E5004")
+	}
+	if _, err := strings.builder_write_string(&entry, "#module "); err != .None do return false
+	if _, err := strings.builder_write_string(&entry, header); err != .None do return false
+	if _, err := strings.builder_write_string(&entry, "\n" + NATIVE_SCRIPT_ENTRY + " :: proc() -> int {\n"); err != .None do return false
+	may_read_context := false
+
+	for source, index in discovery.files[:discovery.file_count] {
 		if source.module_index != 0 || !source.has_decl_run do continue
-		native_script_write_run_list(source, source.ast.nodes[source.ast.root].a, &builder) or_return
+		collections.array_clear(&selected)
+		if !native_script_select_runs(source, source.ast.nodes[source.ast.root].a, &selected) do return false
+		if selected.count == 0 do continue
+		ast := native_script_copy_runs(p.arena, source, collections.to_slice(&selected)) or_return
+		may_read_context = may_read_context || ast.may_read_context
+		if collections.array_append(&script.parts, Native_Script_Part { File_Id(index), ast }) != .None do return false
+		if _, write_error := strings.builder_write_string(&entry, "\t#insert \"\"\n"); write_error != .None do return false
 	}
 
-	_ = strings.builder_write_string(&builder, "\treturn 0\n}\n") or_return
-	return strings.to_string(&builder)
+	if _, err := strings.builder_write_string(&entry, "\treturn 0\n}\n"); err != .None do return false
+	entry_file := p.file_count
+	if !load_synthetic_file(p, "<harness>", strings.to_string(&entry), 0) do return false
+	script.entry = p.files[entry_file]
+	script.entry.ast.may_read_context = may_read_context
+	return true
 }
 
 @(private = "file")
-native_script_write_run_list :: proc(source: ^Source_File, head: u32, builder: ^strings.Builder) -> io.Error {
+native_script_select_runs :: proc(source: ^Source_File, head: u32, selected: ^collections.Array(u32)) -> bool {
 	nodes := source.ast.nodes
 
 	for declaration := head; declaration != parser.NO_NODE; declaration = nodes[declaration].next {
 		node := nodes[declaration]
 		if node.kind == .Decl_When {
 			branch := selected_declaration_branch(source, declaration)
-			native_script_write_run_list(source, branch, builder) or_return
+			if !native_script_select_runs(source, branch, selected) do return false
 		} else if node.kind == .Decl_Run {
-			directive  := source.ast.tokens[node.token]
-			start      := directive.start + directive.length
-			operand    := strings.trim_space(source.ast.source[start:node.span_end])
-			expression := nodes[node.a]
-			block      := expression.kind == .Expr_Call && source.ast.tokens[expression.token].kind == .Left_Brace
-
-			// The parser represents a run block as an immediate call. Its return is local to that call.
-			_ = strings.builder_write_string(builder, "\t(proc() " if block else "\t") or_return
-			_ = strings.builder_write_string(builder, operand) or_return
-			_ = strings.builder_write_string(builder, ")()\n" if block else "\n") or_return
+			if collections.array_append(selected, declaration) != .None do return false
 		}
 	}
 
-	return .None
+	return true
+}
+
+@(private = "file")
+native_script_copy_runs :: proc(arena: ^memory.Arena, source: ^Source_File, selected: []u32) -> (parser.Ast, bool) {
+	// Reserve the missing node and one block for the selected statements.
+	BLOCK :: parser.NO_NODE + 1
+	FIRST_STATEMENT :: BLOCK + 1
+	size := FIRST_STATEMENT
+
+	for declaration in selected {
+		count, failure := count_ast_subtree(arena, source.ast.nodes, declaration, true)
+		if failure != .None || count >= ERROR_PLACE_NODE - size do return {}, false
+		size += count
+	}
+
+	nodes := memory.arena_allocate_slice_uninitialized(arena, parser.Ast_Node, int(size)) or_return
+	nodes[parser.NO_NODE] = {}
+	nodes[BLOCK] = {kind = .Stmt_Block, token = source.ast.nodes[selected[0]].token}
+	next        := FIRST_STATEMENT
+	link        := &nodes[BLOCK].a
+
+	for declaration in selected {
+		statement := clone_ast_subtree(arena, source.ast.nodes, nodes, &next, declaration, true)
+		if statement == parser.NO_NODE do return {}, false
+		// The parser already represents a run block as an immediate call.
+		nodes[statement].kind = .Stmt_Expr
+		link^ = statement
+		link  = &nodes[statement].next
+	}
+
+	return parser.Ast {
+		source = source.ast.source,
+		names  = source.ast.names,
+		tokens = source.ast.tokens,
+		.nodes,
+		node_count = next,
+		root       = BLOCK,
+		may_read_context  = source.ast.may_read_context,
+		has_typeid_or_run = source.ast.has_typeid_or_run,
+	}, true
+}
+
+native_script_install :: proc(p: ^Program) -> (ok: bool) {
+	script      := p.native_script
+	entry       := script.entry
+	declaration := entry.ast.nodes[entry.ast.root].a
+	statement   := entry.ast.nodes[entry.ast.nodes[declaration].c].a
+	host_count  := p.file_count
+	discovery   := script.discovery
+	defer if !ok && !p.table_full && p.error_count == 0 {
+		storage_error(p, entry.origin_file, 0, "cannot store the --impure statement fragments", "E3206")
+	}
+	// Each source precedes its copies. Mark ancestors in reverse and translate their indices in source order.
+	REQUIRED :: u32(NO_FILE)
+	places       := memory.arena_allocate_slice(p.arena, u32, int(discovery.file_count)) or_return
+	script.places = places
+	parts        := collections.to_slice(&script.parts)
+
+	for part in parts {
+		places[part.file] = REQUIRED
+		places[lookup_origin(discovery.files[part.file])] = REQUIRED
+	}
+
+	for index := len(places) - 1; index >= 0; index -= 1 {
+		source := discovery.files[index]
+		// A generator can consume a file's only use of an import, even without emitting a run there.
+		if source.module_index == 0 && source.import_count != 0 && (source.has_decl_when || source.has_decl_insert) do places[index] = REQUIRED
+		// The host can replay a quoted declaration before loading its original generator.
+		if source.quotation_file != 0 do places[source.quotation_file - 1] = REQUIRED
+		if places[index] == 0 do continue
+		places[source.origin_file] = REQUIRED
+		if source.insert_parent != nil do places[source.insert_file] = REQUIRED
+	}
+
+	for needed, index in places {
+		if needed == 0 do continue
+		place        := native_script_place_file(p, host_count, File_Id(index)) or_return
+		places[index] = u32(place) + 1
+	}
+
+	for part in parts {
+		place   := File_Id(places[part.file] - 1)
+		lexical := lookup_origin(discovery.files[part.file])
+		scope   := File_Id(places[lexical] - 1)
+		// The entry sees module declarations but has no file-private bindings of its own.
+		if u32(scope) >= host_count do scope = entry.origin_file
+		original := p.files[place]
+		fragment := make_generated_file(p, 0, original.origin_file, part.ast) or_return
+		file     := p.files[fragment]
+		file.path = original.path
+		file.output_path       = original.output_path
+		file.line_offsets      = original.line_offsets
+		file.insert_file       = original.insert_file if original.insert_parent != nil else NO_FILE
+		file.insert_token      = original.insert_token
+		file.insert_parent     = original.insert_parent
+		file.code_offset       = original.code_offset
+		file.quotation_file    = original.quotation_file
+		file.insert_scope_file = u32(scope) + 1
+		entry.node_symbols[statement] = u32(fragment) + 1
+		statement = entry.ast.nodes[statement].next
+	}
+
+	return true
+}
+
+// Generated text can need its insertion ancestors for diagnostics before the host replays declarations.
+// A missing host file supplies source positions only; it never contributes imports or declarations.
+@(private = "file")
+native_script_place_file :: proc(p: ^Program, host_count: u32, file: File_Id) -> (File_Id, bool) {
+	source := p.native_script.discovery.files[file]
+	places := p.native_script.places
+	if source.insert_parent == nil {
+		for candidate, index in p.files[:host_count] {
+			if !same_script_source(candidate, source) do continue
+
+			for binding in source.first_import..<source.first_import + source.import_count {
+				imported := &p.native_script.discovery.imports[binding]
+				if imported.used.load(.Relaxed) != 0 do _, _ = lookup_import(p, File_Id(index), imported.alias)
+			}
+
+			return File_Id(index), true
+		}
+	}
+
+	parent := File_Id(places[source.insert_file] - 1) if source.insert_parent != nil else NO_FILE
+	place  := add_source_file(p) or_return
+	p.files[place]^ = {
+		path         = source.path,
+		output_path  = source.output_path,
+		origin_file  = File_Id(places[source.origin_file] - 1) if source.origin_file != file else place,
+		insert_file  = parent,
+		insert_token = source.insert_token,
+		insert_parent  = p.files[parent] if parent != NO_FILE else nil,
+		code_offset    = source.code_offset,
+		quotation_file = places[source.quotation_file - 1] if source.quotation_file != 0 else 0,
+		line_offsets   = source.line_offsets,
+		ast = {
+			source     = source.ast.source,
+			tokens     = source.ast.tokens,
+			names      = source.ast.names,
+			nodes      = source.ast.nodes[:1],
+			node_count = 1,
+		},
+	}
+	return place, true
 }
 
 // Keep the declaration results that discovery already computed. The host still checks their generated code.
@@ -74,8 +240,8 @@ same_script_source :: proc(first, second: ^Source_File) -> bool {
 }
 
 native_script_condition :: proc(p: ^Program, source: ^Source_File, token: u32) -> (i64, bool) {
-	discovery := p.native_script_discovery
-	if discovery == nil do return 0, false
+	if p.native_script == nil do return 0, false
+	discovery := p.native_script.discovery
 
 	for condition in collections.to_slice(&discovery.native_script_conditions) {
 		if condition.token == token && same_script_source(source, condition.source) do return condition.value, true
@@ -85,19 +251,14 @@ native_script_condition :: proc(p: ^Program, source: ^Source_File, token: u32) -
 }
 
 native_script_insert :: proc(p: ^Program, source: ^Source_File, token: u32) -> (string, File_Id, int, bool) {
-	discovery := p.native_script_discovery
-	if discovery == nil do return "", NO_FILE, -1, false
+	if p.native_script == nil do return "", NO_FILE, -1, false
+	discovery := p.native_script.discovery
 
 	for generated in discovery.files[:discovery.file_count] {
 		if generated.insert_token != token || !same_script_source(source, generated.insert_parent) do continue
-		if generated.origin_file < File_Id(discovery.file_count) {
-			origin := discovery.files[generated.origin_file]
-
-			for candidate, index in p.files[:p.file_count] {
-				if candidate.insert_parent == nil && same_script_source(candidate, origin) {
-					return generated.ast.source, File_Id(index), int(generated.code_offset) if generated.has_code_offset else -1, true
-				}
-			}
+		if generated.quotation_file != 0 {
+			place := p.native_script.places[generated.quotation_file - 1]
+			return generated.ast.source, File_Id(place - 1), int(generated.code_offset), true
 		}
 		return generated.ast.source, source.origin_file, -1, true
 	}
