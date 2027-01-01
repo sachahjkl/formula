@@ -19,9 +19,10 @@ You can build it from a [plain-text hexadecimal seed](https://github.com/sachahj
 Download the [Linux x86-64 archive](https://github.com/sachahjkl/formula/releases/latest/download/formula-linux-amd64.tar.gz)
 or the [Windows x86-64 archive](https://github.com/sachahjkl/formula/releases/latest/download/formula-windows-amd64.zip).
 
-For a Mac with Apple Silicon, use the [Darwin test archive and verification steps](docs/darwin.md).
-The archive includes the compiler, its source, the standard library and an offscreen Metal example.
-Extract it and put the directory that contains `formula` on your `PATH`.
+For a Mac with Apple Silicon, follow the [installation and verification steps](docs/darwin.md).
+The Darwin development archive includes both compiler builds, the standard library and the Metal pixel tests.
+
+Extract the archive. Add the directory that contains `formula` to your `PATH`.
 With Nix, run `nix shell github:sachahjkl/formula`.
 
 Save this program as `squares.fm`:
@@ -295,6 +296,7 @@ Both release archives include these examples:
 - [Assertions](examples/assert/) and [bounds checks](examples/bounds/) show how to handle failures at run time.
 - [Configuration](examples/config/) reads a setting by name and converts between dotted keys and absolute groups.
 - [OS services](examples/stdlib_os/) uses the standard library. The [Linux](examples/linux_system/) and [Windows](examples/windows_system/) examples call system APIs directly.
+- [Metal](examples/metal/) renders into a CoreGraphics bitmap on Apple Silicon and checks the pixels without opening a window.
 - [Visualiser](examples/visualiser/) opens an interactive canvas. [EFI hello](examples/efi_hello/) builds a UEFI application.
 
 The [repository](https://github.com/sachahjkl/formula/tree/master/examples) also has examples for

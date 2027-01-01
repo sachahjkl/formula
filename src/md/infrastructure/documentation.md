@@ -10,6 +10,9 @@ This keeps a release snapshot reproducible even when the checkout has moved on.
 
 The same README and structured source guide ship in both [release archives](bootstrap.md).
 Check local links from an extracted archive. A checkout can hide missing images, tests and examples.
+Link the home page to the Apple Silicon section in the guide. Keep the development build separate from the published downloads.
+Only the development archive includes the native tests, debug compiler and revision file.
+Use the [Darwin guide](../../../docs/darwin.md) for the verification steps that need those files.
 Keep compiler installation separate from source migration in the guide.
 An interrupted upgrade can leave a reservation. Tell the reader how to protect the saved files before retrying.
 

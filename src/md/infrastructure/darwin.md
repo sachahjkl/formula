@@ -255,6 +255,12 @@ Check cross-builds with independent object readers. On Apple Silicon verify the 
 run the hosted programs, link a Formula object with Apple tools and rebuild the compiler.
 Compare bytes across worker counts. A successful cross-build alone establishes neither execution nor GPU support.
 The [Mac test archive](../../../docs/darwin.md) keeps the compiler next to its library and source.
+Use the optimized compiler for the portable tests. Keep the debug compiler as a separate reference.
+For each mode, build the compiler on Linux with one worker and with sixteen workers. Require identical bytes.
+Build it again on Apple Silicon with each worker count. Each native build must replace its running image with a new file.
+Keep the old file open during the build so the file system cannot reuse its identity.
+Check the signature, version and bytes against the original cross-build before running the next compiler.
+Keep the cross-built images intact so both native builds have an independent reference.
 Pass the complete Git revision as `FORMULA_COMMIT` on both hosts. Keep that input in `revision.txt` for local rebuilds.
 This identifies the tested development build even after a user extracts the archive outside the checkout.
 Run a build outside that directory with `FORMULA_ROOT` unset to detect accidental use of the checkout.
@@ -263,6 +269,10 @@ Convert one file with the native compiler and compare the result with the other 
 This tests local library discovery, argument forwarding and file access together.
 Include the nested workspace and protocol fixtures in that archive. The native driver must reject Linux system calls
 for a Darwin child and accept the portable X11 protocol without a display or the Linux transport.
+For each optimization mode, compare the variadic caller built on Linux with the one built on the Mac.
+Link the object with a C reader. An inlined call must deliver both words and leave the next argument in the correct slot.
+Build and run the Metal pixel test and the CoreGraphics example in both modes.
+A skip needs independent confirmation that the host has no device. A release needs a successful pixel check.
 
 Cross-compile the [security service](../features/security_services.md) tests with the compiler that produces the archive.
 Run both modes on the Mac. Check the signatures before any test loads a library.

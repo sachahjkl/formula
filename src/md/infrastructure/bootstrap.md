@@ -52,6 +52,9 @@ Both variants require the license, README, wordmark, icon, guide, compiler sourc
 Check the common files again after extraction. The README needs `docs/wordmark.svg` even when the reader is offline.
 Keep links to bundled files relative. Link to the repository for files that only a checkout contains.
 Each listed example needs its build file. An incomplete checkout once produced a valid checksum for an archive without a license.
+The [Metal example](../../../examples/metal/) builds directly from its folder and has no build program.
+Require its source and the [Apple Silicon guide](../../../docs/darwin.md) in both variants on all hosts.
+This also lets Linux and Windows users cross-compile the example from an installed release.
 Always run the extracted `stdlib_os` example. Its absence used to disable its own check.
 Ship the configuration example in both archives and the Nix package.
 Run it on both bundled files after extraction. Both must give the same provider name without loading a provider.
@@ -66,7 +69,7 @@ The four renames do not form a transaction. Publish only after both commands and
 The same input files for one target must give identical archive bytes across hosts.
 The system archiver preserved the build account, file times, permissions and directory enumeration order.
 Use the standard library to write both variants in a fixed order with relative paths and fixed metadata.
-Use the UTF-8 order of `os.read_directory`. Set Linux directories and the compiler to mode 0755 and all other files to 0644.
+Use the UTF-8 order of `os.read_directory`. In tar archives, set directories and the compiler to mode 0755 and all other files to 0644.
 The ZIP writer identifies Unix as the originating system. Zero external attributes make Info-ZIP create directories with mode 000.
 Set the Unix file type and permissions in the central directory for every entry, independent of the build host.
 Use 0644 for regular files and 0755 for names ending in `/`. Set the DOS directory bit on those names.
@@ -74,7 +77,7 @@ Keep this rule in `std:archive/zip` so that callers never have to edit writer me
 Use the platform extractor as an independent check of the archive before running the extracted compiler.
 Compare the extracted executable byte for byte with the executable in staging. Use the staged rebuild for a local structured package.
 A different executable can report the same version. Reject it before running any probe.
-Clear `FORMULA_ROOT` and `FORMULA_ANALYZER_BUILD_PROJECT` in each child on both platforms.
+Clear `FORMULA_ROOT` and `FORMULA_ANALYZER_BUILD_PROJECT` in each child on all platforms.
 An inherited installation can hide a missing library in the archive. Only a build from a staged source tree selects its local library explicitly.
 Stop EditorConfig and project discovery at the private staging directory. Both the bundle and the extraction tests run below that directory.
 A rule in the output directory once turned A1004 into an error in the standard library test.

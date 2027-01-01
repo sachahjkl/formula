@@ -126,6 +126,8 @@ The plan derives from the local suite. Eight batches run the ordinary test files
 Four batches run the debug test files with list walks. Only these batches pass a shard to `formula test`.
 Each determinism batch runs two existing steps. The other batches keep the existing steps and processor reservations.
 The batch that consumes example outputs also builds those outputs.
+Run the C variadic witness in the Linux suite. The Windows job needs the x64 development environment before linking it with Clang.
+On the Mac, use the same test with the objects from Linux as the reference. Check both optimization modes on each host.
 
 The scheduler accepts the prepared seed and staged Modus tree as external prerequisites for batches.
 All other prerequisites must pass in the same batch. A missing or failed prerequisite fails the batch.
@@ -153,6 +155,14 @@ Use the preparation job's archive name again when retrying failed batches. The r
 Keep the other batches running after a failure. The Linux check requires preparation and the entire matrix to pass.
 
 `packages.default` in `flake.nix`, `formulatool package`, and GitHub Releases bootstrap from `bootstrap/` with zero C compilers, verify the pure-Formula debug (`build/formula-debug`) and `--release` (`build/formula`) fixed points, and ship the pure-Formula self-hosted binary as `formula` / `formula.exe`.
+
+The [Darwin builds](darwin.md) start on Linux and reach both fixed points on Apple Silicon.
+The release workflow calls the same workflow that checks the ABI and Metal on `master`.
+The Mac job consumes the exact artifact that the Linux job identified. Verify its digest before extraction.
+A retry must keep the original revision. Check the architecture and signature before running any program from the archive.
+Only after the native checks pass can that job package the optimized compiler with the sources of that revision.
+Test the ordinary archive and the archive with structured source after extraction. Both must identify the same compiler.
+Keep the test programs and the debug compiler in the development artifact. The release archives use the standard package layout.
 
 ### Compatibility across published releases
 

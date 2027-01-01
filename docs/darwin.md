@@ -1,27 +1,41 @@
-# Try Formula on Apple Silicon
+# Formula on Apple Silicon
 
-Use an Apple Silicon Mac with macOS 13 or later. These steps check a development build.
-The compiler writes Mach-O executables and objects directly. It needs no SDK or external linker for these steps.
+Use an Apple Silicon Mac with macOS 13 or later. The compiler writes Mach-O executables and objects directly.
+Only the C link tests need the Apple Command Line Tools.
 
-## Check the archive
+## Choose an archive
 
+Check the assets of the [release](https://github.com/sachahjkl/formula/releases) you want to install.
+If it lists `formula-darwin-arm64.tar.gz`, download that file and its `.sha256` file.
+Run `shasum -a 256 -c formula-darwin-arm64.tar.gz.sha256` before extraction.
+Extract the archive. Enter the directory that contains `formula`, `library` and `src`.
+The release includes the optimized compiler. Use `./formula upgrade --check` to check for a newer release.
+
+If the release has no Mac archive, use a development build. For the full test suite below, use that build too.
 Open the [Darwin arm64 workflow](https://github.com/sachahjkl/formula/actions/workflows/darwin.yml).
-Select a run on `master`. Download its `darwin-arm64` artifact and extract the ZIP file.
-Compare the archive hash with the value in the Linux packaging step.
+Select a successful run on `master`. Download its `darwin-arm64` artifact and extract the ZIP file.
+Compare the SHA-256 digest of the tar archive with the value in the Linux packaging step.
 
 ```sh
 shasum -a 256 formula-darwin-arm64.tar.gz
 mkdir formula-mac
 tar -xzf formula-darwin-arm64.tar.gz -C formula-mac
 cd formula-mac
+```
+
+## Check the compiler
+
+Run these checks in the directory that contains `formula`.
+
+```sh
 uname -m
 sw_vers -productVersion
 codesign --verify --strict --verbose=2 ./formula
 ./formula --version
 ```
 
-`uname -m` must print `arm64`. The compiler version must match `version.txt`.
-The part after `+` identifies the Git revision in `revision.txt`.
+`uname -m` must print `arm64`. For a development build, compare the compiler version with `version.txt`.
+The part after `+` must match the Git revision in `revision.txt`.
 The ad hoc signature checks the file contents. It does not certify the publisher.
 If macOS blocks execution, check the download source and the archive hash before approving the executable.
 
@@ -34,6 +48,16 @@ unset FORMULA_ROOT
 ./formula build examples/hello/src -o hello
 ./hello
 echo $?
+```
+
+`hello` prints `hello from formula` and exits with status `7`.
+Both archive types include the [Metal example](#check-the-gpu).
+
+## Run the development tests
+
+Use the development archive for the remaining commands that refer to `tests/`.
+
+```sh
 ./formula run tests/darwin/calls.fm narrow -- -120 5888
 ./formula run examples/config/src main examples/config/services.variables network.tls.provider
 ./formula test tests/stdlib_encoding_config.fm --cache never
@@ -50,7 +74,6 @@ echo $?
 ./formula test tests/sync_wait_contract.fm --cache never
 ```
 
-`hello` prints `hello from formula` and exits with status `7`.
 The named procedure prints `-97`. The configuration example prints `openssl` without loading a provider.
 The process tests check argument passing, streams, working directories and timeouts.
 The metadata tests query the test program and its child. The mount tests read `/` and the cached mount table.
@@ -83,18 +106,17 @@ On failure, these calls return `-1` and set `errno`. Keep mount sources private.
 
 ## Check the GPU
 
-Run both programs. Check each status immediately after the command.
+Build and run the example from either archive. Check the exit status immediately.
 
 ```sh
-./tests/metal_darwin
-echo $?
-./formula build examples/metal -o metal
+./formula build examples/metal --release -o metal
 ./metal
 echo $?
 ```
 
-Both programs run without a window. The first checks clipping, blending, row padding and a second clear.
-The example checks the pixels in a CoreGraphics bitmap.
+The example checks the pixels in a CoreGraphics bitmap. It opens no window.
+The development archive also contains a test for clipping, blending, row padding and a second clear.
+Run `./tests/metal_darwin` and `./tests/metal_darwin-release`. Check each exit status.
 Both use the vertex and fragment libraries compiled from `library/render/shaders/quad.bento`.
 
 | Status | Meaning |
@@ -105,24 +127,24 @@ Both use the vertex and fragment libraries compiled from `library/render/shaders
 
 ## Rebuild the compiler
 
-Use a separate directory for each build. Compare both outputs with the compiler in the archive.
+In a fresh development archive, make working copies of both compilers.
+The tool runs each compiler with one worker and then with sixteen workers.
+Each build replaces the running executable. The tool checks its signature, version and bytes against the original.
 
 ```sh
-mkdir one many
-revision=$(cat revision.txt)
-./formula --threads 1 build src/driver --define "FORMULA_COMMIT=$revision" -o one/formula --cache never
-./formula --threads 16 build src/driver --define "FORMULA_COMMIT=$revision" -o many/formula --cache never
-codesign --verify --strict one/formula
-cmp formula one/formula
-cmp one/formula many/formula
+unset FORMULA_ROOT
+mkdir build
+cp formula formula-debug formulatool build/
+./build/formulatool test-step apple_compiler
+./build/formulatool test-step upgrade
 ```
 
-Each successful `cmp` prints nothing and exits with status `0`.
+The upgrade test installs a signed test archive in a temporary directory. It needs no network access.
 If a command fails, include the workflow run, macOS version, exact command and first diagnostic in the report.
 
 ## Run the fiber and HTTP tests
 
-Run these commands from the archive directory. The server tests listen on the loopback interface.
+Run these commands from the development archive directory. The server tests listen on the loopback interface.
 
 ```sh
 unset FORMULA_ROOT FORMULA_TEST_FILTER FORMULA_TEST_TRAP
@@ -149,8 +171,8 @@ The deployment target defaults to `13.0`. To raise it, pass `--os-minimum` with 
 ./build/formula build tests/darwin/interop.fm --target darwin --emit obj -o build/interop.o
 ```
 
-The object exports `formula_report` for a C caller. The [native workflow](../.github/workflows/darwin.yml) links the caller with Clang.
-The archive also contains `import_pointer.o`. On a Mac with the Command Line Tools, check its link-time addresses:
+The object exports `formula_report` for a C caller. The [native workflow](https://github.com/sachahjkl/formula/blob/master/.github/workflows/darwin.yml) links the caller with Clang.
+The development archive also contains `import_pointer.o`. On a Mac with the Command Line Tools, check its link-time addresses:
 
 ```sh
 xcrun clang -arch arm64 -mmacosx-version-min=13.0 import_pointer.o tests/data/import_pointer/caller.c -o import-pointer
