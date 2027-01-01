@@ -68,6 +68,9 @@ The panic stops the process. Use `fail` when the test must return to the runner 
 
 ### The harness
 
+- **Use the same configuration for each pass.** Both `formula test` and `formula build --test` supply `TEST=true` unless the command line sets it.
+  Apply this default before discovery, code pattern checks and harness compilation. A different value can hide code that the test must run.
+  For example, the LPF snapshot suite embeds compiler code that locates the installation of the test runner.
 - **`formula test` and `formula build --test` build one harness** (`src/driver/test_harness.fm`): the list of the `@(test)` procedures of the first module as `testing.Test_Case` values, a wrapper of the form `proc(^T)` for a test of another form, and an entry that returns `testing.run_tests`. The loop lives in `std:testing`, which the compiler checks, not in generated text.
 - **`@(test, fault = "why")`**: the parser keeps no value of a key that it does not know, so the harness reads the string literal from the tokens between the start of the declaration and its name. A fault test that fails prints `known fault: name: why` and counts as passed; one that passes fails.
 

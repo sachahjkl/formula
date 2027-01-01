@@ -366,6 +366,10 @@ run the hosted programs, link a Formula object with Apple tools and rebuild the 
 Compare bytes across worker counts. A successful cross-build alone establishes neither execution nor GPU support.
 The [Mac test archive](../../../docs/darwin.md) keeps the compiler next to its library and source.
 Run each counted suite with the compiler of the same mode. Pass that compiler to tests that launch a child.
+Build and run the LPF snapshot suite outside the archive. Its temporary executable embeds the compiler but has no installation.
+When `FORMULA_ROOT` is empty, test builds start the library search at `FORMULA_TEST_BIN`.
+Use the ordinary installation search without changing the environment or the working directory inside the test.
+Keep the embedded compiler's own path and digest for the analyzer snapshot.
 Write both test streams to a regular file. A descendant can outlive a timed-out suite and keep a pipe open.
 Check the suite exit status and the expected summary independently.
 For each mode, build the compiler on Linux with one worker and with sixteen workers. Require identical bytes.
