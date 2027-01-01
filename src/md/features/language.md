@@ -644,6 +644,8 @@ written order, before the read or right operand.
 ## Conditional evaluation
 
 For scalar booleans, evaluate the left operand first. A false left operand of `&&` or a true left operand of `||` determines the result. Skip the right operand in these cases. In `a if condition else b`, evaluate the condition before the selected branch. A skipped expression has no effects, including error propagation through `or_return`.
+During `#run`, a read of a checked constant whose value is unavailable fails at the point where execution reaches it.
+A path that execution skips makes no read. Name and type checks still apply.
 
 ## Assignment targets
 

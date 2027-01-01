@@ -495,10 +495,13 @@ A build never stops with no reason. Each refusal of the code generator and of a 
   Keep the symbol and source place in the procedure failure. The ordered emission step reports it on the main thread.
   Do not evaluate the declaration again. A type inquiry, an omitted body, or an argument that replaces its default makes no value request.
   The checker can use the declaration's type without publishing a value. It checks operand types, conversions and bounds before lowering.
-  The interpreter uses the same failure for an actual scalar read. A probe or pending dependency can defer the run.
-  A missing value at a settled read stops the run and uses the existing E6321 diagnostic. It cannot satisfy an assertion.
+  The interpreter uses the same value classification. A probe or pending dependency keeps its existing failure path.
+  Lower each settled missing read during `#run` to a typed IR instruction, regardless of its position in the source.
+  If execution reaches the instruction, stop the run with the existing E6321 outcome. The instruction never produces a value.
+  An earlier executed fault still reports its own diagnostic. A read on a path that execution skips has no effect.
+  Cache a procedure with such an instruction only in the current run. A later run lowers it again against the values then available.
   When a logical operator's left IR value proves a short circuit, do not lower the right operand even without the checker's `.Short_Circuit` annotation.
-  This does not change the reachability roots or edges.
+  This does not change native reachability. If the image still includes a procedure named in a skipped operand, its native reads must lower.
 
 ## Refused forms
 
