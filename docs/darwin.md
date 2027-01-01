@@ -192,7 +192,26 @@ xcrun clang -arch arm64 -mmacosx-version-min=13.0 import_pointer.o tests/data/im
 
 The caller checks that the first Formula call writes both fields of its C variable and returns the second field's address.
 
-## Check 128-bit C variadic arguments
+## Check calls between C and Formula
+
+On Apple Silicon, use a fresh development archive and the Xcode Command Line Tools.
+If you already made the working copies in [Rebuild the compiler](#rebuild-the-compiler), run only the last command.
+
+```sh
+unset FORMULA_ROOT
+mkdir build
+cp formula formula-debug formulatool build/
+./build/formulatool test-step c_abi
+```
+
+In debug and release modes, the tool checks each Formula object at one and sixteen workers.
+It compares the bytes with the reference in `c-abi/`, links with Apple Clang and verifies the signature before execution.
+The tests cover variadic arguments, vectors, records with empty array fields, global addresses and stack alignment.
+
+To prepare the references on Linux, run `./build/formulatool test-step apple_abi` in the same revision of the repository.
+The development archive includes the contents of `build/darwin/c-abi/`.
+
+### Check 128-bit C variadic arguments
 
 Cross-compile the Formula caller. Link it with the independent C reader on Apple Silicon:
 
@@ -212,11 +231,12 @@ cc -std=c17 -Wall -Wextra -Werror -no-pie \
 ./build/vararg-wide
 ```
 
-## Check C vector arguments and results
+### Check C vector arguments and results
 
 The witness uses Clang vectors with the same lane widths and memory layout as their Formula types.
 Darwin passes a standalone 2- or 4-byte vector in a general register or a 4-byte stack slot.
 It returns that vector in the SIMD bank. A struct with these vectors as fields follows the ordinary aggregate rules.
+Vectors of 32 and 64 bytes use 16-byte alignment in memory. An explicit `#align` on a record can require more.
 
 On Apple Silicon, link the Formula object with the C witness and run it:
 
@@ -228,3 +248,17 @@ xcrun clang -arch arm64 -mmacosx-version-min=13.0 -std=c17 -Wall -Wextra -Werror
 ```
 
 The witness checks calls in both directions. It reads every returned lane and checks scalar arguments after vectors.
+
+### Check data alignment
+
+Darwin arm64 preserves static alignment up to 16 KiB when the loader moves the image.
+For a larger static alignment, the compiler reports `E7104`. This limit also applies to Mach-O objects.
+Local variables can request larger alignments. The stack test checks a 32 KiB local with two incoming stack addresses.
+
+To check the standalone program and the workspace writer on Apple Silicon, run these commands from the development archive:
+
+```sh
+./tests/aligned_globals
+./tests/aligned_globals-release
+./formula test tests/darwin_workspace.fm --cache never
+```

@@ -126,8 +126,10 @@ The plan derives from the local suite. Eight batches run the ordinary test files
 Four batches run the debug test files with list walks. Only these batches pass a shard to `formula test`.
 Each determinism batch runs two existing steps. The other batches keep the existing steps and processor reservations.
 The batch that consumes example outputs also builds those outputs.
-Run the C variadic witness in the Linux suite. The Windows job needs the x64 development environment before linking it with Clang.
-On the Mac, use the same test with the objects from Linux as the reference. Check both optimization modes on each host.
+Use one list of C ABI witnesses for `test-step c_abi` and `test-step apple_abi`.
+Linux and Windows run the variadic witness. The Windows job needs the x64 development environment to link it with Clang.
+On Linux, build the Darwin objects at both worker counts. Keep one copy of each matching pair in the development archive.
+On the Mac, compare both native builds with that independent copy before linking. Check both optimization modes on each host.
 
 The scheduler accepts the prepared seed and staged Modus tree as external prerequisites for batches.
 All other prerequisites must pass in the same batch. A missing or failed prerequisite fails the batch.
