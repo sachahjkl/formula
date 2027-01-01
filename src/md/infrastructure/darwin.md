@@ -104,6 +104,8 @@ The compiler supplies this entry. It preserves the incoming arguments, installs 
 calls the Formula entry and returns the status or zero. An object without an entry has `entry == -1`.
 Keep 64-bit pointers as image offsets until the writer applies `rebases`.
 The existing reference triples carry the position of an `ADRP` and its following `ADD` as one reference.
+Make one typed view at the writer entry. Reuse it for validation, import planning, symbol planning and relocation writing.
+This keeps image order and avoids slicing the word list for each record.
 `ARM64_ADDRESS` identifies a target byte offset in the image. `ARM64_THREAD_ADDRESS` identifies a thread descriptor by index.
 Both instructions must use the same general register. Reject a malformed pair before applying the relocation.
 Read and write each pair as one little-endian word. The first instruction occupies the low 32 bits.

@@ -9,6 +9,10 @@ This file says what the compiler gives, what the build program writes, and how a
 A native workspace and a direct build can use the same writers because they supply the same `image.Image` from `std:binary/image`.
 It records bytes, rebases, references, procedures, globals, exports and line information.
 Keep target and library selection in the compiler. Keep native file layout in `std:binary`.
+The workspace passes references as `u32` triplets in place, kind, target order.
+The image module owns that layout and can expose complete triplets as a typed view with the same alignment as the words.
+The view shares the input storage. Reject a partial triplet before any writer uses the view.
+Use the same check when counting imported pointers. Count in words to avoid an intermediate byte length on a 32-bit host.
 The image gives the required base alignments of the constants and writable data in bytes.
 An offset inside either region is relative to that region. A writer must preserve its alignment when it places or merges regions.
 An alignment request belongs to a single slot. The end offset includes all preceding slots and their padding.
