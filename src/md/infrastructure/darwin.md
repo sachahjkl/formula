@@ -154,9 +154,17 @@ Describe on-disk fields with fixed-width records. Derive their offsets and sizes
 Write each field in the file byte order. The embedded signature uses big-endian fields inside a little-endian image.
 Only a stub needs a separate pointer slot. Bind the thread resolver directly into each descriptor.
 Use Mach-O thread descriptors and per-thread zero-filled storage. A global shared by threads cannot implement a temporary arena.
-Dyld allocates the block with `malloc`. Section alignment alone cannot guarantee alignment above 16 bytes in every copy.
-Reserve extra space inside each over-aligned slot. Round the address returned by the resolver inside that space.
-The descriptor names the start of the slot, so the object and the executable use the same address calculation.
+Dyld allocates the block with `malloc` or `calloc`. Section alignment alone cannot guarantee alignment above 16 bytes in every copy.
+The descriptor names the start of the slot. Reserve at least one byte, even for an empty variable.
+For alignment `A > 16`, align the slot to 16 bytes and reserve `A - 16` extra bytes.
+The possible residues modulo `A` are `0, 16, ..., A - 16`. Rounding up therefore fits inside the slot.
+Apply field and slice offsets to the rounded address in both objects and executables.
+Keep the saved value of `x0` intact during rounding, even when the bias exceeds the range of two ADD immediates.
+
+Dyld stores the template length in an unsigned 32-bit field, despite the 64-bit offset in each descriptor.
+For an object, the final length also depends on the other inputs to the linker.
+The linker aligns each template section to the largest template alignment.
+An initialized C thread-local variable can precede the zero-filled slots without changing their alignment.
 
 ## Recognize a Mach-O prefix
 

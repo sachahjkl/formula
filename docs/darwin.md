@@ -241,7 +241,7 @@ cp formula formula-debug formulatool build/
 
 In debug and release modes, the tool checks each Formula object at one and sixteen workers.
 It compares the bytes with the reference in `c-abi/`, links with Apple Clang and verifies the signature before execution.
-The tests cover variadic arguments, generic imports, vectors, records with empty array fields, global addresses and stack alignment.
+The tests cover variadic arguments, generic imports, vectors, records with empty array fields, and alignment of globals, thread-local variables and the stack.
 
 To prepare the references on Linux, run `./build/formulatool test-step apple_abi` in the same revision of the repository.
 The development archive includes the contents of `build/darwin/c-abi/`.
@@ -290,16 +290,23 @@ Darwin arm64 preserves static alignment up to 16 KiB when the loader moves the i
 For a larger static alignment, the compiler reports `E7104`. This limit also applies to Mach-O objects.
 Local variables can request larger alignments. The stack test checks a 32 KiB local with two incoming stack addresses.
 
+Thread-local variables can also request larger alignments. Formula rounds each address within its reserved slot.
+The per-thread template includes the alignment padding. Its size limit is 4 GiB minus one byte.
+When you link Mach-O objects, the limit applies to the combined template, including initialized thread-local data.
+The C witness checks that an initialized byte and a Formula variable aligned to 32 MiB can share a template.
+
 When you emit an object, keep each initialized pointer on a four-byte boundary and within one page.
 `E7106` gives the byte offset in `__data` when the object layout violates either rule.
 If the linker chooses the page offset, only the linker can detect a crossing.
 For a `#packed` record, align each pointer field to eight bytes or store the pointer separately.
 These rules apply to the location that holds the pointer. The target address can be unaligned.
 
-To check the standalone program and the workspace writer on Apple Silicon, run these commands from the development archive:
+To check the standalone programs and the workspace writer on Apple Silicon, run these commands from the development archive:
 
 ```sh
 ./tests/aligned_globals
 ./tests/aligned_globals-release
+./tests/aligned_thread_locals
+./tests/aligned_thread_locals-release
 ./formula test tests/darwin_workspace.fm --cache never
 ```
