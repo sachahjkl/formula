@@ -37,6 +37,17 @@ Check the range of a branch or address before encoding it. Reject an unsupported
 ARM64 keeps a dense switch and its branch table together in text. A table entry is a branch instruction.
 The amd64 ELF and COFF relocation test expects data references. Check each ARM64 destination and both bounds by execution.
 
+The machine tells the slot allocator whether the selector can adjust the base of its local slots.
+When a placed local or temporary needs more than 16 bytes of alignment, keep its full alignment on this target.
+Use the largest alignment of the placed slots to round x29 down for every local slot address.
+Reserve the greatest possible adjustment once, below the local slots, before allocating register spills and argument homes.
+The adjustment is at most the largest alignment minus 16 bytes because x29 already has 16-byte alignment.
+
+Keep x29 itself at the frame record. Incoming stack arguments, the saved result pointer, and register spills still use x29.
+The existing frame limit and stack probes include the extra bytes. The local base does not depend on SP during a call.
+Reused places keep the largest size and alignment of their occupants. Static slots use the separate static layout.
+A procedure with only ordinary slots uses its original frame and address instructions.
+
 An atomic access remains observable to all IR passes. A second flag distinguishes it from ordinary volatile memory.
 An aligned atomic load uses acquire and an aligned atomic store uses release, even for a relaxed request.
 When a floating conversion overflows the unsigned 64-bit range, keep the same high bit as the native amd64 conversion.
