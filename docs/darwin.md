@@ -115,8 +115,9 @@ echo $?
 ```
 
 The example checks the pixels in a CoreGraphics bitmap. It opens no window.
-The development archive also contains a test for clipping, blending, row padding and a second clear.
-Run `./tests/metal_darwin` and `./tests/metal_darwin-release`. Check each exit status.
+In the development archive, run `./tests/metal_darwin` and `./tests/metal_darwin-release`. Check each exit status.
+Both programs check clipping, blending, row padding and a second clear.
+They compare images, masks and gradients with the software renderer. They also check which pixel a large clipped image selects.
 Both use the vertex and fragment libraries compiled from `library/render/shaders/quad.bento`.
 
 | Status | Meaning |
@@ -124,6 +125,16 @@ Both use the vertex and fragment libraries compiled from `library/render/shaders
 | `0` | The GPU returned the expected pixels. |
 | `77` | No Metal device was available. The pixel check did not run. |
 | Other | The program failed. Record the program name, status and diagnostic output. |
+
+With the development archive, you can also check upload limits and rejected draws without a GPU.
+
+```sh
+./formula build library/render/metal --test --cache never -o metal-tests
+./metal-tests
+./formula test tests/stdlib_render_tiles.fm --cache never
+```
+
+The first program checks three cases. The tile tests compare the same scene with software rendering, byte for byte.
 
 ## Rebuild the compiler
 

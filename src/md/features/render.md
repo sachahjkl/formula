@@ -18,6 +18,13 @@ GPU draws append clipped quads in painter order. Copy borrowed masks and images 
 returning to the caller. A clear starts a new frame and discards earlier commands.
 Accumulate allocation failures and report them at submission, never submit a partial frame.
 
+`std:render/device` owns the command layout shared by the recorder and the tile driver.
+The three GPU drivers use its vertex count and draw limit. Each command covers two triangles.
+Reject a draw before touching the device if the vertex count overflows or any command record is truncated.
+An empty draw needs only the clear color. The recorder owns the validity of the payload offsets.
+Keep the shader and the frame tests independent of the host constants. A changed offset must
+fail a comparison even when the recorder and the tile driver agree on the wrong layout.
+
 Each successful Direct3D 12 device creation gives the driver one COM reference, even when
 two renderers share the same adapter. Release that reference after the child objects on
 both initialization failure and normal shutdown. Otherwise each open retains the device.
@@ -45,12 +52,20 @@ Old end markers can become real subobject or diagnostic identifiers. Do not infe
 runtime feature support from a numeric limit. Query wave matrix support through
 OPTIONS9 because the SDK assigns no feature query to slot 38.
 
-One Bento source produces the Vulkan SPIR-V and Direct3D 12 DXIL entry points offline.
+One Bento source produces the Vulkan SPIR-V, Direct3D 12 DXIL and Metal AIR entry points offline.
 Submit a single ordered draw with six vertices per quad, no vertex buffer, one packed
 storage buffer and premultiplied source-over blending. Keep resources until completion.
 Use BGRA8 for readback, not the software float frame. Native presentation can bypass
 readback when the host and driver share a surface. Test clipping, alpha, gradients,
 images and masks against the same software scene with a byte tolerance for target rounding.
+The GPU rounds to BGRA8 after each draw. Software rounds once on readback. A tolerance of two
+channel levels covers this scene's clear and at most two translucent draws at a pixel.
+It does not bound the accumulated error of a longer stack of translucent layers.
+Use one [pixel comparison](../../../tests/data/render_scene/scene.fm) for the tile and GPU drivers.
+The reference draws immediately. The other driver must copy the inputs and replay them twice at different row strides.
+Compare opaque samples exactly, including images whose visible area is one pixel at the edge of a large rectangle.
+Clip an opaque image on all sides and force both axes to use tables. Verify all four colors and the untouched border.
+Run it in the tile suite, the Metal executable and `tests/gpu` on Vulkan and Direct3D 12.
 
 Prefer host-cached coherent memory for Vulkan readback. The CPU reads every byte of the
 frame. The first coherent memory type can favor writes and make those reads expensive.
@@ -107,8 +122,11 @@ values. Clamp finite input channels to [0, 1]. Blend in these values, as in Tram
 multiply source RGB by source alpha, then add destination RGBA times one minus source alpha.
 
 `write_bgra8` writes premultiplied BGRA bytes to a separate caller slice. The optional
-`stride_bytes` defaults to zero for tight packing. A nonzero stride must hold a full row. Leave
-padding untouched and require only the visible bytes of the last row. Round
+`stride_bytes` defaults to zero for tight packing. A nonzero stride must hold a full row.
+Validate the storage once for the full rectangle before assigning any tiles. A check inside a worker
+can fail after another tile has written pixels. Use the same `std:render/device` calculation for
+image inputs, immediate readback and all four drivers. Divide before multiplying to keep the size in range.
+Leave padding untouched and require only the visible bytes of the last row. Round
 each clamped channel with `u8(value * 255 + 0.5)`. Reject short output before writing. Leave spare
 capacity untouched. The byte order is explicit and independent of alignment.
 
@@ -123,6 +141,20 @@ A source describes a borrowed BGRA8 byte slice, dimensions, stride and alpha con
 Validate storage before writes. Scale by nearest-neighbor sampling in the original destination
 rectangle, then clip to the target. A clipped viewport must not stretch the visible portion.
 The caller keeps source and destination storage separate.
+
+Select the same source pixel on every backend. Two signed bounds can round to the same `f32`
+on opposite sides of a sample boundary. Keep floating-point interpolation for gradients only.
+For masks and images, start each axis at the first visible integer coordinate. Retain the
+offset from the original origin and the original extent. An unscaled axis only needs addition.
+For a scaled axis, the shader divides the integer center numerator by the extent.
+
+Check the largest visible numerator before narrowing it. If the numerator or extent exceeds
+`u32`, store the exact source index for each visible coordinate on that axis after the pixels.
+An extent of zero selects this table. It cannot describe a valid draw. Store offsets relative
+to the image data so that repeated submission only relocates the payload once.
+The table uses space proportional to one visible axis, even for an image with extreme signed bounds.
+This keeps the shader independent of optional wide integer support. The software tiles keep their
+original signed bounds and share the sample calculation with the table writer.
 
 ## Coverage masks
 
@@ -142,3 +174,18 @@ glyphs, color conversion, or driver resources.
 For comparison, clear a 3 × 2 frame to transparent black. Draw red at alpha 0.5 over
 [-1, 2) × [0, 2), then blue at alpha 0.5 over [1, 4) × [1, 3). The overlap must be
 BGRA (128, 0, 64, 191). Compare all 24 bytes, including the transparent corner.
+
+## Shader generation and validation
+
+Pin Shokado 0.1.1-alpha by source hash. Build it outside the Formula bootstrap.
+On a tracked checkout, use `nix build .#shokado --no-link --print-out-paths` to get its prefix.
+Pass that prefix to `./build/formulatool shaders` to regenerate the six renderer shaders.
+
+The vertex entry point reads its storage buffer through a DXIL unordered access view (UAV).
+Match the DXIL validator rule: set shader flag bit 16 when a vertex entry point declares a UAV.
+The same flag maps to feature bit `0x0004` in the `SFI0` container part.
+Fragment and compute entry points do not require this flag. Patch the generator so
+the metadata and container checksums come from the normal emission path.
+
+The Nix `shaders` check runs the same command and compares all six files byte for byte.
+It validates both DXIL files with `dxv` and both SPIR-V files against Vulkan 1.3.

@@ -20,7 +20,7 @@ Kind :: device.Kind
 open_device :: proc(config: Config, allocator: Allocator) -> (Renderer, Error) {
 	driver := config.driver
 	if driver.open == nil || driver.close == nil || driver.submit == nil do return {}, .Unsupported_Backend
-	if config.width > 0xffffffff || config.height > 0xffffffff do return {}, .Invalid_Dimensions
+	if config.width > int(max(u32)) || config.height > int(max(u32)) do return {}, .Invalid_Dimensions
 	list   := memory.new(Commands, allocator) or { return {}, .Out_Of_Memory }
 	handle := driver.open(config.width, config.height, driver.workers, allocator)
 	if handle == nil {
@@ -65,70 +65,124 @@ reset_commands :: proc "contextless" (list: ^Commands, color: [4]f32) {
 	list.failed        = false
 }
 
-// The shader reads a four-word header, fixed records, then tightly packed bytes.
+// The shader reads a header, fixed records, pixel data and any per-axis tables.
 @(private)
 record :: proc(list: ^Commands, kind: Kind, area, bounds: Rect, first: [4]f32, second: [4]f32 = {},
 	bytes: []u8 = nil, width: int = 0, height: int = 0, stride: int = 0, alpha: Alpha = .Premultiplied) -> bool {
 	if list.failed do return false
-	list.failed = true
-	start      := max(4, list.words.count)
-	offset     := list.payload.count
-	size       := width * height if kind == .Image else (len(bytes) + 3) / 4
-	// DXIL addresses the storage buffer in bytes.
-	if start + 24 + offset > 0x3fffffff - size do return false
-	if collections.array_resize(&list.words, start + 24) != .None do return false
-	if size > 0 {
-		if collections.array_resize(&list.payload, offset + size) != .None do return false
-		target := ([^]u8)(&list.payload.data[offset])[:size * 4]
+	WORD_BYTES :: size_of(u32)
+	DXIL_FRAME_WORD_LIMIT :: i128(max(u32)) / WORD_BYTES
+	list.failed    = true
+	start         := max(device.HEADER_WORDS, list.words.count)
+	offset        := list.payload.count
+	pixel_words   := i128(width) * i128(height) if kind == .Image else (i128(len(bytes)) + WORD_BYTES - 1) / WORD_BYTES
+	image_or_mask := kind == .Image || kind == .Mask
+	gpu_sampling  := image_or_mask && list.driver.backend != .Software
+	origin_x, origin_y, extent_x, extent_y: u32
+	table_x, table_y: int
+	if gpu_sampling {
+		origin_x, extent_x, table_x = sampling_axis(bounds.left, bounds.right, area.left, area.right, width)
+		origin_y, extent_y, table_y = sampling_axis(bounds.top, bounds.bottom, area.top, area.bottom, height)
+	}
+
+	payload_words := pixel_words + i128(table_x) + i128(table_y)
+	// DXIL byte offsets are 32-bit. Check the complete frame before allocating.
+	if i128(start) + device.COMMAND_WORDS + i128(offset) + payload_words > DXIL_FRAME_WORD_LIMIT do return false
+	end := start + device.COMMAND_WORDS
+	if collections.array_resize(&list.words, end) != .None do return false
+	if payload_words > 0 {
+		if collections.array_resize(&list.payload, offset + int(payload_words)) != .None do return false
+		target := ([^]u8)(&list.payload.data[offset])[:int(pixel_words) * WORD_BYTES]
 		if kind == .Image {
-			row := width * 4
+			row := width * WORD_BYTES
 
 			for y in 0..<height do _ = copy(target[y * row:][:row], bytes[y * stride:][:row])
 		} else {
 			_ = copy(target[:len(bytes)], bytes)
 		}
+		// Table offsets are relative to the pixels, so submission relocates only PAYLOAD_WORD.
+		if table_x != 0 {
+			origin_x = u32(pixel_words)
+			write_sample_table(list.payload.data[offset + int(origin_x):][:table_x], bounds.left, bounds.right, area.left, width)
+		}
+		if table_y != 0 {
+			origin_y = u32(pixel_words + i128(table_x))
+			write_sample_table(list.payload.data[offset + int(origin_y):][:table_y], bounds.top, bounds.bottom, area.top, height)
+		}
 	}
-	item   := list.words.data[start:start + 24]
+	item   := list.words.data[start:end]
 	item[0] = u32(area.left)
 	item[1] = u32(area.top)
 	item[2] = u32(area.right)
 	item[3] = u32(area.bottom)
-	item[4] = transmute(u32) f32(bounds.left)
-	item[5] = transmute(u32) f32(bounds.top)
-	item[6] = transmute(u32) f32(bounds.right)
-	item[7] = transmute(u32) f32(bounds.bottom)
+	if gpu_sampling {
+		item[device.ORIGIN_WORD]     = origin_x
+		item[device.ORIGIN_WORD + 1] = origin_y
+		item[device.EXTENT_WORD]     = extent_x
+		item[device.EXTENT_WORD + 1] = extent_y
+	} else {
+		item[device.ORIGIN_WORD]     = transmute(u32) f32(bounds.left)
+		item[device.ORIGIN_WORD + 1] = transmute(u32) f32(bounds.top)
+		item[device.EXTENT_WORD]     = transmute(u32) f32(bounds.right)
+		item[device.EXTENT_WORD + 1] = transmute(u32) f32(bounds.bottom)
+	}
 
-	for index in 0..<4 {
-		item[8 + index]  = transmute(u32) first[index]
-		item[12 + index] = transmute(u32) second[index]
+	for channel, index in first {
+		item[device.FIRST_COLOR_WORD + index]  = transmute(u32) channel
+		item[device.SECOND_COLOR_WORD + index] = transmute(u32) second[index]
 	}
 
 	// Tile-local sampling needs exact coordinates even when the image starts far outside the frame.
-	if list.driver.backend == .Software && (kind == .Image || kind == .Mask) {
+	if image_or_mask && !gpu_sampling {
 		coordinates := [4]int {bounds.left, bounds.top, bounds.right, bounds.bottom}
-		base        := 8 if kind == .Image else 12
+		base        := device.FIRST_COLOR_WORD if kind == .Image else device.SECOND_COLOR_WORD
+		words_per_coordinate :: size_of(u64) / WORD_BYTES
+		word_bits :: 32 // Store the low word first, then the upper half of the signed coordinate.
 
-		for index in 0..<(16 - base) / 2 {
+		for index in 0..<(device.KIND_WORD - base) / words_per_coordinate {
 			value := transmute(u64) coordinates[index]
-			item[base + index * 2]     = u32(value)
-			item[base + index * 2 + 1] = u32(value >> 32)
+			item[base + index * words_per_coordinate]     = u32(value)
+			item[base + index * words_per_coordinate + 1] = u32(value >> word_bits)
 		}
 	}
-	item[16]    = u32(kind)
-	item[17]    = u32(offset)
-	item[18]    = u32(width)
-	item[19]    = u32(height)
-	item[20]    = u32(alpha)
+	item[device.KIND_WORD]         = u32(kind)
+	item[device.PAYLOAD_WORD]      = u32(offset)
+	item[device.SOURCE_WIDTH_WORD] = u32(width)
+	item[device.SOURCE_HEIGHT_WORD] = u32(height)
+	item[device.ALPHA_WORD]         = u32(alpha)
 	list.failed = false
 	return true
+}
+
+@(private)
+sampling_axis :: proc "contextless" (origin, limit, first, end, source_size: int) -> (offset, extent: u32, table_words: int) {
+	span := i128(limit) - i128(origin)
+	if span <= i128(max(u32)) {
+		// The unscaled path only adds. Otherwise the last visible pixel has the largest numerator.
+		last := i128(end) - 1 - i128(origin)
+		if span == i128(source_size) || last * i128(source_size) + i128(source_size / 2) <= i128(max(u32)) {
+			return u32(i128(first) - i128(origin)), u32(span), 0
+		}
+	}
+	// Zero extent selects a table, never an empty destination.
+	return 0, 0, end - first
+}
+
+@(private)
+write_sample_table :: proc "contextless" (table: []u32, origin, limit, first, source_size: int) {
+	extent := i128(limit) - i128(origin)
+
+	for index in 0..<len(table) {
+		table[index] = u32(blit_sample(first + index, origin, source_size, extent))
+	}
 }
 
 @(private)
 submit :: proc(renderer: ^Renderer, output: []u8, stride: int) -> bool {
 	list := renderer.commands
 	if list.failed do return false
-	end   := max(4, list.words.count)
-	count := (end - 4) / 24
+	end   := max(device.HEADER_WORDS, list.words.count)
+	count := (end - device.HEADER_WORDS) / device.COMMAND_WORDS
 	if collections.array_resize(&list.words, end + list.payload.count) != .None do return false
 	defer list.words.count = end
 	words   := list.words.data[:list.words.count]
@@ -137,12 +191,12 @@ submit :: proc(renderer: ^Renderer, output: []u8, stride: int) -> bool {
 	words[2] = u32(count)
 	if list.payload.count > 0 do _ = copy(words[end:], list.payload.data[:list.payload.count])
 
-	for index in 0..<count do words[4 + index * 24 + 17] += u32(end)
+	for index in 0..<count do words[device.HEADER_WORDS + index * device.COMMAND_WORDS + device.PAYLOAD_WORD] += u32(end)
 
 	frame := device.Frame {words, count, list.clear}
 	ok    := list.driver.submit(list.handle, frame, output, stride)
 
-	for index in 0..<count do words[4 + index * 24 + 17] -= u32(end)
+	for index in 0..<count do words[device.HEADER_WORDS + index * device.COMMAND_WORDS + device.PAYLOAD_WORD] -= u32(end)
 
 	return ok
 }

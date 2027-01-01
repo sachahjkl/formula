@@ -249,7 +249,24 @@ Compile the existing `quad.bento` entry points to AIR libraries. Load the librar
 Use the GPU of the main display when available. On a headless Mac request the default Metal device.
 This keeps the [required CoreGraphics dependency](https://developer.apple.com/documentation/metal/mtlcreatesystemdefaultdevice()) in command line programs.
 The two stages read the same command buffer at index zero. Blend premultiplied color into a BGRA8 target.
-Test a frame off screen and compare pixels after command completion. A host without a device is an explicit skip unique to the GPU test.
+Read [`MTLDevice.maxBufferLength`](https://developer.apple.com/documentation/metal/mtldevice/maxbufferlength) once when opening the device.
+Keep this byte limit with the renderer. The device property and the command status use the same unsigned Objective-C getter.
+Closing a nil handle has no effect. Submission rejects nil handles, negative command counts and vertex counts above the unsigned 32-bit limit.
+A clear-only pass needs no upload buffer. A draw must have command words.
+Compare the word count with the byte limit divided by the word size. Multiply only after that check, in the unsigned type used by Metal.
+Invalid submissions leave the output intact. Keep the upload buffer until submission returns.
+Test rejected submissions and synthetic byte limits in the Metal module without a GPU.
+
+Only a missing device skips the Metal test (exit 77). Recreate the offscreen target at each size and reject an oversized axis.
+Compare every BGRA channel against immediate software rendering after completion. Keep translucent layers shallow:
+allow two byte levels for intermediate BGRA8 rounding in overlapping draws. Require exact bytes for opaque samples and padding.
+Overwrite borrowed image and mask bytes before submission. Replay the same commands to catch stale payload offsets.
+A short destination must stay untouched. Run the [same scene](../../../tests/data/render_scene/scene.fm) with software tiles
+in the ordinary test suite. Tile output must match immediate software rendering exactly.
+Include the scene source in the development archive. Run the tile, frame and upload tests even on a Mac without a Metal device.
+
+Clipping can leave one visible pixel between distant signed edges. Two distinct right edges can round to the same float
+but select opposite source pixels. Check those colors independently of the software reference, also near signed limits on the vertical axis.
 
 Check cross-builds with independent object readers. On Apple Silicon verify the signature before execution,
 run the hosted programs, link a Formula object with Apple tools and rebuild the compiler.

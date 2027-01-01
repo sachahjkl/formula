@@ -10,7 +10,7 @@
   };
 
   outputs = inputs: let
-    # The compiler targets x86-64 only, and the build host is the same.
+    # The packaged compiler boots on Linux amd64 and can cross-compile for other targets.
     system = "x86_64-linux";
     pkgs = inputs.nixpkgs.legacyPackages.${system};
 
@@ -91,6 +91,37 @@
       };
     });
 
+    # Keep the C shader generator separate from the zero-C Formula bootstrap.
+    shokado = pkgs.stdenv.mkDerivation {
+      pname = "shokado";
+      version = "0.1.1-alpha";
+      src = pkgs.fetchFromGitHub {
+        owner = "shokado";
+        repo = "shokado";
+        tag = "0.1.1-alpha";
+        hash = "sha256-Z3VhJNRnBJWhoJNSCsuA9lV5V/BAaSAjc+MkRMRMrAs=";
+      };
+      patches = [./nix/shokado-dxil-vertex-uavs.patch];
+      # Nix binaries use the Nix glibc and need no portable symbol version pins.
+      makeFlags = ["RELEASE=1" "PIN_GLIBC=true"];
+      buildFlags = ["bin"];
+      enableParallelBuilding = true;
+      installPhase = ''
+        runHook preInstall
+        mkdir -p "$out/bin" "$out/share/shokado"
+        for tool in bto-c skd-link skd-llc skd-dis skd-val; do
+          install -m755 ".build/release/bin/$tool" "$out/bin/"
+        done
+        install -m644 .build/release/std.sbc COPYRIGHT VERSION "$out/share/shokado/"
+        runHook postInstall
+      '';
+    };
+
+    shaderCheckSource = pkgs.lib.fileset.toSource {
+      root = ./.;
+      fileset = pkgs.lib.fileset.unions [./tools/formulatool ./library/render/shaders];
+    };
+
     # The C hooks come with the first source of the compiler (ROADMAP.md).
     preCommitCheck = inputs.git-hooks.lib.${system}.run {
       package = pkgs.prek;
@@ -136,6 +167,7 @@
     packages.${system} = {
       default = formulaPackage;
       formula = formulaPackage;
+      inherit shokado;
     };
 
     apps.${system}.default = {
@@ -146,6 +178,30 @@
 
     checks.${system} = {
       pre-commit = preCommitCheck;
+      shaders =
+        pkgs.runCommand "formula-shaders" {
+          nativeBuildInputs = [formulaPackage pkgs.directx-shader-compiler pkgs.spirv-tools];
+        } ''
+          export HOME="$TMPDIR"
+          export FORMULA_LINUX_INTERPRETER=${linuxInterpreter}
+          export FORMULA_LINUX_LIBRARY_PATH=${linuxLibraryPath}
+          cp -r ${shaderCheckSource} source
+          chmod -R u+w source
+          cd source
+          ln -s ${formulaPackage}/share/formula/src src
+          mkdir build
+          formula --threads "$NIX_BUILD_CORES" build tools/formulatool/build.fm --out build
+          ./build/formulatool shaders ${shokado}
+          for stage in vert frag; do
+            for format in dxil spv metallib; do
+              shader="library/render/shaders/quad.$stage.$format"
+              cmp "${shaderCheckSource}/$shader" "$shader"
+            done
+            dxv "library/render/shaders/quad.$stage.dxil"
+            spirv-val --target-env vulkan1.3 "library/render/shaders/quad.$stage.spv"
+          done
+          touch "$out"
+        '';
       # The copy of the reader of the pins is the reader of the pinned modus,
       # byte for byte.
       pins-reader = pkgs.runCommand "formula-pins-reader" {} ''
