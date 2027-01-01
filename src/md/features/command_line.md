@@ -28,6 +28,13 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
   Report pin changes first. Both checks use the same host target and features.
   `formula impact root module.name` walks reverse edges in breadth-first order. A direct reference wins over a longer path.
   Collect module references from checked bindings. Field indexes and enum values do not identify declarations.
+  Encode union case tags in the pattern tag range, outside the declaration table.
+  Keep the case tag for matching and lowering. Record the selected declaration through the syntax reference index.
+  Like the structured source index, check with one thread when recording references. The loader keeps its requested thread count.
+  The ordinary build does not enable this index. No worker publishes type references from an attempt that can be retried.
+  Record named types in case labels and concrete generic arguments, including identifier and selector nodes.
+  A name and type ID cannot distinguish aliases. Exclude probe, suppressed, and cloned syntax from inspection references.
+  Keep local types outside the declaration graph. A record member can hide a module type with the same name and type.
   Diff compares bindings at unchanged source sites. An edited declaration reports its source change instead of pairing unrelated references.
   Diff reports declared contract changes and evidence for blocking, allocation and active-state requirements.
   With `--errors module.name`, keep both result summaries even if the public signature and the summaries match.
