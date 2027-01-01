@@ -538,6 +538,11 @@ Save the base in the frame because the index can call another procedure or leave
 The seed uses raw integer offsets for array indices. It accepts an enum as an array bound only when its least value is zero.
 The greatest value plus one gives the length, including gaps. Both declaration and body checking use this rule.
 An unresolved bound must fail. Treating it as zero reserves no storage and skips the prefix sum over `[checker.Type_Kind]u32` in the runtime descriptor writer.
+A local constant declaration with type syntax or a reference to a type binds that type in its lexical scope.
+Resolve array bounds in that scope and use the same type for layout queries and typed literals.
+Constant evaluation resolves the type in a cast or compound literal in the same scope as body checking.
+Do not allocate or initialize a local value for a type alias. A type has no address to copy.
+Reject a parenthesized type expression without a conversion operand. Preserve parenthesized names, values and conversions.
 Constant `len` reads the element count of a named module-level constant array in the current or an imported module.
 At run time, require one value: a fixed array (including a local), pointer to a fixed array, slice or string.
 Reject type expressions in both `len` and `panic`. A type name has no storage for the emitter to read.
