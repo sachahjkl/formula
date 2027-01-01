@@ -211,3 +211,20 @@ cc -std=c17 -Wall -Wextra -Werror -no-pie \
   build/vararg-wide.o tests/darwin/vararg_wide_witness.c -o build/vararg-wide
 ./build/vararg-wide
 ```
+
+## Check C vector arguments and results
+
+The witness uses Clang vectors with the same lane widths and memory layout as their Formula types.
+Darwin passes a standalone 2- or 4-byte vector in a general register or a 4-byte stack slot.
+It returns that vector in the SIMD bank. A struct with these vectors as fields follows the ordinary aggregate rules.
+
+On Apple Silicon, link the Formula object with the C witness and run it:
+
+```sh
+./build/formula --threads 2 build tests/darwin/short_vectors.fm --target darwin-arm64 --emit obj -o build/short-vectors.o
+xcrun clang -arch arm64 -mmacosx-version-min=13.0 -std=c17 -Wall -Wextra -Werror \
+  build/short-vectors.o tests/darwin/short_vectors_witness.c -o build/short-vectors
+./build/short-vectors
+```
+
+The witness checks calls in both directions. It reads every returned lane and checks scalar arguments after vectors.

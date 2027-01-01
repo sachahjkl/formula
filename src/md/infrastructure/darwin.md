@@ -46,10 +46,20 @@ Save the live operands before the call. The frame record already owns LR.
 Use one layout for both ends of a call. An address in the IR can represent an aggregate passed in registers.
 Materialize its exact bytes. An indirect result uses x8, including the tuple of multiple Formula results.
 The AAPCS64 rules for homogeneous aggregates apply to the Darwin selector and the Linux verifier.
-A homogeneous aggregate can contain up to four floats or short vectors of the same kind and size.
+A homogeneous aggregate can contain up to four floats or 8- or 16-byte vectors of the same kind and size.
 Classify the full aggregate before applying the two-register size limit for integer results.
+Clang rejects HFA and HVA classification if an array field has a zero-length dimension.
+The rule applies on Darwin and Linux arm64. It applies inside each nonempty nested record or union.
+When all array dimensions are positive, ignore an empty element record, even if it contains a zero-length array.
+An aggregate with no storage of its own takes no argument or result slot.
+
 Follow [Apple's arm64 ABI](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms)
 for narrow integer extension, homogeneous aggregates, stack packing and unnamed C arguments.
+Darwin passes a standalone 2- or 4-byte vector in one general register, or in one 4-byte stack slot aligned to 4 bytes.
+Only the low bytes of that argument carry the vector. A struct with those fields follows the ordinary aggregate rules.
+Darwin returns a standalone 2- or 4-byte vector in the low 8 bytes of v0, with its lanes spread evenly across those bytes.
+For example, four byte lanes occupy register bytes 0, 2, 4 and 6. Pack those lanes before storing the result.
+Keep the memory transfers at the vector's declared size. Neither the stack slot nor the widened lanes enlarge the object.
 An unnamed 128-bit integer occupies 16 bytes at a 16-byte stack boundary, even after an eight-byte slot. Use the same stack cursor for named and unnamed arguments.
 Objective-C sends use the exact fixed prototype of the method. A variadic declaration changes the argument locations.
 
