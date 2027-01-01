@@ -121,11 +121,14 @@ Codegen :: struct {
 	machine:       ^Machine, // the machine of the program: the baseline under `--no-simd`
 	code:   arch.Byte_Buffer,
 	rodata: arch.Byte_Buffer,
-	rodata_strings:        []Rodata_String,
-	rodata_string_count:   u32,
-	loaded_file_offsets:   []u32, // data offsets plus one, indexed by loaded file
-	loaded_file_alignment: u32,
-	loaded_file_size:      u32,
+	rodata_alignment:       u32,
+	static_alignment_limit: int, // zero when the image writer has no configured limit
+	static_slot_alignment:  u32,
+	rodata_strings:         []Rodata_String,
+	rodata_string_count:    u32,
+	loaded_file_offsets:    []u32, // data offsets plus one, indexed by loaded file
+	loaded_file_alignment:  u32,
+	loaded_file_size:       u32,
 	data_size: u32,
 	tbss_size: u32,
 	thread_local_block: bool, // the thread-local globals live in a block of each thread (src/md/features/thread_local.md)
@@ -399,8 +402,21 @@ buffer_align :: proc(buffer: ^arch.Byte_Buffer, alignment: u32, payload: u64, fi
 	return true
 }
 
+@(private = "file")
+rodata_reserve_aligned :: proc(cg: ^Codegen, alignment: u32, size: u64) -> bool {
+	if cg.failed do return false
+	cg.rodata_alignment = max(cg.rodata_alignment, alignment)
+	if cg.static_alignment_limit != 0 && int(alignment) > cg.static_alignment_limit {
+		cg.failed = true
+		return false
+	}
+	return buffer_align(&cg.rodata, alignment, size)
+}
+
 rodata_alloc_zero :: proc(cg: ^Codegen, size: u64, alignment: u32) -> u32 {
-	if !buffer_align(&cg.rodata, alignment, size) do return 0
+	// Mach-O address targets must be inside a section, including zero-sized values.
+	size := max(size, 1) if cg.static_alignment_limit != 0 else size
+	if !rodata_reserve_aligned(cg, alignment, size) do return 0
 	start := cg.rodata.length
 	cg.rodata.length += u32(size)
 	if size != 0 do memory.bytes_zero(cg.rodata.data[start:cg.rodata.length])
@@ -482,15 +498,20 @@ rodata_ensure_constant_object :: proc(cg: ^Codegen, obj_id: u32) -> u32 {
 			constant_layout_error(cg)
 			return 0
 		}
-		if obj.string_storage && obj.reloc_count == 0 {
+		if obj.string_storage && obj.reloc_count == 0 && obj.align <= 1 {
 			offset := rodata_add_string(cg, transmute(string) checker.constant_object_text_bytes(obj))
 			cg.constant_object_ro_off[id] = offset
 			return offset
 		}
-		if !buffer_align(&cg.rodata, obj.align, u64(len(obj.bytes))) do return 0
-
-		off := cg.rodata.length
-		arch.buffer_append_bytes(&cg.rodata, obj.bytes)
+		off: u32
+		if len(obj.bytes) == 0 {
+			off = rodata_alloc_zero(cg, 0, obj.align)
+		} else {
+			if !rodata_reserve_aligned(cg, obj.align, u64(len(obj.bytes))) do return 0
+			off = cg.rodata.length
+			arch.buffer_append_bytes(&cg.rodata, obj.bytes)
+		}
+		if codegen_buffers_failed(cg) do return 0
 		cg.constant_object_ro_off[id] = off
 		if obj.reloc_count > 0 {
 			if q_tail^ >= len(queue^) {
@@ -631,16 +652,6 @@ rodata_write_comptime_value_at :: proc(cg: ^Codegen, tid: checker.Type_Id, cv: c
 	write_comptime_value_into(cg, nil, nil, tid, cv, base_off)
 }
 
-// Serializes a compile-time `Comptime_Value` into `cg.rodata` matching the x86-64 ABI layout of `tid`.
-rodata_emit_comptime_value :: proc(cg: ^Codegen, tid: checker.Type_Id, cv: checker.Comptime_Value) {
-	p        := cg.program
-	ctid     := checker.type_default_concrete(p, tid)
-	t        := p.types[checker.type_unwrap_distinct(p, ctid)]
-	base_off := rodata_alloc_zero(cg, u64(t.size), 1)
-	if cg.rodata.overflowed do return
-	rodata_write_comptime_value_at(cg, ctid, cv, base_off)
-}
-
 add_rodata_op :: proc(cg: ^Codegen, op: Rodata_Op) -> u32 {
 	if cg.failed do return 0
 	if #unlikely(int(cg.rodata_op_count) >= len(cg.rodata_ops)) {
@@ -674,10 +685,10 @@ rodata_emit_comptime_value_aligned :: proc(cg: ^Codegen, tid: checker.Type_Id, c
 		value^ = cv
 		return add_rodata_op(cg, Rodata_Op {kind = .Comptime_Value, index = {type_id = ctid}, payload = {.value}})
 	}
-	t := p.types[checker.type_unwrap_distinct(p, ctid)]
-	if !buffer_align(&cg.rodata, t.align, u64(t.size)) do return 0
-	ro_off := cg.rodata.length
-	rodata_emit_comptime_value(cg, ctid, cv)
+	t      := p.types[checker.type_unwrap_distinct(p, ctid)]
+	ro_off := rodata_alloc_zero(cg, u64(t.size), t.align)
+	if codegen_buffers_failed(cg) do return 0
+	rodata_write_comptime_value_at(cg, ctid, cv, ro_off)
 	return ro_off
 }
 
@@ -687,7 +698,7 @@ rodata_emit_enum_table :: proc(cg: ^Codegen, enum_tid: checker.Type_Id) -> u32 {
 	}
 	p  := cg.program
 	et := p.types[enum_tid]
-	if !buffer_align(&cg.rodata, 8, 8 * u64(et.field_count)) do return 0
+	if !rodata_reserve_aligned(cg, align_of(u64), size_of(u64) * u64(et.field_count)) do return 0
 	ro_off := cg.rodata.length
 
 	for ei := et.first_field; ei < et.first_field + et.field_count; ei += 1 {
@@ -712,7 +723,7 @@ rodata_add_jump_tables :: proc(cg: ^Codegen, entries: string, symbol: u32, absol
 	}
 	if cg.defer_rodata do return add_rodata_op(cg, Rodata_Op { kind = .Jump_Pointers if absolute else .Jump_Tables, index = { procedure = symbol }, payload = { text = entries } })
 	if !reserve_patches(cg, u32(len(entries)) / width) do return 0
-	if !buffer_align(&cg.rodata, width, u64(len(entries))) do return 0
+	if !rodata_reserve_aligned(cg, width, u64(len(entries))) do return 0
 
 	start := cg.rodata.length
 	arch.buffer_append_bytes(&cg.rodata, transmute([]u8) entries)
@@ -815,7 +826,7 @@ static_emit_text_pointer :: proc(cg: ^Codegen, relocs: ^Data_Reloc_List, base_of
 }
 
 rodata_append_aligned_bytes :: proc(cg: ^Codegen, bytes: []u8, align: u32) -> u32 {
-	if !buffer_align(&cg.rodata, align, u64(len(bytes)) + 1) do return 0
+	if !rodata_reserve_aligned(cg, align, u64(len(bytes)) + 1) do return 0
 
 	offset := cg.rodata.length
 	arch.buffer_append_bytes(&cg.rodata, bytes)
@@ -835,16 +846,15 @@ loaded_file_data_offset :: proc(cg: ^Codegen, identifier: u32) -> u32 {
 	}
 	entry := &cg.loaded_file_offsets[identifier - 1]
 	if entry^ != 0 do return entry^ - 1
-	if cg.loaded_file_alignment == 0 {
-		cg.loaded_file_alignment = checker.program_loaded_file_alignment(cg.program)
-	}
-	offset := memory.align_forward(int(cg.loaded_file_size), int(cg.loaded_file_alignment))
-	end    := offset + len(cg.program.loaded_files[identifier - 1].bytes) + 1
+	resource := &cg.program.loaded_files[identifier - 1]
+	offset   := memory.align_forward(int(cg.loaded_file_size), int(resource.alignment))
+	end      := offset + len(resource.bytes) + 1
 	if end >= int(CODEGEN_INVALID_U32) {
 		cg.failed = true
 		return 0
 	}
-	cg.loaded_file_size = u32(end)
+	cg.loaded_file_size      = u32(end)
+	cg.loaded_file_alignment = max(cg.loaded_file_alignment, resource.alignment)
 	entry^ = u32(offset) + 1
 	return u32(offset)
 }
@@ -990,7 +1000,9 @@ rodata_check_place :: proc(cg: ^Codegen, file_index: checker.File_Id, line: u32,
 	}
 	name_ro := cg.check_place_name_plus_one - 1
 
-	if !buffer_align(&cg.rodata, 4, size_of([6]u32le)) do return 0
+	// Each check stores two relative strings, a line and a column. Each string uses an offset and a length.
+	Record :: [6]u32le
+	if !rodata_reserve_aligned(cg, align_of(Record), size_of(Record)) do return 0
 
 	offset        := cg.rodata.length
 	file_distance := i64(file_ro) - i64(offset)
@@ -1004,7 +1016,7 @@ rodata_check_place :: proc(cg: ^Codegen, file_index: checker.File_Id, line: u32,
 		}
 	}
 
-	record := [6]u32le {
+	record := Record {
 		u32le(u32(file_distance)),
 		u32le(len(p.files[file_index].output_path)),
 		u32le(line),
@@ -1012,7 +1024,7 @@ rodata_check_place :: proc(cg: ^Codegen, file_index: checker.File_Id, line: u32,
 		u32le(u32(name_distance)),
 		u32le(len(name)),
 	}
-	arch.buffer_append_bytes(&cg.rodata, ([^]u8)(&record)[:len(record) * size_of(u32le)])
+	arch.buffer_append_bytes(&cg.rodata, ([^]u8)(&record)[:size_of(Record)])
 	cg.rodata_check_places[slot] = Rodata_Check_Place {.file_index, .line, .column, .symbol, offset_plus_one = offset + 1}
 	cg.rodata_check_place_count += 1
 	return offset
@@ -1142,6 +1154,10 @@ displacement_refused :: proc(program: ^checker.Program, reference: string, displ
 
 @(cold)
 codegen_buffers_refused :: proc(cg: ^Codegen) {
+	if cg.static_alignment_limit != 0 && int(cg.rodata_alignment) > cg.static_alignment_limit {
+		_ = static_alignment_fits(cg, "constant data", int(cg.rodata_alignment))
+		return
+	}
 	if cg.code.displacement_error != 0 {
 		_ = displacement_refused(cg.program, "a branch", cg.code.displacement_error)
 		return
@@ -1157,6 +1173,13 @@ codegen_buffers_refused :: proc(cg: ^Codegen) {
 	what := " bytes of code" if cg.code.overflowed || cg.failed else " bytes of read-only data"
 	size := cg.code.length if cg.code.overflowed || cg.failed else cg.rodata.length
 	checker.codegen_error_message(cg.program, checker.message_one("the arena of the code generator cannot grow past ", checker.subject_value(i64(size)), what), "E7006")
+}
+
+static_alignment_fits :: proc(cg: ^Codegen, part: string, alignment: int) -> bool {
+	limit := cg.static_alignment_limit
+	if limit == 0 || alignment <= limit do return true
+	checker.codegen_error_message(cg.program, checker.message_three("the alignment of ", checker.subject_name(part), " is ", checker.subject_value(i64(alignment)), " bytes, but Darwin arm64 guarantees at most ", checker.subject_value(i64(limit)), " bytes"), "E7104")
+	return false
 }
 
 // A constant table can hold the only reference to a type descriptor.

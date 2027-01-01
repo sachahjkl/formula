@@ -9,6 +9,8 @@ This file says what the compiler gives, what the build program writes, and how a
 A native workspace and a direct build can use the same writers because they supply the same `image.Image` from `std:binary/image`.
 It records bytes, rebases, references, procedures, globals, exports and line information.
 Keep target and library selection in the compiler. Keep native file layout in `std:binary`.
+The image gives the required base alignments of the constants and writable data in bytes.
+An offset inside either region is relative to that region. A writer must preserve its alignment when it places or merges regions.
 
 An imported variable denotes storage owned by another image. A local zero-filled copy silently changes both its value and its address.
 For example, passing a local zero to CoreText in place of `kCTFontURLAttribute` loses the file URL of a font.
@@ -71,6 +73,7 @@ On Linux amd64, `commands.emit_linux_executable` selects `elf.executable_file` f
 For system imports, `commands.link_linux_executable` resolves the libraries and calls `elf.dynamic_executable_file`.
 Windows uses `pe.windows_file`. Relocatable objects use `elf.object_file` or `pe.object_file`.
 Modus modules use `std:binary/modus`.
+The Mach-O writer consumes both alignment requirements. ELF, PE/COFF and Modus still use their own section placement rules.
 
 The Linux amd64 ELF object writer keeps the image constants in one section.
 If a constant holds an absolute address, emit `.data.rel.ro` and `.rela.data.rel.ro`.

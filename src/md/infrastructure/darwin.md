@@ -92,6 +92,22 @@ Both instructions must use the same general register. Reject a malformed pair be
 The writer accounts for the final position of each section.
 This keeps the architecture's pages of 4 KiB separate from Darwin's segment alignment of 16 KiB.
 
+The compiler records the required alignment of each data region separately from its flat image offset.
+Mach-O merges the regions in `__data`. Align the section to the largest requirement of its contents.
+Align the writable region within that section, and use its final offset for every address and relocation.
+An empty region adds no alignment or padding. An addressable zero-sized value still needs a location inside its region.
+Limit static alignment to the 16 KiB guaranteed by the arm64 image slide.
+Apply the same limit to objects: a link-time address alone does not guarantee a run-time address.
+Reject a larger request before reserving storage. Check the file layout after adding padding and before allocating the file.
+Startup can leave a pointer to a temporary in a global. Preserve the alignment of the static slot that holds the temporary.
+Align the startup block within writable data and include its alignment in the image.
+
+In an object, the segment file range starts at the text. Align this start to the largest section alignment
+of its file-backed sections. Use the same offset from that start and from virtual address zero for each section.
+This keeps padding inside the segment the same in both ranges. Zero-filled thread storage extends only the virtual range.
+Exercise both the direct writer and the writer called from a build program on Apple Silicon.
+Compare their bytes before executing the result. Check the same globals in a standalone program and through a Clang caller.
+
 `std:binary/macho` produces a relocatable object for the system linker and a position-independent executable for dyld.
 The object is an independent interoperability check. Linking it with Apple tools is optional for normal builds.
 The [pointer fixture](../../../tests/data/import_pointer/library.fm) has no entry procedure or code reference to the C storage.

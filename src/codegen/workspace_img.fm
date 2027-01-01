@@ -4,6 +4,7 @@
 
 #import "std:binary/image"
 #import "std:binary/elf"
+#import "std:binary/macho"
 #import "std:binary/pe"
 #import "std:memory"
 #import "std:os"
@@ -30,10 +31,11 @@ static_initializer_requires_entry :: proc(program: ^checker.Program, symbol, ini
 }
 
 @(private = "file")
-reserve_default_context :: proc(cg: ^backend.Codegen, alignment: int) -> bool {
-	record := &cg.program.types[cg.program.context_type]
-	size   := memory.align_forward(int(record.size), 8)
-	if !image_allocate_slot(cg.program, "default context slot", &cg.data_size, size, alignment, &cg.ctx_def_data_off) do return false
+reserve_default_context :: proc(cg: ^backend.Codegen, data_alignment: ^int) -> bool {
+	record    := &cg.program.types[cg.program.context_type]
+	alignment := max(int(record.align), size_of(u64))
+	size      := memory.align_forward(int(record.size), size_of(u64))
+	if !image_allocate_static_slot(cg, "default context slot", size, alignment, data_alignment, &cg.ctx_def_data_off) do return false
 	cg.has_ctx_runtime = true
 	return true
 }
@@ -84,10 +86,8 @@ prepare_static_globals :: proc(cg: ^backend.Codegen, reachable: []bool, skip_tls
 			if !backend.codegen_allocated(program, allocated, int(constants.constant_object_count) * size_of(u32), " bytes to the static storage offsets") do return nil, false
 			cg.constant_object_data_offsets = offsets
 		}
-		alignment      := int(storage.align)
-		data_alignment^ = max(data_alignment^, alignment)
 		offset: u32
-		if !image_allocate_slot(program, "static initializer backing", &cg.data_size, max(len(storage.bytes), 1), alignment, &offset) do return nil, false
+		if !image_allocate_static_slot(cg, "static initializer backing", max(len(storage.bytes), 1), int(storage.align), data_alignment, &offset) do return nil, false
 		cg.constant_object_data_offsets[object] = offset + 1
 	}
 
@@ -182,7 +182,7 @@ ws_global_is_zero_init :: proc(program: ^checker.Program, sid: u32, entry_initia
 IMAGE_PAGE_SIZE :: 0x1000
 
 image_size_fits :: proc(program: ^checker.Program, part: string, size: int) -> bool {
-	if size <= int(0xFFFF_FFFF) do return true
+	if size >= 0 && size <= int(max(u32)) do return true
 	checker.codegen_error_message(program, checker.message_two("the size of ", checker.subject_name(part), " is ", checker.subject_value(i64(size)), " bytes and does not fit in the native image's 32-bit layout"), "E7094")
 	return false
 }
@@ -194,6 +194,16 @@ image_allocate_slot :: proc(program: ^checker.Program, part: string, extent: ^u3
 	offset^ = u32(start)
 	extent^ = u32(end)
 	return true
+}
+
+@(private = "file")
+image_allocate_static_slot :: proc(cg: ^backend.Codegen, part: string, size, alignment: int, data_alignment: ^int, offset: ^u32) -> bool {
+	alignment := max(alignment, 1)
+	if !backend.static_alignment_fits(cg, part, alignment) do return false
+	data_alignment^ = max(data_alignment^, alignment)
+	// Mach-O address targets must be inside a section, including zero-sized globals.
+	size := max(size, 1) if cg.static_alignment_limit != 0 else size
+	return image_allocate_slot(cg.program, part, &cg.data_size, size, alignment, offset)
 }
 
 image_displacement_fits :: proc(program: ^checker.Program, reference: string, displacement: i64) -> bool {
@@ -212,6 +222,8 @@ image_file_offset :: proc(cg: ^backend.Codegen, file, offset: u32) -> (u32, bool
 		image_patch_error(cg.program, offset)
 		return 0, false
 	}
+	resource := &cg.program.loaded_files[file - 1]
+	if !backend.static_alignment_fits(cg, resource.path, int(resource.alignment)) do return 0, false
 	base := backend.loaded_file_data_offset(cg, file)
 	if !backend.codegen_buffers_kept(cg) do return 0, false
 	if offset > max(u32) - base {
@@ -325,14 +337,16 @@ image_record :: proc(arena: ^memory.Arena, program: ^checker.Program, output: ch
 	record = image.Image {
 		bytes   = output.image,
 		rebases = output.rebases,
-		code_references = output.code_references,
-		code_size       = int(output.code_size),
-		rodata_start    = int(output.rodata_start),
-		rodata_size     = int(output.rodata_size),
-		data_start      = int(output.data_start),
-		data_size       = int(output.data_size),
-		context_place   = int(output.context_place),
-		startup         = int(output.startup_place),
+		code_references  = output.code_references,
+		code_size        = int(output.code_size),
+		rodata_start     = int(output.rodata_start),
+		rodata_size      = int(output.rodata_size),
+		data_start       = int(output.data_start),
+		data_size        = int(output.data_size),
+		rodata_alignment = output.rodata_alignment,
+		data_alignment   = output.data_alignment,
+		context_place    = int(output.context_place),
+		startup = int(output.startup_place),
 		.procedures,
 		.foreign,
 		os_minimum   = checker.program_os_minimum(program),
@@ -433,7 +447,8 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		.release,
 		.no_simd,
 		machine = program.machine,
-		rodata  = ro_buf,
+		static_alignment_limit = macho.STATIC_ALIGNMENT_LIMIT if ws_target == .Darwin else 0,
+		rodata = ro_buf,
 		.patches,
 		reachable = reachable_slice,
 	}
@@ -497,15 +512,17 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	// A Modus export uses the writable default record directly. It has no startup procedure.
 	ctx_ro_off := cg.rodata.length
 	if purpose != .Module {
-		ctx_ro_size := u32(64)
+		// Reserve the initial zero context even when the program declares no context fields.
+		MINIMUM_CONTEXT_BYTES :: u32(64)
+		ctx_ro_size       := MINIMUM_CONTEXT_BYTES
+		context_alignment := u32(1)
 		if program.context_type != checker.TYPE_INVALID {
-			csz := program.types[program.context_type].size
-			if csz > ctx_ro_size do ctx_ro_size = csz
+			record     := &program.types[program.context_type]
+			ctx_ro_size = max(ctx_ro_size, record.size)
+			context_alignment = record.align
 		}
-
-		for _ in u32(0)..<ctx_ro_size {
-			arch.emit_u8(&cg.rodata, 0)
-		}
+		ctx_ro_off = backend.rodata_alloc_zero(&cg, u64(ctx_ro_size), context_alignment)
+		if !backend.codegen_buffers_kept(&cg) do return fail
 	}
 
 	// Two-pass writable global layout: initialized globals first, zero-initialized globals at `.data` tail (`.bss`).
@@ -513,16 +530,16 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	static_import_addresses   := !entry_initializes_globals && (purpose == .Object || purpose == .Workspace) &&
 	((cg.machine.architecture == .amd64 && (program.target_os == "Linux" || program.target_os == "Windows")) ||
 		(cg.machine.architecture == .arm64 && program.target_os == "Darwin"))
-	data_alignment := 16 // The startup slots need at least this alignment.
+	// Startup can store a full vector in a static slot before any globals are initialized.
+	STARTUP_ALIGNMENT :: 16
+	data_alignment := STARTUP_ALIGNMENT
 
 	for sid in u32(1)..<u32(symbol_count) {
 		if !reachable_slice[sid] do continue
 		s := &program.symbols[sid]
 		if s.kind == .Global && !s.is_foreign && !s.is_polymorphic && !(thread_local_block && s.is_thread_local) && !ws_global_is_zero_init(program, sid, entry_initializes_globals) {
-			t         := program.types[s.type_id]
-			alignment := max(int(t.align), 1)
-			data_alignment = max(data_alignment, alignment)
-			if !image_allocate_slot(program, "initialized data", &cg.data_size, int(t.size), alignment, &s.global_offset) do return fail
+			t := program.types[s.type_id]
+			if !image_allocate_static_slot(&cg, s.name, int(t.size), int(t.align), &data_alignment, &s.global_offset) do return fail
 		} else if s.kind == .Const && s.const_is_array {
 			backend.reserve_constant_array_rodata(&cg, sid)
 		}
@@ -541,9 +558,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 			allocated: bool
 			context_values, allocated = memory.arena_allocate_slice(arena, checker.Comptime_Value, count)
 			if !backend.codegen_allocated(program, allocated, count * size_of(checker.Comptime_Value), " bytes to the context defaults") do return fail
-			alignment     := max(int(program.types[program.context_type].align), 8)
-			data_alignment = max(data_alignment, alignment)
-			if !reserve_default_context(&cg, alignment) do return fail
+			if !reserve_default_context(&cg, &data_alignment) do return fail
 			break
 		}
 	}
@@ -558,10 +573,8 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		if !reachable_slice[sid] do continue
 		s := &program.symbols[sid]
 		if s.kind == .Global && !s.is_foreign && !s.is_polymorphic && !(thread_local_block && s.is_thread_local) && ws_global_is_zero_init(program, sid, entry_initializes_globals) {
-			t         := program.types[s.type_id]
-			alignment := max(int(t.align), 1)
-			data_alignment = max(data_alignment, alignment)
-			if !image_allocate_slot(program, "zero-initialized data", &cg.data_size, int(t.size), alignment, &s.global_offset) do return fail
+			t := program.types[s.type_id]
+			if !image_allocate_static_slot(&cg, s.name, int(t.size), int(t.align), &data_alignment, &s.global_offset) do return fail
 		}
 	}
 
@@ -646,7 +659,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 				}
 			}
 		}
-		if needs_context && !reserve_default_context(&cg, 8) do return fail
+		if needs_context && !reserve_default_context(&cg, &data_alignment) do return fail
 	}
 
 	for sid in u32(1)..<u32(symbol_count) {
@@ -743,8 +756,9 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 
 	for sid in proc_syms[:proc_count] do emitted_procedures[sid] = true
 
-	data_prefix := memory.align_forward(int(cg.loaded_file_size), data_alignment)
-	data_extent := data_prefix + int(cg.data_size)
+	data_alignment = max(data_alignment, int(cg.static_slot_alignment))
+	data_prefix   := memory.align_forward(int(cg.loaded_file_size), data_alignment)
+	data_extent   := data_prefix + int(cg.data_size)
 	if !image_size_fits(program, "writable data with loaded files", data_extent) do return fail
 	global_data_offset := u32(data_prefix)
 	cg.data_size        = u32(data_extent)
@@ -1046,7 +1060,9 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		reachable     = reachable_slice,
 		proc_syms     = proc_syms[:proc_count],
 		.foreign_syms,
-		data_size = cg.data_size,
+		data_size        = cg.data_size,
+		rodata_alignment = int(cg.rodata_alignment),
+		data_alignment   = max(data_alignment, int(cg.loaded_file_alignment)),
 		.entry_place,
 		context_default_place      = i64(data_start + cg.ctx_def_data_off) if cg.has_ctx_runtime else -1,
 		initialize_arguments_place = i64(program.symbols[initialize_arguments_sym].code_offset) if initialize_arguments_sym != 0 else -1,
