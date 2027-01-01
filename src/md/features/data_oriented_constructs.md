@@ -157,6 +157,12 @@ inspect_struct :: proc(ctx: ^ui.Context, v: ^$T) -> (changed: bool) {
 
 The offset belongs to its storage address. To copy an individual relative value, resolve the source offset before computing the offset at the destination. A byte copy of a complete relocatable region preserves offsets within that region.
 
+Passing a record by value can move its bytes, even if the IR forwards a read-only parameter.
+The native ABI can move the argument through registers or another stack slot. The interpreter can reuse its storage.
+Only links that move with their targets retain their meaning in the copy. A link outside the record needs a stable base.
+Pass the record by address in that case. Do not promise the same address for a by-value parameter.
+Rebasing every field to preserve the original target breaks links within a copied record and requires an active member for each raw union.
+
 An indirect result can construct an offset to a live object outside the result. Keep its final address through calls and closure adapters.
 Copying the bytes changes the target. Re-encoding after the call can be too late: the target can be out of range from a temporary.
 Record relative storage during layout, including nested fields and result tuples. Follow only values stored in the result.

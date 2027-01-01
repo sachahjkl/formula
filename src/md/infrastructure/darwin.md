@@ -397,6 +397,8 @@ Calls in both directions check short vectors, nested records, wide vector alignm
 The stack bank witness leaves one register free in each bank. A pair that cannot fit goes to the stack and closes its bank.
 Check the values that follow aligned and packed records, an HFA and an HVA. These values expose padding errors in the mixed stack layout.
 Pass the same aligned record twice after the general registers fill. Check that the caller provides two aligned, independent copies.
+Run the relative pointer, slice and nil tests on Apple Silicon. An argument can change storage when it crosses a register or stack boundary.
+Check internal links after a record copy, external links through a borrowed record and the final address of a packed Formula result.
 Use independent callers to check the static data and local stack addresses. Run the standalone static data program too.
 Build and run the Metal pixel test and the CoreGraphics example in both modes.
 A skip needs independent confirmation that the host has no device. A release needs a successful pixel check.

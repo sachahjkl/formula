@@ -77,6 +77,8 @@ The calling convention alone cannot make a Formula result independent of its add
 A result with [relative storage](data_oriented_constructs.md) needs its final destination even with C registers.
 An opaque procedure value can refer to a Formula body. Its type must give the same rule as a direct call.
 Use integer fields for a native C record that transports raw offsets. A `#rel` field asks the producer to encode a Formula address in place.
+A C compiler can assume an aligned result address and select aligned stores. A packed Formula field need not satisfy that assumption.
+Matching the size and offsets of the two records does not make an integer field interchangeable with a relative pointer at this boundary.
 
 An unnamed C argument of type `i128` or `u128` keeps both words. The IR marks its argument slot so the selector can distinguish its address from an ordinary pointer argument. The slot holds a separate 16-byte copy, aligned to 16 bytes.
 The marked slot belongs to a single call argument and stays in memory. When inlining clones the slot and the call, it copies the slot flags with its size and alignment.

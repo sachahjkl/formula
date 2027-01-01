@@ -66,6 +66,9 @@ Use the development archive for the remaining commands that refer to `tests/`.
 ./formula run examples/config/src main examples/config/services.variables network.tls.provider
 ./formula test tests/stdlib_encoding_config.fm --cache never
 ./formula test tests/config_example.fm --cache never
+./formula test tests/relative_pointers.fm --cache never
+./formula test tests/relative_call_arguments.fm --cache never
+./formula test tests/relative_nil.fm --cache never
 ./formula test tests/darwin/process.fm --cache never
 ./formula test tests/darwin/process_streams_darwin.fm --cache never
 ./formula test tests/darwin/process_info_darwin.fm --cache never
