@@ -124,6 +124,19 @@ The checked program owns the diagnostics and the original constant objects. Neit
 
 An object without `main` uses each concrete procedure and global of the root module as a reachability root. A top-level `#run` does not change those roots or suppress the object writer.
 
+An explicit `@(export)` promises a global definition to the object linker.
+If an emitted import takes that name, the compiler reports E7105 at the export declaration and does not write the object.
+The object writer can return the index of the first displaced procedure from its symbol table after filtering and transforming imports.
+ELF and COFF reserve imports in a separate table. Mach-O keeps imports and definitions in one table.
+Only the Mach-O writer interprets the range of import indices in that table.
+COFF emits `ExitProcess` for hosted startup and `_tls_index` when the object has thread-local storage.
+Mach-O emits `_tlv_bootstrap` for thread-local storage. ELF has no synthetic object imports.
+Startup definitions and names reserved for the runtime do not count as imports unless the writer emits them as undefined symbols.
+`image_is_library` permits implicit exports only when the image has no entry or explicit export.
+`procedure_is_global` uses that decision, and `image_record` excludes imports and the hosted entry from the export flags.
+The compiler can therefore test only the reported procedure for `@(export)`: explicit and implicit exports never coexist in its image.
+The optional result does not change symbol precedence or the bytes a writer returns to a direct caller.
+
 Select the startup procedure once per native image. Layout, lowering and the merge of worker data must use the same symbol. An object without `main` is a library. Calling a procedure named `entry` in that library must not reset its globals or static locals. A build program can use a parameterless `entry` in a workspace without `main`. A Modus module has no startup procedure.
 
 Without a startup procedure, fold checked initializers to values and constant objects without resolving names or executing code again. Materialize slice backing in the initialized part of writable data. Use the same relocation records for initializer values and constant objects. Reject an initializer that needs execution. Substituting zero changes the first read.

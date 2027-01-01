@@ -516,6 +516,9 @@ Decided on 2026-12-10, before landing 5, from the code of both paths.
 - **A procedure is a global symbol when the image marks it exported**: `formula build` marks each `@(export)`, and in a library object with no `@(export)` each public procedure of the root module, as `elf_obj.fm` did.
   ELF and COFF give reserved names and foreign symbols priority. The first eligible definition owns the remaining names.
   Test and claim each name in one hash probe sequence. Library objects can have one exported name per procedure.
+  ELF, COFF and Mach-O can return the first procedure that loses its global name to an import, in image order.
+  The compiler rejects this result for an explicit export. Its image has implicit exports only when it has no explicit exports or entry.
+  The writers keep the object bytes and their symbol precedence for direct callers.
 - `compile_to_elf_object` and `compile_to_coff_object` take the image and call the writer of their format (`outputs.fm`); `elf_obj.fm` and `coff_obj.fm` go.
 ### The order of the landings
 
