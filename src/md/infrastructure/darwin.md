@@ -95,6 +95,9 @@ Assign dyld library ordinals in first-use order after libSystem.
 An external name identifies one kind of import in both files. A procedure and a referenced variable cannot share a name.
 Check the implicit thread resolver as a procedure even when only thread descriptors refer to it.
 Skip unreferenced variables. Aliases of the same kind and provider share an import slot.
+The first exported procedure owns a name only if neither an import nor the hosted entry already owns it.
+Local procedures do not claim names. Write their symbols without a name lookup, even when an export shares the name.
+A foreign procedure's import remains in the undefined symbol group.
 
 Use `image.Image` for both files. The hosted entry at `entry` has the C signature of `_main`.
 The compiler supplies this entry. It preserves the incoming arguments, installs the context, initializes `os.args` when needed,
