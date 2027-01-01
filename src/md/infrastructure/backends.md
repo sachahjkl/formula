@@ -616,6 +616,8 @@ Decided on 2026-12-11 (night mode).
   Keep declarations without bodies in the reach test, including direct `---` imports that name another architecture's convention.
 
   Tests of amd64 features and tests that need target code during `#run` stay in the native suite.
+  A file excluded by its build tags cannot also serve as a diagnostic witness.
+  Keep the Modus export checks on all hosts. Only amd64 hosts can call code from an amd64 module.
   Each entry in `ARM64_REACH_EXCLUDED` must run in both modes and produce its listed diagnostic without E7096.
   A refusal requires exit 1 and a complete JSON event stream. The final error count must match the error diagnostics.
   An internal error or a command error invalidates the refusal.
