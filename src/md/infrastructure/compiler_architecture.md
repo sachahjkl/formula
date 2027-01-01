@@ -610,6 +610,10 @@ The flag identifies a generic declaration. The checker still decides which argum
   Stop before visiting the item if saving the continuation fails.
   Borrow the checked node across dispatch and visit. Copy pending work before dispatch because a child can grow the stack.
   Leave empty lists and absent value operands off the work stack. Keep empty conditions because they set the test result.
+  When only normal completion matters, scan the direct statements of the current evaluated block.
+  An evaluated return rules out normal completion. Each path stops earlier, leaves in an operand or leaves at the return.
+  No target resumes this list past the return. A nested expansion can resume its caller, so never descend into it.
+  Read the current links and flags on each attempt. Keep the full walk for return locations, targets, cleanup effects and replay.
   Schedule cleanup work only in a walk that can register cleanups. Every walk still finishes control transfers.
   Carry the resolved instance through a call's argument list. Keep the runtime argument order before omitted defaults.
 - **Check a non-returning signature against its body.** Share the call classification between switch arms and normal completion.
