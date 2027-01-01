@@ -59,6 +59,9 @@ Save the live operands before the call. The frame record already owns LR.
 Use one layout for both ends of a call. An address in the IR can represent an aggregate passed in registers.
 Materialize its exact bytes. An indirect result uses x8, including the tuple of multiple Formula results.
 The AAPCS64 rules for homogeneous aggregates apply to the Darwin selector and the Linux verifier.
+The checker owns the classification in `src/checker/abi_arm64_layout.fm`. It uses the target to select Apple's layout rules.
+The file name avoids the `_arm64.fm` build tag so that every compiler host includes the classifier.
+The selector uses that classification directly. It still owns register encodings and frame construction.
 A homogeneous aggregate can contain up to four floats or 8- or 16-byte vectors of the same kind and size.
 Classify the full aggregate before applying the two-register size limit for integer results.
 Clang rejects HFA and HVA classification if an array field has a zero-length dimension.

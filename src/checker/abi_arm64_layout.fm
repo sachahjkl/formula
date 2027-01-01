@@ -1,0 +1,256 @@
+#module checker
+
+#import "std:memory"
+#import "../backend"
+
+// The ARM64 classifier applies Apple's layout rules for the Darwin target.
+// AAPCS64 uses eight argument registers in each bank and doublewords in the general bank.
+ABI_ARM64_ARGUMENT_REGISTERS :: 8
+ABI_ARM64_GENERAL_BYTES :: size_of(u64)
+// A D register holds the smallest AAPCS64 short vector and the widened lanes of smaller Darwin results.
+ABI_ARM64_D_REGISTER_BYTES :: size_of(u64)
+ABI_ARM64_VECTOR\   _BYTES :: size_of(u128)
+
+Abi_Arm64_Value_Kind :: enum u8 { Empty, Integer, Float, Homogeneous, Indirect }
+Abi_Arm64_Extension :: enum u8 { None, Sign, Zero }
+Abi_Arm64_Location_Kind :: enum u8 { Empty, General, Float, Stack }
+
+// Only size bytes belong to the object. A register or stack slot can include padding.
+// An indirect value describes the original object and transports one pointer.
+Abi_Arm64_Value_Layout :: struct {
+	kind:      Abi_Arm64_Value_Kind,
+	size:      u32,
+	alignment: u32,
+	transport_size:      u32,
+	transport_alignment: u32,
+	member_size:         u32,
+	member_count:        u32,
+	// Only small Darwin vector results spread their lanes across a D register.
+	result_lane_size: u32,
+	extension:        Abi_Arm64_Extension,
+	// A relative slice must retain the base address of the IR argument slot.
+	borrowed: bool,
+}
+
+Abi_Arm64_Cursor :: struct {
+	integer_used:   u32,
+	float\ _used:   u32,
+	stack\ _bytes:  u32,
+	copy\  _bytes:  u32,
+	copy_alignment: u32,
+	overflow:       bool,
+}
+
+Abi_Arm64_Location :: struct {
+	value: Abi_Arm64_Value_Layout,
+	kind:  Abi_Arm64_Location_Kind,
+	first_register: u8,
+	register_count: u8,
+	stack_offset:   u32,
+	// Relative to a separate area aligned to the final copy_alignment.
+	copy_offset: u32,
+}
+
+@(private = "file")
+abi_arm64_indirect_layout :: proc(size, alignment: u32) -> Abi_Arm64_Value_Layout {
+	return {kind = .Indirect, .size, .alignment, transport_size = ABI_ARM64_GENERAL_BYTES, transport_alignment = ABI_ARM64_GENERAL_BYTES, member_size = ABI_ARM64_GENERAL_BYTES, member_count = 1}
+}
+
+// A homogeneous aggregate has no gaps. A raw union overlays alternatives of the same base type.
+@(private = "file")
+abi_arm64_homogeneous_base :: proc(program: ^Program, type_id: Type_Id) -> (width: u32, vector: bool) {
+	info := &program.types[type_unwrap_distinct(program, type_id)]
+	// AAPCS64 limits both homogeneous floating-point and vector aggregates to four members.
+	MAX_MEMBERS :: 4
+	if info.size == 0 || info.size > MAX_MEMBERS * ABI_ARM64_VECTOR_BYTES do return 0, false
+	#partial switch info.kind {
+	case .Float:
+		return info.size, false
+	case .Simd:
+		// A short vector occupies a D register or a Q register.
+		if info.size == ABI_ARM64_D_REGISTER_BYTES || info.size == ABI_ARM64_VECTOR_BYTES do return info.size, true
+	case .Array:
+		if info.array_length > MAX_MEMBERS do return 0, false
+		width, vector = abi_arm64_homogeneous_base(program, info.element_type)
+	case .Struct, .Tuple:
+		end      := u32(0)
+		previous := TYPE_INVALID
+
+		for index in u32(0)..<info.field_count {
+			field := &program.fields[info.first_field + index]
+			size  := program.types[field.type_id].size
+			if size == 0 {
+				// Clang distinguishes zero-length dimensions from arrays of empty records.
+				element := &program.types[type_unwrap_distinct(program, field.type_id)]
+
+				for element.kind == .Array {
+					if element.array_length == 0 do return 0, false
+					element = &program.types[type_unwrap_distinct(program, element.element_type)]
+				}
+
+				continue
+			}
+			if info.is_raw_union {
+				if size > end do end = size
+				if field.type_id == previous do continue
+			} else {
+				if field.offset != end do return 0, false
+				end += size
+			}
+			previous         = field.type_id
+			part, is_vector := abi_arm64_homogeneous_base(program, field.type_id)
+			if part == 0 || (width != 0 && (width != part || vector != is_vector)) do return 0, false
+			width, vector = part, is_vector
+		}
+
+		if end != info.size do return 0, false
+	}
+	if width == 0 || info.size > width * MAX_MEMBERS || info.size % width != 0 do return 0, false
+	return width, vector
+}
+
+abi_arm64_classify_value :: proc(program: ^Program, type_id: Type_Id, result := false) -> Abi_Arm64_Value_Layout {
+	size := backend.type_size_safe(program, type_id)
+	if type_id == TYPE_INVALID || type_id == TYPE_VOID do return {}
+	info      := &program.types[type_unwrap_distinct(program, type_id)]
+	alignment := info.align
+	if size == 0 do return { .alignment }
+	value := Abi_Arm64_Value_Layout {kind = .Integer, .size, .alignment, transport_size = size, transport_alignment = alignment, member_size = size, member_count = 1}
+	if info.kind == .Rel_Pointer {
+		// The relative offset exists only in storage. The IR passes an absolute pointer.
+		value.transport_size      = ABI_ARM64_GENERAL_BYTES
+		value.transport_alignment = ABI_ARM64_GENERAL_BYTES
+		value.member_size         = ABI_ARM64_GENERAL_BYTES
+		return value
+	}
+	if info.kind == .Rel_Slice && program.target_os == "Darwin" {
+		value = abi_arm64_indirect_layout(size, alignment)
+		value.borrowed = true
+		return value
+	}
+	if info.kind == .Simd && size < ABI_ARM64_D_REGISTER_BYTES && program.target_os == "Darwin" {
+		if result {
+			value.kind = .Float
+			value.result_lane_size = program.types[info.element_type].size
+		} else {
+			// Clang coerces the argument to i32. Only the low bytes contain the vector.
+			value.transport_size      = size_of(u32)
+			value.transport_alignment = size_of(u32)
+		}
+		return value
+	}
+	if backend.is_scalar_type(program, type_id) {
+		if type_is_float(program, type_id) {
+			value.kind = .Float
+		} else if size < size_of(u32) {
+			// Apple requires the caller to extend narrow integers to a W register.
+			value.extension = .Sign if type_is_signed(program, type_id) else .Zero
+		}
+		return value
+	}
+	width, _ := abi_arm64_homogeneous_base(program, type_id)
+	if width != 0 {
+		value.kind         = .Float if info.kind == .Simd else .Homogeneous
+		value.member_size  = width
+		value.member_count = size / width
+		value.transport_alignment = width
+		return value
+	}
+	// Each general argument takes at most two registers. The final register can contain padding.
+	PAIR_BYTES :: 2 * ABI_ARM64_GENERAL_BYTES
+	if size > PAIR_BYTES do return abi_arm64_indirect_layout(size, alignment)
+	value.member_count        = (size + ABI_ARM64_GENERAL_BYTES - 1) / ABI_ARM64_GENERAL_BYTES
+	value.member_size         = ABI_ARM64_GENERAL_BYTES
+	value.transport_size      = ABI_ARM64_GENERAL_BYTES * value.member_count
+	value.transport_alignment = PAIR_BYTES if alignment >= PAIR_BYTES else ABI_ARM64_GENERAL_BYTES
+	return value
+}
+
+// Multiple Formula results share the caller's tuple even when it fits in registers.
+abi_arm64_classify_result :: proc(program: ^Program, procedure_type: Type_Id) -> Abi_Arm64_Value_Layout {
+	return abi_arm64_result_layout(program, program.types[type_unwrap_distinct(program, procedure_type)].kind_data.procedure_returns)
+}
+
+@(private = "file")
+abi_arm64_result_layout :: proc(program: ^Program, results: Type_Procedure_Returns) -> Abi_Arm64_Value_Layout {
+	if results.count > 1 {
+		info := &program.types[results.type_id]
+		return abi_arm64_indirect_layout(info.size, info.align)
+	}
+	return abi_arm64_classify_value(program, results.type_id, result = true)
+}
+
+@(private = "file")
+abi_arm64_reserve_area :: proc(cursor: ^Abi_Arm64_Cursor, used: ^u32, size, alignment: u32) -> u32 {
+	start := memory.align_forward(int(used^), int(alignment))
+	end   := start + int(size)
+	if end > int(max(u32)) {
+		cursor.overflow = true
+		return 0
+	}
+	used^ = u32(end)
+	return u32(start)
+}
+
+// Darwin allows a pair at an odd register. A group that cannot fit closes its bank.
+abi_arm64_place_argument :: proc(cursor: ^Abi_Arm64_Cursor, value: Abi_Arm64_Value_Layout) -> Abi_Arm64_Location {
+	location := Abi_Arm64_Location {.value}
+	if value.kind == .Empty || cursor.overflow do return location
+	if value.kind == .Indirect && !value.borrowed {
+		location.copy_offset = abi_arm64_reserve_area(cursor, &cursor.copy_bytes, value.size, value.alignment)
+		if value.alignment > cursor.copy_alignment do cursor.copy_alignment = value.alignment
+	}
+	floating := value.kind == .Float || value.kind == .Homogeneous
+	used     := &cursor.float_used if floating else &cursor.integer_used
+	if used^ + value.member_count <= ABI_ARM64_ARGUMENT_REGISTERS {
+		location.kind = .Float if floating else .General
+		location.first_register = u8(used^)
+		location.register_count = u8(value.member_count)
+		used^ += value.member_count
+	} else {
+		used^         = ABI_ARM64_ARGUMENT_REGISTERS
+		location.kind = .Stack
+		location.stack_offset = abi_arm64_reserve_area(cursor, &cursor.stack_bytes, value.transport_size, value.transport_alignment)
+	}
+	return location
+}
+
+// Unnamed arguments use the stack even if their register bank still has space.
+abi_arm64_place_variadic :: proc(cursor: ^Abi_Arm64_Cursor, value: Abi_Arm64_Value_Layout) -> Abi_Arm64_Location {
+	if cursor.overflow do return {}
+	if value.kind == .Empty || value.transport_size == 0 || value.transport_alignment == 0 {
+		cursor.overflow = true
+		return {}
+	}
+	return {.value, kind = .Stack, stack_offset = abi_arm64_reserve_area(cursor, &cursor.stack_bytes, value.transport_size, value.transport_alignment)}
+}
+
+// A shorter list is safe only when the selector never needs the missing registers.
+abi_arm64_signature_status :: proc(p: ^Program, signature: ^Type_Info) -> Abi_Signature_Status {
+	descriptor := &p.abi_descriptors[signature.abi_id]
+	cursor: Abi_Arm64_Cursor
+
+	for parameter in p.fields[signature.first_field:signature.first_field + signature.field_count] {
+		if .C_Vararg in parameter.flags do break
+		if !p.types[parameter.type_id].layout_done do return .Pending
+		location := abi_arm64_place_argument(&cursor, abi_arm64_classify_value(p, parameter.type_id))
+		if cursor.overflow ||
+		(location.kind == .General && location.first_register + location.register_count > descriptor.integer_argument_count) ||
+		(location.kind == .Float && location.first_register + location.register_count > descriptor.float_argument_count) do return .Invalid
+	}
+
+	results := signature.kind_data.procedure_returns
+	if !p.types[results.type_id].layout_done do return .Pending
+	value := abi_arm64_result_layout(p, results)
+	switch value.kind {
+	case .Empty: return .Valid
+	case .Integer: if value.member_count <= u32(descriptor.integer_return_count) do return .Valid
+	case .Float, .Homogeneous: if value.member_count <= u32(descriptor.float_return_count) do return .Valid
+	case .Indirect:
+		canonical := &p.abi_descriptors[p.abi_convention_ids[int(Calling_Convention.Contextless)]]
+		if descriptor.indirect_return_mode == canonical.indirect_return_mode &&
+		descriptor.indirect_return_register == canonical.indirect_return_register &&
+		descriptor.indirect_return_in_return_register == canonical.indirect_return_in_return_register do return .Valid
+	}
+	return .Invalid
+}

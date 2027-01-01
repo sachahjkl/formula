@@ -775,7 +775,8 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
   An expression insertion that produces the whole target follows the same rule.
 - The compiler passes `context` in `r15` only through call subgraphs that read it.
 - `#run expr` evaluates Formula code at compile time.
-- `build --impure` runs a build script's top-level `#run` statements as native code. Use it with executable mode and a root module without `main`.
+- `build --impure` runs a build script's top-level `#run` statements as native host code. Use it with executable mode and a root module without `main`. `check --impure` checks the native script for the host without running it.
+- If the root has both a top-level `#run` and a `main`, both commands reject `--impure`. This also applies if `#insert` adds `main`.
 - `build --emit obj` and `build --emit ir` write their requested outputs when a top-level `#run` succeeds, even without `main`.
 - In an object without `main`, `entry` is an ordinary procedure. The object and a Modus module need static data for every initializer.
   If the compiler reports `E7096`, move runtime computation to a procedure the host calls.
@@ -897,7 +898,10 @@ Rules:
 
 Calling conventions are compile-time `abi.Descriptor` constants in `std:sys/abi`:
 
-- Predefined descriptors: `abi.Formula`, `abi.Contextless`, `abi.C`, `abi.SysV`, `abi.Win64`, `abi.Preserve_All`, `abi.Naked`, `abi.Interrupt`, `abi.Syscall`; for arm64, `abi.Aapcs64`, `abi.Darwin_Aapcs64` and `abi.Formula_Aapcs64`. On Apple Silicon, `abi.C` passes unnamed arguments on the stack. A procedure with a body takes a convention of the architecture of its build.
+- Predefined descriptors: `abi.Formula`, `abi.Contextless`, `abi.C`, `abi.SysV`, `abi.Win64`, `abi.Preserve_All`, `abi.Naked`, `abi.Interrupt`, `abi.Syscall`; for arm64, `abi.Aapcs64`, `abi.Darwin_Aapcs64` and `abi.Formula_Aapcs64`. On Apple Silicon, `abi.C` passes unnamed arguments on the stack.
+- Procedure bodies and calls must use a convention for the target architecture. A procedure type or an unused foreign declaration can name a convention for another architecture.
+  `typeid_of` and `#procedure_of_call` can inspect a foreign signature. Use `compiles(call)` to check whether the target accepts the call.
+- Darwin arm64 calls and procedure bodies require a supported AAPCS64 layout. A custom register list can use a prefix of each standard bank if the signature fits. A register-free `abi.Naked` foreign declaration can exist without a call.
 - Structural procedure type identity: two procedure types with equal canonical `abi.Descriptor` fields have the same `typeid`. `proc "win64" (u64) -> u64` and `proc #abi(abi.Win64) (u64) -> u64` are identical types.
 - Custom conventions define a compile-time `abi.Descriptor` constant specifying `architecture`, `integer_arguments`, `float_arguments`, `slot_pairing` (`.Independent` or `.Shared`), `integer_returns`, `float_returns`, `preserved_registers` (`abi.Register_Set`), `shadow_space`, `stack_alignment`, `aggregate_rule`, `indirect_return_mode`, `indirect_return_register`, `indirect_return_in_return_register`, `context_mode`, `variadic_arguments_rule`, and `return_kind` (`.Return`, `.Interrupt_Return`, `.Syscall_Return`, `.Naked`).
 

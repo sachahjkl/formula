@@ -256,25 +256,6 @@ command_code :: proc(arena: ^memory.Arena, target_path: string, settings: ^Compi
 	return 0
 }
 
-// Compiles and runs `formula run <file> [procedure] [arguments]`: main with the arguments, or one procedure with the
-// arguments as its values, whose result the run prints.
-// Whether a file of the root module holds a `#run` at its top level: a build program, whose work runs in `#run` and
-// which has no `main`.
-root_has_top_level_run :: proc(program: ^checker.Program) -> bool {
-	for file_index in u32(0)..<program.file_count {
-		file := program.files[file_index]
-		if file.module_index != 0 || !file.has_decl_run do continue
-		declaration := file.ast.nodes[file.ast.root].a
-
-		for declaration != parser.NO_NODE {
-			if file.ast.nodes[declaration].kind == .Decl_Run do return true
-			declaration = file.ast.nodes[declaration].next
-		}
-	}
-
-	return false
-}
-
 // `formula run <file> <procedure>` calls the procedure from the text of a harness. When the root module declares no
 // procedure of that name, each error is in the harness, at a place that the author never wrote: one error that names
 // the procedure replaces them. An error of the program itself keeps every error.
@@ -346,7 +327,7 @@ command_run :: proc(arena: ^memory.Arena, root_path: string, procedure: string, 
 		entry_sym := checker.lookup_module_symbol(&program, 0, "__fm_run_entry")
 		if entry_sym != 0 do program.entry_symbol = entry_sym
 	}
-	if program.entry_symbol == 0 && root_has_top_level_run(&program) {
+	if program.entry_symbol == 0 && checker.program_has_root_run(&program) {
 		message := strings.builder_make(0, memory.arena_allocator(arena))
 		_        = strings.builder_write_byte(&message, '`')
 		_, _     = strings.builder_write_string(&message, root_path)
@@ -783,7 +764,8 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	closed_executable := plan.emit == .Exe && !plan.test && !plan.impure &&
 	(settings.target == .Linux || settings.target == .Windows)
 	check_started := os.monotonic_nanoseconds() if observation != nil else 0
-	checked       := checker.check_program(program, closed_executable = closed_executable)
+	host_script: bool
+	checked := checker.check_program(program, closed_executable = closed_executable, host_script = &host_script if plan.impure else nil)
 	if observation != nil do observe_build_phase(observation, .Check, check_started)
 	if !checked do return build_failed(streams, program, plan, .Check, started, progress)
 	procedures := 0
@@ -794,11 +776,15 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 
 	constant_identity: pe.Program_Identity
 	identity_ok: bool
-	if !plan.test || plan.check_only {
+	if !host_script && (!plan.test || plan.check_only) {
 		constant_identity, identity_ok = identity_of_program(arena, program)
 		if !identity_ok do return build_failed(streams, program, plan, .Check, started, progress)
 	}
-	if plan.check_only do return build_succeeded(streams, program, plan, "", procedures, started, progress)
+	// A check without script statements can inspect HOST_OS in an ordinary target program.
+	if plan.impure && !host_script && (!plan.check_only || checker.program_has_root_run(program)) {
+		return build_refused(streams, plan, .Check, started, progress, "--impure requires a top-level #run and no main in the root module", 2)
+	}
+	if plan.check_only && !host_script do return build_succeeded(streams, program, plan, "", procedures, started, progress)
 	if has_load && program.entry_symbol != 0 && program.diagnostic_count == 0 && !program.explanation_written &&
 	program.load_input_failed.load(.Relaxed) == 0 && program.workspace_count == 0 &&
 	!selection_missing(settings) && (plan.emit != .Module || settings.target == .Modus) &&
@@ -866,7 +852,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 
 	// Build-script mode (e.g. `build.fm` with top-level `#run` and no `main`).
 	if plan.emit == .Exe && program.entry_symbol == 0 {
-		if root_has_top_level_run(program) {
+		if host_script || (!plan.impure && checker.program_has_root_run(program)) {
 			if !plan.impure do return build_succeeded(streams, program, plan, "", procedures, started, progress)
 			if observation != nil do generation_started = os.monotonic_nanoseconds()
 			mod_name := program.modules[0].name
@@ -905,7 +891,8 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 
 			_, _        = strings.builder_write_string(&ib, "\treturn 0\n}\n")
 			impure_src := strings.to_string(&ib)
-			checker.program_destroy(program)
+			discovery  := program^
+			defer checker.program_destroy(&discovery)
 			if observation != nil do observation.workspace.sub = nil
 			program^, ok = checker.program_create(arena)
 			if !ok {
@@ -921,14 +908,18 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 			}
 			apply_cli_options(program, host_settings)
 			program.impure_mode = true
+			program.native_script_discovery = &discovery
 			if !checker.load_program(program, root_path, impure_src) || !checker.check_program(program) {
 				return build_failed(streams, program, plan, .Check, started, progress)
 			}
+			program.native_script_discovery = nil
+			if program.entry_symbol != 0 do return build_refused(streams, plan, .Check, started, progress, "--impure requires no main in the host script", 2)
 			entry_sym := checker.lookup_module_symbol(program, 0, "__fm_impure_entry")
 			if entry_sym == 0 {
 				return build_refused(streams, plan, .Generate, started, progress, "failed to locate --impure entry procedure")
 			}
 			program.entry_symbol = entry_sym
+			if plan.check_only do return build_succeeded(streams, program, plan, "", procedures, started, progress)
 			tmp_path := make_temp_bin_path(arena, "impure", 0)
 			if observation != nil do program.observed_image = &observation.workspace.output
 			if !emit_host_executable(arena, program, tmp_path, settings.release, settings.no_simd) {
@@ -945,9 +936,6 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 			}
 			return rc
 		}
-	}
-	if plan.impure {
-		return build_refused(streams, plan, .Generate, started, progress, "--impure requires a top-level #run and no main in the root module", 2)
 	}
 	if observation != nil && generation_started == 0 do generation_started = os.monotonic_nanoseconds()
 

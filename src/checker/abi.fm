@@ -2,7 +2,7 @@
 
 // Canonical data-driven calling convention descriptors shared across
 // typechecking (`proc #abi(Descriptor)`, structural type equality, context
-// rules, `#c_vararg`) and x86-64 code generation.
+// rules, `#c_vararg`) and native code generation.
 
 #import "std:lang/parser"
 #import "std:slice"
@@ -229,9 +229,9 @@ abi_descriptor_aapcs64 :: proc(context_mode: Context_Mode) -> Abi_Descriptor {
 	return abi_descriptor_canonicalize(Abi_Descriptor {
 			architecture      = .Aarch64,
 			integer_arguments = [MAX_ARGUMENT_REGISTERS]Abi_Register {.X0, .X1, .X2, .X3, .X4, .X5, .X6, .X7},
-			integer_argument_count = 8,
+			integer_argument_count = ABI_ARM64_ARGUMENT_REGISTERS,
 			float_arguments        = [MAX_ARGUMENT_REGISTERS]Abi_Register {.V0, .V1, .V2, .V3, .V4, .V5, .V6, .V7},
-			float_argument_count   = 8,
+			float_argument_count   = ABI_ARM64_ARGUMENT_REGISTERS,
 			slot_pairing         = .Independent,
 			integer_returns      = [MAX_RETURN_REGISTERS]Abi_Register {.X0, .X1, .Rax, .Rax},
 			integer_return_count = 2,
@@ -280,8 +280,7 @@ abi_architecture_name :: proc(architecture: Architecture) -> string {
 }
 
 abi_descriptor_for_target :: proc(convention: Calling_Convention, target_os: string, target_arch: string = "amd64") -> Abi_Descriptor {
-	// The conventions of x86 keep their descriptors on arm64: the check refuses a procedure that takes one
-	// (`abi_definition_check`).
+	// Keep the amd64 descriptors on arm64 so the checker can refuse bodies and calls that use them.
 	if target_arch == "arm64" {
 		switch convention {
 		case .Formula:
@@ -642,20 +641,112 @@ abi_descriptor_is_naked :: proc(descriptor: ^Abi_Descriptor) -> bool {
 	return descriptor.return_kind == .Naked && registers == 0 && card(descriptor.preserved_registers) == 0
 }
 
-// Checks that the convention of the procedure that `node` defines with a body belongs to the architecture of the
-// program, and reports it at the procedure when it does not (src/md/infrastructure/backends.md, "Landing 2 as planned:
-// the convention of AAPCS64"). A type or a foreign declaration of another convention is no code of the program: a
-// compiler for arm64 still declares the procedures of Windows that it writes executables for. It reads the descriptor
-// in place, as `abi_has_context` does: the checker asks it for each procedure.
+// A foreign declaration or a procedure type can name a different architecture without generating a call.
+abi_target_mismatch :: proc(p: ^Program, abi_id: Abi_Id) -> bool {
+	architecture := abi_program_architecture(p) or { return false }
+	descriptor   := &p.abi_descriptors[abi_id]
+	return descriptor.architecture != architecture && !abi_descriptor_is_naked(descriptor)
+}
+
+@(private = "file")
+abi_register_prefix :: proc(registers, canonical: []Abi_Register) -> bool {
+	return len(registers) <= len(canonical) && slice.equal(registers, canonical[:len(registers)])
+}
+
+@(private = "file")
+abi_darwin_descriptor_supported :: proc(descriptor: ^Abi_Descriptor, canonical: ^Abi_Descriptor, variadic: bool) -> bool {
+	return descriptor.architecture == canonical.architecture && descriptor.aggregate_rule == canonical.aggregate_rule &&
+	descriptor.slot_pairing == canonical.slot_pairing && descriptor.return_kind == canonical.return_kind &&
+	descriptor.shadow_space == canonical.shadow_space &&
+	(descriptor.stack_alignment == 0 || descriptor.stack_alignment == canonical.stack_alignment) &&
+	(!variadic || descriptor.variadic_arguments_rule == .Darwin_Stack) &&
+	descriptor.preserved_registers &~ canonical.preserved_registers == {} &&
+	(descriptor.context_mode == .None || .X28 in descriptor.preserved_registers) &&
+	abi_register_prefix(descriptor.integer_arguments[:descriptor.integer_argument_count], canonical.integer_arguments[:canonical.integer_argument_count]) &&
+	abi_register_prefix(descriptor.float_arguments[:descriptor.float_argument_count], canonical.float_arguments[:canonical.float_argument_count]) &&
+	abi_register_prefix(descriptor.integer_returns[:descriptor.integer_return_count], canonical.integer_returns[:canonical.integer_return_count]) &&
+	abi_register_prefix(descriptor.float_returns[:descriptor.float_return_count], canonical.float_returns[:canonical.float_return_count])
+}
+
+abi_call_refusals :: proc(p: ^Program, abi_id: Abi_Id, variadic: bool) -> Type_Flags {
+	if abi_target_mismatch(p, abi_id) do return { .Abi_Target_Mismatch }
+	if p.target_os != "Darwin" || p.target_arch != "arm64" do return {}
+	// Interning gives an equal explicit descriptor the same ID as the built-in descriptor.
+	if abi_id == p.abi_convention_ids[int(Calling_Convention.C)] do return {}
+	if !variadic && (abi_id == p.abi_convention_ids[int(Calling_Convention.Formula)] ||
+		abi_id == p.abi_convention_ids[int(Calling_Convention.Contextless)]) do return {}
+	descriptor := &p.abi_descriptors[abi_id]
+	canonical  := &p.abi_descriptors[p.abi_convention_ids[int(Calling_Convention.Contextless)]]
+	if !abi_darwin_descriptor_supported(descriptor, canonical, variadic) do return { .Abi_Call_Layout_Unsupported }
+	return {.Abi_Darwin_Layout_Pending}
+}
+
+abi_settle_darwin_layout :: #force_inline proc(p: ^Program, signature: ^Type_Info) {
+	if .Abi_Darwin_Layout_Pending not_in signature.flags do return
+	verdict := abi_arm64_signature_status(p, signature)
+	if verdict == .Pending do return
+	signature.flags -= {.Abi_Darwin_Layout_Pending}
+	if verdict == .Invalid do signature.flags += { .Abi_Call_Layout_Unsupported }
+}
+
 abi_definition_check :: proc(p: ^Program, file_index: File_Id, node: ^parser.Ast_Node, abi_id: Abi_Id) -> bool {
 	if u32(abi_id) >= p.abi_descriptor_count do return false
-	architecture, known := abi_program_architecture(p)
-	if !known do return true
-	descriptor := &p.abi_descriptors[abi_id]
-	if descriptor.architecture == architecture || abi_descriptor_is_naked(descriptor) do return true
+	if !abi_target_mismatch(p, abi_id) do return true
 	name := "#abi(...)" if parser.attribute_abi_expr(p.files[file_index].ast.nodes, node.attribute_metadata) != parser.NO_NODE else calling_convention_name(calling_convention_from_flags(node.flags))
-	program_error_message(p, file_index, node.token, message_three("the convention ", subject_name(name), " is for ", subject_name(abi_architecture_name(descriptor.architecture)), ", and this program is for ", subject_name(abi_architecture_name(architecture)), ""), "E6180")
+	abi_report_target_mismatch(p, file_index, node.token, abi_id, name)
 	return false
+}
+
+@(private)
+abi_expression_call_check :: #force_inline proc(body: ^Body_Checker, node, symbol: u32, signature: ^Type_Info) -> bool {
+	if signature.flags & ABI_CALL_LAYOUT_FLAGS == {} do return true
+	p := body.program
+	// A required run leaves the unevaluated operand. Keep the refusal on the shared signature.
+	if body.type_inquiry && body.unevaluated_operand && symbol > 0 && symbol < p.symbol_count && p.symbols[symbol].is_foreign do return true
+	return abi_check_native_layout(p, body.file_index, error_place_node(node), signature, body = false)
+}
+
+abi_call_check :: #force_inline proc(p: ^Program, file: File_Id, place: u32, signature: ^Type_Info) -> bool {
+	if signature.flags & ABI_CALL_LAYOUT_FLAGS == {} do return true
+	return abi_check_native_layout(p, file, place, signature, body = false)
+}
+
+abi_body_layout_check :: #force_inline proc(p: ^Program, file: File_Id, place: u32, type: Type_Id, expansion: bool) -> bool {
+	if type == TYPE_INVALID do return false
+	signature := &p.types[type]
+	if expansion || signature.flags & ABI_CALL_LAYOUT_FLAGS == {} do return true
+	return abi_check_native_layout(p, file, place, signature, body = true)
+}
+
+@(cold)
+@(private = "file")
+abi_check_native_layout :: proc(p: ^Program, file: File_Id, place: u32, type: ^Type_Info, body: bool) -> bool {
+	signature := &p.types[type.element_type] if type.kind == .Closure else type
+	name      := "#abi(...)" if signature.calling_convention == .Formula else calling_convention_name(signature.calling_convention)
+	if .Abi_Target_Mismatch in signature.flags {
+		abi_report_target_mismatch(p, file, place, signature.abi_id, name)
+		return false
+	}
+	if .Abi_Darwin_Layout_Pending in signature.flags {
+		for parameter in p.fields[signature.first_field:signature.first_field + signature.field_count] {
+			ensure_type_layout(p, parameter.type_id)
+		}
+
+		ensure_type_layout(p, signature.kind_data.procedure_returns.type_id)
+		if p.table_full || p.parallel_abort || declaration_type_blocked(p) do return false
+		if abi_arm64_signature_status(p, signature) == .Valid do return true
+	}
+	detail := " has no supported body layout on Darwin arm64" if body else " has no supported call layout on Darwin arm64"
+	program_error_named(p, file, place, "the convention ", name, detail, "E6196")
+	return false
+}
+
+@(cold)
+@(private = "file")
+abi_report_target_mismatch :: proc(p: ^Program, file: File_Id, place: u32, abi_id: Abi_Id, name: string) {
+	architecture, _ := abi_program_architecture(p)
+	descriptor      := &p.abi_descriptors[abi_id]
+	program_error_message(p, file, place, message_three("the convention ", subject_name(name), " is for ", subject_name(abi_architecture_name(descriptor.architecture)), ", and this program is for ", subject_name(abi_architecture_name(architecture)), ""), "E6180")
 }
 
 // The name of a convention as a procedure writes it: `proc "sysv"`; `formula` for the convention of a procedure that

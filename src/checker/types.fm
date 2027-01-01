@@ -3069,6 +3069,7 @@ callable_type :: proc(p: ^Program, source: ^Type_Info, kind: Type_Kind, entry: T
 		.kind,
 		calling_convention = source.calling_convention,
 		abi_id      = source.abi_id,
+		flags       = source.flags & ABI_CALL_LAYOUT_FLAGS,
 		is_c_vararg = source.is_c_vararg,
 		is_noreturn = source.is_noreturn,
 		is_pure     = source.is_pure,
@@ -3147,7 +3148,10 @@ intern_callable_shape :: proc(p: ^Program, signature: Type_Id, kind: Type_Kind, 
 	results.first_field = first_result
 	results.metadata    = 0
 	p.types[id]         = callable_type(p, source, kind, entry, first, results, true)
-	if closure do write_closure_fn_proc(p, p.types[id], entry, start)
+	if closure {
+		write_closure_fn_proc(p, p.types[id], entry, start)
+		p.types[id].flags = p.types[entry].flags & ABI_CALL_LAYOUT_FLAGS
+	}
 	type_intern_insert(p, key, id)
 	return id
 }
@@ -3749,6 +3753,7 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 		kind = .Proc,
 		.calling_convention,
 		.abi_id,
+		flags       = abi_call_refusals(p, abi_id, has_c_vararg),
 		is_c_vararg = has_c_vararg,
 		.is_noreturn,
 		.is_pure,
@@ -3761,6 +3766,7 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 				metadata = PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS if has_default_expressions else 0 } },
 		layout_done = true,
 	}
+	abi_settle_darwin_layout(p, &p.types[id])
 	if check_abi && !abi_signature_check_or_defer(p, id, closure_environment) {
 		p.types[id].kind = .Invalid
 		return TYPE_INVALID
@@ -4047,10 +4053,10 @@ checker_record_any_coercion :: proc(bc: ^Body_Checker, node: u32, dst_type: Type
 }
 
 // A projected field has storage, but no expression of its own. Only its concrete type needs a descriptor.
-record_result_conversion :: proc(bc: ^Body_Checker, tuple_node: u32, target, source: Type_Id) {
-	if target == source || target == TYPE_INVALID || source == TYPE_INVALID do return
+record_result_conversion :: proc(bc: ^Body_Checker, tuple_node: u32, target, source: Type_Id) -> bool {
+	if target == source || target == TYPE_INVALID || source == TYPE_INVALID do return true
 	checker_record_any_coercion(bc, parser.NO_NODE, target, source)
-	maybe_register_closure_coercion(bc.program, target, source, bc.file_index, tuple_node, bc.module_index)
+	return maybe_register_closure_coercion(bc.program, target, source, bc.file_index, tuple_node, bc.module_index)
 }
 
 // Keep earlier annotations when a generated node extends the file's range.
@@ -4144,7 +4150,7 @@ checker_record_any_coercion_slow :: proc(bc: ^Body_Checker, node: u32, src_type:
 		}
 		file.any_temp_locals[node] = local
 	}
-	p.types[identity].used_in_any = true
+	p.types[identity].flags += {.Used_In_Any}
 }
 
 // Only a known destination supplies a zero. Overload selection still sees an untyped nil.
@@ -4485,6 +4491,7 @@ write_closure_fn_proc :: proc(p: ^Program, pt: Type_Info, id: Type_Id, first_par
 		kind = .Proc,
 		calling_convention = pt.calling_convention,
 		abi_id      = pt.abi_id,
+		flags       = abi_call_refusals(p, pt.abi_id, pt.is_c_vararg),
 		is_c_vararg = pt.is_c_vararg,
 		is_noreturn = pt.is_noreturn,
 		is_pure     = pt.is_pure,
@@ -4497,6 +4504,7 @@ write_closure_fn_proc :: proc(p: ^Program, pt: Type_Info, id: Type_Id, first_par
 				metadata = pt.kind_data.procedure_returns.metadata & PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS}},
 		layout_done = true,
 	}
+	abi_settle_darwin_layout(p, &p.types[id])
 }
 
 // The user signature owns argument names and default expressions. The entry owns the hidden environment.
@@ -4572,20 +4580,22 @@ find_closure_thunk :: proc(p: ^Program, closure_tid, source_tid: Type_Id, target
 
 // Synthesizes (or returns cached) static/dynamic thunk converting a plain `proc` into a `proc[..]` closure.
 ensure_closure_thunk :: proc(p: ^Program, closure_tid, source_tid: Type_Id, target_sym: u32, module_index: Module_Id,
-	file: File_Id = NO_FILE, operand: u32 = parser.NO_NODE) -> u32 {
+	file: File_Id, operand: u32) -> u32 {
 	closure := type_unwrap_distinct(p, closure_tid)
 	if !type_id_valid(p, closure) || p.types[closure].kind != .Closure do return 0
 	plain_tid := p.symbols[target_sym].type_id if target_sym != 0 else type_unwrap_distinct(p, source_tid)
 	if !type_id_valid(p, plain_tid) || p.types[plain_tid].kind != .Proc do return 0
 	cached := find_closure_thunk(p, closure, plain_tid, target_sym)
 	if cached != 0 do return cached
+	ct := p.types[closure]
+	fn_proc_tid := ct.element_type
+	if !type_id_valid(p, fn_proc_tid) do return 0
+	place := error_place_node(operand)
+	if !abi_call_check(p, file, place, &p.types[plain_tid]) || !abi_call_check(p, file, place, &p.types[fn_proc_tid]) do return 0
 	if p.parallel_mode {
 		p.parallel_abort = true
 		return 0
 	}
-	ct := p.types[closure]
-	fn_proc_tid := ct.element_type
-	if !type_id_valid(p, fn_proc_tid) do return 0
 	fpt := p.types[fn_proc_tid]
 
 	// Complete nested layouts before reserving any part of the thunk.
@@ -4600,13 +4610,7 @@ ensure_closure_thunk :: proc(p: ^Program, closure_tid, source_tid: Type_Id, targ
 	}
 	tb := strings.builder_make(0, memory.arena_allocator(p.arena))
 	if write_closure_thunk_name(p, &tb, closure, plain_tid, target_sym, module_index, file, operand) != .None {
-		fault_file, token := file, p.place_token
-		if file == NO_FILE {
-			fault_file = p.place_file
-		} else if operand != parser.NO_NODE {
-			token = p.files[file].ast.nodes[operand].token
-		}
-		storage_error(p, fault_file, token, "the checker cannot store the closure thunk name", "E5004")
+		storage_error(p, file, place, "the checker cannot store the closure thunk name", "E5004")
 		return 0
 	}
 	tname := strings.to_string(&tb)
@@ -4689,30 +4693,30 @@ write_closure_thunk_name :: proc(p: ^Program, builder: ^strings.Builder, closure
 }
 
 // Helper called by checker whenever an expression of type `src_type` is coerced to `dst_type`.
-maybe_register_closure_coercion :: proc(p: ^Program, dst_type: Type_Id, src_type: Type_Id, file_index: File_Id, expr_node: u32, module_index: Module_Id, allow_abi_adapter := false) #no_bounds_check {
-	if dst_type == TYPE_INVALID || u32(dst_type) >= p.type_count do return
+maybe_register_closure_coercion :: proc(p: ^Program, dst_type: Type_Id, src_type: Type_Id, file_index: File_Id, expr_node: u32, module_index: Module_Id, allow_abi_adapter := false) -> bool #no_bounds_check {
+	if dst_type == TYPE_INVALID || u32(dst_type) >= p.type_count do return true
 	dk := p.types[dst_type].kind
 	if dk == .Array && src_type != TYPE_INVALID && p.types[src_type].kind == .Proc {
 		element, _ := scalar_fill_shape(p, dst_type, src_type)
 		if element != TYPE_INVALID && p.types[element].kind == .Closure {
-			maybe_register_closure_coercion_slow(p, element, .Closure, src_type, file_index, expr_node, module_index, allow_abi_adapter)
+			return maybe_register_closure_coercion_slow(p, element, .Closure, src_type, file_index, expr_node, module_index, allow_abi_adapter)
 		}
-		return
+		return true
 	}
-	if #likely(dk != .Closure && dk != .Distinct) do return
-	maybe_register_closure_coercion_slow(p, dst_type, dk, src_type, file_index, expr_node, module_index, allow_abi_adapter)
+	if #likely(dk != .Closure && dk != .Distinct) do return true
+	return maybe_register_closure_coercion_slow(p, dst_type, dk, src_type, file_index, expr_node, module_index, allow_abi_adapter)
 }
 
 @(cold)
-maybe_register_closure_coercion_slow :: proc(p: ^Program, dst_type: Type_Id, dk: Type_Kind, src_type: Type_Id, file_index: File_Id, expr_node: u32, module_index: Module_Id, allow_abi_adapter: bool) #no_bounds_check {
-	if src_type == TYPE_INVALID || u32(src_type) >= p.type_count do return
+maybe_register_closure_coercion_slow :: proc(p: ^Program, dst_type: Type_Id, dk: Type_Kind, src_type: Type_Id, file_index: File_Id, expr_node: u32, module_index: Module_Id, allow_abi_adapter: bool) -> bool #no_bounds_check {
+	if src_type == TYPE_INVALID || u32(src_type) >= p.type_count do return true
 	dt := type_unwrap_distinct(p, dst_type) if dk == .Distinct else dst_type
-	if p.types[dt].kind != .Closure do return
+	if p.types[dt].kind != .Closure do return true
 	st     := type_unwrap_distinct(p, src_type)
 	source := &p.types[st]
 	target := &p.types[dt]
-	if source.kind != .Proc || source.is_c_vararg || !proc_shape_assignable(p, dt, st) do return
-	if !allow_abi_adapter && !proc_abi_assignable(target, source) do return
+	if source.kind != .Proc || source.is_c_vararg || !proc_shape_assignable(p, dt, st) do return true
+	if !allow_abi_adapter && !proc_abi_assignable(target, source) do return true
 	target_sym := expr_const_proc_symbol(p, file_index, expr_node)
-	_ = ensure_closure_thunk(p, dt, st, target_sym, module_index, file_index, expr_node)
+	return ensure_closure_thunk(p, dt, st, target_sym, module_index, file_index, expr_node) != 0
 }
