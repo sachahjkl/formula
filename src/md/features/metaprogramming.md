@@ -160,6 +160,8 @@ Keep each request private until the other arguments match.
 An unavailable optional key stays a runtime argument during inspection. In an ordinary call, a pending explicit run can still supply its key.
 For `typeid_of` and `#procedure_of_call`, evaluate only the requested key in its parameter context.
 Keep runtime arguments unevaluated. A probe such as `compiles` or `is_constant` cannot start a run.
+A `compiles` probe inside a type inquiry borrows its lexical scope. Check the probe's calls and specializations as outside the inquiry.
+For `compiles(#run expression)`, check the run input without executing it.
 A local constant declaration in `compiles` checks the inputs to its runs, even if the block does not use the constant's value.
 Check the element of an empty computed array too. A fixed length or a type query does not read its operand's value.
 An `is_constant` query can inspect an unevaluated run without diagnosing its runtime inputs.

@@ -1320,6 +1320,7 @@ For example, `compiles(TABLE[0])` can check the element type of a computed array
 
 A probe can reuse the result of a completed `#run`. If it needs a new `#run`, it returns `false`.
 This includes choosing a `#if` branch, determining an array type or supplying a value to a generic record.
+`compiles(#run expression)` checks the run input without needing its result. An enclosing type inquiry does not change this check.
 
 An explicit operand of `compiles`, `is_constant` or `typeid_of` can use a pattern binding without evaluating its value.
 A check that the compiler discards while resolving an operand does not use the caller's pattern bindings or pending writes.
