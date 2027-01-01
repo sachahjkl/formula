@@ -37,6 +37,9 @@ The same selection applies with or without a name filter. Each matching declarat
 
 An IR pattern needs a standalone body. If the procedure has none, checking the pattern or requesting its IR for rewriting fails with the reason.
 This case differs from an absent procedure and from a refusal while generating IR for a standalone body.
+Keep a classified native constant read failure as a lowering failure until the command reports it.
+Build, IR output and IR patterns share the diagnostic for that failure. It names the constant at the read.
+Unclassified lowering refusals still produce internal error records.
 
 ## Before the transition
 
