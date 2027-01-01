@@ -41,6 +41,11 @@ Keep the capture cursor with the body so a probe can fork it. Exiting a
 block drops the cursor's suffix without changing any published scope.
 An expansion sees only the bindings of its lexical root.
 
+A body without hygienic scopes reads captured constants from the body root.
+If both the live constant list and that root's capture list are empty, a
+constant lookup can return before the scope walk. Hygienic scopes still
+follow their lexical parents, even when the live constant list is empty.
+
 An ordered inquiry can make one more run available on each replay.
 The run's saved result belongs to the concrete declaration. Completing its capture
 keeps the same lexical order and all later links. Rebuilding the suffix after
