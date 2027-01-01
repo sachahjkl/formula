@@ -10,30 +10,47 @@
 #import "std:temporal"
 #import "std:testing"
 #import "std:text/strconv"
-#import "std:threads"
 
-// The shell acts as the editor. The provider wrapper uses exec to keep the direct parent.
-// The gate uses descriptor 2 so a background shell can read it even when its stdin is /dev/null.
-EDITOR_SCRIPT :: `if [ "$1" = announced ]; then
-    export FORMULA_LPF_OWNER_PID=$$
-fi
-shift
-/bin/sh -c 'read -r release <&2; exec "$@" 2>/dev/null' provider "$@" &
-printf '%s\n' "$!"
-wait`
+GATE_TOKEN :: "launch"
+// Leave time to reap a direct child after a failed wait, within the outer suite deadline.
+CLEANUP_LIMIT :: 2 * temporal.Second
 
-wait_event :: proc(queue: i32, deadline: i64) -> (darwin.Kevent64, bool) {
+// Only the orphan case needs a child held at the gate before the editor exits.
+// Explicit stdin redirection overrides /bin/sh's /dev/null for background commands.
+EDITOR_SCRIPT :: `mode=$1
+token=$2
+shift 2
+if [ "$mode" = orphan ]; then
+    /bin/sh -c '
+        token=$1
+        shift
+        IFS= read -r gate && [ "$gate" = "$token" ] || exit 0
+        exec "$@" </dev/null
+    ' provider "$token" "$@" <&0 >&2 &
+    printf '%s\n' "$!"
+    wait
+else
+    IFS= read -r gate && [ "$gate" = "$token" ] || exit 0
+    if [ "$mode" = announced ]; then
+        export FORMULA_LPF_OWNER_PID=$$
+    fi
+    "$@" </dev/null >&2 &
+    printf '%s\n' "$!"
+    # EOF also stops the editor after launch, without a signal to a reported PID.
+    IFS= read -r unused || :
+fi`
+
+wait_event :: proc(queue: i32, deadline: i64) -> (darwin.Kevent64, i32) {
 	for {
 		remaining := deadline - os.monotonic_nanoseconds()
-		if remaining <= 0 do return {}, false
+		if remaining <= 0 do return {}, 0
 		timeout := darwin.Timespec {
 			tv_sec  = remaining / i64(temporal.Second),
 			tv_nsec = remaining % i64(temporal.Second),
 		}
 		event: darwin.Kevent64
 		count := darwin.kevent64(queue, nil, 0, ([^]darwin.Kevent64)(&event), 1, 0, &timeout)
-		if count == 1 do return event, event.flags & darwin.EV_ERROR == 0
-		if count >= 0 || darwin.__error()^ != darwin.EINTR do return {}, false
+		if count >= 0 || darwin.__error()^ != darwin.EINTR do return event, count
 	}
 }
 
@@ -42,13 +59,35 @@ register_event :: proc(queue: i32, identifier: u64, filter: i16, mask: u32 = 0) 
 	return darwin.kevent64(queue, ([^]darwin.Kevent64)(&change), 1, nil, 0, 0, nil) == 0
 }
 
+wait_child :: proc(test: ^testing.T, child: ^os.Process, limit: temporal.Duration) -> (os.Process_State, bool) {
+	state, error := os.process_wait(child, limit)
+	if testing.expect_value(test, error, os.Error.None) do return state, true
+	testing.expect_value(test, os.process_kill(child), os.Error.None)
+	_, cleanup_error := os.process_wait(child, CLEANUP_LIMIT)
+	testing.expect_value(test, cleanup_error, os.Error.None)
+	return {}, false
+}
+
+release_gate :: proc(test: ^testing.T, writer: os.File) -> bool {
+	line :: GATE_TOKEN + "\n"
+	count, error := os.write_string(writer, line)
+	return testing.expect_value(test, error, os.Error.None) && testing.expect_value(test, count, len(line))
+}
+
+reported_pid :: proc(report: string) -> i32 {
+	// Require at least one decimal digit and a newline. Exclude launchd and process-group selectors.
+	if len(report) < 2 || report[len(report) - 1] != '\n' do return 0
+	identifier, parsed := strconv.parse_int(report[:len(report) - 1], 10)
+	return i32(identifier) if parsed && identifier > 1 && identifier <= int(max(i32)) else 0
+}
+
 exercise_editor_death :: proc(test: ^testing.T, before_attach: bool, project: string = "", approval: string = "", staging: string = "") {
 	// Reserve extra time to compile an approved driver. Leave room for cleanup under the suite deadline.
 	scenario\ _limit :: 8 * temporal.Second
 	approved\ _limit :: 30 * temporal.Second
-	cleanup\  _limit :: 2 * temporal.Second
-	// Recheck the deadline even when the provider never wakes the shared doorbell.
-	ready_check_milliseconds :: 50
+	// Wait on the exit queue between readiness checks. Ready does not post an event there.
+	ready_check_interval :: 50 * temporal.Millisecond
+	EXIT_FLAGS :: darwin.NOTE_EXIT | darwin.NOTE_EXITSTATUS
 	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
 	if !testing.expect(test, found && compiler != "", "FORMULA_TEST_BIN names the compiler") do return
 	channel, created := transport.channel_create_shm()
@@ -59,6 +98,9 @@ exercise_editor_death :: proc(test: ^testing.T, before_attach: bool, project: st
 	if !testing.expect_value(test, gate_error, os.Error.None) do return
 	defer if gate_reader.kind != .Closed do _ = os.close(gate_reader)
 	defer if gate_writer.kind != .Closed do _ = os.close(gate_writer)
+	// An early exit must report EPIPE without terminating the observer.
+	enabled :: i32(1)
+	if !testing.expect_value(test, darwin.fcntl(gate_writer.descriptor, darwin.F_SETNOSIGPIPE, enabled), i32(0)) do return
 	pid_reader, pid_writer, pipe_error := os.pipe()
 	if !testing.expect_value(test, pipe_error, os.Error.None) do return
 	defer _ = os.close(pid_reader)
@@ -67,7 +109,8 @@ exercise_editor_death :: proc(test: ^testing.T, before_attach: bool, project: st
 
 	queue := darwin.kqueue()
 	if !testing.expect(test, queue >= 0, "create the external observer") do return
-	defer _ = darwin.close(queue)
+	defer testing.expect_value(test, darwin.close(queue), i32(0))
+	if !testing.expect_value(test, darwin.fcntl(queue, darwin.F_SETFD, darwin.FD_CLOEXEC), i32(0)) do return
 	if !testing.expect(test, register_event(queue, u64(pid_reader.descriptor), darwin.EVFILT_READ), "watch the editor's PID report") do return
 
 	// Each channel argument fits in twenty decimal digits, the width of a u64.
@@ -76,122 +119,133 @@ exercise_editor_death :: proc(test: ^testing.T, before_attach: bool, project: st
 	descriptor, descriptor_ok := strconv.format_int(descriptor_buffer[:], int(channel.shm.fd))
 	size, size_ok := strconv.format_u64(size_buffer[:], u64(channel.geom.total_size))
 	if !testing.expect(test, descriptor_ok && size_ok, "format the channel arguments") do return
-	approved     := project != ""
-	announcement := "legacy" if before_attach || approved else "announced"
-	command := string.["/bin/sh", "-c", EDITOR_SCRIPT, "editor", announcement,
+	approved := project != ""
+	mode     := "orphan" if before_attach else "legacy" if approved else "announced"
+	command := string.["/bin/sh", "-c", EDITOR_SCRIPT, "editor", mode, GATE_TOKEN,
 		compiler, "lpf", "--descriptor", descriptor, "--size", size, "--project-root", project, "--approval", approval]
 	// The project and approval each add an option and a value.
 	approval_arguments :: 4
 	argument_count := len(command) if approved else len(command) - approval_arguments
 	environment: []string
+	helper_report: string
 	if approved {
+		helper_report      = path.join(project, "helper.pid")
 		entry, join_error := strings.concatenate({"TMPDIR=", staging})
 		if !testing.expect_value(test, join_error, .None) do return
-		environment = {entry}
+		report, report_error := strings.concatenate({"FORMULA_LPF_OWNER_TEST_HELPER=", helper_report})
+		if !testing.expect_value(test, report_error, .None) do return
+		environment = {entry, report}
 	}
 	editor, start_error := os.process_start({
 			command = command[:argument_count],
 			env     = environment,
+			stdin   = gate_reader,
 			stdout  = pid_writer,
-			stderr  = gate_reader,
 			inherit_file = {kind = .Handle, descriptor = channel.shm.fd},
 			unset_env    = {"FORMULA_LPF_OWNER_PID"},
 			kill_tree    = true,
 		})
 	if !testing.expect_value(test, start_error, os.Error.None) do return
 	defer {
-		// Kill any surviving fixture descendant without targeting a PID read from shared memory.
-		_ = os.process_kill(&editor)
-		_, cleanup_error := os.process_wait(&editor, cleanup_limit)
-		if testing.expect_value(test, cleanup_error, os.Error.None) do _ = os.process_close(&editor)
+		// EOF lets the owner watches act before close signals the editor's reserved group.
+		testing.expect_value(test, os.close(gate_writer), os.Error.None)
+		gate_writer = {}
+		_, _        = wait_child(test, &editor, CLEANUP_LIMIT)
+		// If both waits failed, close must not start an unbounded synchronous wait.
+		if !editor.exited do editor.kill_tree = false
+		testing.expect_value(test, os.process_close(&editor), os.Error.None)
 	}
 	transport.shm_close_fd(&channel.shm)
-	_ = os.close(gate_reader)
-	gate_reader = {}
-	_ = os.close(pid_writer)
+	reader_close_error := os.close(gate_reader)
+	gate_reader         = {}
+	report_close_error := os.close(pid_writer)
 	pid_writer = {}
-	deadline  := os.monotonic_nanoseconds() + i64(approved_limit if approved else scenario_limit)
+	if !testing.expect_value(test, reader_close_error, os.Error.None) ||
+	!testing.expect_value(test, report_close_error, os.Error.None) do return
+	deadline := os.monotonic_nanoseconds() + i64(approved_limit if approved else scenario_limit)
+	if !before_attach && !release_gate(test, gate_writer) do return
 
-	_, ready := wait_event(queue, deadline)
-	if !testing.expect(test, ready, "the editor reports the gated provider PID") do return
+	report_event, report_count := wait_event(queue, deadline)
+	if !testing.expect(test, report_count == 1 && report_event.flags & darwin.EV_ERROR == 0, "the editor reports the provider PID") do return
 	// One shell write holds ten PID digits and a newline within PIPE_BUF.
 	pid_report_bytes :: 11
 	pid_report: [pid_report_bytes]u8
 	count, read_error := os.read(pid_reader, pid_report[:])
-	if !testing.expect(test, read_error == .None && count > 1 && pid_report[count - 1] == '\n', "read the provider PID") do return
-	identifier, parsed := strconv.parse_int(string(pid_report[:count - 1]), 10)
-	if !testing.expect(test, parsed && identifier > 1 && identifier <= int(max(i32)) &&
-		darwin.getpgid(i32(identifier)) == editor.pid, "the provider belongs to the fixture group") do return
-	exit_flags := darwin.NOTE_EXIT | darwin.NOTE_EXITSTATUS
-	if !testing.expect(test, register_event(queue, u64(identifier), darwin.EVFILT_PROC, exit_flags), "watch the provider before releasing it") do return
-	launcher        := i32(identifier)
-	launcher_exited := false
-	defer if approved && !launcher_exited && darwin.getpgid(launcher) == launcher do _ = darwin.kill(-launcher, darwin.SIGKILL)
-	driver := u32(launcher)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	launcher := reported_pid(string(pid_report[:count]))
+	if !testing.expect(test, launcher > 1, "read the provider PID") do return
+	group := darwin.getpgid(launcher)
+	if !testing.expect(test, group == editor.pid || (approved && group == launcher), "the provider belongs to a fixture group") do return
+	if !testing.expect(test, register_event(queue, u64(launcher), darwin.EVFILT_PROC, EXIT_FLAGS), "watch the provider during startup") do return
+	driver := launcher
+	helper: i32
 
 	if !before_attach {
-		_ = os.close(gate_writer)
-		gate_writer = {}
-
-		for wire.Provider_State(channel.ctrl.provider_state.load(.Acquire)) != .Ready {
-			remaining := deadline - os.monotonic_nanoseconds()
-			if !testing.expect(test, remaining > 0, "the provider publishes Ready before the editor dies") do return
-			wait := min(ready_check_milliseconds, max(1, remaining / i64(temporal.Millisecond)))
-			_     = transport.host_wait_readable(&channel, wait)
+		for {
+			now := os.monotonic_nanoseconds()
+			if !testing.expect(test, now < deadline, "the fixture becomes ready before the editor dies") do return
+			if wire.Provider_State(channel.ctrl.provider_state.load(.Acquire)) == .Ready {
+				if !approved do break
+				report, error := os.read_entire_file(helper_report, context.temp_allocator)
+				if !testing.expect(test, error == .None || error == .Not_Found, "read the passive helper report") do return
+				helper = reported_pid(string(report))
+				if helper > 1 do break
+			}
+			early, count := wait_event(queue, min(deadline, now + i64(ready_check_interval)))
+			if !testing.expectf(test, count == 0, "provider startup interrupted: event count {}, PID {}, wait status {}", count, early.ident, early.data) do return
 		}
 
-		driver = channel.ctrl.provider_pid.load(.Acquire)
+		driver = i32(channel.ctrl.provider_pid.load(.Acquire))
 		if approved {
-			if !testing.expect(test, driver > 1 && driver != u32(launcher) &&
-				darwin.getpgid(i32(driver)) == launcher && darwin.getpgid(launcher) == launcher,
+			if !testing.expect(test, driver > 1 && driver != launcher &&
+				darwin.getpgid(driver) == launcher && darwin.getpgid(launcher) == launcher,
 				"the approved driver inherits the dedicated launcher group") do return
-			if !testing.expect(test, register_event(queue, u64(driver), darwin.EVFILT_PROC, exit_flags), "watch the approved driver") do return
-		} else if !testing.expect_value(test, driver, u32(launcher)) do return
+			if !testing.expect(test, helper != launcher && helper != driver && darwin.getpgid(helper) == launcher,
+				"the ready passive helper belongs to the dedicated launcher group") do return
+			if !testing.expect(test, register_event(queue, u64(driver), darwin.EVFILT_PROC, EXIT_FLAGS) &&
+				register_event(queue, u64(helper), darwin.EVFILT_PROC, EXIT_FLAGS), "watch the approved driver and passive helper") do return
+		} else if !testing.expect_value(test, driver, launcher) do return
 	}
 
 	// Signal only the editor. The observer retains its mapping but does not publish Closing or wake the provider.
 	if !testing.expect_value(test, darwin.kill(editor.pid, darwin.SIGKILL), i32(0)) do return
-	if before_attach {
-		remaining := deadline - os.monotonic_nanoseconds()
-		if !testing.expect(test, remaining > 0, "wait for reparenting within the scenario deadline") do return
-		_, wait_error := os.process_wait(&editor, temporal.Duration(remaining))
-		if !testing.expect_value(test, wait_error, os.Error.None) do return
-		_ = os.close(gate_writer)
-		gate_writer = {}
-	}
+	remaining := deadline - os.monotonic_nanoseconds()
+	if !testing.expect(test, remaining > 0, "wait for editor exit within the scenario deadline") do return
+	state, waited := wait_child(test, &editor, temporal.Duration(remaining))
+	if !waited || !testing.expect_value(test, state.signal, int(darwin.SIGKILL)) do return
+	if before_attach && !release_gate(test, gate_writer) do return
 
 	// XNU stores a normal exit status above the low byte reserved for signals.
 	exit_shift :: 8
 	// The command reports a startup error if it cannot arm the owner guard.
 	startup_failure_status :: 2
 	expected_status := i64(darwin.SIGKILL) if approved else i64(startup_failure_status << exit_shift) if before_attach else i64(0)
-	// The approved launcher and its driver each have their own process event.
-	event_count   := 2 if approved else 1
-	driver_exited := false
+	// Only the approved launcher has a separate driver and a passive helper.
+	launcher_pending := true
+	driver\ _pending := approved
+	helper\ _pending := approved
 
-	for _ in 0..<event_count {
-		event, exited := wait_event(queue, deadline)
-		if !testing.expect(test, exited && event.filter == darwin.EVFILT_PROC &&
-			event.fflags & exit_flags == exit_flags, "a provider process exits after editor SIGKILL") do return
-		if event.ident == u64(launcher) && !launcher_exited {
-			launcher_exited = true
+	for launcher_pending || driver_pending || helper_pending {
+		event, count := wait_event(queue, deadline)
+		if !testing.expect(test, count == 1 && event.flags & darwin.EV_ERROR == 0 && event.filter == darwin.EVFILT_PROC &&
+			event.fflags & EXIT_FLAGS == EXIT_FLAGS, "each watched process exits after editor SIGKILL") do return
+		if launcher_pending && event.ident == u64(launcher) {
+			launcher_pending = false
 			testing.expect_value(test, event.data, expected_status)
-		} else if approved && event.ident == u64(driver) && !driver_exited {
-			driver_exited = true
+		} else if driver_pending && event.ident == u64(driver) {
+			driver_pending = false
 			testing.expect(test, event.data == i64(darwin.SIGKILL) || event.data == 0, "the driver dies with the group or detects launcher exit")
+		} else if helper_pending && event.ident == u64(helper) {
+			helper_pending = false
+			testing.expect_value(test, event.data, i64(darwin.SIGKILL))
 		} else {
 			testing.expect(test, false, "unexpected process exit event")
 			return
 		}
 
-		// Check the kernel's process table separately from the reported exit status.
-		for darwin.getpgid(i32(event.ident)) >= 0 {
-			if !testing.expect(test, os.monotonic_nanoseconds() < deadline, "the exited process leaves its group") do return
-			threads.yield()
-		}
-
-		missing := darwin.__error()^
-		if !testing.expect_value(test, missing, darwin.ESRCH) do return
+		// The exit event and failed lookup establish exit, even if a zombie is still waitable.
+		if !testing.expect(test, darwin.getpgid(i32(event.ident)) < 0 && darwin.__error()^ == darwin.ESRCH,
+			"the exited process no longer accepts a group lookup") do return
 	}
 
 	if approved {
@@ -227,15 +281,39 @@ approved_launcher_stops_its_group_after_editor_death :: proc(test: ^testing.T) {
 	manifest :: `lexicon { analyzers = ["./lint.fm"], }`
 	pack :: `#module lint
 #import "formula:checker"
-pack :: proc() -> checker.Pack { return {} }
+#import "std:os"
+
+pack :: proc() -> checker.Pack {
+	report := os.get_env("FORMULA_LPF_OWNER_TEST_HELPER")
+	if report != "" {
+		// Stay in the launcher group. The helper has no LPF watch.
+		helper :: "printf '%s\\n' \"$$\" > \"$1\" || exit 1; exec /bin/sleep \"$2\""
+		// A missed group signal must fail the exit check. Bound the helper's lifetime past the scenario deadline.
+		lifetime_seconds :: "35"
+		child, error := os.process_start({command = {"/bin/sh", "-c", helper, "helper", report, lifetime_seconds}})
+		assert(error == .None)
+		assert(os.process_close(&child) == .None)
+	}
+	return {}
+}
 `
 	if !testing.expect_value(test, os.write_entire_file(path.join(root, "lexicon.lex"), transmute([]u8) manifest), .None) do return
 	if !testing.expect_value(test, os.write_entire_file(path.join(root, "lint.fm"), transmute([]u8) pack), .None) do return
-	inspection, error := os.process_run({command = {compiler, "lpf", "--inspect-project", root}})
+	inspection_path      := path.join(staging, "inspection.json")
+	output, output_error := os.create(inspection_path)
+	if !testing.expect_value(test, output_error, os.Error.None) do return
+	inspection, error := os.process_start({command = {compiler, "lpf", "--inspect-project", root}, stdout = output})
+	closed := testing.expect_value(test, os.close(output), os.Error.None)
 	if !testing.expect_value(test, error, os.Error.None) do return
-	defer os.process_output_destroy(inspection)
-	if !testing.expect(test, inspection.exit_code == 0, string(inspection.stderr_bytes)) do return
-	tape, parse_error := json.tape_parse_string(string(inspection.stdout_bytes))
+	// Inspection only reads the approval inputs. Reserve the longer compilation deadline for the actual launch.
+	inspection_limit :: 10 * temporal.Second
+	state, completed := wait_child(test, &inspection, inspection_limit)
+	if !testing.expect_value(test, os.process_close(&inspection), os.Error.None) || !completed || !closed do return
+	if !testing.expect_value(test, state.exit_code, 0) do return
+	inspection_bytes, read_error := os.read_entire_file(inspection_path, context.temp_allocator)
+	if !testing.expect_value(test, read_error, os.Error.None) ||
+	!testing.expect_value(test, os.remove(inspection_path), os.Error.None) do return
+	tape, parse_error := json.tape_parse_string(string(inspection_bytes))
 	if !testing.expect_value(test, parse_error.kind, .None) do return
 	defer json.tape_destroy(&tape)
 	index, present := json.tape_object_get(&tape, json.tape_root(&tape), "fingerprint")

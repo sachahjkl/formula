@@ -347,6 +347,8 @@ run the hosted programs, link a Formula object with Apple tools and rebuild the 
 Compare bytes across worker counts. A successful cross-build alone establishes neither execution nor GPU support.
 The [Mac test archive](../../../docs/darwin.md) keeps the compiler next to its library and source.
 Run each counted suite with the compiler of the same mode. Pass that compiler to tests that launch a child.
+Write both test streams to a regular file. A descendant can outlive a timed-out suite and keep a pipe open.
+Check the suite exit status and the expected summary independently.
 For each mode, build the compiler on Linux with one worker and with sixteen workers. Require identical bytes.
 Build it again on Apple Silicon with each worker count. Each native build must replace its running image with a new file.
 Keep the old file open during the build so the file system cannot reuse its identity.
@@ -373,7 +375,13 @@ Run the [LPF transport tests](../features/lpf.md#shared-channel-descriptors) wit
 Use the matching compiler as the child provider. A zero-byte pipe read must prove that the provider excluded unrelated descriptors.
 Check the kernel wake independently of the protocol: the shared word must remain unchanged while the child waits.
 Stop an editor before attachment and after readiness. Keep the observer's mapping live so it cannot hide a missed exit.
-For an approved project, observe both the launcher and the generated driver. Check the wait status and the private directory.
+The controller owns the only writer on the editor's standard input. An explicit token opens the launch gate.
+Before the token, EOF cancels launch. After launch, EOF makes the editor exit and lets the provider's owner watch act.
+The legacy wrapper reads the gate itself, so the controller can release it after the editor dies and the kernel reparents it.
+For an approved project, register the launcher, the generated driver and a ready, passive descendant in the dedicated group.
+Require SIGKILL for the passive descendant. It has no LPF watch and its own time limit.
+Check the private directory. An exit event and ESRCH establish process exit. Only wait for and reap the controller's direct children.
+Keep the editor's group identifier reserved until cleanup. Never signal the approved group from a reported PID.
 Keep an ordinary startup as a control. Only the selected initializer can run before the imported pack's globals.
 
 Cross-compile the [security service](../features/security_services.md) tests with the compiler that produces the archive.
