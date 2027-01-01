@@ -11,6 +11,8 @@ It records bytes, rebases, references, procedures, globals, exports and line inf
 Keep target and library selection in the compiler. Keep native file layout in `std:binary`.
 The image gives the required base alignments of the constants and writable data in bytes.
 An offset inside either region is relative to that region. A writer must preserve its alignment when it places or merges regions.
+An alignment request belongs to a single slot. The end offset includes all preceding slots and their padding.
+Identify the slot in an alignment error and the region in an offset error.
 
 An imported variable denotes storage owned by another image. A local zero-filled copy silently changes both its value and its address.
 For example, passing a local zero to CoreText in place of `kCTFontURLAttribute` loses the file URL of a font.
