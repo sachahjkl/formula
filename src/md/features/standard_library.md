@@ -449,6 +449,14 @@ Thin, honest platform layers for hosted programs and opt-in `--impure` `#run` to
   Linux also supplies process, socket and polling interfaces. Dynamic loading on both systems backs `std:sys/dynlib`.
 - **`std:sys/windows`** (`library/sys/windows/`): canonical Win32 x86-64 `kernel32.dll`, `user32.dll`, and `gdi32.dll` bindings used by `std:os`, Windows PE32+ executables, and live GUI tools (including `Find_Data_W`, `Startup_Info_W`, `Process_Information`, `System_Info`, `GetConsoleScreenBufferInfo` with `CONSOLE_SCREEN_BUFFER_INFO` and `SMALL_RECT`, `MoveFileExW`/`file_rename`, `GetFileAttributesW`, `FindFirstFileW`/`FindNextFileW`/`FindClose`, `GetCurrentDirectoryW`, `SetCurrentDirectoryW`/`current_directory_set_utf16`, `GetModuleFileNameW`, `OpenProcess`, `GetSystemInfo`, `GetEnvironmentVariableW`, `SetEnvironmentVariableW`/`environment_variable_set_utf16`, `GetEnvironmentStringsW`/`FreeEnvironmentStringsW`, `CreateProcessW`, `WaitForSingleObject`, `WAIT_TIMEOUT`, `GetExitCodeProcess`, `TerminateProcess`/`process_terminate`, global memory constants `GMEM_FIXED`/`GMEM_MOVEABLE`/`GMEM_ZEROINIT` and `GlobalAlloc`/`GlobalLock`/`GlobalUnlock`/`GlobalFree`, and interactive Win32 window message, virtual-key, and clipboard constants/APIs `CF_TEXT`/`CF_UNICODETEXT`/`OpenClipboard`/`EmptyClipboard`/`SetClipboardData`/`GetClipboardData`/`CloseClipboard` with `clipboard_*` wrappers in `gui.fm`).
 
+## Scalar rounding
+
+`std:math` preserves the input sign when an integral rounding operation returns zero.
+An integer conversion loses this sign. Restore it in the shared truncation step.
+Pass infinities, NaNs and values with no fractional bits through before any integer conversion.
+For nearest rounding, compare the fractional part with one half. Adding one half first
+can round the immediate predecessor of `0.5` to `1.0` before the integer conversion.
+
 ## Portable discovery
 
 The `formula` binary locates `library/` automatically with zero configuration:
