@@ -46,6 +46,13 @@ The [Darwin writer](darwin.md) consumes the same image for a Mach-O object and a
 The child workspace owns its deployment version, thread storage and hosted entry.
 The build program can run on a different system. Reading these values from its target gives the wrong load commands.
 
+The root `build.fm` compiles `src/driver` in a workspace that inherits the selected target.
+Its headless path selects Mach-O on Darwin, PE on Windows and ELF on Linux.
+On Darwin the root program and a direct build must produce the same bytes.
+Keep the pack entry points [outside the root module](../features/analyzers.md) and use the same
+[body checks](../features/metaprogramming.md) so both builds assign the same order to specializations.
+The regression uses a small driver to test the writer without interpreting a compiler self-build.
+
 Native images and Wasm use the same reachability walk. Allocate one mark per symbol.
 The roots can also include the startup procedure. Widen the symbol count before adding this slot.
 At the last 32-bit count, adding first gave the native writer empty tables.

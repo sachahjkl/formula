@@ -245,6 +245,19 @@ nix build .#default
 ./result/bin/formula test tests
 ```
 
+To cross-compile the compiler for Apple Silicon, use an existing compiler in `build/`:
+
+```sh
+mkdir -p build/darwin
+FORMULA_ROOT="$PWD" ./build/formula build src/driver --target darwin-arm64 --out build/darwin/formula
+```
+
+The output is a Mach-O executable with an ad hoc signature. The root build program writes the same executable:
+
+```sh
+FORMULA_ROOT="$PWD" ./build/formula build build.fm --target darwin-arm64 --out build/darwin
+```
+
 To cold-start from the zero-C Trusting-Trust bootstrap (`bootstrap/`), build `build/formula`, `build/formula-debug`, and `build/formulatool`, and verify the debug and release fixed points:
 
 ### Linux (Zero Installed Compilers Required)
