@@ -71,6 +71,9 @@ Use the development archive for the remaining commands that refer to `tests/`.
 ./formula test tests/darwin/publication_darwin.fm --cache never
 ./formula test tests/darwin/signals_darwin.fm --cache never
 ./formula test tests/os_pipe.fm --cache never
+./formula test tests/darwin/lpf_mapping_darwin.fm --cache never
+./formula test tests/lpf_process.fm --cache never
+./formula test tests/lpf_supervisor.fm --cache never
 ./formula test tests/stdlib_ssh_destination.fm --cache never
 ./formula test tests/darwin_syscall.fm --cache never
 ./formula test tests/x11_protocol.fm --cache never
@@ -79,6 +82,8 @@ Use the development archive for the remaining commands that refer to `tests/`.
 
 The named procedure prints `-97`. The configuration example prints `openssl` without loading a provider.
 The process tests check argument passing, streams, working directories and timeouts.
+The LPF tests start the language provider, check a diagnostic for an unsaved document and stop the provider.
+They also check shared memory, notifications between processes and startup with closed standard streams.
 The metadata tests query the test program and its child. The mount tests read `/` and the cached mount table.
 The publication test renames an open directory and checks where new files appear.
 It also checks that an exclusive rename preserves an existing file.

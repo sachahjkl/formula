@@ -1,0 +1,231 @@
+#+build linux, darwin
+#module lpf_process
+
+#import "base:target"
+#import "std:devenv/lpf/transport"
+#import "std:devenv/lpf/wire"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:sys/darwin"
+#import "std:sys/linux"
+#import "std:temporal"
+#import "std:testing"
+#import "std:text/strconv"
+
+// Keep time for cleanup inside the native runner's 30-second watchdog.
+SESSION_LIMIT :: 10 * temporal.Second
+EXIT\  _LIMIT :: 5 * temporal.Second
+// Recheck the process and shared state if the peer exits without ringing the doorbell.
+STATE_CHECK_MILLISECONDS :: 50
+// inherit_file accepts only descriptors above stdin, stdout and stderr.
+FIRST_NONSTANDARD_DESCRIPTOR :: 3
+
+move_probe_outside_standard_streams :: proc(file: ^os.File) -> bool {
+	if file.descriptor >= FIRST_NONSTANDARD_DESCRIPTOR do return true
+
+	replacement: i32
+	#if target.OS == .Darwin {
+		replacement = darwin.fcntl(file.descriptor, darwin.F_DUPFD_CLOEXEC, FIRST_NONSTANDARD_DESCRIPTOR)
+		if replacement < 0 do return false
+	} else {
+		descriptor, error := linux.fcntl_dupfd(file.descriptor, linux.F_DUPFD_CLOEXEC, FIRST_NONSTANDARD_DESCRIPTOR)
+		if error != .NONE do return false
+		replacement = descriptor
+	}
+
+	close_error    := os.close(file^)
+	file.descriptor = replacement
+	return close_error == .None
+}
+
+descriptor_is_closed :: proc(descriptor: i32) -> bool {
+	#if target.OS == .Darwin {
+		return darwin.fcntl(descriptor, darwin.F_GETFD) < 0 && darwin.__error()^ == darwin.EBADF
+	} else {
+		return linux.descriptor_fcntl(descriptor, linux.F_GETFD, 0) == -i64(i32(linux.Errno.EBADF))
+	}
+}
+
+prepare_descriptor_inheritance :: proc(selected_descriptor: i32, reader, writer: os.File) -> bool {
+	// Only the spawn allowlist can inherit the selected descriptor. The unrelated writer
+	// is inheritable by default, so the read must also work if the allowlist is broken.
+	#if target.OS == .Darwin {
+		flags := darwin.fcntl(selected_descriptor, darwin.F_GETFD)
+		return flags >= 0 && flags & darwin.FD_CLOEXEC != 0 &&
+		darwin.fcntl(reader.descriptor, darwin.F_SETFL, darwin.O_NONBLOCK) == 0 &&
+		darwin.fcntl(writer.descriptor, darwin.F_SETFD, 0) == 0
+	} else {
+		flags := linux.descriptor_fcntl(selected_descriptor, linux.F_GETFD, 0)
+		return flags >= 0 && flags & i64(linux.FD_CLOEXEC) != 0 &&
+		linux.fcntl_set_int(reader.descriptor, linux.F_SETFL, linux.O_NONBLOCK) == .NONE &&
+		linux.fcntl_set_int(writer.descriptor, linux.F_SETFD, 0) == .NONE
+	}
+}
+
+inheritance_probe_is_closed :: proc(reader: os.File) -> bool {
+	// Once the parent closes the writer, EOF must be available while the child is still live.
+	probe: [1]u8
+	count, error := os.read(reader, probe[:])
+	return count == 0 && error == .EOF
+}
+
+wait_for_update :: proc(channel: ^transport.Channel, child: ^os.Process, deadline: i64) -> bool {
+	remaining := deadline - os.monotonic_nanoseconds()
+	if remaining <= 0 do return false
+	_, wait_error := os.process_wait(child, 0)
+	if wait_error != .Timeout do return false
+	milliseconds := min(STATE_CHECK_MILLISECONDS, max(1, remaining / i64(temporal.Millisecond)))
+	_ = transport.host_wait_readable(channel, milliseconds)
+	return true
+}
+
+receive_message :: proc(channel: ^transport.Channel, child: ^os.Process, deadline: i64, buffer: []u8) -> (wire.Msg_Header, []u8, bool) {
+	for {
+		header, payload, error := transport.host_pop(channel, buffer)
+		if error == .None do return header, payload, true
+		if error != .Empty do return {}, nil, false
+		if !wait_for_update(channel, child, deadline) {
+			// A provider can publish Shutdown_Ack and then exit before the process check.
+			last_header, last_payload, last_error := transport.host_pop(channel, buffer)
+			return last_header, last_payload, last_error == .None
+		}
+	}
+}
+
+close_test_child :: proc(test: ^testing.T, child: ^os.Process) {
+	if !child.exited {
+		testing.expect_value(test, os.process_kill(child), os.Error.None)
+		_, reap_error := os.process_wait(child, EXIT_LIMIT)
+		testing.expect_value(test, reap_error, os.Error.None)
+	}
+	testing.expect_value(test, os.process_close(child), os.Error.None)
+}
+
+check_provider_exchange :: proc(test: ^testing.T, closed_standard_streams: bool) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && compiler != "", "FORMULA_TEST_BIN names the compiler") do return
+	folder, folder_error := os.make_directory_temp("", "formula_lpf_process_*")
+	if !testing.expect_value(test, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	channel, created := transport.channel_create_shm()
+	if !testing.expect(test, created, "create the provider's shared channel") do return
+	defer transport.channel_destroy(&channel)
+	if !testing.expect(test, channel.shm.fd >= FIRST_NONSTANDARD_DESCRIPTOR, "the channel descriptor is outside the standard stream slots") do return
+
+	reader, writer, pipe_error := os.pipe()
+	if !testing.expect_value(test, pipe_error, os.Error.None) do return
+	defer _ = os.close(reader)
+	defer if writer.kind != .Closed do _ = os.close(writer)
+	if !testing.expect(test, move_probe_outside_standard_streams(&reader) && move_probe_outside_standard_streams(&writer),
+		"keep the probe outside the standard stream slots") do return
+	if !testing.expect(test, prepare_descriptor_inheritance(channel.shm.fd, reader, writer), "prepare exclusive descriptor inheritance") do return
+	if closed_standard_streams && !testing.expect(test, descriptor_is_closed(os.stdin.descriptor) && descriptor_is_closed(os.stdout.descriptor),
+		"neither the channel nor the probe occupied a closed standard stream") do return
+
+	// The larger channel argument fits in twenty decimal digits, the width of a u64.
+	argument_digits :: 20
+	descriptor_buffer, size_buffer: [argument_digits]u8
+	descriptor, descriptor_formatted := strconv.format_int(descriptor_buffer[:], int(channel.shm.fd))
+	size, size_formatted := strconv.format_u64(size_buffer[:], u64(channel.geom.total_size))
+	if !testing.expect(test, descriptor_formatted && size_formatted, "encode the channel arguments") do return
+	workers :: "2" // Exercise worker handoff without reserving the entire runner.
+	command := string.[compiler, "--threads", workers, "lpf", "--descriptor", descriptor, "--size", size]
+	child, start_error := os.process_start({
+			command      = command[:],
+			inherit_file = os.File {kind = .Handle, descriptor = channel.shm.fd},
+		})
+	if !testing.expect_value(test, start_error, os.Error.None) do return
+	defer close_test_child(test, &child)
+
+	transport.shm_close_fd(&channel.shm)
+	writer_close_error := os.close(writer)
+	writer = {}
+	if !testing.expect_value(test, writer_close_error, os.Error.None) do return
+	deadline := os.monotonic_nanoseconds() + i64(SESSION_LIMIT)
+
+	for wire.Provider_State(channel.ctrl.provider_state.load(.Acquire)) != .Ready {
+		if !testing.expect(test, wait_for_update(&channel, &child, deadline), "the provider publishes Ready") do return
+	}
+
+	provider_identifier := channel.ctrl.provider_pid.load(.Acquire)
+	if !testing.expect(test, child.pid > 0 && provider_identifier == u32(child.pid), "the shared channel identifies the child process") do return
+	if !testing.expect(test, inheritance_probe_is_closed(reader), "the provider did not inherit the unrelated writer") do return
+
+	HELLO\  _REQUEST :: u64(1)
+	SHUTDOWN_REQUEST :: u64(2)
+	DOCUMENT :: u32(1)
+	REVISION :: u64(1)
+	// The handshake, document and its single diagnostic each fit in the minimum ring.
+	transmit, receive: [wire.MIN_RING_CAPACITY]u8
+	hello, encoded := wire.encode_hello(transmit[:], wire.CAP_DIAGNOSTICS, "lpf-process-test", folder)
+	if !testing.expect(test, encoded, "encode Hello") do return
+	if !testing.expect_value(test, transport.host_push(&channel, { kind = .Hello, req_id = HELLO_REQUEST }, hello), wire.Ring_Error.None) do return
+	header, payload, received := receive_message(&channel, &child, deadline, receive[:])
+	if !testing.expect(test, received && header.kind == .Hello_Ack && header.req_id == HELLO_REQUEST, "receive the matching Hello_Ack") do return
+	acknowledgment, decoded_hello := wire.decode_hello_ack(payload)
+	if !testing.expect(test, decoded_hello && acknowledgment.provider_name == "formula-lpf" &&
+		acknowledgment.proto_major == wire.PROTO_MAJOR && acknowledgment.proto_minor == wire.PROTO_MINOR &&
+		acknowledgment.caps & wire.CAP_DIAGNOSTICS != 0, "the provider identifies itself and offers diagnostics") do return
+
+	// No file with this path exists. The assigned string must come from the editor buffer.
+	source        := "#module witness\nvalue :: proc() -> u32 { number: u32 = \"not a number\"; return number }\n"
+	document_path := path.join(folder, "unsaved.fm")
+	sent := transport.host_send_doc_transfer(&channel, .Doc_Open, DOCUMENT, REVISION, "formula", document_path, transmute([]u8) source, transmit[:])
+	if !testing.expect_value(test, sent, wire.Ring_Error.None) do return
+	header, payload, received = receive_message(&channel, &child, deadline, receive[:])
+	if !testing.expect(test, received && header.kind == .Diagnostics && header.doc_id == DOCUMENT && header.rev == REVISION,
+		"receive diagnostics for the unsaved revision") do return
+	diagnostics, decoded_diagnostics := wire.decode_diagnostics(payload)
+	if !testing.expect(test, decoded_diagnostics && len(diagnostics.records) == 1, "decode the assignment diagnostic") do return
+	diagnostic       := diagnostics.records[0]
+	code, valid_code := wire.str_resolve(diagnostics.pool, diagnostic.code)
+	message, valid_message := wire.str_resolve(diagnostics.pool, diagnostic.message)
+	if !testing.expect(test, valid_code && code == "E8001" && diagnostic.severity == .Error &&
+		valid_message && strings.contains(message, "the value has the type"), "the diagnostic describes the type mismatch") do return
+
+	sent = transport.host_push(&channel, {kind = .Shutdown, req_id = SHUTDOWN_REQUEST}, nil)
+	if !testing.expect_value(test, sent, wire.Ring_Error.None) do return
+	deadline = os.monotonic_nanoseconds() + i64(EXIT_LIMIT)
+	header, payload, received = receive_message(&channel, &child, deadline, receive[:])
+	if !testing.expect(test, received && header.kind == .Shutdown_Ack && header.req_id == SHUTDOWN_REQUEST && len(payload) == 0,
+		"receive the matching Shutdown_Ack") do return
+	state, wait_error := os.process_wait(&child, EXIT_LIMIT)
+	if !testing.expect_value(test, wait_error, os.Error.None) do return
+	testing.expect(test, state.success && state.pid == int(provider_identifier), "reap the provider after a normal exit")
+	testing.expect_value(test, wire.Provider_State(channel.ctrl.provider_state.load(.Acquire)), wire.Provider_State.Closed)
+}
+
+@(test)
+provider_serves_an_unsaved_document :: proc(test: ^testing.T) {
+	check_provider_exchange(test, closed_standard_streams = false)
+}
+
+@(test)
+provider_serves_with_closed_standard_streams :: proc(test: ^testing.T) {
+	CLOSED_STREAMS_ARGUMENT :: "--lpf-closed-standard-streams"
+	if len(os.args) > 1 && os.args[1] == CLOSED_STREAMS_ARGUMENT {
+		// Isolate the descriptor changes from the test runner. Keep stderr for failures.
+		_ = os.close({kind = .Handle, descriptor = os.stdin.descriptor})
+		_ = os.close({kind = .Handle, descriptor = os.stdout.descriptor})
+		if !testing.expect(test, descriptor_is_closed(os.stdin.descriptor) && descriptor_is_closed(os.stdout.descriptor),
+			"start with stdin and stdout closed") do return
+		check_provider_exchange(test, closed_standard_streams = true)
+		return
+	}
+
+	executable, path_error := os.executable_path(os.temp_allocator())
+	if !testing.expect_value(test, path_error, os.Error.None) do return
+	command     := string.[executable, CLOSED_STREAMS_ARGUMENT]
+	environment := string.[testing.TEST_FILTER_VARIABLE + "=provider_serves_with_closed_standard_streams"]
+	// If the fixture times out, stop its provider with it.
+	child, start_error := os.process_start({command = command[:], env = environment[:], kill_tree = true})
+	if !testing.expect_value(test, start_error, os.Error.None) do return
+	defer close_test_child(test, &child)
+	// Allow one interval each for the acknowledgement, normal exit and forced cleanup.
+	fixture_limit :: SESSION_LIMIT + 3 * EXIT_LIMIT
+	state, wait_error := os.process_wait(&child, fixture_limit)
+	if !testing.expect_value(test, wait_error, os.Error.None) do return
+	testing.expectf(test, state.success, "the closed-stream fixture exited with status {}", state.exit_code)
+}

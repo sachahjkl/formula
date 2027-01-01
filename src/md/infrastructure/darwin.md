@@ -358,6 +358,10 @@ Use independent callers to check the static data and local stack addresses. Run 
 Build and run the Metal pixel test and the CoreGraphics example in both modes.
 A skip needs independent confirmation that the host has no device. A release needs a successful pixel check.
 
+Run the [LPF transport tests](../features/lpf.md#shared-channel-descriptors) with both native compilers.
+Use the matching compiler as the child provider. A zero-byte pipe read must prove that the provider excluded unrelated descriptors.
+Check the kernel wake independently of the protocol: the shared word must remain unchanged while the child waits.
+
 Cross-compile the [security service](../features/security_services.md) tests with the compiler that produces the archive.
 Run both modes on the Mac. Check the signatures before any test loads a library.
 The host must supply Homebrew OpenSSL and AWS-LC. Do not copy a host library into the archive.

@@ -1,5 +1,30 @@
 # LPF bindings
 
+## Shared channel descriptors
+
+On Linux and Darwin, keep each shared descriptor above the standard stream slots.
+An editor can start with one or more streams closed. The spawn action rejects a channel in any of those slots.
+Create the descriptor with close-on-exec. Let the supervisor pass only that descriptor to the provider.
+Restore close-on-exec when the provider attaches. A later launch must select the descriptor again to inherit it.
+Closing a descriptor leaves its mapping valid. Unmap each view only after its local users stop.
+
+## Shared memory on Darwin
+
+Unlink the exclusive POSIX shared memory name immediately. Only the descriptors and mappings keep the object alive.
+Use private permissions and fresh random bytes for each name attempt.
+
+Darwin rounds POSIX shared memory allocation up to a page. Check attachment against the size that `fstat` returns.
+Keep the requested view length so page padding does not change the LPF protocol or geometry.
+On attachment failure, leave the descriptor with the caller so it can retry.
+
+macOS 13 (Darwin 22) exports the XNU shared ulock operations through libSystem.
+Use the shared comparison opcode so the kernel keys the wait by backing object and offset.
+A virtual address is not an identity shared by the host and provider.
+A user-space acquire load can fault the word into memory before XNU compares it.
+A zero timeout polls once without calling the kernel. A positive timeout bounds one kernel wait.
+As on Linux, callers recheck the condition after a wake or interruption.
+Darwin does not request parent death notifications. The doorbell cannot detect an abrupt parent exit on its own.
+
 ## Document allocation failures
 
 An initial transfer invalidates the previous generation before it allocates storage.

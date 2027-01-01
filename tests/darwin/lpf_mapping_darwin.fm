@@ -1,0 +1,296 @@
+#module darwin_lpf_mapping
+
+#import "std:devenv/lpf/transport"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/darwin"
+#import "std:temporal"
+#import "std:testing"
+#import "std:text/strconv"
+#import "std:threads"
+
+@(test)
+test_shared_mapping_lifetime :: proc(t: ^testing.T) {
+	page_size := u64(darwin.getpagesize())
+	length    := page_size + 1
+	// Repeat the lifetime checks after both descriptor numbers and addresses can be reused.
+	cycle_count :: 4
+	// Distinct nonzero markers reveal stale data, a wrong offset or a private mapping.
+	first\ _write :: u8(23)
+	last\  _write :: u8(47)
+	after_close :: u8(59)
+
+	for _ in 0..<cycle_count {
+		original, created := transport.shm_create(length)
+		if !testing.expect(t, created, "create a mapping that ends on a partial page") do return
+		defer transport.shm_destroy(&original)
+		testing.expect_value(t, len(original.buf), int(length))
+		testing.expect(t, original.fd >= darwin.STANDARD_STREAM_COUNT, "leave standard streams available to the child")
+
+		flags := darwin.fcntl(original.fd, darwin.F_GETFD)
+		testing.expect_value(t, flags, darwin.FD_CLOEXEC)
+		status: darwin.File_Status
+		if !testing.expect_value(t, darwin.fstat(original.fd, &status), 0) do return
+		mode :: darwin.Mode {.IRUSR, .IWUSR}
+		permission_bits :: u16(0o777) // Compare the owner, group and other permission bits only.
+		testing.expect_value(t, transmute(u16) status.st_mode & permission_bits, transmute(u16) mode)
+		testing.expect_value(t, status.st_size, i64(2 * page_size))
+
+		descriptor := darwin.fcntl(original.fd, darwin.F_DUPFD_CLOEXEC, i32(darwin.STANDARD_STREAM_COUNT))
+		if !testing.expect(t, descriptor >= darwin.STANDARD_STREAM_COUNT, "duplicate the backing descriptor") do return
+		alias, attached := transport.shm_attach_fd(descriptor, length)
+		if !testing.expect(t, attached, "attach a second view") {
+			_ = darwin.close(descriptor)
+			return
+		}
+		defer transport.shm_destroy(&alias)
+		testing.expect(t, raw_data(original.buf) != raw_data(alias.buf), "map at two distinct addresses")
+		last := int(length) - 1
+		testing.expect(t, original.buf[0] == 0 && alias.buf[last] == 0, "fresh mappings have zero contents")
+		original.buf[0] = first_write
+		testing.expect_value(t, alias.buf[0], first_write)
+		alias.buf[last] = last_write
+		testing.expect_value(t, original.buf[last], last_write)
+
+		transport.shm_close_fd(&original)
+		transport.shm_close_fd(&alias)
+		testing.expect_value(t, original.fd, -1)
+		testing.expect_value(t, alias.fd, -1)
+		original.buf[last] = after_close
+		testing.expect_value(t, alias.buf[last], after_close)
+		transport.shm_destroy(&original)
+		testing.expect(t, original.buf == nil && original.fd == -1, "destroy clears the mapping")
+		testing.expect_value(t, alias.buf[0], first_write)
+	}
+}
+
+@(test)
+test_shared_mapping_rejection_and_retry :: proc(t: ^testing.T) {
+	invalid_sizes := [4]u64 {0, u64(max(i64)), u64(max(i64)) + 1, max(u64)}
+
+	for length in invalid_sizes {
+		rejected, created := transport.shm_create(length)
+		defer transport.shm_destroy(&rejected)
+		testing.expect(t, !created && rejected.fd == -1 && rejected.buf == nil, "reject lengths outside the rounded off_t range")
+	}
+
+	invalid_descriptors := [2]i32 {-1, max(i32)}
+
+	for descriptor in invalid_descriptors {
+		rejected, attached := transport.shm_attach_fd(descriptor, 1)
+		defer transport.shm_destroy(&rejected)
+		testing.expect(t, !attached && rejected.fd == -1 && rejected.buf == nil, "reject invalid descriptors")
+	}
+
+	original, created := transport.shm_create(1)
+	if !testing.expect(t, created, "create a one-byte view") do return
+	defer transport.shm_destroy(&original)
+	descriptor := darwin.fcntl(original.fd, darwin.F_DUPFD_CLOEXEC, i32(darwin.STANDARD_STREAM_COUNT))
+	if !testing.expect(t, descriptor >= darwin.STANDARD_STREAM_COUNT, "duplicate the backing descriptor") do return
+	defer {
+		if descriptor >= 0 do _ = darwin.close(descriptor)
+	}
+	// Match the descriptor flags after the child's explicit inherit action.
+	if !testing.expect_value(t, darwin.fcntl(descriptor, darwin.F_SETFD, i32(0)), 0) do return
+	page_size := u64(darwin.getpagesize())
+	invalid_view_sizes := [3]u64 {0, page_size + 1, max(u64)}
+
+	for length in invalid_view_sizes {
+		rejected, attached := transport.shm_attach_fd(descriptor, length)
+		defer transport.shm_destroy(&rejected)
+		if !testing.expect(t, !attached && rejected.fd == -1 && rejected.buf == nil, "reject invalid attachment lengths") {
+			if attached do descriptor = -1
+			return
+		}
+		testing.expect_value(t, darwin.fcntl(descriptor, darwin.F_GETFD), 0)
+	}
+
+	retry, attached := transport.shm_attach_fd(descriptor, page_size)
+	if !testing.expect(t, attached, "retry with the actual page-rounded object length") do return
+	descriptor = -1
+	defer transport.shm_destroy(&retry)
+	testing.expect_value(t, len(retry.buf), int(page_size))
+	testing.expect_value(t, darwin.fcntl(retry.fd, darwin.F_GETFD), darwin.FD_CLOEXEC)
+
+	// A nonempty read-only file passes the size check but cannot be mapped read-write and shared.
+	executable, path_error := os.executable_path(context.temp_allocator)
+	if !testing.expect_value(t, path_error, os.Error.None) do return
+	executable_path, allocation_error := strings.clone_to_cstring(executable, context.temp_allocator)
+	if !testing.expect(t, allocation_error == .None, "convert the executable path") do return
+	read_only := darwin.open(executable_path, darwin.O_RDONLY | darwin.O_CLOEXEC)
+	if !testing.expect(t, read_only >= 0, "open a descriptor without write access") do return
+	defer {
+		if read_only >= 0 do _ = darwin.close(read_only)
+	}
+	rejected, mapped := transport.shm_attach_fd(read_only, 1)
+	defer transport.shm_destroy(&rejected)
+	if !testing.expect(t, !mapped && rejected.fd == -1 && rejected.buf == nil, "reject a failed shared mmap") {
+		if mapped do read_only = -1
+		return
+	}
+	testing.expect_value(t, darwin.fcntl(read_only, darwin.F_GETFD), darwin.FD_CLOEXEC)
+}
+
+// Bound each kernel wait and child launch inside the native test deadline.
+@(private) WAIT_LIMIT :: 5 * temporal.Second
+// A freshly mapped word starts at zero. Keep a different value throughout the wake test.
+@(private) DOORBELL_VALUE :: u32(1)
+@(private) SHARED_WAIT :: darwin.UL_COMPARE_AND_WAIT_SHARED | darwin.ULF_NO_ERRNO
+@(private) UNUSED_ULOCK_ARGUMENT :: u64(0)
+
+@(private)
+remaining_wait :: proc(started: i64) -> i64 {
+	now := os.monotonic_nanoseconds()
+	if started < 0 || now < started do return 0
+	return max(0, i64(WAIT_LIMIT) - (now - started))
+}
+
+@(test)
+test_doorbell_poll_and_timeout :: proc(t: ^testing.T) {
+	mapping, created := transport.shm_create(size_of(Atomic(u32)))
+	if !testing.expect(t, created, "map a doorbell") do return
+	defer transport.shm_destroy(&mapping)
+	word := (^Atomic(u32))(raw_data(mapping.buf))
+	word.store(DOORBELL_VALUE, .Release)
+	transport.doorbell_wake(nil)
+	testing.expect(t, !transport.doorbell_wait(nil, DOORBELL_VALUE, 0), "reject a nil word")
+	testing.expect(t, !transport.doorbell_wait(word, DOORBELL_VALUE, 0), "an unchanged word does not wake a poll")
+	testing.expect(t, transport.doorbell_wait(word, 0, 0), "a changed word wakes a poll")
+	testing.expect_value(t, transport.current_pid(), u32(darwin.getpid()))
+
+	// Allow an interruption or a fault during the kernel comparison to end one attempt early.
+	timeout_milliseconds :: 1
+	timeout_nanoseconds :: timeout_milliseconds * i64(temporal.Millisecond)
+	testing.expect(t, transport.doorbell_wait(word, 0, timeout_milliseconds), "a changed word does not wait")
+	started := os.monotonic_nanoseconds()
+
+	for remaining_wait(started) >= timeout_nanoseconds {
+		if !testing.expect_value(t, word.load(.Acquire), DOORBELL_VALUE) do return
+		if !transport.doorbell_wait(word, DOORBELL_VALUE, timeout_milliseconds) do return
+	}
+
+	testing.expect(t, false, "an unchanged word did not reach a finite kernel timeout")
+}
+
+@(private)
+Probe_Phase :: enum u32 {
+	Starting,
+	Waiting,
+	Finished,
+}
+
+@(private)
+Doorbell_Probe :: struct {
+	word:        Atomic(u32),
+	phase:       Atomic(u32),
+	wait_result: i32,
+}
+
+@(private)
+Child_Status :: enum int {
+	Woken,
+	Invalid_Descriptor,
+	Attach_Failed,
+	Wait_Failed,
+}
+
+@(private)
+wait_in_child :: proc(probe: ^Doorbell_Probe) -> bool {
+	started := os.monotonic_nanoseconds()
+	probe.phase.store(u32(Probe_Phase.Waiting), .Release)
+
+	for {
+		// Fault the page in after EFAULT and reject a comparison against a changed word.
+		if probe.word.load(.Acquire) != DOORBELL_VALUE do return false
+		remaining := remaining_wait(started)
+		if remaining <= 0 do return false
+		result := darwin.__ulock_wait2(SHARED_WAIT, rawptr(&probe.word), u64(DOORBELL_VALUE), u64(remaining), UNUSED_ULOCK_ARGUMENT)
+		probe.wait_result = result
+		if result == -darwin.EINTR || result == -darwin.EFAULT do continue
+		return result >= 0 && remaining_wait(started) > 0 && probe.word.load(.Acquire) == DOORBELL_VALUE
+	}
+}
+
+@(private)
+run_doorbell_child :: proc(descriptor_text: string) -> Child_Status {
+	descriptor, parsed := strconv.parse_i64(descriptor_text, 10)
+	if !parsed || descriptor < darwin.STANDARD_STREAM_COUNT || descriptor > i64(max(i32)) do return .Invalid_Descriptor
+	mapping, attached := transport.shm_attach_fd(i32(descriptor), size_of(Doorbell_Probe))
+	if !attached do return .Attach_Failed
+	defer transport.shm_destroy(&mapping)
+	probe := (^Doorbell_Probe)(raw_data(mapping.buf))
+	woken := wait_in_child(probe)
+	probe.phase.store(u32(Probe_Phase.Finished), .Release)
+	return .Woken if woken else .Wait_Failed
+}
+
+@(test)
+test_doorbell_between_processes :: proc(t: ^testing.T) {
+	child_option :: "--lpf-doorbell-child"
+	if len(os.args) > 1 && os.args[1] == child_option {
+		if len(os.args) != 3 do os.exit(int(Child_Status.Invalid_Descriptor))
+		os.exit(int(run_doorbell_child(os.args[2])))
+		return
+	}
+	executable, path_error := os.executable_path(context.temp_allocator)
+	if !testing.expect_value(t, path_error, os.Error.None) do return
+	// The child must run only this test, regardless of the parent's filter.
+	environment       := [1]string {testing.TEST_FILTER_VARIABLE + "=test_doorbell_between_processes"}
+	unset_environment := [1]string {testing.TEST_TRAP_VARIABLE}
+	wake_options      := [2]bool {false, true}
+
+	for use_transport in wake_options {
+		mapping, created := transport.shm_create(size_of(Doorbell_Probe))
+		if !testing.expect(t, created, "create a cross-process doorbell") do return
+		defer transport.shm_destroy(&mapping)
+		probe := (^Doorbell_Probe)(raw_data(mapping.buf))
+		probe.word.store(DOORBELL_VALUE, .Release)
+		// The largest positive signed 32-bit descriptor has ten decimal digits.
+		descriptor_digits :: 10
+		buffer: [descriptor_digits]u8
+		descriptor_text, formatted := strconv.format_i64(buffer[:], i64(mapping.fd))
+		if !testing.expect(t, formatted, "format the inherited descriptor") do return
+		command := [3]string {executable, child_option, descriptor_text}
+		child, start_error := os.process_start({
+				command   = command[:],
+				env       = environment[:],
+				unset_env = unset_environment[:],
+				inherit_file = os.File {kind = .Handle, descriptor = mapping.fd},
+				// Closing this handle kills the child if it still runs and reaps it.
+				kill_tree = true,
+			})
+		if !testing.expect_value(t, start_error, os.Error.None) do return
+		defer testing.expect_value(t, os.process_close(&child), os.Error.None)
+		transport.shm_close_fd(&mapping)
+		started     := os.monotonic_nanoseconds()
+		kernel_wake := false
+
+		for remaining_wait(started) > 0 {
+			phase := Probe_Phase(probe.phase.load(.Acquire))
+			if phase == .Finished do break
+			if phase == .Waiting {
+				// Leave the word unchanged. The startup flag alone does not mean the child is in the kernel wait.
+				if use_transport {
+					transport.doorbell_wake(&probe.word)
+				} else {
+					result := darwin.__ulock_wake(SHARED_WAIT, rawptr(&probe.word), UNUSED_ULOCK_ARGUMENT)
+					if result != -darwin.ENOENT {
+						if !testing.expect_value(t, result, 0) do return
+						kernel_wake = true
+					}
+				}
+			}
+			threads.yield()
+		}
+
+		state, wait_error := os.process_wait(&child, temporal.Duration(remaining_wait(started)))
+		if !testing.expect_value(t, wait_error, os.Error.None) do return
+		testing.expect_value(t, state.signal, 0)
+		testing.expect_value(t, state.exit_code, int(Child_Status.Woken))
+		if !testing.expect_value(t, Probe_Phase(probe.phase.load(.Acquire)), Probe_Phase.Finished) do return
+		// XNU returns the number of waiters left. This word has exactly one waiter.
+		testing.expect_value(t, probe.wait_result, 0)
+		testing.expect(t, use_transport || kernel_wake, "the kernel accepted a wake on the shared word")
+		testing.expect_value(t, probe.word.load(.Acquire), DOORBELL_VALUE)
+	}
+}

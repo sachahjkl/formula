@@ -1,0 +1,158 @@
+#+build darwin
+#module transport
+
+#import "std:encoding/base"
+#import "std:sys/darwin"
+#import "std:temporal"
+
+// Owns a read-write shared view and its descriptor until closed.
+// Copies alias the same resources. Release them through one owner.
+// The view remains valid after closing the descriptor. Use fd = -1 for no descriptor.
+Shm_Mapping :: struct {
+	buf: []u8,
+	fd:  i32,
+}
+
+@(private)
+shm_size_valid :: proc(size: u64) -> bool {
+	page_size := darwin.getpagesize()
+	// Leave room for XNU to round the length up within signed off_t and int.
+	return page_size > 0 && size > 0 && size <= u64(max(i64)) - u64(page_size - 1)
+}
+
+@(private)
+shm_open_descriptor :: proc() -> i32 {
+	// 96 random bits fit in 24 hex digits. With the prefix the name uses 29 of XNU's 31 bytes.
+	random_byte_count :: 12
+	name_prefix :: "/lpf-"
+	name_length :: len(name_prefix) + 2 * random_byte_count
+	name: [name_length + 1]u8
+	copy(name[:], name_prefix)
+	name_pointer := cstring(raw_data(name[:]))
+	mode :: darwin.Mode {.IRUSR, .IWUSR}
+	// Bound the number of attempts if an exclusive name collides.
+	attempt_limit :: 8
+
+	for _ in 0..<attempt_limit {
+		random_bytes: [random_byte_count]u8
+		darwin.arc4random_buf(&random_bytes, size_of(random_bytes))
+		_, encoding_error := base.hex_encode_into(name[len(name_prefix):name_length], random_bytes[:])
+		if encoding_error != .None do return -1
+
+		// XNU sets FD_CLOEXEC itself and rejects O_CLOEXEC for binaries linked against macOS SDK 26.4 or later.
+		descriptor := darwin.shm_open(name_pointer, darwin.O_RDWR | darwin.O_CREAT | darwin.O_EXCL, i32(transmute(u16) mode))
+		if descriptor < 0 {
+			if darwin.__error()^ == darwin.EEXIST do continue
+			return -1
+		}
+		if darwin.shm_unlink(name_pointer) != 0 {
+			_ = darwin.close(descriptor)
+			return -1
+		}
+		if descriptor >= darwin.STANDARD_STREAM_COUNT do return descriptor
+
+		// inherit_file needs a descriptor outside the standard stream slots. Keep close-on-exec.
+		replacement := darwin.fcntl(descriptor, darwin.F_DUPFD_CLOEXEC, i32(darwin.STANDARD_STREAM_COUNT))
+		_ = darwin.close(descriptor)
+		return replacement
+	}
+
+	return -1
+}
+
+@(private)
+shm_map_descriptor :: proc(descriptor: i32, size: u64) -> (Shm_Mapping, bool) {
+	address := darwin.mmap(nil, uint(size), darwin.PROT_READ | darwin.PROT_WRITE, darwin.MAP_SHARED, descriptor, 0)
+	if uintptr(address) == darwin.MAP_FAILED do return Shm_Mapping { fd = -1 }, false
+	pointer := ([^]u8)(address)
+	return Shm_Mapping {buf = pointer[:int(size)], fd = descriptor}, true
+}
+
+// Creates an anonymous shared object and maps exactly size bytes at offset zero.
+// The spawn action can inherit fd explicitly. Unrelated launches do not inherit it.
+// On failure, returns an empty view and fd = -1. Use shm_destroy on success.
+shm_create :: proc(size: u64) -> (m: Shm_Mapping, ok: bool) {
+	if !shm_size_valid(size) do return Shm_Mapping { fd = -1 }, false
+	descriptor := shm_open_descriptor()
+	if descriptor < 0 do return Shm_Mapping { fd = -1 }, false
+	if darwin.ftruncate(descriptor, i64(size)) == 0 {
+		mapping, mapped := shm_map_descriptor(descriptor, size)
+		if mapped do return mapping, true
+	}
+	_ = darwin.close(descriptor)
+	return Shm_Mapping {fd = -1}, false
+}
+
+// Maps size bytes read-write at offset zero without duplicating fd.
+// The descriptor must cover size bytes. Keep it at least that large while mapped.
+// On failure, returns an empty view and fd = -1. The caller still owns fd.
+// On success, the mapping owns fd and sets it close-on-exec.
+shm_attach_fd :: proc(fd: i32, size: u64) -> (m: Shm_Mapping, ok: bool) {
+	if fd < 0 || !shm_size_valid(size) do return Shm_Mapping { fd = -1 }, false
+	status: darwin.File_Status
+	if darwin.fstat(fd, &status) != 0 || status.st_size < i64(size) do return Shm_Mapping { fd = -1 }, false
+	mapping, mapped := shm_map_descriptor(fd, size)
+	if !mapped do return mapping, false
+	// The provider spawn action clears FD_CLOEXEC on the inherited descriptor.
+	if darwin.fcntl(fd, darwin.F_SETFD, darwin.FD_CLOEXEC) != 0 {
+		_ = darwin.munmap(raw_data(mapping.buf), uint(size))
+		return Shm_Mapping {fd = -1}, false
+	}
+	return mapping, true
+}
+
+// Closes the owned descriptor and sets fd to -1. The view stays mapped.
+// Ignores a nil m or a negative fd. Does not report OS errors.
+shm_close_fd :: proc(m: ^Shm_Mapping) {
+	if m == nil || m.fd < 0 do return
+	_    = darwin.close(m.fd)
+	m.fd = -1
+}
+
+// Unmaps the view, clears buf and closes the descriptor if it is still open.
+// Ignores a nil m. Other mappings stay valid. Stop all local users first.
+shm_destroy :: proc(m: ^Shm_Mapping) {
+	if m == nil do return
+	if len(m.buf) > 0 {
+		_     = darwin.munmap(raw_data(m.buf), uint(len(m.buf)))
+		m.buf = nil
+	}
+	shm_close_fd(m)
+}
+
+// Wakes at most one waiter on the shared word without changing it.
+// Use a live, aligned atomic. Ignores a nil word and discards the OS result.
+doorbell_wake :: proc "contextless" (word: ^Atomic(u32)) {
+	if word == nil do return
+	_ = darwin.__ulock_wake(darwin.UL_COMPARE_AND_WAIT_SHARED | darwin.ULF_NO_ERRNO, rawptr(word), 0)
+}
+
+// Waits on a live, aligned shared word while it equals expected.
+// Returns false for a nil word. Loads the word with acquire semantics before it waits.
+// A zero timeout only polls. A negative timeout has no deadline.
+// A positive timeout bounds one kernel wait. A kernel timeout returns false.
+// A true result can indicate an interruption or another OS error. Recheck the condition.
+doorbell_wait :: proc "contextless" (word: ^Atomic(u32), expected: u32, timeout_ms: i64) -> bool {
+	if word == nil do return false
+	// A user-space load can fault the page in before the kernel compares the word without faulting.
+	if word.load(.Acquire) != expected do return true
+	if timeout_ms == 0 do return false
+
+	timeout_nanoseconds: u64
+	if timeout_ms > 0 {
+		nanoseconds_per_millisecond :: i64(temporal.Millisecond)
+		// Keep the converted interval within the signed duration range.
+		limit := min(timeout_ms, max(i64) / nanoseconds_per_millisecond)
+		timeout_nanoseconds = u64(limit * nanoseconds_per_millisecond)
+	}
+	result := darwin.__ulock_wait2(darwin.UL_COMPARE_AND_WAIT_SHARED | darwin.ULF_NO_ERRNO, rawptr(word), u64(expected), timeout_nanoseconds, 0)
+	return result != -darwin.ETIMEDOUT
+}
+
+// Does nothing on Darwin. It does not register for parent death notifications.
+set_parent_death_signal :: proc "contextless" () {}
+
+// Returns the Darwin process identifier of the caller.
+current_pid :: proc "contextless" () -> u32 {
+	return u32(darwin.getpid())
+}

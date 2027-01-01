@@ -1,4 +1,4 @@
-#+build linux, windows
+#+build linux, windows, darwin
 #module main
 
 #import "base:target"
@@ -6,6 +6,8 @@
 #import "std:devenv/lpf/wire"
 #import "std:memory"
 #import "std:os"
+#import "std:sys/darwin"
+#import "std:sys/linux"
 #import "std:temporal"
 #import "std:testing"
 #import "std:text/strconv"
@@ -13,24 +15,54 @@
 
 PROJECT_ROOT :: "/approved project"
 FINGERPRINT :: "b3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-WAIT_LIMIT :: 10_000_000_000
+// Bound each startup and exit observation within the native test deadline.
+WAIT_LIMIT :: i64(10 * temporal.Second)
+// A process exit can change the observed state without sending a protocol message.
+CHECK_MILLISECONDS :: 10
 
 // The same executable acts as a provider and as a process that outlives that provider.
-provider_fixture :: proc(arguments: []string) -> int {
+Fixture_Status :: enum int {
+	Stopped,
+	Wrong_Argument_Count,
+	Wrong_Project,
+	Wrong_Approval,
+	Missing_Channel,
+	Invalid_Channel,
+	Attach_Failed,
+	Descendant_Timeout,
+	Start_Failed,
+	Unexpected_Exit,
+	Provider_Timeout,
+	Descriptor_Inheritable,
+}
+
+provider_fixture :: proc(arguments: []string) -> Fixture_Status {
+	// Each option and value occupies a pair of argument slots after the command name.
+	channel\  _arguments :: 6
+	approved\ _arguments :: channel_arguments + 4
 	descendant := arguments[1] == "lpf-test-descendant"
 	if !descendant {
-		if len(arguments) != 10 do return 1
-		if arguments[6] != "--project-root" || arguments[7] != PROJECT_ROOT do return 2
-		if arguments[8] != "--approval" || arguments[9] != FINGERPRINT do return 3
+		if len(arguments) != approved_arguments do return .Wrong_Argument_Count
+		if arguments[6] != "--project-root" || arguments[7] != PROJECT_ROOT do return .Wrong_Project
+		if arguments[8] != "--approval" || arguments[9] != FINGERPRINT do return .Wrong_Approval
 	}
-	if len(arguments) < 6 || arguments[2] != "--descriptor" || arguments[4] != "--size" do return 4
+	if len(arguments) < channel_arguments || arguments[2] != "--descriptor" || arguments[4] != "--size" do return .Missing_Channel
 	descriptor, valid_descriptor := strconv.parse_u64(arguments[3], 10)
 	size, valid_size := strconv.parse_u64(arguments[5], 10)
-	if !valid_descriptor || !valid_size do return 5
+	if !valid_descriptor || !valid_size do return .Invalid_Channel
 	channel, attached := transport.channel_attach_shm(i32(descriptor), size)
-	if !attached do return 6
+	if !attached do return .Attach_Failed
 	defer transport.channel_destroy(&channel)
+	// Attachment must restore close-on-exec before this fixture can launch a child.
+	#if target.OS == .Linux {
+		flags := linux.descriptor_fcntl(i32(descriptor), linux.F_GETFD, 0)
+		if flags < 0 || flags & i64(linux.FD_CLOEXEC) == 0 do return .Descriptor_Inheritable
+	} else #if target.OS == .Darwin {
+		flags := darwin.fcntl(i32(descriptor), darwin.F_GETFD)
+		if flags < 0 || flags & darwin.FD_CLOEXEC == 0 do return .Descriptor_Inheritable
+	}
 
+	// Outlive the startup, crash and descendant checks so a leak cannot look like successful cleanup.
 	deadline := os.monotonic_nanoseconds() + 3 * WAIT_LIMIT
 	if descendant {
 		channel.ctrl.provider_pid.store(u32(os.pid()), .Release)
@@ -39,44 +71,49 @@ provider_fixture :: proc(arguments: []string) -> int {
 
 		// Stop a leaked fixture after the test deadline.
 		for os.monotonic_nanoseconds() < deadline {
-			if wire.Host_State(channel.ctrl.host_state.load(.Acquire)) == .Dead do return 0
-			threads.sleep(temporal.from_milliseconds(10))
+			state := channel.ctrl.host_state.load(.Acquire)
+			if wire.Host_State(state) == .Dead do return .Stopped
+			_ = transport.doorbell_wait(&channel.ctrl.host_state, state, CHECK_MILLISECONDS)
 		}
 
-		return 7
+		return .Descendant_Timeout
 	}
 
-	command := [6]string {arguments[0], "lpf-test-descendant", "--descriptor", arguments[3], "--size", arguments[5]}
+	command := [channel_arguments]string {arguments[0], "lpf-test-descendant", "--descriptor", arguments[3], "--size", arguments[5]}
 	child, child_error := os.process_start({
 			command      = command[:],
 			inherit_file = os.File {kind = .Handle, descriptor = i32(descriptor), handle = rawptr(uintptr(descriptor))},
 		})
-	if child_error != .None do return 8
+	if child_error != .None do return .Start_Failed
 	defer _ = os.process_close(&child)
 
-	buffer: [64]u8
-
 	for os.monotonic_nanoseconds() < deadline {
-		header, _, pop_error := transport.provider_pop(&channel, buffer[:])
-		if pop_error == .None && header.kind == .Shutdown do return 9
-		_ = transport.provider_wait_readable(&channel, 10)
+		// The empty Shutdown message asks the fixture to exit before its descendant.
+		header, _, pop_error := transport.provider_pop(&channel, nil)
+		if pop_error == .None && header.kind == .Shutdown do return .Unexpected_Exit
+		_ = transport.provider_wait_readable(&channel, CHECK_MILLISECONDS)
 	}
 
-	return 10
+	return .Provider_Timeout
 }
 
-// A Linux zombie has no executable and cannot run, even if its new parent has not reaped it.
-descendant_is_running :: proc(process_identifier: int, handle: ^os.Process) -> bool {
+// An exited descendant cannot run even if its new parent has not reaped it.
+descendant_matches_state :: proc(process_identifier: int, handle: ^os.Process, running: bool) -> bool {
 	#if target.OS == .Windows {
 		_ = process_identifier
 		_, wait_error := os.process_wait(handle, 0)
-		return wait_error == .Timeout
+		return (wait_error == .Timeout) == running
+	} else #if target.OS == .Darwin {
+		_ = handle
+		// XNU stops reporting the group once the process is no longer available for signaling.
+		if darwin.getpgid(i32(process_identifier)) >= 0 do return running
+		return !running && darwin.__error()^ == darwin.ESRCH
 	} else {
 		_ = handle
 		allocator        := os.heap_allocator()
 		info, info_error := os.process_info_by_pid(process_identifier, {.Executable_Path}, allocator)
 		defer os.process_info_destroy(info, allocator)
-		return info_error == .None && .Executable_Path in info.fields
+		return (info_error == .None && .Executable_Path in info.fields) == running
 	}
 }
 
@@ -84,7 +121,7 @@ descendant_is_running :: proc(process_identifier: int, handle: ^os.Process) -> b
 approved_provider_stops_descendants :: proc(test: ^testing.T) {
 	arguments := os.args
 	if len(arguments) > 1 && (arguments[1] == "lpf" || arguments[1] == "lpf-test-descendant") {
-		os.exit(provider_fixture(arguments))
+		os.exit(int(provider_fixture(arguments)))
 		return
 	}
 
@@ -100,13 +137,18 @@ approved_provider_stops_descendants :: proc(test: ^testing.T) {
 		transport.supervisor_init_approved(&supervisor, executable, PROJECT_ROOT, FINGERPRINT)
 		if !testing.expect(test, transport.supervisor_start(&supervisor), "start the approved provider") do return
 		defer transport.supervisor_stop(&supervisor, graceful = false)
-		if !testing.expect(test, transport.supervisor_wait_ready(&supervisor, WAIT_LIMIT / 1_000_000), "receive the descendant's ready signal") do return
+		if !testing.expect(test, transport.supervisor_wait_ready(&supervisor, WAIT_LIMIT / i64(temporal.Millisecond)), "receive the descendant's ready signal") do return
 
 		process_identifier := int(supervisor.channel.ctrl.provider_pid.load(.Acquire))
-		handle, open_error := os.process_open(process_identifier)
-		if !testing.expect(test, open_error == .None, "open the descendant process") do return
-		defer _ = os.process_close(&handle)
-		if !testing.expect(test, descendant_is_running(process_identifier, &handle), "the descendant is alive before termination") do return
+		if !testing.expect(test, process_identifier > 0, "read the descendant process identifier") do return
+		handle: os.Process
+		#if target.OS != .Darwin {
+			opened, open_error := os.process_open(process_identifier)
+			if !testing.expect(test, open_error == .None, "open the descendant process") do return
+			handle = opened
+		}
+		defer if handle.pid > 0 do _ = os.process_close(&handle)
+		if !testing.expect(test, descendant_matches_state(process_identifier, &handle, running = true), "the descendant is alive before termination") do return
 
 		if provider_exits_first {
 			posted := transport.host_push(&supervisor.channel, wire.Msg_Header {kind = .Shutdown}, nil)
@@ -114,11 +156,11 @@ approved_provider_stops_descendants :: proc(test: ^testing.T) {
 			deadline := os.monotonic_nanoseconds() + WAIT_LIMIT
 
 			for !transport.supervisor_is_crashed(&supervisor) && os.monotonic_nanoseconds() < deadline {
-				_ = transport.host_wait_readable(&supervisor.channel, 10)
+				_ = transport.host_wait_readable(&supervisor.channel, CHECK_MILLISECONDS)
 			}
 
 			if !testing.expect(test, transport.supervisor_is_crashed(&supervisor), "detect the provider exit") do return
-			restarted := transport.supervisor_recover(&supervisor, os.monotonic_nanoseconds() / 1_000_000)
+			restarted := transport.supervisor_recover(&supervisor, os.monotonic_nanoseconds() / i64(temporal.Millisecond))
 			_ = testing.expect(test, !restarted && supervisor.total_restarts == 0, "do not restart the approved provider")
 		} else {
 			transport.supervisor_stop(&supervisor)
@@ -128,10 +170,10 @@ approved_provider_stops_descendants :: proc(test: ^testing.T) {
 
 		deadline := os.monotonic_nanoseconds() + WAIT_LIMIT
 
-		for descendant_is_running(process_identifier, &handle) && os.monotonic_nanoseconds() < deadline {
-			threads.sleep(temporal.from_milliseconds(10))
+		for !descendant_matches_state(process_identifier, &handle, running = false) && os.monotonic_nanoseconds() < deadline {
+			threads.yield()
 		}
 
-		_ = testing.expect(test, !descendant_is_running(process_identifier, &handle), "stop the descendant")
+		_ = testing.expect(test, descendant_matches_state(process_identifier, &handle, running = false), "stop the descendant")
 	}
 }
