@@ -70,6 +70,10 @@ A procedure without a transfer journal can still stop the caller. Reuse the comp
 Ask about the call after its operands and defaults. Use the same work list to propagate normal exits.
 Foreign and unknown calls keep a possible exit. This analysis does not infer a `-> !` signature.
 
+Each completion walk owns its pending operations. Write each operation into its final slot after the capacity check.
+Publish the slot only after all fields are set. A failed growth leaves the old pending operations in place.
+Use the same order and the same slot for each operation. Keep the popped operation independent of storage that can grow.
+
 The exit can depend on an immutable Boolean parameter, even when the procedure has no callback parameters.
 Bind the known conditions with the same argument cursor as a transfer. Keep them in the demand and its private frame.
 An explicit unknown argument, including a tuple projection, masks the default.
