@@ -550,6 +550,14 @@ load_forward_without_current :: proc(live, pending: u64) -> u64 #expand {
 	return live & (~pending | (pending - 1))
 }
 
+// A dynamic write has no fixed range. A volatile access can run a fault handler,
+// and an acquire load can make earlier writes to an unrelated address visible.
+@(private = "file")
+mutable_load_barrier :: proc(op: Ir_Op, flags: u8) -> bool #expand {
+	return op == .Move_Memory || op == .Fill_Zero ||
+	(flags & FLAG_VOLATILE) != 0 && (op == .Load || op == .Vector_Load || ir_op_is_memory_write(op))
+}
+
 opt_loads_forward_block :: proc(
 	function: ^Ir_Function,
 	program: ^checker.Program,
@@ -582,8 +590,7 @@ opt_loads_forward_block :: proc(
 		v     := cursor[0]
 		cursor = intrinsics.ptr_offset(cursor, 1)
 		op    := ops[v]
-		// An acquire load can publish writes to any shared address.
-		if (op == .Load || op == .Store) && (flags[v] & FLAG_VOLATILE) != 0 {
+		if mutable_load_barrier(op, flags[v]) {
 			has_write = true
 
 			for pending := live; pending != 0; pending &= pending - 1 {
@@ -620,26 +627,10 @@ opt_loads_forward_block :: proc(
 					ecount += 1
 				}
 			}
-		case .Store:
+		case .Store, .Vector_Store:
 			has_write = true
-			acc      := opt_access_of(function, v)
-			stored   := ir_operand(function, Value_Id(function.operand_b[v]))
-
-			for pending := live; pending != 0; pending &= pending - 1 {
-				ei := math.trailing_zeros(pending)
-				if opt_accesses_may_alias(function, alias, &entries[ei].access, &acc) {
-					live = load_forward_without_current(live, pending)
-				}
-			}
-
-			insertion_index := u32(math.trailing_zeros(~live))
-			if insertion_index < LOAD_FWD_MAX {
-				entries[insertion_index] = Load_Fwd_Entry {access = acc, value = stored, block = blk}
-				live |= u64(1) << insertion_index
-				if insertion_index == ecount do ecount += 1
-			}
-		case .Vector_Store:
-			if live == 0 do continue
+			// A successor can have a dominating scalar load even when the local table is empty.
+			if op == .Vector_Store && live == 0 do continue
 			acc := opt_access_of(function, v)
 
 			for pending := live; pending != 0; pending &= pending - 1 {
@@ -647,6 +638,16 @@ opt_loads_forward_block :: proc(
 				if opt_accesses_may_alias(function, alias, &entries[ei].access, &acc) {
 					live = load_forward_without_current(live, pending)
 				}
+			}
+
+			// Only scalar loads use this table.
+			if op == .Vector_Store do continue
+			insertion_index := u32(math.trailing_zeros(~live))
+			if insertion_index < LOAD_FWD_MAX {
+				stored := ir_operand(function, Value_Id(function.operand_b[v]))
+				entries[insertion_index] = Load_Fwd_Entry {access = acc, value = stored, block = blk}
+				live |= u64(1) << insertion_index
+				if insertion_index == ecount do ecount += 1
 			}
 		case .Copy, .Zero:
 			has_write = true
@@ -674,15 +675,6 @@ opt_loads_forward_block :: proc(
 				if opt_root_is_readonly(function, program, root) do continue
 				if opt_root_is_nonescaped_slot(function, alias, root) do continue
 				live = load_forward_without_current(live, pending)
-			}
-		case .Move_Memory, .Fill_Zero:
-			has_write = true
-
-			for pending := live; pending != 0; pending &= pending - 1 {
-				ei := math.trailing_zeros(pending)
-				if !opt_root_is_readonly(function, program, entries[ei].access.root) {
-					live = load_forward_without_current(live, pending)
-				}
 			}
 		}
 	}
@@ -740,9 +732,8 @@ opt_loads_forward_block :: proc(
 @(private = "file")
 opt_inst_may_clobber :: proc(function: ^Ir_Function, program: ^checker.Program, alias: ^Opt_Alias_Info, v: Value_Id, acc: Opt_Access) -> bool #no_bounds_check {
 	op := function.ops[v]
-	if op == .Load && (function.flags[v] & FLAG_VOLATILE) != 0 do return !opt_root_is_readonly(function, program, acc.root)
-	if op == .Store {
-		if (function.flags[v] & FLAG_VOLATILE) != 0 do return !opt_root_is_readonly(function, program, acc.root)
+	if mutable_load_barrier(op, function.flags[v]) do return !opt_root_is_readonly(function, program, acc.root)
+	if op == .Store || op == .Vector_Store {
 		wacc := opt_access_of(function, v)
 		return ir_may_alias(function, alias, acc, wacc)
 	}
@@ -757,9 +748,6 @@ opt_inst_may_clobber :: proc(function: ^Ir_Function, program: ^checker.Program, 
 		if opt_root_is_readonly(function, program, acc.root) do return false
 		if opt_root_is_nonescaped_slot(function, alias, acc.root) do return false
 		return true
-	}
-	if op == .Move_Memory || op == .Fill_Zero {
-		return !opt_root_is_readonly(function, program, acc.root)
 	}
 	return false
 }
@@ -1045,12 +1033,10 @@ opt_invariants_hoist :: proc(function: ^Ir_Function, program: ^checker.Program, 
 					if !(op == .Call && (function.flags[iv] & FLAG_CALL_PURE) != 0) {
 						loop_has_call = true
 					}
-				} else if op == .Load && (function.flags[iv] & FLAG_VOLATILE) != 0 {
+				} else if mutable_load_barrier(op, function.flags[iv]) {
 					loop_has_unknown_write = true
 				} else if op == .Store || op == .Vector_Store {
-					if (function.flags[iv] & FLAG_VOLATILE) != 0 {
-						loop_has_unknown_write = true
-					} else if write_count < LICM_MAX_WRITES {
+					if write_count < LICM_MAX_WRITES {
 						loop_writes[write_count] = opt_access_of(function, iv)
 						write_count += 1
 					} else {
@@ -1064,8 +1050,6 @@ opt_invariants_hoist :: proc(function: ^Ir_Function, program: ^checker.Program, 
 					} else {
 						loop_has_unknown_write = true
 					}
-				} else if op == .Move_Memory || op == .Fill_Zero {
-					loop_has_unknown_write = true
 				}
 			}
 		}

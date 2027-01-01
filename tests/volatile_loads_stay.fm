@@ -11,7 +11,12 @@
 #import "std:sys/linux"
 #import "std:testing"
 
+// One base page on the Linux test host. A record of this size keeps the bulk copy in the IR.
 PAGE_BYTES :: 4096
+// Distinguish the handler's write from the initial zero and from the number of faults.
+HANDLER_VALUE :: 7
+// Both successful observations are nonnegative.
+GUARD_INSTALL_FAILED :: -1
 
 guard: []u8
 guard_faults: int
@@ -24,21 +29,28 @@ restore_signal :: proc #abi(abi.Naked)() {
 // A handler has no context, so it calls the kernel itself.
 open_guard :: proc "c" (signal_number: i32, info: rawptr, raw_context: rawptr) {
 	guard_faults      += 1
-	written_by_handler = 7
-	_ = intrinsics.syscall(linux.SYS_MPROTECT, uintptr(raw_data(guard)), uintptr(len(guard)), uintptr(u32(linux.PROT_READ)))
+	written_by_handler = HANDLER_VALUE
+	_ = intrinsics.syscall(linux.SYS_MPROTECT, uintptr(raw_data(guard)), uintptr(len(guard)), uintptr(u32(linux.PROT_READ | linux.PROT_WRITE)))
 }
 
 guard_install :: proc() -> (previous: linux.Sig_Action, ok: bool) {
 	region, mapped := linux.memory_allocate(PAGE_BYTES)
 	if !mapped do return {}, false
-	if !linux.memory_protect(region, linux.PROT_NONE) do return {}, false
+	if !linux.memory_protect(region, linux.PROT_NONE) {
+		_ = linux.memory_free(region)
+		return {}, false
+	}
 	guard        = region
 	guard_faults = 0
 	action: linux.Sig_Action
 	action.handler  = rawptr(open_guard)
 	action.flags    = linux.SA_SIGINFO | linux.SA_RESTORER
 	action.restorer = rawptr(restore_signal)
-	if linux.rt_sigaction(.SIGSEGV, &action, &previous) != .NONE do return {}, false
+	if linux.rt_sigaction(.SIGSEGV, &action, &previous) != .NONE {
+		_     = linux.memory_free(region)
+		guard = nil
+		return {}, false
+	}
 	return previous, true
 }
 
@@ -51,7 +63,7 @@ guard_remove :: proc(previous: ^linux.Sig_Action) {
 // A volatile load whose value nothing reads still reads the page.
 unused_volatile_load_faults :: proc() -> int {
 	previous, ok := guard_install()
-	if !ok do return 100
+	if !ok do return GUARD_INSTALL_FAILED
 	defer guard_remove(&previous)
 	_ = intrinsics.volatile_load((^int)(raw_data(guard)))
 	return guard_faults
@@ -62,10 +74,10 @@ test_unused_volatile_load_faults :: proc(t: ^testing.T) {
 	testing.expect_value(t, unused_volatile_load_faults(), 1)
 }
 
-// The handler writes `written_by_handler` between the store of 0 and the volatile load, so the load reads 7.
+// The handler changes the target between the initial store and the volatile load.
 volatile_load_after_fault :: proc() -> int {
 	previous, ok := guard_install()
-	if !ok do return 100
+	if !ok do return GUARD_INSTALL_FAILED
 	defer guard_remove(&previous)
 	page   := (^int)(raw_data(guard))
 	target := &written_by_handler
@@ -76,5 +88,87 @@ volatile_load_after_fault :: proc() -> int {
 
 @(test)
 test_volatile_load_after_fault :: proc(t: ^testing.T) {
-	testing.expect_value(t, volatile_load_after_fault(), 7)
+	testing.expect_value(t, volatile_load_after_fault(), HANDLER_VALUE)
+}
+
+// The vector uses one native access. The record requires a memory copy or a zero fill.
+Vector :: #simd[4]u32
+Record :: struct { words: [PAGE_BYTES / size_of(u64)]u64 }
+
+after_vector_read :: proc(target: ^int, page: ^Vector) -> int #force_no_inline {
+	target^ = 0
+	_       = intrinsics.volatile_load(page)
+	return target^
+}
+
+// Only one path from the first scalar load to the second can fault.
+after_conditional_read :: proc(target: ^int, page: ^Vector, read: bool) -> int #force_no_inline {
+	before := target^
+	if read do _ = intrinsics.volatile_load(page)
+	return target^ - before
+}
+
+// The two parameters never overlap. The handler writes the target through its global name.
+after_vector_write :: proc(target: #no_alias ^int, page: #no_alias ^Vector, value: Vector) -> int #force_no_inline {
+	target^ = 0
+	intrinsics.volatile_store(page, value)
+	return target^
+}
+
+after_record_copy :: proc(target: #no_alias ^int, page: #no_alias ^Record, value: ^Record) -> int #force_no_inline {
+	target^ = 0
+	intrinsics.volatile_store(page, value^)
+	return target^
+}
+
+after_record_zero :: proc(target: #no_alias ^int, page: #no_alias ^Record) -> int #force_no_inline {
+	target^ = 0
+	intrinsics.volatile_store(page, Record {})
+	return target^
+}
+
+after_vector_read_in_loop :: proc(page: ^Vector, count: int) -> int #force_no_inline {
+	total := 0
+
+	for _ in 0..<count {
+		_      = intrinsics.volatile_load(page)
+		total += written_by_handler
+	}
+
+	return total
+}
+
+@(test)
+test_mutable_read_after_volatile_access :: proc(test: ^testing.T) {
+	Access :: enum { Vector_Load, Vector_Store, Copy, Zero, Branch, Loop }
+	// The first iteration faults. The next one reads the same page without a fault.
+	iterations :: 2
+	record         := Record {}
+	record.words[0] = 1
+
+	for access in Access {
+		previous, ok := guard_install()
+		if !testing.expect(test, ok) do return
+		defer guard_remove(&previous)
+		written_by_handler = 0
+		vector   := (^Vector)(raw_data(guard))
+		page     := (^Record)(raw_data(guard))
+		value    := 0
+		expected := HANDLER_VALUE
+		switch access {
+		case .Vector_Load: value = after_vector_read(&written_by_handler, vector)
+		case .Vector_Store: value = after_vector_write(&written_by_handler, vector, Vector(1))
+		case .Copy: value = after_record_copy(&written_by_handler, page, &record)
+		case .Zero: value = after_record_zero(&written_by_handler, page)
+		case .Branch:
+			testing.expect_value(test, after_conditional_read(&written_by_handler, vector, false), 0)
+			testing.expect_value(test, guard_faults, 0)
+			value = after_conditional_read(&written_by_handler, vector, true)
+		case .Loop:
+			value     = after_vector_read_in_loop(vector, iterations)
+			expected *= iterations
+		}
+		testing.expectf(test, value == expected, "{}: expected {} after the fault, got {}", access, expected, value)
+		testing.expectf(test, guard_faults == 1, "{}: expected one fault, got {}", access, guard_faults)
+	}
 }

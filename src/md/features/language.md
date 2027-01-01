@@ -683,6 +683,10 @@ On native amd64, a pointer converted to `uintptr` and restored from the unchange
 
 An acquire load can make another thread's writes visible. The IR also uses the volatile load flag for atomic loads. Until the IR distinguishes their orders, treat those loads as barriers for mutable reads. This applies both to reusing earlier values and to moving reads out of loops.
 
+A volatile access can run a fault handler before it completes. A later mutable read must see the handler's writes.
+This holds for scalars, vectors and records, even when the faulting address and the read address are disjoint.
+Disjoint parameters exclude overlap between the arguments. A handler can still write through a global.
+
 Publication transfers access to a live payload, not ownership of its storage. A release followed by an acquire that observes it covers writes through aliases too. A reply needs its own release and acquire. Check the reply before joining the worker so the join cannot hide a missing dependency. In a single thread, a deferred call through a borrowed closure observes earlier writes to the storage behind a captured slice.
 
 A loop condition can guard an address indirectly. A zero count can make a nil data pointer valid for the call. A direct nil comparison is not the only guard. Keep a conditional pointer read inside the loop unless the compiler proves the read safe before entry.
