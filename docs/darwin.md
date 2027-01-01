@@ -117,7 +117,24 @@ Build and run the example from either archive. Check the exit status immediately
 echo $?
 ```
 
-The example checks the pixels in a CoreGraphics bitmap. It opens no window.
+The example opens no window. It checks the row stride and format that CoreGraphics reports.
+It fills the bitmap with opaque red through CoreGraphics and checks that every pixel has BGRA bytes `00 00 ff ff`.
+If a Metal device is available, the example writes the Metal output to the same bitmap and checks those pixels separately.
+
+| Example status | Meaning |
+|---|---|
+| `0` | The CoreGraphics and Metal checks passed. |
+| `1` | The Metal renderer did not initialize. |
+| `2` | CoreGraphics did not create an RGB color space. |
+| `3` | CoreGraphics did not create a bitmap context. |
+| `4` | The bitmap context did not provide pixel storage. |
+| `5` | The Metal readback failed. |
+| `6` | The Metal pixels did not match the reference image. |
+| `7` | CoreGraphics reported a row stride that does not match the packed Metal output. |
+| `8` | CoreGraphics reported unexpected bitmap format flags. |
+| `9` | The CoreGraphics fill did not match the opaque red BGRA8 pixel. |
+| `77` | The CoreGraphics checks passed. No Metal device was available. |
+
 In the development archive, run `./tests/metal_darwin` and `./tests/metal_darwin-release`. Check each exit status.
 Both programs check clipping, blending, row padding and a second clear.
 They compare images, masks and gradients with the software renderer. They also check which pixel a large clipped image selects.
@@ -129,7 +146,9 @@ Both use the vertex and fragment libraries compiled from `library/render/shaders
 | `77` | No Metal device was available. The pixel check did not run. |
 | Other | The program failed. Record the program name, status and diagnostic output. |
 
-With the development archive, you can also check upload limits and rejected draws without a GPU.
+The development archive includes tests for upload limits and rejected draws. These checks also run without a GPU.
+If Metal is available, the tests submit one solid rectangle. A 111-byte limit must leave the pixel unchanged.
+At 112 bytes, the pixel must turn red. A clear with a zero-byte limit must turn it blue.
 
 ```sh
 ./formula build library/render/metal --test --cache never -o metal-tests

@@ -311,6 +311,9 @@ A clear-only pass needs no upload buffer. A draw must have command words.
 Compare the word count with the byte limit divided by the word size. Multiply only after that check, in the unsigned type used by Metal.
 Invalid submissions leave the output intact. Keep the upload buffer until submission returns.
 Test rejected submissions and synthetic byte limits in the Metal module without a GPU.
+When a device is available, submit the same valid one-pixel draw with a real renderer at both sides of the upload limit.
+One byte below the upload size, require refusal and unchanged output. At the exact size, require the expected BGRA8 pixel.
+With a zero upload limit, require a clear-only pass to replace that pixel.
 
 Only a missing device skips the Metal test (exit 77). Recreate the offscreen target at each size and reject an oversized axis.
 Compare every BGRA channel against immediate software rendering after completion. Keep translucent layers shallow:
@@ -319,6 +322,11 @@ Overwrite borrowed image and mask bytes before submission. Replay the same comma
 A short destination must stay untouched. Run the [same scene](../../../tests/data/render_scene/scene.fm) with software tiles
 in the ordinary test suite. Tile output must match immediate software rendering exactly.
 Include the scene source in the development archive. Run the tile, frame and upload tests even on a Mac without a Metal device.
+
+The offscreen example shares a CoreGraphics bitmap with the Metal readback. Verify the actual row stride and bitmap flags before viewing its memory as packed BGRA8.
+Fill the entire bitmap with opaque red through CoreGraphics and check for BGRA bytes `00 00 ff ff`. A red and blue swap fails this check.
+Run the CoreGraphics checks before probing Metal so that exit 77 confirms the bitmap checks passed but no device is available.
+If a device is available, reuse the same storage. Every Metal pixel must differ from the initial red so that a skipped write fails.
 
 Clipping can leave one visible pixel between distant signed edges. Two distinct right edges can round to the same float
 but select opposite source pixels. Check those colors independently of the software reference, also near signed limits on the vertical axis.
