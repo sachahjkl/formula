@@ -64,6 +64,15 @@ Both paths read the same cause. Only a group leader needs `WNOWAIT` to reserve i
 On Unix, a wait that gets `ECHILD` returns `.Not_Found`. No terminal state is available to cache.
 A signal that interrupts a bounded wait does not extend its deadline.
 
+On Darwin, selecting one descriptor uses `POSIX_SPAWN_CLOEXEC_DEFAULT`. Restore implicit
+standard streams only if their descriptors are open and do not have `FD_CLOEXEC`.
+Explicit redirections still pass the requested descriptor, even when it already has the destination number.
+Hold the shared spawn lock from the flag check through the last PATH attempt. A pipe can take a vacant
+standard slot before Darwin's separate `F_SETFD` call marks it close on exec.
+Prepare arguments, environment and a fixed path buffer before locking.
+Let libSystem reject a selected descriptor outside its spawn action range.
+Its `OPEN_MAX` can be lower than the process limit. The child's command depends on the original descriptor number.
+
 `std:os.pipe_read_available` lets a worker drain a child pipe while the child can still write.
 Query the buffered byte count before one bounded read. This preserves the pipe mode for inherited handles.
 Keep the ioctl requests in the system bindings. Linux and Darwin use different numbers for `FIONREAD`.

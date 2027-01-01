@@ -7,7 +7,7 @@
 #import "std:sys/darwin"
 #import "std:temporal"
 
-// Darwin has no pipe2. Exclude the interval between pipe and F_SETFD while the kernel copies descriptors.
+// Darwin has no pipe2. Exclude the interval between pipe and F_SETFD while selecting or copying descriptors.
 @(private)
 darwin_spawn_mutex: sync.RW_Mutex
 
@@ -74,7 +74,7 @@ darwin_child_environment :: proc(desc: Process_Desc, allocator: Allocator) -> (e
 }
 
 @(private)
-darwin_spawn :: proc(desc: Process_Desc, actions: ^rawptr, attributes: ^rawptr, allocator: Allocator) -> (identifier: i32, err: Error) {
+darwin_spawn :: proc(desc: Process_Desc, actions: ^rawptr, attributes: ^rawptr, streams: []File, allocator: Allocator) -> (identifier: i32, err: Error) {
 	arguments, argument_error := darwin_process_vector(desc.command, allocator)
 	if argument_error != .None do return 0, argument_error
 	environment, search_path, environment_error := darwin_child_environment(desc, allocator)
@@ -84,6 +84,34 @@ darwin_spawn :: proc(desc: Process_Desc, actions: ^rawptr, attributes: ^rawptr, 
 	executable := desc.command[0]
 	direct     := strings.index_byte(executable, '/') >= 0
 	if direct do search_path = ""
+	path_buffer: []u8
+	if len(search_path) > 0 {
+		// Even a single PATH entry needs room for the slash and the terminating NUL.
+		path_overhead :: len("/\x00")
+		buffer, allocation_error := memory.allocate_bytes_non_zeroed(len(search_path) + len(executable) + path_overhead, 1, allocator)
+		if allocation_error != .None do return 0, allocator_error_to_os_error(allocation_error)
+		path_buffer = buffer
+	}
+
+	sync.rw_mutex_shared_lock(&darwin_spawn_mutex)
+	defer sync.rw_mutex_shared_unlock(&darwin_spawn_mutex)
+	if desc.inherit_file.kind == .Handle {
+		// An inherit action clears FD_CLOEXEC. Keep the decision valid through all spawn attempts.
+		for stream, index in streams {
+			if stream.kind != .Closed do continue
+			descriptor := i32(index)
+			flags      := darwin.fcntl(descriptor, darwin.F_GETFD)
+			if flags < 0 {
+				reason := darwin.__error()^
+				if reason == darwin.EBADF do continue
+				return 0, darwin_error(reason)
+			}
+			if flags & darwin.FD_CLOEXEC != 0 do continue
+			result := darwin.posix_spawn_file_actions_addinherit_np(actions, descriptor)
+			if result != 0 do return 0, darwin_error(result)
+		}
+	}
+
 	denied := false
 
 	for {
@@ -92,15 +120,14 @@ darwin_spawn :: proc(desc: Process_Desc, actions: ^rawptr, attributes: ^rawptr, 
 		if separator >= 0 do directory = search_path[:separator]
 		candidate := arguments[0]
 		if len(directory) > 0 {
-			text, join_error := strings.concatenate([]string {directory, "/", executable}, allocator)
-			if join_error != .None do return 0, allocator_error_to_os_error(join_error)
-			path, path_error := strings.clone_to_cstring(text, allocator)
-			if path_error != .None do return 0, allocator_error_to_os_error(path_error)
-			candidate = path
+			path     := strings.builder_from_bytes(path_buffer)
+			_, _      = strings.builder_write_string(&path, directory)
+			_         = strings.builder_write_byte(&path, '/')
+			_, _      = strings.builder_write_string(&path, executable)
+			candidate = strings.to_cstring(&path)
+			if candidate == nil do return 0, .Invalid_Command
 		}
-		sync.rw_mutex_shared_lock(&darwin_spawn_mutex)
 		result := darwin.posix_spawn(&identifier, candidate, actions, attributes, raw_data(arguments), raw_data(environment))
-		sync.rw_mutex_shared_unlock(&darwin_spawn_mutex)
 		if result == 0 do return identifier
 		if direct do return 0, darwin_error(result)
 		if result == darwin.EACCES {
@@ -165,10 +192,8 @@ platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err
 
 	for stream, index in streams {
 		destination := i32(index)
-		if stream.kind == .Closed {
-			if !exclusive || darwin.fcntl(destination, darwin.F_GETFD) < 0 do continue
-			result = darwin.posix_spawn_file_actions_addinherit_np(&actions, destination)
-		} else if stream.kind == .Null {
+		if stream.kind == .Closed do continue
+		if stream.kind == .Null {
 			mode  := darwin.O_RDONLY if index == 0 else darwin.O_WRONLY
 			result = darwin.posix_spawn_file_actions_addopen(&actions, destination, "/dev/null", mode, 0)
 		} else {
@@ -189,7 +214,7 @@ platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err
 		if result != 0 do return {}, darwin_error(result)
 	}
 
-	identifier, spawn_error := darwin_spawn(desc, &actions, &attributes, allocator)
+	identifier, spawn_error := darwin_spawn(desc, &actions, &attributes, streams[:], allocator)
 	if spawn_error != .None do return {}, spawn_error
 	return Process {pid = identifier, running = true, kill_tree = desc.kill_tree}
 }

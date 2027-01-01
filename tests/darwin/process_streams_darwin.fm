@@ -1,0 +1,124 @@
+#+build darwin
+#module darwin_process_streams
+
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:sys/darwin"
+#import "std:temporal"
+#import "std:testing"
+#import "std:text/strconv"
+
+// Only an explicit redirection can deliver this text to the worker's pipe.
+MARKER :: "pipe"
+
+@(test)
+test_spawn_stream_inheritance :: proc(t: ^testing.T) {
+	if len(os.args) == 3 && os.args[1] == "--stream-worker" {
+		os.exit(0 if exercise_streams(t, os.args[2]) else 1)
+	}
+	if len(os.args) == 4 && os.args[1] == "--stream-probe" {
+		os.exit(0 if probe_streams(t, os.args[2], os.args[3]) else 1)
+	}
+
+	executable, path_error := os.executable_path()
+	if !testing.expect_value(t, path_error, os.Error.None) do return
+	defer memory.free_string(executable)
+
+	// Give each worker time to reap its probe before closing its process group.
+	worker_limit :: 6 * temporal.Second
+
+	for mode in ([]string { "ordinary", "selected", "same", "redirected" }) {
+		command := [3]string {executable, "--stream-worker", mode}
+		worker, start_error := os.process_start({
+				command = command[:], stdin = os.null_file, stdout = os.null_file, kill_tree = true,
+			})
+		if !testing.expect_value(t, start_error, os.Error.None) do return
+		defer _ = os.process_close(&worker)
+		state, wait_error := os.process_wait(&worker, worker_limit)
+		if !testing.expectf(t, wait_error == .None, "{} worker wait: {}", mode, os.error_string(wait_error)) do return
+		if !testing.expectf(t, state.success, "{} worker exit: {}", mode, state.exit_code) do return
+	}
+}
+
+exercise_streams :: proc(t: ^testing.T, mode: string) -> bool {
+	if !testing.expect_value(t, darwin.close(os.stdin.descriptor), i32(0)) do return false
+	if !testing.expect_value(t, darwin.close(os.stdout.descriptor), i32(0)) do return false
+	reader, writer, pipe_error := os.pipe()
+	if !testing.expect_value(t, pipe_error, os.Error.None) do return false
+	defer _ = os.close(reader)
+	defer _ = os.close(writer)
+	if !testing.expect_value(t, reader.descriptor, os.stdin.descriptor) do return false
+	if !testing.expect_value(t, writer.descriptor, os.stdout.descriptor) do return false
+	if !testing.expect_value(t, darwin.fcntl(reader.descriptor, darwin.F_GETFD), darwin.FD_CLOEXEC) do return false
+	if !testing.expect_value(t, darwin.fcntl(writer.descriptor, darwin.F_GETFD), darwin.FD_CLOEXEC) do return false
+
+	selected, open_error := os.open("/dev/null", {.Read})
+	if !testing.expect_value(t, open_error, os.Error.None) do return false
+	defer _ = os.close(selected)
+	if !testing.expect_value(t, darwin.fcntl(selected.descriptor, darwin.F_GETFD), darwin.FD_CLOEXEC) do return false
+	// The descriptor is a signed 32-bit integer.
+	descriptor_text_bytes :: len("-2147483648")
+	number_buffer: [descriptor_text_bytes]u8
+	number, valid := strconv.format_int(number_buffer[:], int(selected.descriptor))
+	if !testing.expect(t, valid, "format the selected descriptor") do return false
+
+	command     := [4]string {os.args[0], "--stream-probe", mode, number}
+	description := os.Process_Desc {command = command[:]}
+	if mode != "ordinary" do description.inherit_file = selected
+	search_environment := [1]string {"PATH=/dev/null:"}
+	if mode == "selected" {
+		// The first candidate fails with ENOTDIR. The empty entry uses the child's directory.
+		description.working_dir, command[0] = path.split(os.args[0], .Native)
+		description.env = search_environment[:]
+	}
+	if mode == "same" || mode == "redirected" {
+		description.stdin  = reader
+		description.stdout = writer
+	}
+	if mode == "redirected" {
+		descriptor := darwin.fcntl(writer.descriptor, darwin.F_DUPFD_CLOEXEC, i32(darwin.STANDARD_STREAM_COUNT))
+		if !testing.expect(t, descriptor >= darwin.STANDARD_STREAM_COUNT, "duplicate stdout outside the standard streams") do return false
+		description.stdout.descriptor = descriptor
+	}
+	defer if mode == "redirected" do _ = os.close(description.stdout)
+
+	probe, start_error := os.process_start(description)
+	if !testing.expect_value(t, start_error, os.Error.None) do return false
+	defer _ = os.process_close(&probe)
+	// Leave time for the worker to report a timeout and close the probe.
+	probe_limit :: 4 * temporal.Second
+	state, wait_error := os.process_wait(&probe, probe_limit)
+	if !testing.expect_value(t, wait_error, os.Error.None) do return false
+	if !testing.expectf(t, state.success, "{} probe exit: {}, signal: {}", mode, state.exit_code, state.signal) do return false
+	data: [len(MARKER) + 1]u8 // One extra byte detects excess output.
+	count, read_error := os.pipe_read_available(reader, data[:])
+	if !testing.expect_value(t, read_error, os.Error.None) do return false
+	expected := MARKER if mode == "same" || mode == "redirected" else ""
+	return testing.expect_value(t, transmute(string) data[:count], expected)
+}
+
+probe_streams :: proc(t: ^testing.T, mode, number: string) -> bool {
+	descriptor, valid := strconv.parse_int(number)
+	if !testing.expect(t, valid, "parse the selected descriptor") do return false
+	if !testing.expect(t, darwin.fcntl(os.stderr.descriptor, darwin.F_GETFD) >= 0, "inherit open stderr") do return false
+	if mode == "ordinary" {
+		if !expect_closed(t, i32(descriptor)) do return false
+	} else {
+		if !testing.expect_value(t, darwin.fcntl(i32(descriptor), darwin.F_GETFD), i32(0)) do return false
+	}
+	if mode == "ordinary" || mode == "selected" {
+		input\  _closed := expect_closed(t, os.stdin.descriptor)
+		output\ _closed := expect_closed(t, os.stdout.descriptor)
+		return input_closed && output_closed
+	}
+	if !testing.expect_value(t, darwin.fcntl(os.stdin.descriptor, darwin.F_GETFD), i32(0)) do return false
+	written, write_error := os.write_string(os.stdout, MARKER)
+	return testing.expect_value(t, write_error, os.Error.None) && testing.expect_value(t, written, len(MARKER))
+}
+
+expect_closed :: proc(t: ^testing.T, descriptor: i32) -> bool {
+	flags  := darwin.fcntl(descriptor, darwin.F_GETFD)
+	reason := darwin.__error()^
+	return testing.expectf(t, flags < 0 && reason == darwin.EBADF, "descriptor {} must be closed", descriptor)
+}
