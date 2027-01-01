@@ -737,6 +737,9 @@ The flag identifies a generic declaration. The checker still decides which argum
   An instruction without a value input cannot expose a slot address. Skip it before classifying escapes.
   Alias analysis visits value inputs directly. Exclude memory bases, but keep indexes, stored values, lengths and variable argument lists.
   Search the opcode column for slots. Only flags on parameters and column loads can start the other alias groups.
+  A base that is not an `Add` remains the root even when the index changes.
+  Check whether that root is read-only before decoding the access.
+  A non-`Add` base with no index needs no address walk. Keep the displacement, access type and byte size for the same overlap checks.
   Forwarding replaces only scalar loads. Without one, no store or dominator walk can change the function.
 - **One analysis of the control flow**: `ir_cfg_compute` (`ir/cfg.fm`) gives the reverse postorder, the dominators by the algorithm of Cooper, Harvey and Kennedy, and the natural loops with their depths. The passes and the allocator share it.
   Header discovery records the first predecessor that proves a natural back edge. Loop construction reuses that proof because neither predecessors nor dominators change. The member list doubles as a queue. Only the membership set affects the result.
