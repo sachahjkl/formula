@@ -103,6 +103,8 @@ Keep 64-bit pointers as image offsets until the writer applies `rebases`.
 The existing reference triples carry the position of an `ADRP` and its following `ADD` as one reference.
 `ARM64_ADDRESS` identifies a target byte offset in the image. `ARM64_THREAD_ADDRESS` identifies a thread descriptor by index.
 Both instructions must use the same general register. Reject a malformed pair before applying the relocation.
+Read and write each pair as one little-endian word. The first instruction occupies the low 32 bits.
+A pair needs only instruction alignment, so the byte access must support an unaligned 64-bit word.
 Sort validation ranges by start, with the length in the low word of each key.
 Most ranges have a short length, so the radix sort can skip the uniform high bytes of the length.
 Validate link-time pointers only for objects. Reject them during the executable's reference walk.
