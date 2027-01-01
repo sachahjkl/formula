@@ -105,8 +105,10 @@ The existing reference triples carry the position of an `ADRP` and its following
 Both instructions must use the same general register. Reject a malformed pair before applying the relocation.
 Read and write each pair as one little-endian word. The first instruction occupies the low 32 bits.
 A pair needs only instruction alignment, so the byte access must support an unaligned 64-bit word.
-Sort validation ranges by start, with the length in the low word of each key.
-Most ranges have a short length, so the radix sort can skip the uniform high bytes of the length.
+Check ranges in start order, with the length in the low word of each key.
+The compiler usually supplies two ordered runs: import stubs, then references followed by rebases.
+Their addresses can interleave. Merge the runs while checking for overlap, without copying their keys.
+For more runs, use radix sort. This accepts arbitrary input order and bounds the work for reversed tables.
 Validate link-time pointers only for objects. Reject them during the executable's reference walk.
 Scan references for live data imports only when the image declares a data import.
 The writer accounts for the final position of each section.
