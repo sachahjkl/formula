@@ -388,6 +388,9 @@ Compile the C part independently with Apple Clang. Check the signature of the li
 An inlined variadic call must deliver both words and leave the next argument in the correct slot.
 Two specializations of one foreign declaration must call the same C function. Its ninth and tenth arguments check packed stack slots.
 Calls in both directions check short vectors, nested records, wide vector alignment and zero-length array fields.
+The stack bank witness leaves one register free in each bank. A pair that cannot fit goes to the stack and closes its bank.
+Check the values that follow aligned and packed records, an HFA and an HVA. These values expose padding errors in the mixed stack layout.
+Pass the same aligned record twice after the general registers fill. Check that the caller provides two aligned, independent copies.
 Use independent callers to check the static data and local stack addresses. Run the standalone static data program too.
 Build and run the Metal pixel test and the CoreGraphics example in both modes.
 A skip needs independent confirmation that the host has no device. A release needs a successful pixel check.
