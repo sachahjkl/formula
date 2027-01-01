@@ -591,6 +591,12 @@ Use `workspace_check` if the build program needs declarations and diagnostics wi
 struct's fields. Output metadata is in `result.output`, `result.procedures`, and `result.foreign_imports`.
 Binary writers can still read image bytes and relocations from the workspace.
 
+A direct `workspace_compile` that emits an image inherits the parent's body check policy in Add mode.
+With the build policy, the checker still checks exports and follows dependencies from its roots.
+An unused dependency body can remain unchecked. Its declaration and source body remain available for inspection.
+Use `workspace_check` to find errors in unused concrete bodies. Modification mode, message waves, and native
+inspection with a full-check parent keep the full body check.
+
 ## The messages
 
 This table describes the messages planned for the multi-output API. See [The state of the compiler](#the-state-of-the-compiler) for the current payloads.
@@ -1016,7 +1022,12 @@ Field validators pass `type_info(T).fields[index].location` to `compiler.error`.
 - **`#insert` of a `Code` parses the tokens of its block again** at each insert, as new nodes with the places of the source: a fault names the line of the `#code` block, and two inserts, or two instances of a polymorphic procedure, have their own nodes. `Code` is `distinct u32` in the prelude; its value is the node of the block, a value of the compile only. The procedures that take a `Code` apart and build one (`compiler.code_*`) come with the build program.
 - **A quotation records its immediate source.** Its byte offset belongs to the text that contains the quotation. That text can itself come from an inserted string. Adding its offset directly to a physical file then points into unrelated text. Diagnostics, `#location` and `#caller_location` follow each quotation to its source. For a generated string they continue from the insertion token. Name lookup still starts at the insertion site.
 - **`base:compiler` runs at compile time.** A workspace compiles a root inside the build program. `output_write` writes only in the `--out` folder (`build/out` by default) and refuses names with `..`. A command without an output folder runs the build program and reports the same errors. In that case `output_write` returns `true` without writing.
-- **Direct checks and compilation.** `workspace_check(w, root)` checks the root and its imports without emitting code. Both direct calls return a `Build_Result`. `code_add(w, source)` adds text to the root module. Each direct compile starts again from the sources and the added text in order.
+- **Direct checks and compilation.** `workspace_check(w, root)` checks the root and its imports without emitting code.
+  At `workspace_build`, pass the parent's demand policy only to an Add-mode child that requests emission and has an emit hook.
+  A native inspection caller can request an image and keep full checks by using a full-check parent.
+  Do not set this policy during the shared reset. The reset also serves declaration inspection and message waves.
+  Both direct calls return a `Build_Result`. `code_add(w, source)` adds text to the root module.
+  Each direct compile starts again from the sources and the added text in order.
 - **Declaration order.** A workspace reports files in load order and symbols in registration order within each file. Registration can interleave files. Count eligible symbols by file, prefix the counts, then scatter symbols in registration order. Scanning every symbol for each file made report collection quadratic.
 - **Incremental messages.** After a successful `workspace_begin`, the build program calls `message_next` until `Complete`.
   `Parsed` and `Typechecked` carry a declaration. `Phase` carries the boundary. `Complete` carries the result, including diagnostics on failure.

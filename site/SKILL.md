@@ -981,7 +981,7 @@ main :: proc() {
 Formula builds executables, objects, and OS modules through Formula programs run with `formula build build.fm`:
 
 1. Create a workspace with `w := compiler.workspace_create()`. Pass `{system = .Freestanding, mode = .Modify, collections = {{name = "x", folder = "y"}}}` to set its options.
-2. Use `result := compiler.workspace_compile(w, "program.fm")` to compile the source. Use `workspace_check` if you only need typechecking. Read `result.ok` and `result.diagnostics` to check the outcome.
+2. Use `result := compiler.workspace_compile(w, "program.fm")` to compile the source. In `.Add` mode, `formula build` checks exports but can skip unused procedure bodies in dependencies. Use `workspace_check` to check all concrete bodies without emitting code. Read `result.ok` and `result.diagnostics` to check the outcome.
 3. To receive messages, call `compiler.workspace_begin(w, "program.fm")`. If it returns `true`, call `compiler.message_next(w)` until `message.kind == .Complete`. Read `message.declaration` on `.Parsed` and `.Typechecked`. Read `message.phase` on `.Phase`. On `.Complete`, check `message.result.ok` and read `message.result.diagnostics`.
 
    Use `compiler.code_add(w, source)` to add source to the root module. Check its return value.
