@@ -103,6 +103,10 @@ Keep 64-bit pointers as image offsets until the writer applies `rebases`.
 The existing reference triples carry the position of an `ADRP` and its following `ADD` as one reference.
 `ARM64_ADDRESS` identifies a target byte offset in the image. `ARM64_THREAD_ADDRESS` identifies a thread descriptor by index.
 Both instructions must use the same general register. Reject a malformed pair before applying the relocation.
+Sort validation ranges by start, with the length in the low word of each key.
+Most ranges have a short length, so the radix sort can skip the uniform high bytes of the length.
+Validate link-time pointers only for objects. Reject them during the executable's reference walk.
+Scan references for live data imports only when the image declares a data import.
 The writer accounts for the final position of each section.
 This keeps the architecture's pages of 4 KiB separate from Darwin's segment alignment of 16 KiB.
 
