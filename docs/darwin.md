@@ -66,6 +66,7 @@ Use the development archive for the remaining commands that refer to `tests/`.
 ./formula test tests/stdlib_encoding_config.fm --cache never
 ./formula test tests/config_example.fm --cache never
 ./formula test tests/darwin/process.fm --cache never
+./formula test tests/darwin/process_streams_darwin.fm --cache never
 ./formula test tests/darwin/process_info_darwin.fm --cache never
 ./formula test tests/darwin/mount_darwin.fm --cache never
 ./formula test tests/darwin/publication_darwin.fm --cache never
@@ -85,6 +86,7 @@ Use the development archive for the remaining commands that refer to `tests/`.
 
 The named procedure prints `-97`. The configuration example prints `openssl` without loading a provider.
 The process tests check argument passing, streams, working directories and timeouts.
+They check that a child receives an explicitly redirected pipe even when its descriptor has the close-on-exec flag.
 The LPF tests start the language provider, check a diagnostic for an unsaved document and stop the provider.
 They also check shared memory, notifications between processes and startup with closed standard streams.
 The pack tests use a temporary project. They check approval and verify that the launcher and driver stop when the editor exits.
@@ -172,6 +174,8 @@ The first program checks three cases. The tile tests compare the same scene with
 In a fresh development archive, make working copies of both compilers.
 The tool runs each compiler with one worker and then with sixteen workers.
 Each build replaces the running executable. The tool checks its signature, version and bytes against the original.
+The release compiler also runs `build.fm` once in each mode. The tool compares each result with the direct build of `src/driver`.
+Both methods use the revision in `revision.txt` with the compiler cache disabled.
 
 ```sh
 unset FORMULA_ROOT

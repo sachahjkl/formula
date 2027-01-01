@@ -356,6 +356,10 @@ Check the signature, version and bytes against the original cross-build before r
 Keep the cross-built images intact so both native builds have an independent reference.
 Pass the complete Git revision as `FORMULA_COMMIT` on both hosts. Keep that input in `revision.txt` for local rebuilds.
 This identifies the tested development build even after a user extracts the archive outside the checkout.
+On each host, run the root `build.fm` once per mode with the verified release compiler.
+Use a fresh output directory and compare the entire image with the direct build.
+The small writer test cannot detect a lost revision, an extra workspace root or an exhausted `#run` budget on the compiler itself.
+Check the native signature of each image with the same system tool used for the C witnesses.
 Run a build outside that directory with `FORMULA_ROOT` unset to detect accidental use of the checkout.
 Include the [configuration example](../../../examples/config/) with both input files.
 Convert one file with the native compiler and compare the result with the other file.
