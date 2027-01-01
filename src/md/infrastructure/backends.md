@@ -22,6 +22,10 @@ Measured on the merge of the fallback branches (`fb-merge`, 2026-12-09):
 
 ## Decisions
 
+- A one-byte write checks the current length and capacity before it calls the growth path.
+  At least one byte fits exactly when the length is less than the capacity. The check cannot overflow at the largest `u32`.
+  An overflowed buffer refuses the write even when it still has room. A growth failure leaves the existing prefix intact.
+
 - Both call layouts stage stack aggregates after scalar arguments. Share small copies with ordinary copies when SIMD is enabled.
   Keep scalar reads for local slots. A wide load after separate field stores increased blocked store forwarding by 29% during self-compilation.
   Use the reserved XMM scratch register and never read beyond the argument.
