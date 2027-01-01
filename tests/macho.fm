@@ -749,6 +749,127 @@ test_macho_import_addresses :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_macho_pointer_layout :: proc(t: ^testing.T) {
+	// Keep room for a jump entry, a pointer at __data offset four and an unaligned target.
+	TARGET_BYTES :: 2 // The pointer addresses the second byte of this pair.
+	RODATA_SIZE :: JUMP_TABLE_ENTRY_BYTES + POINTER_BYTES + TARGET_BYTES
+	DATA_START :: STATUS_CODE_BYTES + RODATA_SIZE
+	DATA_SIZE :: 2 * POINTER_BYTES // Keep a full pointer after either tested offset.
+	// Offset four meets the chain stride without meeting the pointer width.
+	ALIGNED_OFFSET :: 4
+	// The flat image offset from rodata is aligned, but the writer pads the writable base.
+	WRITABLE_BASE :: 2 * POINTER_BYTES
+	MISALIGNED_OFFSET :: WRITABLE_BASE - RODATA_SIZE
+	RODATA_TARGET :: DATA_START - 1
+
+	source: [DATA_START + DATA_SIZE]u8
+	foreign := image.Foreign.[{name = "external_value", place = image.FOREIGN_DATA, slot = -1}]
+	rebases: [1]u32
+	references: [2 * image.REFERENCE_WORDS]u32
+	image.put_reference(references[:], 0, STATUS_CODE_BYTES, image.JUMP_TABLE_ENTRY, 0)
+	program := image.Image {
+		bytes = source[:], code_size = STATUS_CODE_BYTES, rodata_start = STATUS_CODE_BYTES, rodata_size = RODATA_SIZE,
+		data_start = DATA_START, data_size = DATA_SIZE, data_alignment = POINTER_BYTES,
+		entry = 0, foreign = foreign[:],
+	}
+	allocator := os.heap_allocator()
+	report: macho.Pointer_Layout_Error
+
+	Site :: struct { place, data_offset: int, aligned: bool }
+
+	for site in Site.[
+		{DATA_START + MISALIGNED_OFFSET, WRITABLE_BASE + MISALIGNED_OFFSET, false},
+		{STATUS_CODE_BYTES + ALIGNED_OFFSET, ALIGNED_OFFSET, true},
+		{DATA_START + ALIGNED_OFFSET, WRITABLE_BASE + ALIGNED_OFFSET, true},
+	] {
+		rebases[0] = u32(site.place)
+		image.put_reference(references[:], 1, u32(site.place), image.IMPORT_POINTER, 0)
+
+		for imported in bool.[false, true] {
+			// The native image stores imported pointer fields in writable data.
+			if imported && site.place < DATA_START do continue
+			source = {}
+			status_code(source[:])
+			program.rebases         = nil if imported else rebases[:]
+			program.code_references = references[:] if imported else references[:image.REFERENCE_WORDS]
+			if !imported do codec.unchecked_put_u64_le(source[site.place:], RODATA_TARGET)
+			object, ok := macho.object_file(program, allocator, pointer_layout_error = &report)
+			defer memory.free_slice(object, allocator)
+			testing.expectf(t, ok == site.aligned && (len(object) > 0) == site.aligned,
+				"The object must use the final __data offset {} (imported: {}).", site.data_offset, imported)
+			if site.aligned {
+				testing.expect_value(t, report.issue, .None)
+			} else {
+				testing.expect_value(t, report.issue, .Misaligned)
+				testing.expect_value(t, report.boundary, ALIGNED_OFFSET)
+				testing.expect_value(t, report.data_offset, site.data_offset)
+				without_report, wrote := macho.object_file(program, allocator)
+				defer memory.free_slice(without_report, allocator)
+				testing.expect(t, !wrote && len(without_report) == 0, "The report is optional, but the alignment is mandatory.")
+			}
+
+			if !imported {
+				executable, wrote := macho.executable_file(program, allocator)
+				defer memory.free_slice(executable, allocator)
+				testing.expect(t, wrote && len(executable) > 0, "Classic rebases permit an unaligned site and target.")
+			}
+		}
+	}
+}
+
+@(test)
+test_macho_object_pointer_page :: proc(t: ^testing.T) {
+	// The last four-byte chain slot begins on this page and ends on the next.
+	CHAIN_STEP :: 4
+	LAST_SLOT :: SEGMENT_ALIGNMENT - CHAIN_STEP
+	DATA_START :: STATUS_CODE_BYTES
+	DATA_SIZE :: SEGMENT_ALIGNMENT + POINTER_BYTES // Include the first complete pointer on the next page.
+	source: [DATA_START + DATA_SIZE]u8
+	foreign := image.Foreign.[{name = "address", place = image.FOREIGN_DATA, slot = -1}]
+	rebases: [1]u32
+	references: [image.REFERENCE_WORDS]u32
+	program := image.Image {
+		bytes = source[:], code_size = STATUS_CODE_BYTES, rodata_start = DATA_START,
+		data_start = DATA_START, data_size = DATA_SIZE, entry = 0, foreign = foreign[:],
+	}
+	allocator := os.heap_allocator()
+	report: macho.Pointer_Layout_Error
+	Site :: struct { alignment, offset: int, crosses: bool }
+
+	for site in Site.[
+		{SEGMENT_ALIGNMENT, LAST_SLOT, true},
+		{SEGMENT_ALIGNMENT, SEGMENT_ALIGNMENT - POINTER_BYTES, false},
+		{SEGMENT_ALIGNMENT, SEGMENT_ALIGNMENT, false},
+		// The linker supplies the page offset of a section with weaker alignment.
+		{POINTER_BYTES, LAST_SLOT, false},
+	] {
+		program.data_alignment = site.alignment
+		place     := DATA_START + site.offset
+		rebases[0] = u32(place)
+		image.put_reference(references[:], 0, u32(place), image.IMPORT_POINTER, 0)
+
+		for imported in [false, true] {
+			source = {}
+			status_code(source[:])
+			program.rebases         = nil if imported else rebases[:]
+			program.code_references = references[:] if imported else nil
+			if !imported do codec.unchecked_put_u64_le(source[place:], DATA_START)
+			object, ok := macho.object_file(program, allocator, pointer_layout_error = &report)
+			defer memory.free_slice(object, allocator)
+			testing.expectf(t, ok == !site.crosses && (len(object) != 0) == ok,
+				"Page test at offset {} with section alignment {} (imported: {}).", site.offset, site.alignment, imported)
+			if site.crosses {
+				testing.expect_value(t, report.issue, .Crosses_Page)
+				testing.expect_value(t, report.data_offset, site.offset)
+				testing.expect_value(t, report.boundary, SEGMENT_ALIGNMENT)
+			} else {
+				testing.expect_value(t, report.issue, .None)
+			}
+		}
+	}
+}
+
+@(test)
 test_macho_import_pointers :: proc(t: ^testing.T) {
 	// The text has an unrelated GOT page pair, a returning entry and room for a stub in the collision case.
 	GOT_PAIR_PLACE :: 0

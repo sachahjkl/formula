@@ -124,6 +124,17 @@ Compare their bytes before executing the result. Check the same globals in a sta
 
 `std:binary/macho` produces a relocatable object for the system linker and a position-independent executable for dyld.
 The object is an independent interoperability check. Linking it with Apple tools is optional for normal builds.
+Apple's [linker](https://github.com/apple-oss-distributions/ld64/blob/main/src/ld/OutputFile.cpp#L5841-L5909)
+requires each site of a `DYLD_CHAINED_PTR_64` or `DYLD_CHAINED_PTR_64_OFFSET` fixup to be a multiple of four bytes.
+After placing the sections, the object writer checks each absolute pointer relocation at its final offset in `__data`.
+The section base already meets this alignment. The check applies to rebases and imported pointers.
+It does not apply to pointer targets, zero fields without relocations, or jump differences.
+The kernel also needs the entire eight-byte pointer on one page. A site four bytes before a page boundary crosses it.
+If `__data` requires page alignment, the section offset fixes the offset in the linked page. Reject a crossing in this case.
+For weaker alignments, the linker chooses the final page offset. The object's file offset cannot predict it.
+Do not require eight-byte alignment for every site. A four-byte slot offset is valid when the pointer fits in its page.
+The executable writer uses classic dyld opcodes and keeps its existing behavior.
+Before writing bytes, the object writer can report the first invalid offset and the violated boundary to its caller.
 The [pointer fixture](../../../tests/data/import_pointer/library.fm) has no entry procedure or code reference to the C storage.
 Clang must resolve both a context default and a global pointer before the first call, including the offset of the second field.
 End an object at the end of its string table. Only an executable needs alignment before its signature.

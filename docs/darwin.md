@@ -258,6 +258,12 @@ Darwin arm64 preserves static alignment up to 16 KiB when the loader moves the i
 For a larger static alignment, the compiler reports `E7104`. This limit also applies to Mach-O objects.
 Local variables can request larger alignments. The stack test checks a 32 KiB local with two incoming stack addresses.
 
+When you emit an object, keep each initialized pointer on a four-byte boundary and within one page.
+`E7106` gives the byte offset in `__data` when the object layout violates either rule.
+If the linker chooses the page offset, only the linker can detect a crossing.
+For a `#packed` record, align each pointer field to eight bytes or store the pointer separately.
+These rules apply to the location that holds the pointer. The target address can be unaligned.
+
 To check the standalone program and the workspace writer on Apple Silicon, run these commands from the development archive:
 
 ```sh
