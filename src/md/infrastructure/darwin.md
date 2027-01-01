@@ -20,6 +20,8 @@ Linux arm64 keeps its reach test until it has a Linux entry and writer.
 `std:arch/arm64` encodes instructions. `src/backend/arm64` selects them after allocation.
 Use the fields of the [A64 instruction formats](https://developer.arm.com/documentation/ddi0602/latest/) in the encoder.
 Each operation selects its own fields. Keep the fixed bits of a format in one place.
+The encoder owns the ADD and SUB immediate width and shift. The selector uses them to split address offsets.
+The stack probe step follows the target's page size, independently of the instruction's shift.
 Give every non-obvious value a name and a reason. Keep a single-use constant local to its procedure.
 Shared constants belong to the module that defines their meaning. This applies to test inputs and expected results too.
 Full instruction words from an independent assembler belong in tests. A change to a field must leave unrelated fields intact.
