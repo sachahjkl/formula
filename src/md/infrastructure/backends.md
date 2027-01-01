@@ -155,6 +155,17 @@ Check the loaded link register before the caller can replace it. A correct retur
 - **Call placement depends on the system.** The [AAPCS64 descriptor](../features/calling_conventions.md) covers homogeneous float aggregates and the indirect result in x8. Darwin also packs stack arguments and places unnamed C arguments on the stack.
 - **`--impure` runs on the host.** A child workspace selects its own machine before checking the source.
 
+### Natural vector layout
+
+The target ABI determines the natural alignment of a vector in memory, even when the checker has no `Machine`.
+On Darwin and Linux arm64, cap this alignment at 16 bytes, the largest short-vector alignment in AAPCS64.
+Clang uses the same limit for its 32- and 64-byte vector extensions on these targets.
+On the other targets, a vector has its full size as its natural alignment.
+
+The checker uses the same layout for an interned vector and a worker's pending vector type.
+Aliases and aggregate fields use that layout. A record's explicit `#align` can require more alignment.
+The vector's size and lane count do not change. `#simd[auto]` still uses the register width from `Machine`.
+
 ### Enforcement
 
 - **The module graph.** `formula:checker` and `formula:ir` never import `formula:backend/*`; only the seam does. A module cannot name a symbol of a module that it does not import, so the compiler enforces the boundary.
