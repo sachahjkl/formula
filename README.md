@@ -89,11 +89,13 @@ If you installed Formula with Nix, update it through Nix.
 For an extracted release, run `formula upgrade --check` to check for a newer version.
 Close other programs that use the installation. Run `formula upgrade` to install the signed release.
 The compiler replaces `library/`, `src/` and its executable. Keep your own files outside these directories.
+It updates `share/lpf/providers/formula.lpf` only if the installed file matches the release template for the running version.
+It preserves local edits, missing manifests, other providers and examples.
 
 If an upgrade stops, keep `.formula-upgrade-lock` and the private `.formula-upgrade-*` folder until you check the installation.
 Confirm that the installer has stopped. Copy the installation, including the hidden folders, before changing anything.
 The `backup/` folder holds previous files. The `stage/` folder holds files from the new archive.
-If you cannot confirm that all three components match, extract a fresh release into a new directory.
+If you cannot confirm that the replaced components match, extract a fresh release into a new directory.
 
 ## Start a project
 

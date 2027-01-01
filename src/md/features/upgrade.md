@@ -13,6 +13,7 @@ The package and updater use the native platform. The signing command takes a pla
 `formulatool test-step upgrade` runs the same native test as the `self_tool` suite step.
 It uses `build/formula` and the running `formulatool`. It does not need the bootstrap or a network connection.
 The test defines its own archive name and format for each host. It checks refusal of the other platform names and archive format.
+The test renders both manifest versions from `formula.lpf.in`. Include this template in the Darwin development archive.
 
 ## Why Minisign 2 (`SLH-DSA-SHA2-128s`)
 
@@ -37,7 +38,8 @@ Verify the archive before extraction. Verify the staged files before replacing t
    Use `std:compress/gzip` and `std:archive/tar` on Linux and Darwin, and `std:archive/zip` on Windows.
 7. Require the compiler, `library/` and `src/driver/main.fm`. Run the staged compiler with `--version`.
    Match its entire release number with the same version line parser as the package command. Build metadata identifies a build of that release.
-8. Replace `library/`, `src/` and the executable in that order. On failure, restore the previous installation in reverse order.
+8. Replace `library/`, the Formula LPF manifest if eligible, `src/` and the executable in that order.
+   On failure, restore the previous installation in reverse order.
 9. Print an empty line, then one last line, `What changed: https://formula.modus.systems/changelog#<version>`: the section of the installed version on the changelog page ([../infrastructure/documentation.md](../infrastructure/documentation.md), "The changelog page"; scene 8 of [recordings.md](recordings.md)).
 
 ## Installation ownership
@@ -49,13 +51,21 @@ Names alone cannot establish ownership. No compiler startup command cleans up a 
 Create the empty directory `.formula-upgrade-lock` in the installation with one exclusive directory creation.
 If that name exists, stop before extraction. It can belong to another writer or an interrupted operation.
 Use a unique `.formula-upgrade-*` directory for this invocation. Keep the extracted tree and the previous files in separate subdirectories.
-Resolve all paths and check the types of the three targets before moving any file.
+Resolve all paths and check the types of the targets before moving any file.
 
 Under the reservation, check `compiler.fms` and `compiler.fms.blake3` with `lstat` before staging.
 Either name can belong to a modified project. Even one entry or a dangling symbolic link blocks an in-place upgrade.
 Stop if either inspection fails for a reason other than a missing entry. Release the reservation on refusal.
 Preserve the files and tell the user to extract the new structured archive into a separate directory.
 `--force` cannot override this protection. `--check` does not reserve or change the installation.
+
+The optional manifest lives at `share/lpf/providers/formula.lpf`. Check each path component under the installation and staging roots without following links.
+The package writer and installer share this path in the version module. Tests use an independent path to check the package layout.
+Read through the end of each regular file. Reject a size change or a file above the 16 KiB discovery limit.
+Use only the signed manifest as the reference. Its single `version` field must match the signed release.
+Substitute the running release in that field for comparison. Replace the installed file only if every byte matches the result.
+Leave missing, changed or unreadable manifests in place. This includes manifests with a locally changed version field.
+Leave the shared directories, other providers and examples in place.
 
 Each rename is atomic. The set of renames is not atomic. Keep other readers and writers out of the installation during replacement.
 On Linux and Darwin, replace the executable with one rename. On Windows, move the executable aside first because it can still be running.
@@ -68,8 +78,8 @@ If Windows keeps an executable open, report the remaining directory for removal 
 Cleanup failure after installation must not trigger rollback of a working release.
 
 An invalid archive only tests the checks before installation. To test rollback, the version probe in the test fixture
-can move its own staged source tree aside. Publication then fails after the new library replaces the old one.
-The previous library, source tree, executable and unrelated files must remain byte-identical after this failure.
+can move its own staged source tree aside. Publication then fails after the new library and manifest replace the old ones.
+The previous library, manifest, source tree, executable and unrelated files must remain byte-identical after this failure.
 
 ## Transport
 
