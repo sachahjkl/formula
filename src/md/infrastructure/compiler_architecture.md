@@ -951,6 +951,8 @@ The fold reuses each binary operand's opcode for replacement and constant checks
   - A vector store marks the block as a writer even with no local loads. At a join, check the whole vector against each scalar read from a dominator.
   - Local forwarding, merge checks and loop motion use the same rule for volatile reads and writes. The operation must support volatile access because other operations reuse the flag bit.
   - A volatile access can run a handler that changes another location. Discard mutable reads even for a disjoint destination. A record store can lower to a copy or a zero fill.
+  - Keep a volatile copy intact. Splitting it into ordinary word stores loses the access before forwarding checks its flag.
+  - A zero fill has the same ordering rule as a store. Argument sinking cannot move it to only one branch. Append loop fusion cannot discard it with the scratch array.
   - Alias analysis resolves a plain load's base only when it can derive a parameter group or a column group. A slot never derives through a load.
 - **Loop vectorisation** (`loops_vectorize`, `ir/vectorize.fm`) takes a counted loop with one body block that works element by element on arrays. It gives three loops: 4 vectors a turn, 1 vector a turn, and the scalar loop for the rest. The vectors have the widest width of the machine (`Machine.vector_bytes`: 256 bits under `--cpu=x86-64-v3`), and the loop takes only the lane types and the operations that the table of the machine names.
 - **The bounds checks of a vector loop stay exact.** The count of vector turns stops at each length, so the scalar loop traps at the same element, after the same stores, as the loop with no vectors.
