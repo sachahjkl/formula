@@ -4,9 +4,9 @@ This guide explains how to build the self-hosted Formula compiler, run a first p
 
 ## Build and run
 
-1. Build the compiler with Nix: `nix build .#default`.
-2. Check the compiler version: `./result/bin/formula --version`.
-3. Add `./result/bin` to your `PATH` for the commands below.
+On Linux x86-64, run `nix build .#default` and add `./result/bin` to your `PATH`.
+On Apple Silicon, follow the [Mac installation guide](darwin.md) and add the archive's compiler directory to your `PATH`.
+Run `formula --version` to check the installation.
 
 Write `hello.fm`:
 

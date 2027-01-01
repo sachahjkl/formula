@@ -11,6 +11,7 @@ This keeps a release snapshot reproducible even when the checkout has moved on.
 The same README and structured source guide ship in both [release archives](bootstrap.md).
 Check local links from an extracted archive. A checkout can hide missing images, tests and examples.
 Link the home page to the Apple Silicon section in the guide. Keep the development build separate from the published downloads.
+Scope the default Nix package to Linux x86-64. Send Apple Silicon users to the archive instructions and use the extracted compiler in the guide.
 Only the development archive includes the native tests, debug compiler and revision file.
 Use the [Darwin guide](../../../docs/darwin.md) for the verification steps that need those files.
 Keep compiler installation separate from source migration in the guide.
@@ -34,8 +35,10 @@ when build tags remove other files. Keep the shared `std:os` overview in `doc.fm
 takes precedence over the first operation. The Direct3D 12 drivers share one example
 in `doc.fm` so selecting the Windows driver cannot hide the example.
 Keep the `std:sys/darwin` overview and deployment version example in `doc.fm` too.
-The site and coverage check select Darwin for `std:sys/darwin` and `std:sys/darwin/metal`
-so a Linux host includes their native declarations. Keep both modules' examples runnable on the host.
+The site and coverage check select Darwin for `std:sys/darwin`, `std:sys/darwin/metal`
+and `std:render/metal` so a Linux host includes their native declarations.
+Keep the examples runnable on the host. The renderer example checks the unsupported backend on other systems.
+Check the generated guide link to the renderer and check that its reference describes the GPU wait.
 
 In `std:sys/allocators`, `defaults.fm` shows the initial context on Linux and Windows.
 When the target omits those defaults, `memory.fm` supplies a separate overview and example.

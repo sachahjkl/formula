@@ -9,7 +9,8 @@ Formula is a low-level, data-oriented systems programming language with explicit
 
 ## Quick Start
 
-Use an installed compiler or run `nix build .#default` in the compiler repository. With Nix, substitute `./result/bin/formula` for `formula`.
+Use an installed compiler. On Linux x86-64, you can run `nix build .#default` in the compiler repository and use `./result/bin/formula`.
+On Apple Silicon, see the [Mac installation guide](https://github.com/sachahjkl/formula/blob/master/docs/darwin.md).
 
 Save this program as `hello.fm`. Each complete example below runs as a separate file.
 
@@ -34,7 +35,7 @@ formula find --scope std index_by
 Before adding a helper, search the project and library with `formula find <words>`. Inspect signatures with `formula docs <target>`.
 Run `formula test <file> --mode debug` while editing tests. Run `formula test <file>` to check both modes.
 
-For compiler development, build the project tool before running its checks:
+On Linux x86-64, build the project tool in the Nix development shell before running its checks:
 
 ```bash
 nix develop

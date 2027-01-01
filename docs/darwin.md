@@ -55,6 +55,7 @@ echo $?
 
 `hello` prints `hello from formula` and exits with status `7`.
 Both archive types include the [Metal example](#check-the-gpu).
+The `-g` flag does not add source line tables to Mach-O objects or executables.
 
 ## Run the development tests
 
@@ -241,7 +242,9 @@ cp formula formula-debug formulatool build/
 
 In debug and release modes, the tool checks each Formula object at one and sixteen workers.
 It compares the bytes with the reference in `c-abi/`, links with Apple Clang and verifies the signature before execution.
-The tests cover variadic arguments, generic imports, vectors, records with empty array fields, and alignment of globals, thread-local variables and the stack.
+The tests cover variadic arguments, generic imports, vectors and records with empty array fields.
+They check the alignment of globals, thread-local variables, local variables and indirect results in packed fields.
+They also check stack arguments after a register bank runs out of space.
 
 To prepare the references on Linux, run `./build/formulatool test-step apple_abi` in the same revision of the repository.
 The development archive includes the contents of `build/darwin/c-abi/`.

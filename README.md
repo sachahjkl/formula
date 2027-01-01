@@ -23,7 +23,7 @@ For a Mac with Apple Silicon, follow the [installation and verification steps](d
 The Darwin development archive includes both compiler builds, the standard library and the Metal pixel tests.
 
 Extract the archive. Add the directory that contains `formula` to your `PATH`.
-With Nix, run `nix shell github:sachahjkl/formula`.
+On Linux x86-64, you can also run `nix shell github:sachahjkl/formula`.
 
 Save this program as `squares.fm`:
 
@@ -237,7 +237,7 @@ For headless captures, add `--define HEADLESS=true`. The images go to `build/bui
 
 ### Build the compiler
 
-Build the self-hosted compiler directly with Nix:
+On Linux x86-64, build the self-hosted compiler with Nix:
 
 ```sh
 nix build .#default
@@ -311,7 +311,7 @@ Both release archives include these examples:
 - [Assertions](examples/assert/) and [bounds checks](examples/bounds/) show how to handle failures at run time.
 - [Configuration](examples/config/) reads a setting by name and converts between dotted keys and absolute groups.
 - [OS services](examples/stdlib_os/) uses the standard library. The [Linux](examples/linux_system/) and [Windows](examples/windows_system/) examples call system APIs directly.
-- [Metal](examples/metal/) renders into a CoreGraphics bitmap on Apple Silicon and checks the pixels without opening a window.
+- [Metal](examples/metal/) checks a CoreGraphics bitmap fill on Apple Silicon. If Metal has a device, the example reads a Metal texture into the bitmap and checks its pixels. It opens no window.
 - [Visualiser](examples/visualiser/) opens an interactive canvas. [EFI hello](examples/efi_hello/) builds a UEFI application.
 
 The [repository](https://github.com/sachahjkl/formula/tree/master/examples) also has examples for
