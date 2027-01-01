@@ -139,6 +139,12 @@ independent from this choice. Do not equate disabling every rule by severity
 with bypassing the analyzer machinery.
 A linked driver already has its registry, even if a pack returns no rules.
 Never rediscover packs from its arguments or during its own build.
+Use `formula:driver/linked` for pack entry points. A workspace retains every
+procedure in its root module. The standalone compiler must have the same
+reachable procedures when built directly and from `build.fm`.
+Keep the pack entry points in a separate module so neither build includes them.
+The generated LPF driver checks its embedded grant arguments before it calls
+any `pack()` factory.
 Use the normal vendor and `pins.lex` checks. An imported file cannot add executable
 code to the registry. An explicit `--analyzer` adds a pack for this invocation.
 Canonicalize and deduplicate pack paths. Reject conflicting IDs under the existing
