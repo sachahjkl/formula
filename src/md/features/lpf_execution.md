@@ -52,6 +52,10 @@ Launch the driver from private storage. Scope the process to one canonical proje
 A grant covers native packs only. Keep document execution disabled in both modes.
 On revocation, the host discards outstanding requests and stops the entire process
 group before reopening documents in the default provider.
-The host uses a dedicated process group on Linux and a Job Object on Windows.
+The host uses a dedicated process group on Linux and Darwin, and a Job Object on Windows.
+On Darwin, [arm the owner watch](lpf.md#provider-lifetime-on-darwin) before loading the project.
+The generated driver watches the launcher before it runs pack initializers.
+Select one checked initializer from the generated root. Remove it from the ordinary init list so it runs once.
+With no selection, keep the usual module order. A project cannot request early initialization through a source attribute.
 Stopping an approved provider consumes its grant, even if the group leader has
 already exited. The supervisor never restarts an approved provider automatically.

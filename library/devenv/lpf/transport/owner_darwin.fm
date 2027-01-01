@@ -1,0 +1,116 @@
+#+build darwin
+#module transport
+
+#import "std:os"
+#import "std:sync"
+#import "std:sys/darwin"
+#import "std:text/strconv"
+
+@(private)
+OWNER_PID_VARIABLE :: "FORMULA_LPF_OWNER_PID"
+
+@(private)
+lpf_start_process :: proc(description: os.Process_Desc) -> (os.Process, os.Error) {
+	prefix :: OWNER_PID_VARIABLE + "="
+	// A positive pid_t has at most ten decimal digits.
+	pid_digits :: 10
+	buffer: [len(prefix) + pid_digits]u8
+	copy(buffer[:], prefix)
+	identifier, formatted := strconv.format_int(buffer[len(prefix):], int(darwin.getpid()))
+	if !formatted do return {}, .Invalid_Argument
+	child    := description
+	child.env = {string(buffer[:len(prefix) + len(identifier)])}
+	return os.process_start(child)
+}
+
+@(private = "file")
+Owner_Watch :: struct {
+	queue:        i32,
+	parent:       i32,
+	launch_files: ^sync.Mutex,
+}
+
+// The approved driver arms the watch before globals run. Keep this record free of initializers.
+@(private = "file")
+owner_watch: Owner_Watch
+
+// The default Formula context can still be under construction on the entry thread.
+@(private = "file")
+watch_owner_exit :: proc "c" (data: rawptr) -> rawptr {
+	watch := (^Owner_Watch)(data)^
+	event: darwin.Kevent64
+	count: i32
+
+	for {
+		count = darwin.kevent64(watch.queue, nil, 0, ([^]darwin.Kevent64)(&event), 1, 0, nil)
+		if count >= 0 || darwin.__error()^ != darwin.EINTR do break
+	}
+
+	owner_exited := count == 1 && event.ident == u64(watch.parent) && event.filter == darwin.EVFILT_PROC &&
+	event.flags & darwin.EV_ERROR == 0 && event.fflags & darwin.NOTE_EXIT != 0
+	// Only the approved provider's dedicated group can contain descendants that it owns.
+	identifier := darwin.getpid()
+	if watch.launch_files != nil && darwin.getpgid(0) == identifier {
+		// The launcher must finish removing the image before the group can die.
+		sync.mutex_lock(watch.launch_files)
+		_ = darwin.kill(-identifier, darwin.SIGKILL)
+	}
+	// The protocol thread can be blocked in a callback or joining a worker.
+	darwin._exit(0 if owner_exited else 1)
+}
+
+// Arms a process-lifetime watch before attaching a Darwin provider or loading its packs.
+// Call once. An owner that omits the launch PID must be the direct parent.
+// For an approved launcher, pass a process-lifetime mutex held while the launch directory exists.
+// False means the caller must exit without publishing Ready.
+provider_watch_owner :: proc(launch_files: ^sync.Mutex = nil) -> bool {
+	if owner_watch.parent != 0 do return false
+	// launchd adopts ordinary orphans. It is not the editor that started this session.
+	launchd_pid :: 1
+	parent := darwin.getppid()
+	if parent <= launchd_pid do return false
+	announced, present := os.lookup_env(OWNER_PID_VARIABLE, context.temp_allocator)
+	if present {
+		identifier, parsed := strconv.parse_u64(announced, 10)
+		if !parsed || identifier != u64(parent) do return false
+		if os.unset_env(OWNER_PID_VARIABLE) != .None do return false
+	}
+
+	if launch_files != nil && darwin.getpgid(0) != darwin.getpid() && darwin.setpgid(0, 0) != 0 do return false
+
+	queue := darwin.kqueue()
+	if queue < 0 do return false
+	armed := false
+	defer if !armed do _ = darwin.close(queue)
+	if darwin.fcntl(queue, darwin.F_SETFD, darwin.FD_CLOEXEC) != 0 do return false
+
+	change := darwin.Kevent64 {ident = u64(parent), filter = darwin.EVFILT_PROC,
+		flags = darwin.EV_ADD | darwin.EV_ONESHOT, fflags = darwin.NOTE_EXIT}
+
+	for darwin.kevent64(queue, ([^]darwin.Kevent64)(&change), 1, nil, 0, 0, nil) != 0 {
+		if darwin.__error()^ != darwin.EINTR do return false
+	}
+
+	// XNU reparents before posting NOTE_EXIT. Reject a missed exit or a reused PID.
+	if darwin.getppid() != parent do return false
+
+	owner_watch = {queue = queue, parent = parent, launch_files = launch_files}
+	handle: rawptr
+	if darwin.pthread_create(&handle, nil, watch_owner_exit, &owner_watch) != 0 {
+		owner_watch = {}
+		return false
+	}
+	// No thread joins the watch. It remains active until the process exits.
+	_     = darwin.pthread_detach(handle)
+	armed = true
+	return true
+}
+
+// Runs before the generated driver's globals and init procedures.
+provider_require_owner :: proc() {
+	// Match the command's status when the launcher cannot arm its own watch.
+	startup_failure :: 2
+	push_context (allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
+		if !provider_watch_owner() do darwin._exit(startup_failure)
+	}
+}

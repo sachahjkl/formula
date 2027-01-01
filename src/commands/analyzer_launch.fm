@@ -4,8 +4,10 @@
 #import "std:memory"
 #import "std:os"
 #import "std:strings"
+#import "std:sync"
 #import "std:text/strconv"
 #import "../checker"
+#import "../codegen"
 
 // The caller has verified the grant. Consume the program and release the work arena before waiting.
 analyzer_launch :: proc(arena: ^memory.Arena, snapshot: ^Analyzer_Snapshot, options: Lpf_Options, streams: Streams) -> int {
@@ -17,7 +19,7 @@ analyzer_launch :: proc(arena: ^memory.Arena, snapshot: ^Analyzer_Snapshot, opti
 		report_message(streams, "the LPF launch does not match the approved snapshot")
 		return 2
 	}
-	if options.descriptor <= 0 || i64(options.descriptor) > 0x7FFF_FFFF || options.size == 0 {
+	if options.descriptor <= 0 || i64(options.descriptor) > i64(max(i32)) || options.size == 0 {
 		report_message(streams, "the approved LPF launch requires a shared memory descriptor and size")
 		return 2
 	}
@@ -38,7 +40,31 @@ analyzer_launch :: proc(arena: ^memory.Arena, snapshot: ^Analyzer_Snapshot, opti
 		return 1
 	}
 
+	settings := &snapshot.settings
+	image: Executable_Output
+	#if target.OS == .Darwin {
+		program.early_init_symbol = checker.lookup_module_symbol(program, checker.Module_Id(0), ANALYZER_OWNER_INIT)
+		if program.early_init_symbol == 0 || !program.symbols[program.early_init_symbol].is_init {
+			report_message(streams, "the approved LPF driver has no startup owner guard")
+			return 1
+		}
+		if !emit_host_executable(arena, program, "", settings.release, settings.no_simd, &image) {
+			_, _, _ = report_errors(streams, program, "")
+			return 1
+		}
+	}
+
 	heap := os.heap_allocator()
+	launch_locked := false
+	#if target.OS == .Darwin {
+		sync.mutex_lock(&analyzer_launch_files)
+		launch_locked = true
+	}
+	defer {
+		#if target.OS == .Darwin {
+			if launch_locked do sync.mutex_unlock(&analyzer_launch_files)
+		}
+	}
 	staging, staging_error := analyzer_launch_directory(heap)
 	if staging_error != .None {
 		report_message(streams, "cannot create the private LPF driver folder")
@@ -47,11 +73,12 @@ analyzer_launch :: proc(arena: ^memory.Arena, snapshot: ^Analyzer_Snapshot, opti
 	defer memory.free(staging, heap)
 	staging_live := true
 	defer if staging_live do _ = os.remove_all(staging)
-	path     := checker.path_join(arena, staging, "formula-lpf.exe" if target.OS == .Windows else "formula-lpf")
-	settings := &snapshot.settings
-	emitted  := false
+	path    := checker.path_join(arena, staging, "formula-lpf.exe" if target.OS == .Windows else "formula-lpf")
+	emitted := false
 	#if target.OS == .Linux {
 		emitted = emit_linux_executable(arena, program, path, settings.release, settings.no_simd, false, allow_system_link = false)
+	} else #if target.OS == .Darwin {
+		emitted = codegen.output_file_write(arena, program, path, image.bytes, true)
 	} else {
 		emitted = emit_host_executable(arena, program, path, settings.release, settings.no_simd)
 	}
@@ -60,16 +87,18 @@ analyzer_launch :: proc(arena: ^memory.Arena, snapshot: ^Analyzer_Snapshot, opti
 		return 1
 	}
 
-	descriptor_buffer, size_buffer: [32]u8
+	// The larger channel argument fits in twenty decimal digits, the width of a u64.
+	argument_digits :: 20
+	descriptor_buffer, size_buffer: [argument_digits]u8
 	descriptor, _ := strconv.format_i64(descriptor_buffer, i64(options.descriptor))
 	size, _       := strconv.format_u64(size_buffer, options.size)
-	arguments := [11]string {
+	arguments := string.[
 		path, snapshot.compiler_path, "lpf", "--descriptor", descriptor, "--size", size,
 		"--project-root", snapshot.root, "--approval", snapshot.fingerprint,
-	}
+	]
 	channel := os.File {kind = .Handle, descriptor = i32(options.descriptor), handle = rawptr(uintptr(options.descriptor))}
 	child, child_error := os.process_start(os.Process_Desc {
-			command = arguments[:], env = {installation}, inherit_file = channel, kill_with_parent = true,
+			command = arguments[:], env = {installation}, inherit_file = channel, kill_with_parent = target.OS != .Darwin,
 		})
 	_ = os.close(channel)
 	if child_error != .None {
@@ -80,6 +109,16 @@ analyzer_launch :: proc(arena: ^memory.Arena, snapshot: ^Analyzer_Snapshot, opti
 	#if target.OS == .Linux {
 		// Once execve succeeds, the inode stays live without a path.
 		staging_live = os.remove_all(staging) != .None
+	} else #if target.OS == .Darwin {
+		// The mapped Mach-O stays live after its path is removed.
+		if os.remove_all(staging) != .None {
+			_ = os.process_kill(&child)
+			report_message(streams, "cannot remove the private LPF driver folder")
+			return 1
+		}
+		staging_live  = false
+		launch_locked = false
+		sync.mutex_unlock(&analyzer_launch_files)
 	}
 	checker.program_destroy(program)
 	program = nil
@@ -102,6 +141,8 @@ analyzer_launch_directory :: proc(allocator: Allocator) -> (directory: string, e
 		if base == "" do return "", .Invalid_Dir
 		defer memory.free(base, allocator)
 		return os.make_directory_temp(base, "formula-lpf-*", allocator)
+	} else #if target.OS == .Darwin {
+		return os.make_directory_temp("", "formula-lpf-*", allocator)
 	} else {
 		return os.make_directory_temp("/tmp", "formula-lpf-*", allocator)
 	}

@@ -23,7 +23,30 @@ A virtual address is not an identity shared by the host and provider.
 A user-space acquire load can fault the word into memory before XNU compares it.
 A zero timeout polls once without calling the kernel. A positive timeout bounds one kernel wait.
 As on Linux, callers recheck the condition after a wake or interruption.
-Darwin does not request parent death notifications. The doorbell cannot detect an abrupt parent exit on its own.
+
+## Provider lifetime on Darwin
+
+The doorbell cannot detect editor death. Closing the editor's descriptor leaves the provider's mapping live.
+The supervisor supplies its PID in `FORMULA_LPF_OWNER_PID` at each spawn. Keep the arguments and shared layout unchanged.
+Consume the entry at startup so descendants do not inherit an old owner.
+If an editor omits the entry, watch the initial direct parent. Reject PID 1, which adopts ordinary orphans.
+Reject an invalid PID or one that differs from the direct parent. A wrapper must use `exec` to preserve that parent.
+
+Check the parent before and after arming a private kqueue with `EVFILT_PROC` and `NOTE_EXIT`.
+Registration observes future events and binds to the process object. The second parent check covers a missed exit or a reused PID.
+Arm the default provider before attachment. Arm the approved launcher before it loads the project.
+The launcher leads a dedicated group. The generated driver inherits the group and watches the launcher as its direct parent.
+Arm the driver before the global initializers and `@(init)` procedures. Both can call pack code before `main`.
+Skip the watch for project inspection. If the watch cannot start, fail before publishing `Ready`.
+
+One provider thread owns the queue until process exit. It remains armed during normal shutdown and worker joins.
+Start it through a C entry point that uses no Formula context. The driver can still be writing the default context.
+The usual thread entry copies that record. Even a worker that supplies its own allocators can race with those writes.
+Keep one watch record per process in zero-initialized storage. A global initializer must never overwrite that record.
+If the owner exits, terminate the provider without waiting for the rings or callbacks.
+Keep the approved Mach-O image in memory until publication. Use the same mutex for publication, directory cleanup and group termination.
+Remove the directory after spawn. The running image keeps its vnode.
+A stopped provider can act only after it resumes. A live editor can still close the channel with the normal shutdown protocol.
 
 ## Document allocation failures
 

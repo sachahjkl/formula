@@ -1,6 +1,7 @@
-#+build linux
+#+build linux, darwin
 #module lpf_provider_actions
 
+#import "base:target"
 #import "std:devenv/actions"
 #import "std:devenv/lpf/transport"
 #import "std:devenv/lpf/wire"
@@ -8,6 +9,7 @@
 #import "std:os"
 #import "std:path"
 #import "std:strings"
+#import "std:temporal"
 #import "std:testing"
 
 SOURCE :: `#module program
@@ -25,16 +27,23 @@ MATCH :: "(value > 0) == true"
 REPLACEMENT :: "(value > 0)"
 DOCUMENT_ID :: #run wire.doc_id_make(1, 1)
 
+// Leave space for a diagnostic and an action reply in the same ring.
+RING_BYTES :: u32(64 * 1024)
+// A child exit does not have to wake the ring.
+STATE_CHECK_MILLISECONDS :: 20
+
 Action_Test_Host :: struct {
 	channel:  ^transport.Channel,
 	request:  u64,
 	revision: u64,
-	transmit: [4096]u8,
-	receive:  [32768]u8,
+	transmit: [wire.MIN_RING_CAPACITY]u8,
+	receive:  [RING_BYTES / 2]u8,
 }
 
 receive_action_frame :: proc(host: ^Action_Test_Host, request: u64) -> (wire.Msg_Header, []u8, bool) {
-	deadline := os.monotonic_nanoseconds() + 10_000_000_000
+	// Bound a request even when the provider publishes only diagnostics.
+	reply_limit :: 10 * temporal.Second
+	deadline := os.monotonic_nanoseconds() + i64(reply_limit)
 
 	for os.monotonic_nanoseconds() < deadline {
 		header, payload, fault := transport.host_pop(host.channel, host.receive[:])
@@ -47,7 +56,7 @@ receive_action_frame :: proc(host: ^Action_Test_Host, request: u64) -> (wire.Msg
 		if fault != .Empty do return {}, nil, false
 		state := wire.Provider_State(host.channel.ctrl.provider_state.load(.Acquire))
 		if state == .Closed || state == .Crashed do return {}, nil, false
-		_ = transport.host_wait_readable(host.channel, 20)
+		_ = transport.host_wait_readable(host.channel, STATE_CHECK_MILLISECONDS)
 	}
 
 	return {}, nil, false
@@ -168,7 +177,26 @@ pack :: proc() -> checker.Pack { return {rules = registry[:], refactors = refact
 	if !testing.expect_value(t, os.write_entire_file(path.join(root, "lexicon.lex"), transmute([]u8) manifest), .None) do return
 	if !testing.expect_value(t, os.write_entire_file(pack_file, transmute([]u8) pack), .None) do return
 	if !testing.expect_value(t, os.write_entire_file(document, transmute([]u8) source), .None) do return
-	inspection, fault := os.process_run({command = {compiler, "lpf", "--inspect-project", root}})
+	inspection_command := os.Process_Desc {command = {compiler, "lpf", "--inspect-project", root}}
+	#if target.OS == .Darwin {
+		// Inspection has no owner even if the caller's environment names one.
+		inspection_command.env = {"FORMULA_LPF_OWNER_PID=invalid"}
+		// Supply a complete command. The first nonstandard descriptor and a nonzero size suffice for parsing.
+		descriptor :: "3"
+		size :: "1"
+		startup_failure :: 2
+		rejected, fault := os.process_run({
+				command = {compiler, "lpf", "--project-root", path.join(root, "absent"),
+					"--approval", "invalid", "--descriptor", descriptor, "--size", size},
+				env = inspection_command.env,
+			})
+		if !testing.expect_value(t, fault, os.Error.None) do return
+		defer os.process_output_destroy(rejected)
+		if !testing.expect(t, rejected.exit_code == startup_failure &&
+			strings.contains(string(rejected.stderr_bytes), "cannot monitor the approved LPF launcher owner"),
+			"reject a stale owner before looking for the project") do return
+	}
+	inspection, fault := os.process_run(inspection_command)
 	if !testing.expect_value(t, fault, os.Error.None) do return
 	defer os.process_output_destroy(inspection)
 	if !testing.expect(t, inspection.exit_code == 0, string(inspection.stderr_bytes)) do return
@@ -181,25 +209,28 @@ pack :: proc() -> checker.Pack { return {rules = registry[:], refactors = refact
 	if !testing.expect(t, valid && strings.has_prefix(fingerprint, "blake3:"), "BLAKE3 grant") do return
 
 	supervisor: transport.Supervisor
-	transport.supervisor_init_approved(&supervisor, compiler, root, fingerprint, 65536, 65536)
+	transport.supervisor_init_approved(&supervisor, compiler, root, fingerprint, RING_BYTES, RING_BYTES)
 	if !testing.expect(t, transport.supervisor_start(&supervisor), "start approved provider") do return
 	defer transport.supervisor_stop(&supervisor)
-	if !testing.expect(t, transport.supervisor_wait_ready(&supervisor, 30000), "approved provider is ready") do return
+	// The launcher must check the project and compile its approved driver before Ready.
+	launch_limit :: 30 * temporal.Second
+	if !testing.expect(t, transport.supervisor_wait_ready(&supervisor, i64(launch_limit / temporal.Millisecond)), "approved provider is ready") do return
 	host    := Action_Test_Host {channel = &supervisor.channel, revision = 1}
 	offered := wire.CAP_ACTIONS | wire.CAP_ACTION_WORKSPACE
 	caps, negotiated := hello_actions(&host, offered, root)
 	if !testing.expect(t, negotiated && caps & offered == offered, "negotiate actions for this root") do return
 	if !testing.expect_value(t, transport.host_send_doc_transfer(host.channel, .Doc_Open, DOCUMENT_ID, host.revision,
 			"formula", document, transmute([]u8) source, host.transmit[:]), wire.Ring_Error.None) do return
-	offset       := u32(strings.index(source, "1000"))
-	list, listed := list_actions(&host, offset, 4)
+	literal :: "1000"
+	offset       := u32(strings.index(source, literal))
+	list, listed := list_actions(&host, offset, u32(len(literal)))
 	if !testing.expect(t, listed && list.action_count == 2, "the native pack contributes a fix and a refactoring") do return
 	item, decoded := wire.action_at(list, 0)
 	if !testing.expect(t, decoded && item.owner == "TEAM0001", "the approved rule owns the action") do return
 
 	disabled :: "root = true\n[*.fm]\nformula_diagnostic.TEAM0001.severity = none\nformula_diagnostic.TEAM0002.severity = none\n"
 	if !testing.expect_value(t, os.write_entire_file(path.join(root, ".editorconfig"), transmute([]u8) disabled), .None) do return
-	list, listed  = list_actions(&host, offset, 4)
+	list, listed  = list_actions(&host, offset, u32(len(literal)))
 	item, decoded = wire.action_at(list, 0)
 	if !testing.expect(t, listed && decoded && list.action_count == 1 && item.owner == "TEAM0002" && item.kind == .Refactor,
 		"warning policy hides the fix and leaves the independent refactoring") do return
@@ -209,7 +240,7 @@ pack :: proc() -> checker.Pack { return {rules = registry[:], refactors = refact
 	result, result_decoded := wire.decode_action_result(reply)
 	edit, edit_valid       := wire.action_edit(result, 0)
 	if !testing.expect(t, received && result_decoded && result.document_count == 1 && result.edit_count == 1 &&
-		edit_valid && edit.start == offset && edit.old_len == 4 && edit.new_text == "0x3E8",
+		edit_valid && edit.start == offset && edit.old_len == u32(len(literal)) && edit.new_text == "0x3E8",
 		"the independent refactoring edits the selected literal") do return
 
 	other := path.join(root, "nested")
@@ -218,10 +249,12 @@ pack :: proc() -> checker.Pack { return {rules = registry[:], refactors = refact
 	if !testing.expect_value(t, os.write_entire_file(path.join(other, "other.fm"), transmute([]u8) source), .None) do return
 	if !testing.expect_value(t, transport.host_send_doc_transfer(host.channel, .Doc_Open, wire.doc_id_make(2, 1), 1,
 			"formula", path.join(other, "other.fm"), transmute([]u8) source, host.transmit[:]), wire.Ring_Error.None) do return
-	deadline := os.monotonic_nanoseconds() + 5_000_000_000
+	// The nested project must invalidate the grant without a reply.
+	revoke_limit :: 5 * temporal.Second
+	deadline := os.monotonic_nanoseconds() + i64(revoke_limit)
 
 	for os.monotonic_nanoseconds() < deadline && !transport.supervisor_is_crashed(&supervisor) {
-		_ = transport.host_wait_readable(host.channel, 20)
+		_ = transport.host_wait_readable(host.channel, STATE_CHECK_MILLISECONDS)
 	}
 
 	testing.expect(t, transport.supervisor_is_crashed(&supervisor), "a nested project cannot use the grant")
@@ -245,10 +278,12 @@ provider_actions_use_the_checked_snapshot :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, os.write_entire_file(imported, transmute([]u8) "#module dependency\nVALUE :: 1\n"), os.Error.None) do return
 
 	supervisor: transport.Supervisor
-	transport.supervisor_init(&supervisor, compiler, 64 * 1024, 64 * 1024)
+	transport.supervisor_init(&supervisor, compiler, RING_BYTES, RING_BYTES)
 	if !testing.expect(t, transport.supervisor_start(&supervisor), "start provider") do return
 	defer transport.supervisor_stop(&supervisor, graceful = true)
-	if !testing.expect(t, transport.supervisor_wait_ready(&supervisor, 5000), "provider is ready") do return
+	// The built-in provider starts without compiling a pack.
+	launch_limit :: 5 * temporal.Second
+	if !testing.expect(t, transport.supervisor_wait_ready(&supervisor, i64(launch_limit / temporal.Millisecond)), "provider is ready") do return
 	host        := Action_Test_Host {channel = &supervisor.channel, revision = 1}
 	action_caps := wire.CAP_ACTIONS | wire.CAP_ACTION_WORKSPACE
 	caps, negotiated := hello_actions(&host, wire.CAP_ACTION_WORKSPACE)

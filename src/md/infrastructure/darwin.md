@@ -335,7 +335,7 @@ Check cross-builds with independent object readers. On Apple Silicon verify the 
 run the hosted programs, link a Formula object with Apple tools and rebuild the compiler.
 Compare bytes across worker counts. A successful cross-build alone establishes neither execution nor GPU support.
 The [Mac test archive](../../../docs/darwin.md) keeps the compiler next to its library and source.
-Use the optimized compiler for the portable tests. Keep the debug compiler as a separate reference.
+Run each counted suite with the compiler of the same mode. Pass that compiler to tests that launch a child.
 For each mode, build the compiler on Linux with one worker and with sixteen workers. Require identical bytes.
 Build it again on Apple Silicon with each worker count. Each native build must replace its running image with a new file.
 Keep the old file open during the build so the file system cannot reuse its identity.
@@ -361,6 +361,9 @@ A skip needs independent confirmation that the host has no device. A release nee
 Run the [LPF transport tests](../features/lpf.md#shared-channel-descriptors) with both native compilers.
 Use the matching compiler as the child provider. A zero-byte pipe read must prove that the provider excluded unrelated descriptors.
 Check the kernel wake independently of the protocol: the shared word must remain unchanged while the child waits.
+Stop an editor before attachment and after readiness. Keep the observer's mapping live so it cannot hide a missed exit.
+For an approved project, observe both the launcher and the generated driver. Check the wait status and the private directory.
+Keep an ordinary startup as a control. Only the selected initializer can run before the imported pack's globals.
 
 Cross-compile the [security service](../features/security_services.md) tests with the compiler that produces the archive.
 Run both modes on the Mac. Check the signatures before any test loads a library.

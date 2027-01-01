@@ -1,4 +1,4 @@
-#+build linux, windows
+#+build linux, windows, darwin
 #module main
 
 #import "base:target"
@@ -6,7 +6,9 @@
 #import "formula:commands"
 #import "std:memory"
 #import "std:os"
+#import "std:path"
 #import "std:strings"
+#import "std:temporal"
 #import "std:testing"
 
 MANIFEST :: "lexicon { inputs = {}, analyzers = [\"pack.fm\"], }\n"
@@ -21,7 +23,9 @@ snapshot_write :: proc(path: string, text: string) -> bool {
 
 @(test)
 capture_native_pack_inputs :: proc(state: ^testing.T) {
-	arena, reserved := os.arena_reserve(512 * 1024 * 1024)
+	// Reuse the same compiler arena for each successive capture of the pack.
+	snapshot_reserve :: 512 * commands.MIB
+	arena, reserved := os.arena_reserve(snapshot_reserve)
 	if !testing.expect(state, reserved) do return
 	defer os.arena_release(arena)
 	allocator       := memory.arena_allocator(&arena)
@@ -109,7 +113,7 @@ capture_native_pack_inputs :: proc(state: ^testing.T) {
 	checker.program_destroy(configured.program)
 	memory.arena_reset(&arena, start)
 
-	#if target.OS == .Linux {
+	#if target.OS == .Linux || target.OS == .Darwin {
 		alias := checker.path_join(&arena, project, "alias.txt")
 		if !testing.expect(state, os.symlink(resource, alias) == .None) do return
 		if !testing.expect(state, snapshot_write(pack, PACK_HEADER + "resource :: #load(\"alias.txt\")\n" + PACK_ENTRY)) do return
@@ -134,4 +138,74 @@ capture_native_pack_inputs :: proc(state: ^testing.T) {
 	if !testing.expect(state, snapshot_write(pack, PACK_HEADER + "path :: \"data.txt\"\nresource :: #load(path)\n" + PACK_ENTRY)) do return
 	_, complete := commands.analyzer_snapshot(&arena, project, {})
 	testing.expect(state, !complete)
+}
+
+@(test)
+driver_initializer_precedes_pack_globals :: proc(test: ^testing.T) {
+	// The selected initializer must run once before either kind of pack startup.
+	driver :: `#module app
+#import "./pack.fm"
+
+@(init)
+watch :: proc() { pack.calls += 1 }
+
+main :: proc() -> int {
+	return int(pack.global_value != 1 || pack.init_value != 1 || pack.calls != 1)
+}
+`
+	pack :: `#module pack
+calls: int
+global_value := read_calls()
+init_value: int
+
+read_calls :: proc() -> int { return calls }
+
+@(init)
+record_calls :: proc() { init_value = calls }
+`
+	folder, create_error := os.make_directory_temp("", "formula_test_startup_*")
+	if !testing.expect_value(test, create_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	entry := path.join(folder, "main.fm")
+	if !testing.expect(test, snapshot_write(path.join(folder, "pack.fm"), pack)) do return
+	if !testing.expect(test, snapshot_write(entry, driver)) do return
+
+	// Without selection the imported pack initializes before the root. Keep that order as a negative control.
+	child_limit :: 5 * temporal.Second
+
+	for early in ([]bool { false, true }) {
+		arena, reserved := os.arena_reserve(commands.GIB)
+		if !testing.expect(test, reserved, "reserve the compiler arena") do return
+		defer os.arena_release(arena)
+		settings, configured := commands.host_settings_make(&arena, {}, {release = !target.DEBUG}, {}, {threads = 1}, {})
+		if !testing.expect(test, configured, "configure the native compiler") do return
+		program, created := checker.program_create(&arena)
+		if !testing.expect(test, created, "create the program") do return
+		defer checker.program_destroy(&program)
+		commands.apply_cli_options(&program, &settings)
+		program.analysis_disabled = true
+		program.demand_driven     = true
+		if !testing.expect(test, checker.load_program(&program, entry) &&
+			checker.check_program(&program), checker.program_error_text(&program, false)) do return
+		if early {
+			program.early_init_symbol = checker.lookup_module_symbol(&program, 0, "watch")
+			if !testing.expect(test, program.early_init_symbol != 0, "find the selected init procedure") do return
+		}
+		image := path.join(folder, "early.exe" if early else "ordinary.exe")
+		if !testing.expect(test, commands.emit_host_executable(&arena, &program, image, !target.DEBUG, false),
+			checker.program_error_text(&program, false)) do return
+		#if target.OS == .Darwin {
+			signature, failure := os.process_run({command = {"/usr/bin/codesign", "--verify", "--strict", image}})
+			if !testing.expect_value(test, failure, os.Error.None) do return
+			defer os.process_output_destroy(signature)
+			if !testing.expect(test, signature.exit_code == 0, string(signature.stderr_bytes)) do return
+		}
+		child, error := os.process_start({command = {image}})
+		if !testing.expect_value(test, error, os.Error.None) do return
+		defer _ = os.process_close(&child)
+		state, wait_error := os.process_wait(&child, child_limit)
+		if wait_error != .None do _ = os.process_kill(&child)
+		if !testing.expect_value(test, wait_error, os.Error.None) do return
+		testing.expect_value(test, state.exit_code, 0 if early else 1)
+	}
 }
