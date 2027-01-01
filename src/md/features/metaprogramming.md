@@ -456,6 +456,11 @@ Track writes by allocation and byte range, including writes within a relocated a
 Validate the composed value with the same typed walk as a value from a single run.
 An evaluation that fails publishes no writes of its own.
 
+`compiler.output_write` consumes the byte range visible to the active evaluation at the call.
+Read that range after checking its live allocation. Do not follow a relocation to previously published storage.
+Write the bytes synchronously or copy the range before it leaves the call. Later writes cannot change an earlier output.
+This operation does not publish retained storage or change what a nested evaluation can see.
+
 ### `#insert`: generate code
 
 `#insert` takes a compile-time string or a `Code` value and puts its declarations or statements at its place.
