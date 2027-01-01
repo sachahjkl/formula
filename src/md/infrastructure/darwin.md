@@ -161,6 +161,12 @@ Load command lengths can place the UUID across a code-page boundary.
 After writing the UUID, hash every page that contains any of its bytes again.
 This keeps every CodeDirectory slot equal to the SHA-256 digest of the final bytes of its page.
 The final page covers only bytes before the signature. Relocatable objects have no UUID or CodeDirectory.
+
+The root `build.fm` signs the compiler within the step limit of one `#run`.
+Each SHA-256 block needs hundreds of rotations. A call for each rotation can exhaust that limit on a debug image.
+Expand the private rotation in `std:crypto/sha256`. Keep the shifts because the bootstrap seed cannot parse `>>>`.
+Compare the signed output of the root build with a direct build in both modes.
+
 Describe on-disk fields with fixed-width records. Derive their offsets and sizes from the records.
 Write each field in the file byte order. The embedded signature uses big-endian fields inside a little-endian image.
 Only a stub needs a separate pointer slot. Bind the thread resolver directly into each descriptor.
