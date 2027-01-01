@@ -51,6 +51,9 @@ The build program can run on a different system. Reading these values from its t
 The root `build.fm` compiles `src/driver` in a workspace that inherits the selected target.
 Its headless path selects Mach-O on Darwin, PE on Windows and ELF on Linux.
 On Darwin the root program and a direct build must produce the same bytes.
+Keep the code of implicit platform modules in both executables. Omit their local procedure names
+from both symbol tables. An explicit import makes the module visible again.
+An empty driver misses this difference because it never calls the system failure handler.
 Keep the pack entry points [outside the root module](../features/analyzers.md) and use the same
 [body checks](../features/metaprogramming.md) so both builds assign the same order to specializations.
 The regression uses a small driver to test the writer without interpreting a compiler self-build.
