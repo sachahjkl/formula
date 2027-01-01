@@ -71,15 +71,26 @@ The previous library, source tree, executable and unrelated files must remain by
 - Windows uses `curl.exe` for both schemes. Minisign 2 verifies the release independently of the transport.
 - `--from-file <archive> [--signature <archive.minisig2>]` installs an offline verified archive with no network access.
 
+The discovery response and the download can refer to different releases. A valid signature alone cannot reveal this discrepancy.
+The loopback test announces a newer version and serves a different signed archive at the requested paths.
+Reject that archive before reserving the installation. A local file without an explicit version takes its version from its signature.
+
 ## Key and release tooling
 
-- The compiler reads its default `FORMULA_UPDATE_PUBKEY` from `src/commands/upgrade.fm`.
-  The release workflow reads the signing key from `FORMULA_SIGNING_KEY` only for a matching version tag.
+- The version module defines `FORMULA_UPDATE_PUBKEY` for the updater and the release verifier.
+  The release verifier uses this key independently of the key reported by the signing command.
+- The package command, release verifier and updater use the same rule for archive names.
+  A stable alias and its versioned archive contain the same bytes. Each needs its own signature because the signed comment includes the filename.
+  Only the versioned ordinary archive can update an installation. Its signed version must match the requested or discovered version.
 - `formulatool keygen` generates an OS-random `SLH-DSA-SHA2-128s` Minisign 2 keypair (`minisign2.pub` and a `0600` hex secret key for `FORMULA_SIGNING_KEY`).
 - `formulatool sign` signs a release archive with the bound trusted comment and self-verifies the result.
 - `formulatool verify` verifies any file and `.minisig2` signature against a Minisign 2 public key.
-- A manual run of `.github/workflows/release.yml` verifies the archives without signing or publishing them.
-  A matching release tag publishes each archive with its own signature when the signing key is available.
+  With `--release --version <X.Y.Z> --platform <platform>`, it uses the embedded key and checks the signed filename, version and platform.
+  The verifier and updater parse the trusted comment with the same procedure.
+- A manual run of `.github/workflows/release.yml` checks the archive checksums and compares each stable name with its versioned counterpart.
+  This run covers Darwin arm64, Linux amd64 and Windows amd64 without a signing key or a GitHub Release.
+- A release tag must match the packaged version. The signing step requires `FORMULA_SIGNING_KEY`.
+  Publication starts only after release verification succeeds for every stable and versioned archive, including the structured packages.
 
 ## Refused alternatives
 

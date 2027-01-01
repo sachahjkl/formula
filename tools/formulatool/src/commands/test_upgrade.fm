@@ -7,11 +7,15 @@
 #import "std:archive/tar"
 #import "std:archive/zip"
 #import "std:compress/gzip"
+#import "std:crypto/minisign2"
 #import "std:format"
 #import "std:memory"
+#import "std:net/address"
+#import "std:net/http"
 #import "std:os"
 #import "std:path"
 #import "std:strings"
+#import "std:threads"
 
 @(private = "file")
 UPGRADE_TEST_LOCK :: ".formula-upgrade-lock"
@@ -21,6 +25,10 @@ UPGRADE_TEST_STAGE :: ".formula-upgrade-stage"
 
 @(private = "file")
 UPGRADE_TEST_SOURCE :: "#module fixture\nmain :: proc() {}\n"
+
+// Keep the signed fixture newer than the running compiler.
+@(private = "file")
+FIXTURE_RELEASE :: "99.0.0"
 
 // Keep the fixture independent of the platform data used by the updater and signer.
 @(private = "file")
@@ -176,7 +184,99 @@ upgrade_test_report_subprocess_failure :: proc(label: string, target: string, re
 	if len(res.stderr_bytes) > 0 do write_stderr(transmute(string) res.stderr_bytes)
 }
 
+@(private = "file")
+Upgrade_Test_Response :: struct {
+	request_path: string,
+	body:         []u8,
+}
+
+@(private = "file")
+upgrade_test_serve_release :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, data: rawptr) {
+	for route in (^[]Upgrade_Test_Response)(data)^ {
+		if request.method != .Get || request.path != route.request_path do continue
+		http.response_write_status(response, .Ok)
+		_ = http.response_write(response, route.body)
+		return
+	}
+
+	http.response_write_status(response, .Not_Found)
+}
+
+@(private = "file")
+upgrade_test_server_thread :: proc "contextless" (data: rawptr) {
+	push_context () {
+		push_context (allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
+			_ = http.server_serve((^http.Http_Server)(data))
+			os.temp_allocator_destroy_thread()
+		}
+	}
+}
+
+@(private = "file")
+upgrade_test_discovered_version :: proc(
+	arena: ^memory.Growing_Arena,
+	compiler: string,
+	archive: string,
+	signature: string,
+	public_key: string,
+	installation: ^Upgrade_Test_Installation,
+	host_platform: string,
+	archive_extension: string,
+) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+	allocator := memory.growing_arena_allocator(arena)
+
+	// Announce a different patch release. Serve the fixture at the announced paths.
+	discovered_version :: "99.0.1"
+	archive\ _path := format.to_string("/formula-{}-{}.{}", discovered_version, host_platform, archive_extension, allocator = allocator)
+	signature_path := format.to_string("{}.minisig2", archive_path, allocator = allocator)
+	if len(archive_path) == 0 || len(signature_path) == 0 do return out_of_memory()
+	archive\ _bytes := read_file_bytes(arena, archive) or { return false }
+	signature_bytes := read_file_bytes(arena, signature) or { return false }
+	routes := []Upgrade_Test_Response {
+		{"/latest.txt", transmute([]u8) string(discovered_version + "\n")},
+		{archive_path, archive_bytes},
+		{signature_path, signature_bytes},
+	}
+
+	server: http.Http_Server
+	options := http.Server_Options {listen_address = {address = address.IP4_LOOPBACK}}
+	if http.server_init(&server, options, upgrade_test_serve_release, &routes, os.heap_allocator()) != .None {
+		return fail("upgrade_self_test cannot initialize the release server: ", archive)
+	}
+	defer http.server_destroy(&server)
+	if http.server_listen(&server) != .None do return fail("upgrade_self_test cannot bind the release server: ", archive)
+	bound, bind_error := http.server_local_address(&server)
+	if bind_error != .None || bound.port == 0 do return fail("upgrade_self_test cannot read the release server port: ", archive)
+	worker := threads.thread_spawn(upgrade_test_server_thread, &server) or {
+		return fail("upgrade_self_test cannot start the release server: ", archive)
+	}
+	defer {
+		http.server_shutdown(&server)
+		_ = threads.thread_join(&worker)
+	}
+
+	url := format.to_string("http://127.0.0.1:{}", bound.port, allocator = allocator)
+	if len(url) == 0 do return out_of_memory()
+	command := [compiler, "upgrade", "--url", url, "--install-folder", installation.directory, "--public-key", public_key]
+	// The Windows updater uses curl, which can inherit a proxy from the test host.
+	environment := ["NO_PROXY=127.0.0.1"]
+	result, process_error := os.process_run({command = command[:], env = environment[:]}, allocator)
+	message :: "signed version " + FIXTURE_RELEASE + " does not match requested " + discovered_version
+	if process_error != .None || result.exit_code == 0 || !strings.contains(transmute(string) result.stderr_bytes, message) {
+		upgrade_test_report_subprocess_failure("reject a different version from the release server", url, result, process_error)
+		return false
+	}
+	return upgrade_test_assert_untouched(arena, installation)
+}
+
 upgrade_self_test :: proc(arena: ^memory.Growing_Arena, repo_root: string, compiler_bin: string, host_bin: string) -> bool {
+	// Include metadata to test the version probe.
+	VERSION_LINE :: "formula " + FIXTURE_RELEASE + "+fixture by Froment Software\n"
+	LIBRARY_CONTENTS :: "// upgraded to " + FIXTURE_RELEASE + "\n"
+	// Separate a failed command from an error in its arguments.
+	COMMAND_FAILED :: 1
 	mark := memory.growing_arena_mark(arena)
 	defer memory.growing_arena_reset(arena, mark)
 
@@ -227,16 +327,16 @@ upgrade_self_test :: proc(arena: ^memory.Growing_Arena, repo_root: string, compi
 	pk_tail     := kg_out[pk_pos + len(pubkey_prefix):]
 	pk_nl       := strings.index_byte(pk_tail, '\n')
 	pubkey_line := strings.trim_space(pk_tail[:pk_nl] if pk_nl >= 0 else pk_tail)
-	if len(pubkey_line) != 56 || !strings.has_prefix(pubkey_line, "U0") {
-		write_stderr("formulatool: upgrade_self_test keygen did not emit 56-char U0 pubkey\n")
+	if len(pubkey_line) != minisign2.PUBKEY_B64_SIZE || !strings.has_prefix(pubkey_line, "U0") {
+		write_stderr("formulatool: upgrade_self_test keygen emitted an invalid public key line\n")
 		return false
 	}
 
-	// 2. Compile a runnable fake `99.0.0` formula binary.
-	fake_src, fs_ok := join_path(arena, work_dir, "fake_99.fm")
+	// 2. Compile a runnable release fixture.
+	fake_src, fs_ok := join_path(arena, work_dir, "fixture.fm")
 	fake_bin, fb_ok := join_path(arena, work_dir, UPGRADE_TEST_BINARY)
 	if !fs_ok || !fb_ok {
-		write_stderr("formulatool: upgrade_self_test cannot join fake_99 paths\n")
+		write_stderr("formulatool: upgrade_self_test cannot join fixture paths\n")
 		return false
 	}
 	fake_code := `#module fake_formula
@@ -255,39 +355,46 @@ main :: proc() -> int {
 		if os.rename_new(source, destination) != .None do return 1
 	}
 
-	_ = os.write_standard_output("formula 99.0.0+fixture by Froment Software\n")
+	_ = os.write_standard_output("formula ` + FIXTURE_RELEASE + `+fixture by Froment Software\n")
 	return 0
 }
 `
 	if !write_file_bytes(fake_src, transmute([]u8) string(fake_code)) {
-		write_stderr("formulatool: upgrade_self_test failed to write fake_99.fm\n")
+		write_stderr("formulatool: upgrade_self_test failed to write fixture.fm\n")
 		return false
 	}
 	b_args      := ["build", fake_src, "-o", fake_bin]
 	b_res, b_ok := run_capture(arena, compiler_bin, b_args)
 	if !b_ok || b_res.exit_code != 0 {
-		write_stderr("formulatool: upgrade_self_test failed to compile fake 99.0.0 binary\n")
+		write_stderr("formulatool: upgrade_self_test failed to compile the release fixture\n")
 		write_stderr(transmute(string) b_res.stderr_bytes)
 		return false
 	}
 	fake_bin_bytes, fbr_ok := read_file_bytes(arena, fake_bin)
 	if !fbr_ok || len(fake_bin_bytes) == 0 {
-		write_stderr("formulatool: upgrade_self_test failed to read compiled fake 99.0.0 binary\n")
+		write_stderr("formulatool: upgrade_self_test failed to read the compiled release fixture\n")
 		return false
 	}
 
-	// 3. Create good `99.0.0` release archive, sign with `formulatool sign`, verify with `formulatool verify`.
+	// 3. Use independent names so the test detects a change to the release contract.
 	good_dir, gd_ok := join_path(arena, work_dir, "good")
 	if !gd_ok || !make_directory_all(good_dir) do return false
-	good_bundle := format.to_string("formula-99.0.0-{}", host_platform, allocator = alloc)
+	good_bundle := format.to_string("formula-{}-{}", FIXTURE_RELEASE, host_platform, allocator = alloc)
 	good_arc    := format.to_string("{}/{}.{}", good_dir, good_bundle, archive_extension, allocator = alloc)
 	good_sig    := format.to_string("{}.minisig2", good_arc, allocator = alloc)
-	if !upgrade_test_write_archive(arena, good_arc, good_bundle, fake_bin_bytes, "// upgraded to 99.0.0\n", "") {
+	if !upgrade_test_write_archive(arena, good_arc, good_bundle, fake_bin_bytes, LIBRARY_CONTENTS, "") {
 		write_stderr("formulatool: upgrade_self_test failed to write good archive\n")
 		return false
 	}
-	good_sign\  _arguments := ["sign", good_arc, "--version", "99.0.0", "--platform", host_platform, "--key-file", key_path]
-	default_sign_arguments := ["sign", good_arc, "--version", "99.0.0", "--key-file", key_path]
+	good_sign\    _arguments := ["sign", good_arc, "--version", FIXTURE_RELEASE, "--platform", host_platform, "--key-file", key_path]
+	default_sign\ _arguments := ["sign", good_arc, "--version", FIXTURE_RELEASE, "--key-file", key_path]
+	missing_key\  _arguments := ["sign", good_arc, "--version", FIXTURE_RELEASE, "--platform", host_platform, "--key-env", "FORMULA_SIGNING_KEY"]
+	missing_key_result, missing_key_error := run_capture_err(arena, host_bin, missing_key_arguments, environment = {"FORMULA_SIGNING_KEY="})
+	if missing_key_error != .None || missing_key_result.exit_code != COMMAND_FAILED || os.exists(good_sig) ||
+	!strings.contains(transmute(string) missing_key_result.stderr_bytes, "signing key environment variable is not set: FORMULA_SIGNING_KEY") {
+		upgrade_test_report_subprocess_failure("sign without a signing key", good_arc, missing_key_result, missing_key_error)
+		return false
+	}
 	good_sign_result, good_sign_error := run_capture_err(arena, host_bin, default_sign_arguments[:] if target.OS == .Linux else good_sign_arguments[:])
 	if good_sign_error != .None || good_sign_result.exit_code != 0 || !os.exists(good_sig) {
 		upgrade_test_report_subprocess_failure("sign good archive", good_arc, good_sign_result, good_sign_error)
@@ -297,13 +404,22 @@ main :: proc() -> int {
 	ver2_args       := ["verify", good_arc, "--pubkey", pubkey_line]
 	v1_res, v1_err  := run_capture_err(arena, host_bin, ver1_args)
 	v2_res, v2_err  := run_capture_err(arena, host_bin, ver2_args)
-	signed_platform := format.to_string("platform:{}", host_platform, allocator = alloc)
-	if len(signed_platform) == 0 do return out_of_memory()
+	signed_identity := format.to_string("\tfile:{}.{}\tversion:{}\tplatform:{}\n", good_bundle, archive_extension, FIXTURE_RELEASE, host_platform, allocator = alloc)
+	if len(signed_identity) == 0 do return out_of_memory()
+	verification_output := transmute(string) v1_res.stdout_bytes
 	if v1_err != .None || v1_res.exit_code != 0 || v2_err != .None || v2_res.exit_code != 0 ||
-	!strings.contains(transmute(string) v1_res.stdout_bytes, "version:99.0.0") ||
-	!strings.contains(transmute(string) v2_res.stdout_bytes, signed_platform) {
-		if v1_err != .None || v1_res.exit_code != 0 do upgrade_test_report_subprocess_failure("verify (pub file)", good_arc, v1_res, v1_err)
-		if v2_err != .None || v2_res.exit_code != 0 do upgrade_test_report_subprocess_failure("verify (pubkey line)", good_arc, v2_res, v2_err)
+	!strings.contains(verification_output, "\ntrusted comment: timestamp:") ||
+	!strings.has_suffix(verification_output, signed_identity) || transmute(string) v2_res.stdout_bytes != verification_output {
+		upgrade_test_report_subprocess_failure("verify (pub file)", good_arc, v1_res, v1_err)
+		upgrade_test_report_subprocess_failure("verify (pubkey line)", good_arc, v2_res, v2_err)
+		return false
+	}
+	release_arguments := ["verify", good_arc, "--release", "--version", FIXTURE_RELEASE, "--platform", host_platform]
+	release_result, release_error := run_capture_err(arena, host_bin, release_arguments)
+	key_mismatch :: "signature key ID does not match public key"
+	if release_error != .None || release_result.exit_code != COMMAND_FAILED ||
+	!strings.contains(transmute(string) release_result.stderr_bytes, key_mismatch) {
+		upgrade_test_report_subprocess_failure("verify release rejects the test key", good_arc, release_result, release_error)
 		return false
 	}
 
@@ -334,7 +450,7 @@ main :: proc() -> int {
 			{binary_backup, "saved compiler\n"},
 		},
 		replacements = {
-			{up_sentinel, "// upgraded to 99.0.0\n"},
+			{up_sentinel, LIBRARY_CONTENTS},
 			{installed_source, UPGRADE_TEST_SOURCE},
 		},
 	}
@@ -355,6 +471,17 @@ main :: proc() -> int {
 		return fail("upgrade_self_test installed compiler failed the startup check: ", inst_bin)
 	}
 	if !upgrade_test_assert_files(arena, installation.witnesses) do return false
+
+	if !upgrade_test_discovered_version(arena, compiler_bin, good_arc, good_sig, pub_path, &installation, host_platform, archive_extension) do return false
+
+	default_key_arguments := ["upgrade", "--from-file", good_arc, "--install-folder", install_dir]
+	default_key_result, default_key_error := run_capture_err(arena, compiler_bin, default_key_arguments)
+	if default_key_error != .None || default_key_result.exit_code != COMMAND_FAILED ||
+	!strings.contains(transmute(string) default_key_result.stderr_bytes, key_mismatch) {
+		upgrade_test_report_subprocess_failure("upgrade rejects the test key", good_arc, default_key_result, default_key_error)
+		return false
+	}
+	if !upgrade_test_assert_untouched(arena, &installation) do return false
 
 	// 5a. Negative: Nix store rejection.
 	{
@@ -407,12 +534,14 @@ main :: proc() -> int {
 			return false
 		}
 		sig_str := transmute(string) sig_copy_raw
-		tc_pos  := strings.index(sig_str, "version:99.0.0")
+		SIGNED_VERSION :: "version:" + FIXTURE_RELEASE
+		tc_pos := strings.index(sig_str, SIGNED_VERSION)
 		if tc_pos < 0 {
-			write_stderr("formulatool: upgrade_self_test good_sig missing version:99.0.0 trusted comment\n")
+			write_stderr("formulatool: upgrade_self_test signature lacks the release version\n")
 			return false
 		}
-		sig_copy_raw[tc_pos + len("version:99.0.")] = '1'
+		// Increment the patch number without changing the length of the signed comment.
+		sig_copy_raw[tc_pos + len(SIGNED_VERSION) - 1] += 1
 		if !write_file_bytes(tampered_sig, sig_copy_raw) {
 			write_stderr("formulatool: upgrade_self_test failed to write tampered_sig\n")
 			return false
@@ -461,7 +590,7 @@ main :: proc() -> int {
 		wrong_platform_signature := format.to_string("{}/{}.minisig2", work_dir, other_platform, allocator = alloc)
 		message := format.to_string("platform mismatch: archive is signed for {}, host is {}", other_platform, host_platform, allocator = alloc)
 		if len(wrong_platform_signature) == 0 || len(message) == 0 do return out_of_memory()
-		sign_arguments := ["sign", good_arc, "--version", "99.0.0", "--platform", other_platform, "--key-file", key_path, "--out", wrong_platform_signature]
+		sign_arguments := ["sign", good_arc, "--version", FIXTURE_RELEASE, "--platform", other_platform, "--key-file", key_path, "--out", wrong_platform_signature]
 		sign_result, sign_error := run_capture_err(arena, host_bin, sign_arguments)
 		if sign_error != .None || sign_result.exit_code != 0 {
 			upgrade_test_report_subprocess_failure("sign wrong platform", good_arc, sign_result, sign_error)
@@ -485,7 +614,7 @@ main :: proc() -> int {
 		message := format.to_string("signed filename mismatch: got {}.{}, expected {}.{}", good_bundle, wrong_extension, good_bundle, archive_extension, allocator = alloc)
 		if len(wrong_extension_archive) == 0 || len(message) == 0 do return out_of_memory()
 		if !copy_file_mode(good_arc, wrong_extension_archive, false) do return false
-		sign_arguments := [8]string {"sign", wrong_extension_archive, "--version", "99.0.0", "--platform", host_platform, "--key-file", key_path}
+		sign_arguments := ["sign", wrong_extension_archive, "--version", FIXTURE_RELEASE, "--platform", host_platform, "--key-file", key_path]
 		sign_result, sign_error := run_capture_err(arena, host_bin, sign_arguments)
 		if sign_error != .None || sign_result.exit_code != 0 {
 			upgrade_test_report_subprocess_failure("sign wrong-name archive", wrong_extension_archive, sign_result, sign_error)
@@ -512,7 +641,7 @@ main :: proc() -> int {
 			write_stderr("formulatool: upgrade_self_test failed to write traversal archive\n")
 			return false
 		}
-		tr_sign         := [8]string {"sign", trav_arc, "--version", "99.0.0", "--platform", host_platform, "--key-file", key_path}
+		tr_sign         := ["sign", trav_arc, "--version", FIXTURE_RELEASE, "--platform", host_platform, "--key-file", key_path]
 		tr_sres, tr_err := run_capture_err(arena, host_bin, tr_sign)
 		if tr_err != .None || tr_sres.exit_code != 0 {
 			upgrade_test_report_subprocess_failure("sign traversal archive", trav_arc, tr_sres, tr_err)
@@ -611,8 +740,8 @@ main :: proc() -> int {
 	ok_out        := transmute(string) ok_res.stdout_bytes
 	// After an empty line, the last line links to the changelog of the installed version (scene 8 of recordings.md).
 	if !ok_ok || ok_res.exit_code != 0 || !upgrade_test_assert_no_ansi(ok_res, "positive upgrade") ||
-	!strings.contains(ok_out, "Formula Upgrade") || !strings.contains(ok_out, "99.0.0") ||
-	!strings.has_suffix(ok_out, " → 99.0.0\n\nWhat changed: https://formula.modus.systems/changelog#99.0.0\n") {
+	!strings.contains(ok_out, "Formula Upgrade") ||
+	!strings.has_suffix(ok_out, " → " + FIXTURE_RELEASE + "\n\nWhat changed: https://formula.modus.systems/changelog#" + FIXTURE_RELEASE + "\n") {
 		write_stderr("formulatool: upgrade_self_test positive upgrade failed\n")
 		write_stderr(ok_out)
 		write_stderr(transmute(string) ok_res.stderr_bytes)
@@ -629,8 +758,8 @@ main :: proc() -> int {
 	if !upgrade_test_assert_files(arena, replacement_binary) do return false
 	vp_res, vp_ok   := run_capture(arena, inst_bin, version_arguments)
 	vp_out, vpn_err := strings.replace_all(transmute(string) vp_res.stdout_bytes, "\r\n", "\n", memory.growing_arena_allocator(arena))
-	if !vp_ok || vpn_err != .None || vp_res.exit_code != 0 || vp_out != "formula 99.0.0+fixture by Froment Software\n" {
-		write_stderr("formulatool: upgrade_self_test upgraded binary did not report 99.0.0+fixture\n")
+	if !vp_ok || vpn_err != .None || vp_res.exit_code != 0 || vp_out != VERSION_LINE {
+		write_stderr("formulatool: upgrade_self_test installed binary reported the wrong version\n")
 		write_stderr(vp_out)
 		return false
 	}
