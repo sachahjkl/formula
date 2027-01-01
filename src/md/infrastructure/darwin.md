@@ -330,6 +330,7 @@ for a Darwin child and accept the portable X11 protocol without a display or the
 Compare each C ABI witness object between Linux and the Mac in both optimization modes, with one and sixteen workers.
 Compile the C part independently with Apple Clang. Check the signature of the linked executable before running it.
 An inlined variadic call must deliver both words and leave the next argument in the correct slot.
+Two specializations of one foreign declaration must call the same C function. Its ninth and tenth arguments check packed stack slots.
 Calls in both directions check short vectors, nested records, wide vector alignment and zero-length array fields.
 Use independent callers to check the static data and local stack addresses. Run the standalone static data program too.
 Build and run the Metal pixel test and the CoreGraphics example in both modes.

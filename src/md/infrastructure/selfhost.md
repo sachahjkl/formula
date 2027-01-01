@@ -127,7 +127,7 @@ Four batches run the debug test files with list walks. Only these batches pass a
 Each determinism batch runs two existing steps. The other batches keep the existing steps and processor reservations.
 The batch that consumes example outputs also builds those outputs.
 Use one list of C ABI witnesses for `test-step c_abi` and `test-step apple_abi`.
-Linux and Windows run the variadic witness. The Windows job needs the x64 development environment to link it with Clang.
+Linux and Windows run the variadic and generic import witnesses. The Windows job needs the x64 development environment for Clang.
 On Linux, build the Darwin objects at both worker counts. Keep one copy of each matching pair in the development archive.
 On the Mac, compare both native builds with that independent copy before linking. Check both optimization modes on each host.
 

@@ -275,6 +275,10 @@ Infer this type before the first use. Apply the same constant reference rule whe
 - **A signature inside a foreign block names a symbol.** The block already excludes a local implementation. A trailing `---` adds no information. Outside the block, the same bare signature declares a procedure type. This decision belongs to the parser, before symbol collection. An explicit member convention or `#abi` overrides the block. Never infer a calling convention from the library filename: one library can expose multiple conventions.
   A newline leaves the signature open for procedure directives. A semicolon ends it before a separate directive such as `#assert`.
   With `#type proc()`, the parser reads a type directly and skips the procedure declaration suffix.
+- **A generic foreign procedure specializes its signature.** Explicit and inferred arguments select a concrete procedure type by the ordinary specialization rules.
+  Each instance is still an import. Its link name and library come from the foreign declaration, independent of the specialization key.
+  The calling convention of the declaration applies to every instance. Each signature used at a call must match the external procedure's ABI.
+  Instances with the same link name follow the output's existing import resolution rules.
 - **A foreign procedure is also a procedure value.** A WebAssembly module imports a foreign procedure when its code or emitted static data takes the procedure's address.
 - **An attribute on an import** (`@(require) #import "x"`) is read and dropped: each import is a part of the build.
 - **Attributes.** The compiler acts on the attributes that it knows (`@(export)`, `@(private)`, `@(link_name)`, `@(rodata)`, `@(require_results)`, `@(optimization_mode)`, `@(enable_target_feature)`, `@(static)`). It keeps each other attribute on its declaration, with no check, for the build program: `@(log_fact)` of modus is read by the build program of modus, not by the compiler.

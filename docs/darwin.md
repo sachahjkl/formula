@@ -206,7 +206,7 @@ cp formula formula-debug formulatool build/
 
 In debug and release modes, the tool checks each Formula object at one and sixteen workers.
 It compares the bytes with the reference in `c-abi/`, links with Apple Clang and verifies the signature before execution.
-The tests cover variadic arguments, vectors, records with empty array fields, global addresses and stack alignment.
+The tests cover variadic arguments, generic imports, vectors, records with empty array fields, global addresses and stack alignment.
 
 To prepare the references on Linux, run `./build/formulatool test-step apple_abi` in the same revision of the repository.
 The development archive includes the contents of `build/darwin/c-abi/`.
