@@ -341,6 +341,113 @@ test_macho_files :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_macho_build_uuid :: proc(t: ^testing.T) {
+	// loader.h: the 128-bit UUID follows two 32-bit load command fields.
+	UUID_OFFSET :: 2 * size_of(u32)
+	UUID_BYTES :: size_of(u128)
+	// Place half the UUID on either side of the first code-page boundary.
+	SPLIT_UUID :: CODE_PAGE_BYTES - UUID_BYTES / 2
+	// XNU sys/syslimits.h counts the terminator in PATH_MAX and excludes the slash from NAME_MAX.
+	PATH_MAX :: 1024
+	NAME_MAX :: 255
+	PATH_BYTES :: PATH_MAX - 1
+	PATH_COMPONENT :: NAME_MAX + 1
+	// Three full paths leave room to tune the fourth in steps of one command alignment unit.
+	LIBRARY_COUNT :: CODE_PAGE_BYTES / PATH_MAX
+	LAST_LIBRARY :: LIBRARY_COUNT - 1
+	// A seven-byte name and its terminator fill one eight-byte command alignment unit.
+	SHORT_PATH :: POINTER_BYTES - 1
+	ENTRY_POINT :: LIBRARY_COUNT * image.ARM64_STUB_BYTES
+	DATA_START :: ENTRY_POINT + STATUS_CODE_BYTES
+	// A single changed byte outside the header pages must give a different UUID.
+	DATA_BYTES :: 1
+
+	source: [DATA_START + DATA_BYTES]u8
+	status_code(source[ENTRY_POINT:])
+	paths: [LIBRARY_COUNT][PATH_BYTES]u8
+	foreign: [LIBRARY_COUNT]image.Foreign
+
+	for name, index in string.["alpha", "beta", "gamma", "delta"] {
+		for position in 0..<PATH_BYTES do paths[index][position] = '/' if position % PATH_COMPONENT == 0 else name[0]
+
+		length        := SHORT_PATH if index == LAST_LIBRARY else PATH_BYTES
+		foreign[index] = {name = name, place = index * image.ARM64_STUB_BYTES, library = string(paths[index][:length])}
+	}
+
+	program := image.Image {
+		bytes = source[:], code_size = DATA_START, rodata_start = DATA_START, data_start = DATA_START, data_size = DATA_BYTES,
+		entry = ENTRY_POINT, foreign = foreign[:],
+	}
+	allocator   := os.heap_allocator()
+	control, ok := macho.executable_file(program, allocator)
+	if !testing.expect(t, ok, "Write the control executable.") do return
+	defer memory.free_slice(control, allocator)
+	control_command := command(control, macho.LC_UUID)
+	if !testing.expect(t, control_command > 0, "Find the control UUID.") do return
+	path_length := SHORT_PATH + SPLIT_UUID - (control_command + UUID_OFFSET)
+	if !testing.expect(t, path_length > SHORT_PATH && path_length <= PATH_BYTES, "The last install name can move the UUID to the boundary.") do return
+	foreign[LAST_LIBRARY].library = string(paths[LAST_LIBRARY][:path_length])
+
+	executable, wrote := macho.executable_file(program, allocator)
+	if !testing.expect(t, wrote, "Write an executable with a split UUID.") do return
+	defer memory.free_slice(executable, allocator)
+	if !testing.expect_value(t, command(executable, macho.LC_UUID) + UUID_OFFSET, SPLIT_UUID) do return
+	identifier := executable[SPLIT_UUID:][:UUID_BYTES]
+	repeated, repeated_ok := macho.executable_file(program, allocator)
+	if !testing.expect(t, repeated_ok, "Write the same executable again.") do return
+	defer memory.free_slice(repeated, allocator)
+	testing.expect_value(t, string(repeated[SPLIT_UUID:][:UUID_BYTES]), string(identifier))
+
+	// __DATA begins at the next segment boundary, away from both UUID pages.
+	source[DATA_START]   = 1
+	changed, changed_ok := macho.executable_file(program, allocator)
+	if !testing.expect(t, changed_ok, "Write with one changed data byte.") do return
+	defer memory.free_slice(changed, allocator)
+	testing.expect(t, DATA_OFFSET >= 2 * CODE_PAGE_BYTES && executable[DATA_OFFSET] == 0 && changed[DATA_OFFSET] == source[DATA_START], "The changed byte must be outside the UUID pages.")
+	testing.expect(t, string(changed[SPLIT_UUID:][:UUID_BYTES]) != string(identifier), "Distant data contributes to the UUID.")
+
+	sign_command := command(executable, macho.LC_CODE_SIGNATURE)
+	if !testing.expect(t, sign_command > 0, "Find the signature.") do return
+	signature := int(codec.unchecked_get_u32_le(executable[sign_command + LINKEDIT_DATA_OFFSET_FIELD:]))
+	directory := executable[signature + int(codec.unchecked_get_u32_be(executable[signature + EMBEDDED_SIGNATURE_BLOB_INDEX_OFFSET:])):]
+	hashes    := int(codec.unchecked_get_u32_be(directory[CODE_DIRECTORY_HASH_OFFSET:]))
+	blocks    := (signature + CODE_PAGE_BYTES - 1) / CODE_PAGE_BYTES
+	testing.expect_value(t, int(codec.unchecked_get_u32_be(directory[CODE_DIRECTORY_CODE_SLOTS_OFFSET:])), blocks)
+	testing.expect(t, signature % CODE_PAGE_BYTES != 0, "The last code page must be partial.")
+
+	for page in 0..<blocks {
+		digest := sha256.hash_bytes(executable[CODE_PAGE_BYTES * page:min(signature, CODE_PAGE_BYTES * (page + 1))])
+		testing.expectf(t, string(directory[hashes + page * SHA256_DIGEST_BYTES:][:SHA256_DIGEST_BYTES]) == string(digest[:]),
+			"CodeDirectory slot {} must hash the final page.", page)
+	}
+
+	// Compute the UUID independently from the bytes before the signature with a zero UUID.
+	original, zero: [UUID_BYTES]u8
+	copy(original[:], identifier)
+	copy(identifier, zero[:])
+	state := sha256.init()
+
+	for page in 0..<blocks {
+		digest := sha256.hash_bytes(executable[CODE_PAGE_BYTES * page:min(signature, CODE_PAGE_BYTES * (page + 1))])
+		sha256.update(&state, digest[:])
+	}
+
+	expected := sha256.final(&state)
+	// RFC 9562: byte 6 carries version 5, and byte 8 starts with the RFC variant 0b10.
+	VERSION_BYTE :: 6
+	VARIANT_BYTE :: 8
+	VERSION_MASK :: 0xf0
+	VARIANT_MASK :: 0xc0
+	NAME_VERSION :: 0x50
+	RFC_VARIANT :: 0x80
+	testing.expect_value(t, original[VERSION_BYTE] & VERSION_MASK, u8(NAME_VERSION))
+	testing.expect_value(t, original[VARIANT_BYTE] & VARIANT_MASK, u8(RFC_VARIANT))
+	expected[VERSION_BYTE] = expected[VERSION_BYTE] &~ VERSION_MASK | NAME_VERSION
+	expected[VARIANT_BYTE] = expected[VARIANT_BYTE] &~ VARIANT_MASK | RFC_VARIANT
+	testing.expect(t, string(original[:]) == string(expected[:UUID_BYTES]), "The UUID must derive from the ordered page digests.")
+}
+
+@(test)
 test_macho_without_imports :: proc(t: ^testing.T) {
 	source: [STATUS_CODE_BYTES]u8
 	status_code(source[:])

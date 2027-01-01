@@ -139,6 +139,13 @@ The [pointer fixture](../../../tests/data/import_pointer/library.fm) has no entr
 Clang must resolve both a context default and a global pointer before the first call, including the offset of the second field.
 End an object at the end of its string table. Only an executable needs alignment before its signature.
 Put the signature command last, as the Apple linker does. Finalize every load command before hashing the executable pages.
+The build UUID identifies the bytes before the signature, with the UUID field set to zero.
+Derive it from SHA-256 of the concatenated code-page digests in file order. Reuse the CodeDirectory slots for this pass.
+Use the first 16 digest bytes with the existing version and variant bits.
+Load command lengths can place the UUID across a code-page boundary.
+After writing the UUID, hash every page that contains any of its bytes again.
+This keeps every CodeDirectory slot equal to the SHA-256 digest of the final bytes of its page.
+The final page covers only bytes before the signature. Relocatable objects have no UUID or CodeDirectory.
 Describe on-disk fields with fixed-width records. Derive their offsets and sizes from the records.
 Write each field in the file byte order. The embedded signature uses big-endian fields inside a little-endian image.
 Only a stub needs a separate pointer slot. Bind the thread resolver directly into each descriptor.
