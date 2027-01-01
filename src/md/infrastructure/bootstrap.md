@@ -72,6 +72,8 @@ Set the Unix file type and permissions in the central directory for every entry,
 Use 0644 for regular files and 0755 for names ending in `/`. Set the DOS directory bit on those names.
 Keep this rule in `std:archive/zip` so that callers never have to edit writer metadata.
 Use the platform extractor as an independent check of the archive before running the extracted compiler.
+Compare the extracted executable byte for byte with the executable in staging. Use the staged rebuild for a local structured package.
+A different executable can report the same version. Reject it before running any probe.
 Clear `FORMULA_ROOT` and `FORMULA_ANALYZER_BUILD_PROJECT` in each child on both platforms.
 An inherited installation can hide a missing library in the archive. Only a build from a staged source tree selects its local library explicitly.
 Stop EditorConfig and project discovery at the private staging directory. Both the bundle and the extraction tests run below that directory.
@@ -97,6 +99,8 @@ After extraction, isolate the compiler, the database and the pin from all source
 Clear inherited paths to the compiler sources. Check that `source history` reports one initial generation with that pin.
 Build directly from `compiler.fms` without the cache. Compare the executable with the packaged binary byte for byte.
 Run `source recover` with the same pin and compare the recovered bytes with `compiler.fms`.
+Resolve the existing smoke directory to its canonical path before choosing the export destination.
+The output directory can have a symbolic link in its path. Keep the export command's checks for symbolic links.
 Export the recovered database. Use the rebuilt compiler and the exported library to compile the exported driver without the cache.
 Pass the original commit definition to the text build. Require the same executable from all three builds.
 

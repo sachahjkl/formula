@@ -3,6 +3,17 @@
 `formula upgrade` installs the compiler, its standard library and its `formula:` sources from one signed release archive.
 The compiler verifies the signature with `std:crypto/minisign2` and `std:crypto/slh_dsa`.
 
+## Release platforms
+
+The version module defines the three release platforms and maps the target operating system to its platform.
+Linux amd64 and Darwin arm64 use a `.tar.gz` archive and a `formula` executable.
+Windows amd64 uses a `.zip` archive and a `formula.exe` executable.
+The package and updater use the native platform. The signing command takes a platform explicitly and defaults to Linux amd64.
+
+`formulatool test-step upgrade` runs the same native test as the `self_tool` suite step.
+It uses `build/formula` and the running `formulatool`. It does not need the bootstrap or a network connection.
+The test defines its own archive name and format for each host. It checks refusal of the other platform names and archive format.
+
 ## Why Minisign 2 (`SLH-DSA-SHA2-128s`)
 
 - **Post-quantum and hash-based.** `SLH-DSA-SHA2-128s` (NIST FIPS 205, adopted by `minisign 2.0.0`) relies solely on SHA-256. It needs no elliptic-curve arithmetic, no big-integer modular math, and no lattice assumptions.
@@ -16,14 +27,14 @@ Verify the archive before extraction. Verify the staged files before replacing t
 
 1. Reject read-only Nix store installations (`/nix/store/...`) with a direct message to update via Nix.
 2. Require a valid embedded public key (`FORMULA_UPDATE_PUBKEY`, or explicit `--public-key` for offline/custom tests).
-3. Fetch or load the release archive (`formula-<ver>-<platform>.tar.gz` on Linux, `.zip` on Windows) and its detached `.minisig2` signature.
+3. Fetch or load the release archive (`formula-<ver>-<platform>.tar.gz` on Linux and Darwin, `.zip` on Windows) and its detached `.minisig2` signature.
 4. Verify the Minisign 2 `SLH-DSA-SHA2-128s` signature against the embedded key (`key_id` and 32-byte `pk`).
 5. Parse the cryptographically verified `trusted comment` (`timestamp:<unix>\tfile:<name>\tversion:<ver>\tplatform:<platform>`) and check:
    - `file:` equals the exact expected archive filename for the target version and host platform;
-   - `platform:` equals the host platform (`linux-amd64` or `windows-amd64`, matching the values of `--target`);
+   - `platform:` equals the host platform (`linux-amd64`, `windows-amd64` or `darwin-arm64`);
    - `version:` equals the target release version and is strictly newer than the running compiler version (or equal when `--force` is passed; downgrades are refused).
 6. Reserve the installation and extract into a private folder on the same filesystem. Reject `..`, absolute paths and symlinks.
-   Use `std:compress/gzip` and `std:archive/tar` on Linux, and `std:archive/zip` on Windows.
+   Use `std:compress/gzip` and `std:archive/tar` on Linux and Darwin, and `std:archive/zip` on Windows.
 7. Require the compiler, `library/` and `src/driver/main.fm`. Run the staged compiler with `--version`.
    Match its entire release number with the same version line parser as the package command. Build metadata identifies a build of that release.
 8. Replace `library/`, `src/` and the executable in that order. On failure, restore the previous installation in reverse order.
@@ -41,7 +52,7 @@ Use a unique `.formula-upgrade-*` directory for this invocation. Keep the extrac
 Resolve all paths and check the types of the three targets before moving any file.
 
 Each rename is atomic. The set of renames is not atomic. Keep other readers and writers out of the installation during replacement.
-On Linux, replace the executable with one rename. On Windows, move the executable aside first because it can still be running.
+On Linux and Darwin, replace the executable with one rename. On Windows, move the executable aside first because it can still be running.
 On failure, move installed entries back to staging before restoring their predecessors. Never overwrite an unexpected entry during restoration.
 If restoration fails, keep the work directory and the reservation. Report the path for manual recovery.
 If the process stops, inspect the current installation and the saved files before removing a stale reservation.
@@ -56,8 +67,8 @@ The previous library, source tree, executable and unrelated files must remain by
 
 ## Transport
 
-- `http://` URLs (local servers and automated tests) use `std:net/http` directly with zero external tools.
-- `https://` URLs use system `curl` (present on Linux and built into Windows 10/11 as `curl.exe`) so OS root certificates, TLS 1.3, redirects, and proxy environment variables work reliably. The transport is untrusted; Minisign 2 verification decides trust.
+- Linux and Darwin use `std:net/http` for `http://` URLs and system `curl` for `https://` URLs.
+- Windows uses `curl.exe` for both schemes. Minisign 2 verifies the release independently of the transport.
 - `--from-file <archive> [--signature <archive.minisig2>]` installs an offline verified archive with no network access.
 
 ## Key and release tooling
