@@ -128,12 +128,13 @@ The checked program owns the diagnostics and the original constant objects. Neit
 | A Windows executable (PE32+ `.exe`) | `std:binary/pe` with `std:sys/windows` for a direct build or a build program | Windows amd64 console and GUI programs |
 | A standalone Linux executable (ELF64) | `std:binary/elf` | Linux amd64 programs without a dynamic loader |
 | A dynamic Linux executable (ELF64) | `std:binary/elf` writes the image for the compiler or a build program | Linux amd64 programs with shared libraries and a dynamic loader |
-| A relocatable object (ELF64 or COFF) | `std:binary/elf` or `std:binary/pe` | Linkers and tools that read object files |
+| A Darwin executable (Mach-O) | `std:binary/macho` for a direct build or a build program | Darwin arm64 programs |
+| A relocatable object (ELF64, COFF or Mach-O) | `std:binary/elf`, `std:binary/pe` or `std:binary/macho` | Linkers and tools that read object files |
 | A WebAssembly module | `formula:backend/wasm` | WebAssembly runtimes |
 
 An object without `main` uses each concrete procedure and global of the root module as a reachability root. A top-level `#run` does not change those roots or suppress the object writer.
 
-An explicit `@(export)` promises a global definition to the object linker.
+On a procedure, an explicit `@(export)` promises a global definition to the object linker.
 If an emitted import takes that name, the compiler reports E7105 at the export declaration and does not write the object.
 The object writer can return the index of the first displaced procedure from its symbol table after filtering and transforming imports.
 ELF and COFF reserve imports in a separate table. Mach-O keeps imports and definitions in one table.
