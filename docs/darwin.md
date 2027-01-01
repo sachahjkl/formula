@@ -11,6 +11,9 @@ Run `shasum -a 256 -c formula-darwin-arm64.tar.gz.sha256` before extraction.
 Extract the archive. Enter the directory that contains `formula`, `library` and `src`.
 The release includes the optimized compiler. Use `./formula upgrade --check` to check for a newer release.
 
+For the [structured source package](structured-source.md#use-the-structured-source-archive), choose `formula-structured-darwin-arm64.tar.gz`.
+To update a structured installation, extract the new structured archive into a separate directory.
+
 If the release has no Mac archive, use a development build. For the full test suite below, use that build too.
 Open the [Darwin arm64 workflow](https://github.com/sachahjkl/formula/actions/workflows/darwin.yml).
 Select a successful run on `master`. Download its `darwin-arm64` artifact and extract the ZIP file.

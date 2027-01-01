@@ -33,7 +33,7 @@ Verify the archive before extraction. Verify the staged files before replacing t
    - `file:` equals the exact expected archive filename for the target version and host platform;
    - `platform:` equals the host platform (`linux-amd64`, `windows-amd64` or `darwin-arm64`);
    - `version:` equals the target release version and is strictly newer than the running compiler version (or equal when `--force` is passed; downgrades are refused).
-6. Reserve the installation and extract into a private folder on the same filesystem. Reject `..`, absolute paths and symlinks.
+6. Reserve the installation and check for structured source files. Then extract into a private folder on the same filesystem. Reject `..`, absolute paths and symlinks.
    Use `std:compress/gzip` and `std:archive/tar` on Linux and Darwin, and `std:archive/zip` on Windows.
 7. Require the compiler, `library/` and `src/driver/main.fm`. Run the staged compiler with `--version`.
    Match its entire release number with the same version line parser as the package command. Build metadata identifies a build of that release.
@@ -50,6 +50,12 @@ Create the empty directory `.formula-upgrade-lock` in the installation with one 
 If that name exists, stop before extraction. It can belong to another writer or an interrupted operation.
 Use a unique `.formula-upgrade-*` directory for this invocation. Keep the extracted tree and the previous files in separate subdirectories.
 Resolve all paths and check the types of the three targets before moving any file.
+
+Under the reservation, check `compiler.fms` and `compiler.fms.blake3` with `lstat` before staging.
+Either name can belong to a modified project. Even one entry or a dangling symbolic link blocks an in-place upgrade.
+Stop if either inspection fails for a reason other than a missing entry. Release the reservation on refusal.
+Preserve the files and tell the user to extract the new structured archive into a separate directory.
+`--force` cannot override this protection. `--check` does not reserve or change the installation.
 
 Each rename is atomic. The set of renames is not atomic. Keep other readers and writers out of the installation during replacement.
 On Linux and Darwin, replace the executable with one rename. On Windows, move the executable aside first because it can still be running.

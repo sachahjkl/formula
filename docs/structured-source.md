@@ -320,7 +320,12 @@ Use the returned pin for the new file. Obtain its index digest again before sele
 
 ## Use the structured source archive
 
-Choose `formula-structured-linux-amd64.tar.gz` or `formula-structured-windows-amd64.zip` from the release assets.
+If the release includes a structured archive for your platform, select it from the release assets:
+
+- Linux AMD64: `formula-structured-linux-amd64.tar.gz`
+- Windows AMD64: `formula-structured-windows-amd64.zip`
+- Darwin ARM64: `formula-structured-darwin-arm64.tar.gz`
+
 The ordinary `formula` archives omit the compiler database.
 Verify the archive against the SHA-256 digest from a trusted release channel before extraction.
 The source package pairs the FMDB database `compiler.fms` with `compiler.fms.blake3`.
@@ -336,6 +341,11 @@ cmp formula rebuilt
 
 The packaged history contains one `initial` generation. Its `blake3` matches the supplied pin.
 Keep the packaged file and pin together. For edits, [open a writable copy](#publish-from-the-editor) with a matching installation.
+
+Use `formula upgrade --check` to check for a newer release.
+If either structured source file is present, `formula upgrade` refuses an in-place update, even with `--force`.
+To update, extract the new structured archive into a separate directory.
+
 To build the archive from the repository root, run `./build/formulatool package --structured`.
 The command writes the archive and its checksum to `build/dist-structured/`.
 
