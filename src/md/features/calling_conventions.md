@@ -66,6 +66,18 @@ Keep the classification independent of the instruction encoding. The selector st
 The IR represents aggregate destinations as addresses even for a result that crosses the call in registers.
 A machine-specific IR representation makes the interpreter depend on the target.
 
+For a native C result, the ABI lets a callee assume that an indirect result address meets the type's alignment.
+A field of a packed literal can have a smaller alignment, even at offset zero inside another packed field.
+Forward an aligned slot. If the IR cannot prove the alignment, give the callee a separate slot and transfer the result after the call.
+Use the same decision for a direct call, a procedure value and a closure adapter. A register result exposes no address to the callee.
+Use the canonical descriptor to recognize Formula calls. A `#abi(abi.C)` signature has no string convention.
+Contextless remains distinct even when its registers match C. This decision does not change how a read-only parameter passes on.
+
+The calling convention alone cannot make a Formula result independent of its address.
+A result with [relative storage](data_oriented_constructs.md) needs its final destination even with C registers.
+An opaque procedure value can refer to a Formula body. Its type must give the same rule as a direct call.
+Use integer fields for a native C record that transports raw offsets. A `#rel` field asks the producer to encode a Formula address in place.
+
 An unnamed C argument of type `i128` or `u128` keeps both words. The IR marks its argument slot so the selector can distinguish its address from an ordinary pointer argument. The slot holds a separate 16-byte copy, aligned to 16 bytes.
 The marked slot belongs to a single call argument and stays in memory. When inlining clones the slot and the call, it copies the slot flags with its size and alignment.
 SysV AMD64 classifies the value as two INTEGER eightbytes, like a fixed 128-bit integer. If fewer than two integer registers remain, pass the whole value on the stack at a 16-byte boundary. A later scalar can still use the remaining integer register.

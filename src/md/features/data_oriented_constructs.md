@@ -157,6 +157,11 @@ inspect_struct :: proc(ctx: ^ui.Context, v: ^$T) -> (changed: bool) {
 
 The offset belongs to its storage address. To copy an individual relative value, resolve the source offset before computing the offset at the destination. A byte copy of a complete relocatable region preserves offsets within that region.
 
+An indirect result can construct an offset to a live object outside the result. Keep its final address through calls and closure adapters.
+Copying the bytes changes the target. Re-encoding after the call can be too late: the target can be out of range from a temporary.
+Record relative storage during layout, including nested fields and result tuples. Follow only values stored in the result.
+Neither a pointer to a record nor a slice of records carries the relative fields of its elements.
+
 A zero-length view can still point into live storage. Preserve that address when encoding the offset because `raw_data` exposes it. Only a null address maps to the nil offset. Slice equality with `nil` still tests the length.
 
 Module and local aliases use the parser's range of type nodes. An alias of a relative pointer or slice keeps its offset width.

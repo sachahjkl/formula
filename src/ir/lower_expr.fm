@@ -5198,42 +5198,74 @@ lower_direct_call_into :: proc(lower: ^Lowerer, node: u32, callee_sym: u32, dst_
 	return emit_direct_call(lower, node, target_symbol, dst_addr, callee_needs_sret, arguments, tail + hidden_count)
 }
 
+// A projected field can be less aligned than its type. An explicit #abi(abi.C)
+// has no string convention, and a contextless call can use the same registers as C.
+lower_call_destination :: proc(lower: ^Lowerer, procedure_type: checker.Type_Id, destination: Value_Id) -> Value_Id {
+	program   := lower.program
+	signature := &program.types[procedure_type]
+	result    := signature.kind_data.procedure_returns.type_id
+	if destination == NO_VALUE do return lower_slot_of_type(lower, result)
+	if signature.calling_convention == .Contextless || signature.abi_id == program.abi_convention_ids[int(checker.Calling_Convention.Formula)] do return destination
+	info := &program.types[result]
+	// A temporary can put the target out of reach of a relative offset, even before the copy.
+	if info.align <= 1 || checker.type_uses_relative_storage(info) do return destination
+	function := lower.function
+	if function.ops[destination] == .Slot && function.operand_b[destination] >= info.align do return destination
+	indirect := checker.abi_result_uses_address(program, procedure_type) or { return lower_fail(lower, reason = .Storage) }
+	if !indirect do return destination
+	return lower_slot_of_type(lower, result)
+}
+
+// Keep the transfer next to the call, before named returns and deferred statements can read the destination.
+lower_emit_abi_call :: proc(lower: ^Lowerer, node: u32, procedure_type: checker.Type_Id, symbol: u32, pointer, destination: Value_Id, memory_result: bool, arguments: [^]Value_Id, count: u32) -> Value_Id #no_bounds_check {
+	program := lower.program
+	result  := program.types[procedure_type].kind_data.procedure_returns.type_id
+	buffer  := destination
+	kind    := Ir_Type.Void
+	if memory_result {
+		buffer = lower_call_destination(lower, procedure_type, destination)
+		if lower.failure.reason != .None do return NO_VALUE
+	} else if result != checker.TYPE_VOID {
+		ok: bool
+		kind, ok = ir_type_from_checker(program, result)
+		if !ok do return lower_fail(lower, node)
+	}
+	function := lower.function
+	indirect := symbol == 0
+	// The first list element of an indirect call holds the procedure pointer.
+	prefix := u32(1) if indirect else u32(0)
+	start  := ir_list_add(function, count + prefix) or { return lower_fail(lower, reason = .Storage) }
+	if indirect do function.extra.items[start + 1] = u32(pointer)
+
+	for index in u32(0)..<count {
+		function.extra.items[start + 1 + prefix + index] = u32(arguments[index])
+	}
+
+	call := lower_emit(lower, .Call, kind) or { return NO_VALUE }
+	function.operand_a[call] = symbol
+	function.operand_b[call] = u32(buffer)
+	function.operand_c[call] = start
+	if indirect {
+		function.flags[call]     = FLAG_CALL_INDIRECT
+		function.constants[call] = i64(procedure_type)
+	}
+	if destination != NO_VALUE && buffer != destination do lower_copy_aggregate(lower, destination, buffer, result)
+	return call
+}
+
 emit_direct_call :: proc(lower: ^Lowerer, node, callee_sym: u32, dst_addr: Value_Id, callee_needs_sret: bool, arg_vals: [^]Value_Id, arg_count: u32) -> Value_Id #no_bounds_check {
 	p := lower.program
 	if p.has_service_interfaces && checker.service_instance_template(p, callee_sym) do return lower_fail(lower, node)
-	n        := p.files[lower.file_index].ast.nodes[node]
-	cs       := &p.symbols[callee_sym]
-	cpt      := &p.types[cs.type_id]
-	ret_ir   := Ir_Type.Void
-	sret_dst := dst_addr
-	if callee_needs_sret {
-		if sret_dst == NO_VALUE {
-			// Discarded aggregate/multi-return call: allocate a temporary sink slot.
-			rt_info := &p.types[checker.type_unwrap_distinct(p, cpt.kind_data.procedure_returns.type_id)]
-			sret_dst = lower_value_new(lower, .Slot, .Integer_64, NO_BLOCK) or { return NO_VALUE }
-			lower.function.operand_a[sret_dst] = rt_info.size
-			lower.function.operand_b[sret_dst] = rt_info.align if rt_info.align > 0 else 8
-		}
-	} else if cpt.kind_data.procedure_returns.type_id != checker.TYPE_VOID {
-		ok: bool
-		ret_ir, ok = ir_type_from_checker(p, cpt.kind_data.procedure_returns.type_id)
-		if !ok do return lower_fail(lower, node)
-	}
-	list_at := ir_list_add(lower.function, arg_count) or { return lower_fail(lower, reason = .Storage) }
-
-	for i in u32(0)..<arg_count {
-		lower.function.extra.items[list_at + 1 + i] = u32(arg_vals[i])
-	}
-
-	call_v := lower_emit(lower, .Call, ret_ir) or { return NO_VALUE }
-	lower.function.operand_a[call_v] = callee_sym
-	lower.function.operand_b[call_v] = u32(sret_dst)
-	lower.function.operand_c[call_v] = list_at
+	n      := p.files[lower.file_index].ast.nodes[node]
+	cs     := &p.symbols[callee_sym]
+	cpt    := &p.types[cs.type_id]
+	call_v := lower_emit_abi_call(lower, node, cs.type_id, callee_sym, NO_VALUE, dst_addr, callee_needs_sret, arg_vals, arg_count)
+	if lower.failure.reason != .None do return NO_VALUE
 	if lower.program.codegen_mode == .Run do ir_vector_place_add(lower.function, call_v, lower.file_index, n.token) or { return lower_fail(lower, reason = .Storage) }
 	if cs.is_cold {
 		lower_flag_add(lower, call_v, FLAG_CALL_COLD)
 	}
-	if cs.is_pure && sret_dst == NO_VALUE {
+	if cs.is_pure && !callee_needs_sret {
 		all_value_params := true
 
 		for pi in u32(0)..<cpt.field_count {
@@ -5389,35 +5421,7 @@ lower_indirect_call_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id)
 		if lower.failure.reason != .None do return NO_VALUE
 	}
 
-	ret_ir   := Ir_Type.Void
-	sret_dst := dst_addr
-	if callee_needs_sret {
-		if sret_dst == NO_VALUE {
-			rt_info := &p.types[checker.type_unwrap_distinct(p, cpt.kind_data.procedure_returns.type_id)]
-			sret_dst = lower_value_new(lower, .Slot, .Integer_64, NO_BLOCK) or { return NO_VALUE }
-			lower.function.operand_a[sret_dst] = rt_info.size
-			lower.function.operand_b[sret_dst] = rt_info.align if rt_info.align > 0 else 8
-		}
-	} else if cpt.kind_data.procedure_returns.type_id != checker.TYPE_VOID {
-		ok: bool
-		ret_ir, ok = ir_type_from_checker(p, cpt.kind_data.procedure_returns.type_id)
-		if !ok do return lower_fail(lower, node)
-	}
-	total_call_args := total_fixed_args + vararg_count
-	list_at         := ir_list_add(lower.function, total_call_args + 1) or { return lower_fail(lower, reason = .Storage) }
-	lower.function.extra.items[list_at + 1] = u32(fn_ptr)
-
-	for i in u32(0)..<total_call_args {
-		lower.function.extra.items[list_at + 2 + i] = u32(arg_vals[i])
-	}
-
-	call_v := lower_emit(lower, .Call, ret_ir) or { return NO_VALUE }
-	lower.function.flags[call_v]     = FLAG_CALL_INDIRECT
-	lower.function.operand_a[call_v] = 0
-	lower.function.operand_b[call_v] = u32(sret_dst)
-	lower.function.operand_c[call_v] = list_at
-	lower.function.constants[call_v] = i64(entry_type)
-	return call_v
+	return lower_emit_abi_call(lower, node, entry_type, 0, fn_ptr, dst_addr, callee_needs_sret, arg_vals, total_fixed_args + vararg_count)
 }
 
 lower_eval_const_int :: proc(lower: ^Lowerer, node: u32, expected_tid: checker.Type_Id = checker.TYPE_INVALID) -> (val: i64, ok: bool) #no_bounds_check {

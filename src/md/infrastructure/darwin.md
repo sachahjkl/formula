@@ -58,6 +58,8 @@ Save the live operands before the call. The frame record already owns LR.
 
 Use one layout for both ends of a call. An address in the IR can represent an aggregate passed in registers.
 Materialize its exact bytes. An indirect result uses x8, including the tuple of multiple Formula results.
+For a native C result, x8 must point to [aligned result storage](../features/calling_conventions.md), even inside a packed literal.
+Keep that storage separate from the by-value argument copies. The saved frame record and the first stack argument stay in place.
 The AAPCS64 rules for homogeneous aggregates apply to the Darwin selector and the Linux verifier.
 The checker owns the classification in `src/checker/abi_arm64_layout.fm`. It uses the target to select Apple's layout rules.
 The file name avoids the `_arm64.fm` build tag so that every compiler host includes the classifier.
