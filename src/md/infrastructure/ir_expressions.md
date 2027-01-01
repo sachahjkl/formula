@@ -148,6 +148,13 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
   Compare the elements of corresponding columns. Never compare the padding between columns or assume the stride of an ordinary array.
 - **`cstring(text)` reads the pointer of the string.** Ordinary constant strings point to read-only data. A direct `#load` view points to the writable bytes of its resource. Record the resource identity on the checked directive. Lowering uses that identity because the path expression can depend on bindings that exist only during the check. A slice keeps the same address and counts whole elements. The checker rejects numeric conversions of structs before lowering, including elements gathered from `#soa` columns.
 - **A loaded file owns one alignment.** A checked `#load` slice view requires the alignment of its element. String and byte views need no extra alignment. Record the largest request on the file identity so aliases, constants and retained views use the same storage. A slice type alone does not impose a request. Native images and Wasm place each emitted file at its own alignment. A flat native image reports the largest alignment of the files that it emits as part of its writable region requirement.
+- **A loaded view keeps its length unit in every evaluation mode.**
+  Count bytes for the default byte view and for strings. Divide the byte count by the element stride for a typed slice, discarding any incomplete element.
+  The slice descriptor holds the resource relocation and an element count. A subview checks its bounds in elements before adding a byte offset.
+  A zero-size element keeps the initial byte count and contributes no byte offset.
+  Check constant slice bounds even if only the length is needed. The same check applies to a slice literal and a loaded view.
+  A required constant read can read the resource during the check. Executed code reads the shared storage, including when a constant supplies its descriptor.
+  Lowering still evaluates a dynamic view and its bounds.
 - **A substring of a loaded resource is a view, including in a constant declaration.**
   Use the checked range index to lower its resource address and byte offset, with its own length.
   Fold the bounds when known. Read the bytes when the code runs, including for constant indices and string matches.

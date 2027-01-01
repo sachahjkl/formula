@@ -598,6 +598,9 @@ infer_const_leaf_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Ty
 	}
 	if n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#procedure_of_call" do return resolve_type_of_value(p, file_index, node, nil)
 	if n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#procedure" do return TYPE_STRING
+	if n.kind == .Expr_Directive && n.b != parser.NO_NODE && node_tok_text(p, file_index, n.token) == "#load" {
+		return f.node_types[node] if p.codegen_mode != .None else resolve_type_node(p, file_index, n.b)
+	}
 	if n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#defined" do return TYPE_UNTYPED_BOOL
 	if n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#config" && config_default_boolean(p, file_index, node) do return TYPE_UNTYPED_BOOL
 	if n.kind == .Expr_Compound && n.a != parser.NO_NODE do return resolve_compound_const_type(p, file_index, node)
@@ -1096,6 +1099,9 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 	// A slice of a constant string at constant bounds is a constant, as an element of a constant at a constant index is
 	// (src/md/features/language.md): `"abcdefghic"[:8] + " c"` joins two constants.
 	if n.kind == .Expr_Slice && n.a != parser.NO_NODE {
+		// Only a one-byte stride lets the text path use element bounds as byte bounds.
+		base := &p.types[type_unwrap_distinct(p, f.node_types[n.a])]
+		if base.kind == .Slice && p.types[type_unwrap_distinct(p, base.element_type)].size != 1 do return "", false
 		text, text_ok := eval_string_bytes(destination, p, file_index, n.a, evaluation)
 		if !text_ok do return "", false
 		length      := i64(len(text))
@@ -4742,7 +4748,7 @@ checked_static_address :: proc(ev: ^Comptime_Eval, file: File_Id, node: u32, dep
 
 @(private = "file")
 constant_element_address :: proc(p: ^Program, link: Constant_Reloc, info: ^Type_Info, position: u64) -> (Constant_Reloc, bool) {
-	stride := u32(1) if info.kind == .String || info.kind == .Untyped_String else p.types[info.element_type].size
+	stride := u32(1) if info.kind == .String || info.kind == .Untyped_String else p.types[type_unwrap_distinct(p, info.element_type)].size
 	if stride != 0 && position > u64((U32_MAX - link.addend) / stride) do return {}, false
 	result        := link
 	result.addend += u32(position) * stride
@@ -6496,6 +6502,10 @@ constant_value_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, 
 			return constant_wrap_union(ev, file_index, n.token, bound, expected)
 		}
 	}
+	if n.kind == .Expr_Slice && p.types[type_unwrap_distinct(p, f.node_types[node])].kind == .Slice {
+		// Text folding cannot supply the element count or relocation of a checked slice.
+		return constant_aggregate_fold(ev, file_index, node, expected, depth, literal)
+	}
 	cycles_before := p.cycle_count
 	if n.kind == .Expr_Index || n.kind == .Expr_Selector {
 		errors := p.error_count
@@ -6585,11 +6595,11 @@ constant_value_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, 
 	case .Pointer, .Rawptr:
 		if folded.ok do return Comptime_Value { kind = .Int, type_id = target, int_val = folded.value }, true
 	case .Slice:
-		if (p.codegen_mode == .Static_Data || info.element_type == TYPE_U8) && n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#load" {
-			if n.b != parser.NO_NODE && f.node_types[node] != target do return {}, false
-			bytes, loaded := eval_const_text_in(p.arena, p, file_index, node)
-			if !loaded do return {}, false
-			return Comptime_Value {kind = .Bytes, type_id = target, str_val = bytes.visible}, true
+		if !info.is_soa && n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#load" {
+			checked := f.node_types[node]
+			if n.b != parser.NO_NODE && checked != TYPE_INVALID && checked != target do return {}, false
+			bytes := eval_const_string(p, file_index, node) or_return
+			return Comptime_Value {kind = .Bytes, type_id = target, str_val = bytes}, true
 		}
 	case .String, .Untyped_String, .Cstring:
 		if info.kind == .Cstring && folded.ok do return Comptime_Value { kind = .Int, type_id = target, int_val = folded.value }, true
@@ -6673,22 +6683,27 @@ fold_length :: proc(p: ^Program, file: File_Id, argument: u32, places: ^Source_P
 	errors := p.error_count
 	cycles := p.cycle_count
 	layout_failures := p.failed_layout_reads
-	view_type       := TYPE_INVALID
+	view_type       := source.node_types[argument]
 	if p.codegen_mode == .None {
 		if length, known := constant_fixed_length(p, file, argument, &view_type); known do return length, true
 	}
 	if p.failed_layout_reads != layout_failures || projection_interrupted(p, errors, cycles) ||
 	declaration_type_blocked(p) || p.parallel_abort || p.table_full || (p.waiting_mode && p.waiting_hit) do return 0, false
-	if count, known := query_constant_view_length(p, file, argument, view_type); known do return i64(count), true
-	if projection_interrupted(p, errors, cycles) || declaration_type_blocked(p) || p.parallel_abort || p.table_full || (p.waiting_mode && p.waiting_hit) do return 0, false
-	scratch := constant_string_scratch()
-	defer memory.growing_arena_destroy(&scratch)
-	text, known := eval_string_bytes(memory.growing_arena_allocator(&scratch), p, file, argument, {.places, static_text = places != nil && places.text_join})
-	if known {
-		if eval_const_expr_cstring_type(p, file, argument) != TYPE_INVALID {
-			if end := strings.index_byte(text, 0); end >= 0 do return i64(end), true
+	if count, known := query_constant_view_length(p, file, argument, &view_type); known do return i64(count), true
+	if p.failed_layout_reads != layout_failures || projection_interrupted(p, errors, cycles) ||
+	declaration_type_blocked(p) || p.parallel_abort || p.table_full || (p.waiting_mode && p.waiting_hit) do return 0, false
+	view := &p.types[type_unwrap_distinct(p, view_type)]
+	// A byte range cannot stand in for the bounds of a typed slice.
+	if view.kind != .Slice || p.types[type_unwrap_distinct(p, view.element_type)].size == 1 {
+		scratch := constant_string_scratch()
+		defer memory.growing_arena_destroy(&scratch)
+		text, known := eval_string_bytes(memory.growing_arena_allocator(&scratch), p, file, argument, {.places, static_text = places != nil && places.text_join})
+		if known {
+			if eval_const_expr_cstring_type(p, file, argument) != TYPE_INVALID {
+				if end := strings.index_byte(text, 0); end >= 0 do return i64(end), true
+			}
+			return i64(len(text)), true
 		}
-		return i64(len(text)), true
 	}
 	if projection_interrupted(p, errors, cycles) do return 0, false
 	if p.codegen_mode == .None || p.codegen_mode == .Static_Data {
@@ -6902,13 +6917,14 @@ fold_slice_literal :: proc(ev: ^Comptime_Eval, file: File_Id, node: u32, target:
 }
 
 @(private = "file")
-query_constant_view_length :: proc(p: ^Program, file: File_Id, node: u32, operand_type := TYPE_INVALID) -> (u64, bool) {
+query_constant_view_length :: proc(p: ^Program, file: File_Id, node: u32, operand_type: ^Type_Id = nil) -> (u64, bool) {
 	// Lowering must preserve evaluation of the view and its bounds.
 	if p.codegen_mode == .Run || p.codegen_mode == .Image do return 0, false
 	if constant_dependency_blocked(p) || p.constant_depth >= parser.EXPRESSION_NEST_LIMIT do return 0, false
 	p.constant_depth += 1
 	defer p.constant_depth -= 1
-	type       := query_constant_view_type(p, file, node, operand_type)
+	type := query_constant_view_type(p, file, node, operand_type^ if operand_type != nil else TYPE_INVALID)
+	if operand_type != nil && type != TYPE_INVALID do operand_type^ = type
 	info       := &p.types[type_unwrap_distinct(p, type)]
 	source     := p.files[file]
 	expression := source.ast.nodes[node]
@@ -6923,11 +6939,14 @@ query_constant_view_length :: proc(p: ^Program, file: File_Id, node: u32, operan
 		base := p.types[type_unwrap_distinct(p, source.node_types[expression.a])].kind
 		if base == .Slice || base == .String {
 			count      := query_constant_view_length(p, file, expression.a) or_return
-			first, end := i64(0), i64(count)
-			if expression.b != parser.NO_NODE do first = constant_slice_endpoint(p, file, expression.b) or_return
-			if expression.c != parser.NO_NODE do end = constant_slice_endpoint(p, file, expression.c) or_return
-			if first < 0 || first > end || u64(end) > count do return 0, false
-			return u64(end - first), true
+			first, end := constant_slice_range(p, file, expression, count) or_return
+			if first > end || end > count {
+				if base == .Slice && p.constant_operand_failure != nil && comptime_can_publish(p) {
+					program_error(p, file, expression.token, "the slice bounds are outside the constant data", "E7082")
+				}
+				return 0, false
+			}
+			return end - first, true
 		}
 	}
 	if expression.kind == .Expr_Cast || expression.kind == .Expr_Call && node_sym_is_type(source.node_symbols[node]) {
@@ -6946,11 +6965,21 @@ query_constant_view_length :: proc(p: ^Program, file: File_Id, node: u32, operan
 	return constant_length_at(p, file, node, value)
 }
 
-// A position outside the range of int is outside every view.
+// Both the length query and the relocation use element bounds. A bound outside int uses an invalid position.
 @(private = "file")
-constant_slice_endpoint :: proc(p: ^Program, file: File_Id, node: u32) -> (i64, bool) {
-	bound := constant_position_operand(p, file, node, slice_bound = true)
-	return bound.value if constant_fits_int(p, bound) else -1, bound.ok
+constant_slice_range :: proc(p: ^Program, file: File_Id, expression: parser.Ast_Node, length: u64) -> (first, end: u64, ok: bool) {
+	first, end = 0, length
+	if expression.b != parser.NO_NODE {
+		bound := constant_position_operand(p, file, expression.b, slice_bound = true)
+		if !bound.ok do return 0, 0, false
+		first = u64(bound.value) if constant_fits_int(p, bound) else max(u64)
+	}
+	if expression.c != parser.NO_NODE {
+		bound := constant_position_operand(p, file, expression.c, slice_bound = true)
+		if !bound.ok do return 0, 0, false
+		end = u64(bound.value) if constant_fits_int(p, bound) else max(u64)
+	}
+	return first, end, true
 }
 
 // The descriptor owns the relocation. A slice changes only its addend and visible length.
@@ -6965,18 +6994,15 @@ constant_data_view :: proc(ev: ^Comptime_Eval, file: File_Id, node, depth: u32, 
 	if info.is_soa do return {}, 0, false
 	if expression.kind == .Expr_Slice {
 		base, count := constant_data_view(ev, file, expression.a, depth + 1, address_only) or_return
-		first       := i64(0)
-		end         := i64(count)
-		if expression.b != parser.NO_NODE do first = constant_slice_endpoint(p, file, expression.b) or_return
-		if expression.c != parser.NO_NODE do end = constant_slice_endpoint(p, file, expression.c) or_return
-		if first < 0 || first > end || u64(end) > count {
+		first, end  := constant_slice_range(p, file, expression, count) or_return
+		if first > end || end > count {
 			if ev.constant_value && p.codegen_mode == .None && !p.checking_probe {
 				comptime_fail(ev, file, expression.token, "the slice bounds are outside the constant data", "E7082")
 			}
 			return {}, 0, false
 		}
-		start := constant_element_address(p, base, info, u64(first)) or_return
-		return start, u64(end - first), true
+		start := constant_element_address(p, base, info, first) or_return
+		return start, end - first, true
 	}
 	if info.kind == .Array {
 		errors         := p.error_count
@@ -7009,7 +7035,7 @@ constant_data_view :: proc(ev: ^Comptime_Eval, file: File_Id, node, depth: u32, 
 	return constant_view_descriptor(p, value, type)
 }
 
-@(private = "file")
+@(private)
 constant_view_descriptor :: proc(p: ^Program, value: Comptime_Value, type: Type_Id) -> (link: Constant_Reloc, length: u64, ok: bool) {
 	info   := &p.types[type_unwrap_distinct(p, type)]
 	header := value.object_id
@@ -7020,8 +7046,10 @@ constant_view_descriptor :: proc(p: ^Program, value: Comptime_Value, type: Type_
 		start = 0
 	}
 	word := slice_word_size(p, info)
+	if header == 0 || header >= p.constant_object_count do return {}, 0, false
+	object := &p.constant_objects[header]
+	if !constant_object_span(len(object.bytes), start, 2 * word) do return {}, 0, false
 	if !constant_object_notes_ready(p, header, start, 2 * word) do return {}, 0, false
-	object      := &p.constant_objects[header]
 	length, _   := constant_object_get_scalar(object.bytes, start + word, word)
 	link, found := constant_object_reloc_find(object, start)
 	if !found do return {}, 0, length == 0
@@ -8361,7 +8389,11 @@ const_symbol_evaluate_value :: proc(p: ^Program, resolved_id: u32, declared_type
 		}
 	}
 	if selected.kind == .Expr_Slice {
-		base := infer_const_explicit_type(p, fi, selected.a)
+		root := selected.a
+
+		for f.ast.nodes[root].kind == .Expr_Slice do root = f.ast.nodes[root].a
+
+		base := infer_const_explicit_type(p, fi, root)
 		kind := p.types[type_unwrap_distinct(p, base)].kind
 		if kind == .Slice || kind == .Array do return evaluate_checked_constant(p, resolved_id, fi, val_node, declared_type)
 	}

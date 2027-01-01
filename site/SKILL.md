@@ -795,6 +795,7 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
 - Use `#insert(code)` within a larger expression. An `#expand` procedure can accept `code: Code` and splice it in scope.
 - `#load("path")` embeds file bytes at compile time. The path can be a string constant set by `#config`.
   The default view is `[]u8`. A string or typed slice of the same normalized path shares those bytes.
+  A typed slice counts complete elements. For zero-size elements, it keeps the byte count and every element has the same address.
   Different paths have different addresses, even if the files contain the same bytes or are empty.
   Each `#run` uses its own copy. Writes leave the file and later runs unchanged.
 - `#if` and `#assert` require one boolean. A direct call must return that type. To read a mutable global in `#if`, use an explicit `#run`.
