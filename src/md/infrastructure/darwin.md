@@ -48,6 +48,7 @@ A homogeneous aggregate can contain up to four floats or short vectors of the sa
 Classify the full aggregate before applying the two-register size limit for integer results.
 Follow [Apple's arm64 ABI](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms)
 for narrow integer extension, homogeneous aggregates, stack packing and unnamed C arguments.
+An unnamed 128-bit integer occupies 16 bytes at a 16-byte stack boundary, even after an eight-byte slot. Use the same stack cursor for named and unnamed arguments.
 Objective-C sends use the exact fixed prototype of the method. A variadic declaration changes the argument locations.
 
 ## One image, two Mach-O files

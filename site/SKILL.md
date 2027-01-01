@@ -967,6 +967,9 @@ main :: proc() {
   If the program uses `std:threads` with system imports, pass `--define THREADS_PTHREAD=true`.
 - All `#c_vararg` parameter forms (`#c_vararg args: ..any`, `args: ..#c_vararg any`, `args: #c_vararg ..any`, and `...` shorthand) produce the same canonical procedure type.
 - The backend automatically promotes `f32` to `f64` in C variadic calls, sets `al = xmm_count` on SysV AMD64, and mirrors XMM arguments into paired integer registers on Win64.
+- Pass a typed `i128` or `u128` to match C's `__int128` or `unsigned __int128`. Untyped integers must fit in `int`.
+  SysV AMD64, Darwin arm64 and Win64 preserve all 128 bits. On Win64, use a C compiler that supports `__int128`.
+  If the calling convention does not support a 128-bit variadic argument, the checker reports E4006.
 
 ## Build Programs (`build.fm`) and Output Formats
 

@@ -66,6 +66,14 @@ Keep the classification independent of the instruction encoding. The selector st
 The IR represents aggregate destinations as addresses even for a result that crosses the call in registers.
 A machine-specific IR representation makes the interpreter depend on the target.
 
+An unnamed C argument of type `i128` or `u128` keeps both words. The IR marks its argument slot so the selector can distinguish its address from an ordinary pointer argument. The slot holds a separate 16-byte copy, aligned to 16 bytes.
+The marked slot belongs to a single call argument and stays in memory. When inlining clones the slot and the call, it copies the slot flags with its size and alignment.
+SysV AMD64 classifies the value as two INTEGER eightbytes, like a fixed 128-bit integer. If fewer than two integer registers remain, pass the whole value on the stack at a 16-byte boundary. A later scalar can still use the remaining integer register.
+Darwin arm64 passes the whole value on the stack at a 16-byte boundary. Unnamed arguments use no registers on this ABI.
+Win64 passes the address of the aligned copy in one shared argument slot. This matches the C compiler extension that provides `__int128` and follows the Win64 rule for arguments larger than eight bytes.
+Use these layouts only for descriptors that select the corresponding variadic and aggregate rules. Other targets and conventions report unsupported arguments during checking.
+Keep default promotions for narrow integers and floats. An untyped integer must fit in the default type `int`; a wide C argument requires a typed value.
+
 - A procedure with no result needs no result register. An empty aggregate has no bytes to deliver.
 - A direct scalar needs a register of its class. Unused array entries in the descriptor have no meaning.
 - A direct aggregate needs registers for all its parts. If the result needs memory, `.None` cannot carry it.

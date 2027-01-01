@@ -158,3 +158,23 @@ xcrun clang -arch arm64 -mmacosx-version-min=13.0 import_pointer.o tests/data/im
 ```
 
 The caller checks that the first Formula call writes both fields of its C variable and returns the second field's address.
+
+## Check 128-bit C variadic arguments
+
+Cross-compile the Formula caller. Link it with the independent C reader on Apple Silicon:
+
+```sh
+./build/formula --threads 2 build tests/darwin/vararg_wide.fm --target darwin-arm64 --emit obj -o build/vararg-wide.o
+xcrun clang -arch arm64 -mmacosx-version-min=13.0 -std=c17 -Wall -Wextra -Werror \
+  build/vararg-wide.o tests/darwin/vararg_wide_witness.c -o build/vararg-wide
+./build/vararg-wide
+```
+
+On Linux amd64, build and run the same witness against the SysV ABI:
+
+```sh
+./build/formula --threads 2 build tests/darwin/vararg_wide.fm --target linux-amd64 --emit obj -o build/vararg-wide.o
+cc -std=c17 -Wall -Wextra -Werror -no-pie \
+  build/vararg-wide.o tests/darwin/vararg_wide_witness.c -o build/vararg-wide
+./build/vararg-wide
+```
