@@ -614,6 +614,13 @@ The flag identifies a generic declaration. The checker still decides which argum
   An evaluated return rules out normal completion. Each path stops earlier, leaves in an operand or leaves at the return.
   No target resumes this list past the return. A nested expansion can resume its caller, so never descend into it.
   Read the current links and flags on each attempt. Keep the full walk for return locations, targets, cleanup effects and replay.
+  Compose normal completion as the checker finishes an ordinary block or an if chain.
+  A sequence needs a normal exit from each statement. A reachable alternative can supply a normal exit on its own.
+  An unknown child stays unknown unless another child settles the result. Leave `#next` groups to the walk.
+  Reuse condition selection only when it agrees with the completion walk and does not depend on the array proof mode.
+  Leave omitted defaults to the full walk. A recursive omission can depend on which defaults the walk has started or finished.
+  Use the result only for the standalone normal-exit query with checked array lengths. It carries no cleanup or jump state.
+  Pass the result directly to its caller. Do not retain it across an interrupted check or a retry.
   Schedule cleanup work only in a walk that can register cleanups. Every walk still finishes control transfers.
   Carry the resolved instance through a call's argument list. Keep the runtime argument order before omitted defaults.
 - **Check a non-returning signature against its body.** Share the call classification between switch arms and normal completion.

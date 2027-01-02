@@ -1738,31 +1738,44 @@ check_next_group :: proc(bc: ^Body_Checker, first: u32) {
 }
 
 @(private)
-check_statement_list :: proc(bc: ^Body_Checker, first: u32) #expand {
+check_statement_list :: proc(bc: ^Body_Checker, first: u32, summary: ^Completion_Outcome = nil) #expand {
 	file     := bc.program.files[bc.file_index]
 	sequence := Closure_Sequence {declarations = parser.NO_NODE, previous = parser.NO_NODE}
 	outer    := flow_scope_begin(bc)
 	defer flow_scope_end(bc, outer)
 	saved_dead := bc.closure_dead
 	defer bc.closure_dead = saved_dead
+	exit := Completion_Outcome.Normal
 
 	for current := first; current != parser.NO_NODE && !bc.hit_polymorphic_call; current = file.ast.nodes[current].next {
-		check_sequence_statement(bc, current, &sequence)
+		child := Completion_Outcome.Unknown
+		check_sequence_statement(bc, current, &sequence, &child)
 		if bc.hit_polymorphic_call || bc.program.parallel_abort || bc.program.table_full do continue
 		kind         := file.ast.nodes[current].kind
 		track_writes := flow_tracks_path(bc)
 		if kind == .Stmt_Return || kind == .Stmt_Break || kind == .Stmt_Continue || kind == .Stmt_Fallthrough ||
 		kind == .Stmt_Continue_Switch {
 			bc.closure_dead = true
+			if summary != nil && !has_expression_flag(file, current, .Unevaluated) do exit = .Stops
 			continue
 		}
 		track_closures := file.ast.nodes[current].next != parser.NO_NODE && !bc.closure_dead &&
 		(bc.saw_capture || bc.closure_storage.count != 0 || bc.closure_loop != nil || closure_records_procedure(bc))
-		if (track_writes || track_closures) && !stmt_can_fallthrough(bc.program, bc.file_index, current) {
-			if track_closures do bc.closure_dead = true
-			if track_writes do bc.flow.reachable = false
+		if track_writes || track_closures {
+			normal := stmt_can_fallthrough(bc.program, bc.file_index, current, child, &child)
+			if !normal {
+				if track_closures do bc.closure_dead = true
+				if track_writes do bc.flow.reachable = false
+			}
+		}
+		if summary != nil {
+			// A jump leaves the list; no target resumes at a later statement.
+			if child == .Stops do exit = .Stops
+			else if child == .Unknown && exit == .Normal do exit = .Unknown
 		}
 	}
+
+	if summary != nil && !completion_summary_interrupted(bc) do summary^ = exit
 }
 
 @(private = "file")
@@ -1866,7 +1879,7 @@ statement_when_value :: proc(bc: ^Body_Checker, node: u32, query: ^Operand_Type_
 	return 0, false
 }
 
-check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = nil) {
+check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = nil, summary: ^Completion_Outcome = nil) {
 	if #unlikely(node == parser.NO_NODE || bc.hit_polymorphic_call) do return
 	p := bc.program
 	if #unlikely(p.parallel_abort || p.table_full) do return
@@ -1885,10 +1898,11 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = n
 	f := p.files[bc.file_index]
 	n := &f.ast.nodes[node]
 
-	if query := ordered_operand_request(bc); query != nil {
+	operand_query := ordered_operand_request(bc)
+	if operand_query != nil {
 		// A type inquiry needs statement types even if no binding reaches the result.
 		check_type := bc.type_inquiry && n.kind != .Decl_Assert
-		if ordered_operand_pending(query.input) || (!check_type && !operand_statement_binds(f.ast.nodes, node)) do return
+		if ordered_operand_pending(operand_query.input) || (!check_type && !operand_statement_binds(f.ast.nodes, node)) do return
 	}
 
 	if bc.in_yield_block {
@@ -1922,11 +1936,14 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = n
 			return
 		}
 		if !body_push_scope(bc) do return
-		check_statement_list(bc, n.a)
-		if closure_defer_pending(bc, bc.scope_depth) && stmt_can_fallthrough(p, bc.file_index, node) {
+		exit      := Completion_Outcome.Unknown
+		summarize := operand_query == nil && !bc.unevaluated_operand && !p.checking_probe && !has_expression_flag(f, node, .Unevaluated)
+		check_statement_list(bc, n.a, &exit if summarize else nil)
+		if closure_defer_pending(bc, bc.scope_depth) && stmt_can_fallthrough(p, bc.file_index, node, exit) {
 			closure_defer_apply(bc, bc.scope_depth)
 		}
 		body_pop_scope(bc)
+		if summary != nil && exit != .Unknown && !completion_summary_interrupted(bc) do summary^ = exit
 	case .Stmt_Replace:
 		check_replacement_binding(bc, node)
 	case .Decl_Struct, .Decl_Enum, .Decl_Union, .Decl_Bit_Field, .Decl_Distinct:
@@ -1998,7 +2015,9 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = n
 		incoming\  _inactive := bc.frame_input.inactive_value_reads
 		remaining\ _inactive := incoming_inactive
 		defer bc.frame_input.inactive_value_reads = incoming_inactive
-		fallback := false
+		fallback  := false
+		summarize := summary != nil && operand_query == nil && !incoming_dead && !p.checking_probe && !bc.unevaluated_operand
+		exit      := Completion_Outcome.Stops
 
 		for {
 			bc.closure_dead = remaining_dead
@@ -2008,6 +2027,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = n
 			has_else = clause != node && cn.kind != .If_Clause
 			body    := clause if has_else else cn.b
 			if !has_else {
+				if cn.d != parser.NO_NODE || has_expression_flag(f, clause, .Unevaluated) do summarize = false
 				if !bc.unevaluated_operand && !p.checking_probe && int(clause) < len(f.expression_flags) {
 					f.expression_flags[clause] -= CONDITIONAL_BRANCH_FLAGS
 				}
@@ -2045,6 +2065,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = n
 				if (!remaining_dead || track_writes) && condition_type != TYPE_INVALID && !p.parallel_abort && !p.table_full && !bc.hit_polymorphic_call {
 					path  := semantic_completion(p, bc.file_index, cn.a, test = .Condition)
 					truth := path.truth if choice == .Unknown else choice
+					if summarize && !remaining_dead do summarize = !path.requires_full_walk && truth == path.truth
 					if track_writes {
 						bc.flow.reachable = path.normal
 						flow_truth        = truth
@@ -2054,7 +2075,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = n
 						bc.closure_dead = !path.normal || truth == .False
 						remaining_dead  = !path.normal || truth == .True
 					}
-				}
+				} else if !remaining_dead do summarize = false
 				if bc.flow.on {
 					branch := Flow_Branches {journal = bc.flow.journal.count, reachable = bc.flow.reachable && flow_truth != .True}
 					if collections.stack_push(&flow_arms, branch) {
@@ -2077,7 +2098,11 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = n
 					if marker != 0 do bc.closure_defer_recording.steps.items[deferred_if - 1].restore_previous = true
 				}
 			}
-			check_closure_defer_scope(bc, body)
+			check_closure_defer_scope(bc, body, &arm.summary)
+			if summarize && arm.taken {
+				if arm.summary == .Normal do exit = .Normal
+				else if arm.summary == .Unknown && exit == .Stops do exit = .Unknown
+			}
 			if marker != 0 && arm.taken && !p.parallel_abort && !p.table_full && !bc.hit_polymorphic_call {
 				path       := semantic_completion(p, bc.file_index, body)
 				fallback   |= closure_if_transfers(path)
@@ -2087,13 +2112,14 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = n
 			closure_defer_if_end(bc, marker, arm.exits, false)
 			if !collections.stack_push(&arms, arm) {
 				storage_error(p, bc.file_index, cn.token, "the checker cannot store the arms of an if", "E5004")
+				summarize = false
 				break
 			}
 			bc.closure_dead = remaining_dead
 			if bc.flow.on {
 				if bc.flow.reachable && bc.flow.defer_depth == 0 && !bc.hit_polymorphic_call && !p.parallel_abort && !p.table_full {
 					if f.ast.nodes[body].kind != .Stmt_Block {
-						bc.flow.reachable = stmt_can_fallthrough(p, bc.file_index, body)
+						bc.flow.reachable = stmt_can_fallthrough(p, bc.file_index, body, arm.summary)
 					}
 				}
 				if !has_else do flow_branch_end(bc, &flow_arms.items[flow_arms.count - 1])
@@ -2124,6 +2150,10 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32, sequence: ^Closure_Sequence = n
 		closure_join_if(bc, &closure_branches, arms.items[:arms.count], implicit_else)
 
 		for _ in 0..<scopes do body_pop_scope(bc)
+
+		if summarize && (has_else || clause == parser.NO_NODE) && !completion_summary_interrupted(bc) {
+			summary^ = .Normal if implicit_else else exit
+		}
 	case .Stmt_When:
 		errors_before := p.error_count
 		cycles_before := p.cycle_count
