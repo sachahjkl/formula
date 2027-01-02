@@ -107,6 +107,8 @@ each branch. Only the selected declaration owns the comment.
 
 ## Static site and reference generator (`tools/formulatool/src/commands/site_cmd.fm`, `tools/formulatool/src/commands/docs_cmd.fm`)
 
+- Stage the pinned Modus sources before the GitHub Pages build. A clean checkout lacks `build/modus`, even inside the Nix shell.
+  Without that collection, local discovery skips `std:binary/elf/wrapper`. Publishing that subset leaves a gap in the standard library reference.
 - `./build/formulatool site` generates `build/site/ref/` from `formula docs`, copies static assets (`style.css`, `hints.js`, `nav.js`, `og.png`, `SKILL.md`, `logo.svg`, `wordmark.svg`), frames hand-written pages (`index.html`, `guide/`, `benchmarks/`, `notes/`, `sources/`) in a shared HTML layout, writes the changelog page and its feed ("The changelog page"), and emits `build/site/search-index.json`, `sitemap.xml` and `robots.txt`.
 - **Two layouts, one archival paper identity (`site/style.css`):**
   - **Presentation layout (`.layout-presentation`):** single-column `.page` for the home page (`index.html`), with the sticky top bar (`.bar`), site-wide search, and consistent footer (`.foot`). Its download section also shows what the newest version changed ("The changelog page"), and its player plays `site/demo.cast`, a recording of the real compiler ("The recording of the home page").
