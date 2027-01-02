@@ -149,6 +149,12 @@ conversion or another OR on the left, so it cannot also match a rotation.
 The backward scan sees all earlier rotations in the block, as it did in the separate pass.
 Keep replacement lookups, block length tests, insertions and their order in the address walk.
 
+In SROA, read the generic operand mask only for instructions that still need the generic escape rules.
+An add that does not reach a slot still checks both operands.
+Read the opcode of a memory address once for candidate lookup and for the decision to revisit the address.
+Treat an out-of-range address as a constant for these decisions.
+Keep the block walk and the field checks in their existing order.
+
 When the high result reuses a low input register, consume both low inputs first.
 Use the flag-preserving materializer between ADD and ADC, including for a zero high input.
 If the low sum supplies the high input, read it only after ADD.
