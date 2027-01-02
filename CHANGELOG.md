@@ -4,6 +4,1360 @@ All notable changes to this project are in this file.
 
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project uses [semantic versioning](https://semver.org/spec/v2.0.0.html). Each change waits as a fragment in [changelog.d](changelog.d/README.md) until a release.
 
+## [0.24.0] - 2027-01-02
+
+### Added
+
+- **In-memory builds**: Formula Build can compile a project from a closed set of files and inspect named outputs, procedure ranges and diagnostics without writing artifacts.
+- **Inspect phi copies in Formula Build.** Select a procedure and an edge to see which values move, which reads constrain the order, and where the AMD64 resolver uses scratch registers.
+- **Typing trace**: Replay expression checking in Formula Build to compare check counts and exclusive worker time by expression family.
+- **Inspect a project with `formula build --gui`.** Browse the build report for the requested root, target and optimization mode. Use `--gui-capture <png>` to save a view without opening a window.
+- **Process batches and byte differences**: Run child processes concurrently with per-job logs and results in `std:os/process_batch`. Find the first difference between two byte slices with `std:bytes.first_difference`.
+- **SHA-256 streams**: Compute the digest and byte count of a stream with `std:crypto/sha256.hash_reader`. The project tool hashes files without loading them whole.
+- **Read names from binary tables.** `std:bytes.cstring_at` checks the offset and requires a terminating NUL within the supplied bytes.
+- **Compiler build version**: Use `#config(FORMULA_BUILD_VERSION, "unknown")` to embed the executing compiler's version and commit. This works in direct, workspace, and cross builds. A define cannot override the value.
+- **Command-line help examples**: Follow a starter project from `formula --help`, or open any command's help to see how to use it.
+- **Guide example checks**: `formulatool docs-verify` now checks every Formula code block in the language guide.
+- **Standard library documentation report.** `formulatool docs-verify` writes `build/test/docs/stdlib.tsv` after the library examples pass. Each row lists a module, its public declaration count, the number without comments and the number of examples.
+- **Child environment removals**: Set `std:os.Process_Desc.unset_env` to remove inherited names on Linux and Windows without changing the parent environment.
+- **Wait durations**: `std:temporal.wait_milliseconds` rounds positive waits up to whole milliseconds and returns zero for nonpositive durations.
+- **Compiler comparisons**: `formulatool fuzz --programs-only` compares valid programs across builds and stops at the first difference.
+- **Edit and compile structured source.** `formula source` imports a subset of integer procedures, edits snapshots by ID and exports `.fm` trees. Use `build`, `check` or `run` on a `.fms` snapshot without exporting it. The format is experimental.
+- **Merge sibling revisions.** `formula source merge` combines independent edits to the same snapshot. It reports conflicting IDs and checks the combined program before writing a new snapshot.
+- **Edit several modules in one snapshot.** `formula source import --project` captures `main.fm` and its sibling modules. Trace calls across modules, apply simultaneous edits and reopen editor drafts with `--store`. Export old experimental snapshots with the previous compiler before switching to FMS version 2.
+- **Preserve a module with file-private declarations.** `formula source import --module` keeps comments, whitespace and integer constants in FMS version 3. Use `formula source verify` to compare bindings and executables after replaying a complete program in memory.
+- **Compile typed projects from FMS version 4.** `formula source import --project` preserves record declarations, typed procedures, directory imports and comments. Build the snapshot without the original project files. Rename a record by ID to update its references across the project.
+- **Rebuild the compiler from a frozen syntax graph.** `formula source freeze` saves the selected program and its loaded resources. Use the printed digest with `build --syntax-digest` or `source export --syntax-digest` to rebuild or restore those inputs.
+- **Edit integer literals in complete compiler graphs.** Use `source show` to find stable IDs and `source edit` to change them. Record separate revisions and merge independent changes without the original source files.
+- **Rename procedures and constants in captured programs.** Find declarations by ID with `source show`. Inspect their resolved references with `source callers` and `source dependencies`. Merge independent renames and rebuild the program without its original files.
+- **Rename named types in captured programs.** Inspect references to structures, enumerations, unions, bit fields and distinct types. Merge type renames with other edits and rebuild without the original source files.
+- **Rename type aliases and generic declarations in captured programs.** Inspect each link in an alias chain. Merge independent renames and keep the same reference IDs across specializations.
+- **Trace dependencies in captured programs.** Use `source trace` with `--syntax-digest` to find a shortest path to each reachable declaration. Use `--reverse` to find its users. Each step identifies the reference that connects the declarations.
+- **Edit captured programs in the graphical editor.** Open a trusted graph with \`source open --syntax-digest\`. Browse declarations across files, follow callers, rename declarations and edit individual integers. Save a checked copy or reopen a stored branch without the original project files.
+- **Optional structured source package.** Run `formulatool package --structured` to ship the compiler graph and its initial revision as a separate archive. Both archives include the structured source guide.
+- **Edit statements in a captured graph.** Use `source edit --splice` to copy, replace or delete a complete statement line. Merge independent sibling edits and keep the IDs of surviving references. Capture a new graph with this compiler. In the editor, select **Focus** to see a declaration and its dependencies.
+- **Copy expressions and move statements between blocks.** Select a donor and destination in the editor or use `source edit --splice`. Combine subtree edits with renames and integer changes in one transaction or merge them from sibling revisions. Capture a new graph with this compiler.
+- **Transfer code between files.** Copy multiline expressions and statements or move statements across procedures. Use the original IDs after a move, even after reopening the graph. Expressions no longer have a 128-node limit. Capture a new graph with this compiler.
+- **Distribute a checked graph without its build directory in loader paths.** Use `formula source freeze --portable` to capture a project and its installed libraries. Pass `--define NAME=value` to `source freeze` or `source verify` to include build settings.
+- **Navigate and fold structured source.** Search symbols with Ctrl K. Fold nested blocks with gutter arrows. Adjust syntax colors, bracket colors, line height, scope guides and line numbers in the appearance panel.
+- **Release self-build throughput**: Run `formulatool measure --self-build` to verify the binaries and log build times. The median must exceed one million lines per second.
+- **Explore source dependencies with semantic zoom.** Use Ctrl and the mouse wheel to move between code, symbols, modules and the project overview. Follow resolved links in either direction. Right-click a node to open its code or copy its name.
+- **Qualification report audit**: `formulatool qualification-report` verifies archived seed ranges and log digests before counting coverage. It reports complete and valid-program coverage separately.
+- **Source identities in `std:lang/source`**: Formula tools can construct and inspect stable node and token IDs with standard library imports alone.
+- **Rename without replacement**: `std:os.rename_new` atomically moves a staged file or directory without overwriting an existing destination.
+- **Check standard library imports.** `formulatool check` reports new dependencies on the compiler, including imports through relative paths.
+- **Immutable object storage**: `std:storage/objects` writes new files without overwriting them, checks existing objects byte for byte, and reads files within a caller-supplied size limit.
+- **Canonical source resources**: Encode present or absent resources with `std:lang/source/codec`. Verify each object against a trusted digest and read its path and bytes without copying them.
+- **Source relocation tables in `std:lang/source`**: Formula tools can resolve stable node and token IDs after moves and validate a batch of moves against one revision.
+- **Standard library documentation coverage**: `formulatool docs-verify` reports regressions in declaration comments and runnable examples by module. The coverage report remains available when the check fails.
+- **Canonical declaration and unit objects**: Encode and verify individual source declarations and units with stable identities and exact source text.
+- **Indexed storage packs**: Use `std:storage/pack` to write immutable batches of opaque records and look up borrowed payloads in verified packs.
+- **File syntax objects**: Encode and verify file syntax with stable node and token IDs through `std:lang/source/codec`.
+- **Incremental storage packs**: `std:storage/pack` can copy each payload into a caller buffer as it arrives and write the sorted index at the end.
+- **Pack entries in physical order**: `std:storage/pack` can return entries in record order after verifying the pack against a trusted digest.
+- **Canonical source revisions**: The source codec encodes and verifies revisions with zero, one or two ordered parents against an external address.
+- **Read and write structured file metadata.** Formula programs can use `std:lang/source/codec` to verify and encode file records without importing the compiler.
+- **Read and write structured module and import tables.** Use `std:lang/source/codec` to verify these objects and inspect module paths, file ranges and import aliases without the compiler.
+- **Keep a portable project and its edit history in one file.** Run `formula source freeze --portable --database`. Use `source inspect` to count code records. Use `source previous` to extract the parent or `source recover` to restore a trusted generation after an interrupted write.
+- **Append an edit to a source database.** Use `formula source edit --in-place` to keep the previous generations and write only the new one. The command checks the parent under an exclusive lock and prints the new digest after synchronization.
+- **Check successive source edits in one command.** Repeat `--step ID=value` with `source edit --in-place` to keep a generation for each step. The command reads the database once and writes only after all steps pass validation.
+- **Edit and merge source data without the compiler.** Use `std:lang/source/edit` to change names and integers and check for overlapping subtree edits. Use `std:lang/source/merge` to merge changes by ID. Compiler graph transactions accept more than 64 subtree edits. The editor accepts names longer than 96 bytes. The editor reuses the last two views for local undo and redo. Commit and Amend preserve the order of subtree edits across gestures.
+- **Measure source edits on the compiler.** Run `./build/formulatool bench-source` to measure load, edit, undo, redo and commit without opening a window. The command checks that the renamed database and its text export produce identical executables.
+- **Name and amend changes in a source database.** Use `source edit --in-place --description` to create a change. Use `--amend` to keep its ID and parent. Inspect the current revision with `source inspect`. Restore earlier generations with `source previous`.
+- **Publish named changes from the editor.** Use `source open --in-place --syntax-digest` with a database. Commit and Amend append a generation and report its digest. If another writer publishes first, your pending edits stay open.
+- **Resume saved source drafts.** Press Ctrl S in the in-place editor to save edits, Redo and unfinished input. Reopen with `--resume-draft` or use `source discard-draft`. Compilation and export keep using the published program.
+- **Browse source database generations.** Press Ctrl+H in the in-place editor or run `formula source history` with the latest trusted digest. Use any listed digest with `source recover` to copy the file through that generation.
+- **Browse and merge branches in one source database.** Ctrl+H shows the revision graph. Select Operations to see individual saves. Use `source branch`, `source switch` and `source merge` to work on separate changes in one file.
+- **Keep typing while Formula saves the draft.** In-place editors save unfinished fields, selections and undo history automatically. Closing the window requests a final save. If the save fails, the editor stays open.
+- **Remove obsolete draft saves.** `source compact` writes a separate database with all revisions, branches and the active draft.
+- **Inspect stored objects.** Press Ctrl+D to filter the published catalog by role, file or digest and open a linked declaration.
+- **Profile the working copy.** Press Ctrl+P to inspect the checked program before committing. Return to the selected declaration with Escape.
+- **Manage branches in History.** Create, switch, merge, rename or delete branches with Ctrl+H. A fast-forward keeps the target revision.
+- **Regenerate exported files before a commit.** `source export --update-from` checks the existing tree and updates changed files. Repeat the command to resume an interrupted update.
+- **Manage source revisions from the standard library.** Use `std:lang/source/workspace` to verify history, stage branches and drafts, and compact a database without importing the compiler.
+- **Use editor indexes without importing the compiler.** Search names with `std:devenv/symbols`, follow links with `std:devenv/dependencies` and map folded rows with `std:devenv/folding`. Run `formulatool bench-source` to measure focus and return to the whole graph.
+- **Move a procedure between files.** In Statements, select two procedure headings in different files of the same module. Use **Move after** to transfer the procedure and keep its IDs. The same operation accepts declaration IDs in `source edit --splice`.
+- **Move a public procedure between modules.** Select two procedure headings in Statements or use `source edit --splice`. The editor updates imports and callers, preserves declaration and reference IDs, and rejects changes that capture a different binding.
+- **Compare valid programs**: `formulatool fuzz --programs-only` skips mutants and stops at the first difference between configurations.
+- **Initialize fields and named results with defaults.** A partial return uses the remaining result defaults. A `#no_reset` global keeps its last successful compile-time value at startup, including explicit zeros and shared references.
+- **Inspect a call without running it.** `#procedure_of_call` selects the concrete procedure. In an expansion, `#caller_code` exposes the original argument text in source order.
+- **Inspect the evaluation context.** Use `#compile_time` to distinguish compile-time execution and `#filepath` to read the remapped source directory. Use `is_constant` to check a value without executing the expression.
+- **Define a loop for a collection.** Use `for_expansion` to supply values, indices and references to a loop body. Use `for :name` to select an iterator.
+- **Declare free operators for structures.** Define arithmetic, comparisons, updates and indexing at module scope. With `#symmetric`, one declaration accepts either operand order and preserves left-to-right evaluation.
+- **Align parts of an identifier.** A backslash followed by spaces separates parts of a name in source. Lookup, rename and formatting use the joined name.
+- **Write a lambda with inferred types.** Use `(a, b) => a + b` in a call or where a procedure type is expected. Use `#this` for the enclosing procedure or record.
+- **Extend a namespace with `#poke_name`.** Add a member or an operator family to a specific imported instance. Other importers keep their original overloads.
+- **Import a module with arguments.** Declare `#module_parameters` to accept type and value arguments. Different argument sets keep separate declarations and state.
+- **Specialize a procedure in stages.** Use `#bake_constants` for inferred names and `#bake_arguments` for declared parameters. A `$$` parameter specializes a constant and accepts a runtime value otherwise.
+- **Keep declarations with their record.** A record can declare constants, nested types, procedures and groups. Mark an embedded field with `#as` to permit a value or pointer conversion.
+- **Infer record parameters.** A parameter such as `p: ^Position` accepts an instance of `Position`. Read its type and value arguments through `p.E` or `T.N`.
+- **Specialize records by name.** Supply type and value arguments in any order. Use `#bake_arguments` to fix some arguments and `#modify` to adjust or reject an instance.
+- **Declare call requirements.** `#must` requires every result, `#deprecated` warns at a call and `#no_context` removes the implicit context. The compiler rejects unknown signature directives.
+- **Require explicit enum values.** Use `#specified` to require an initializer for each member. Inspect the marker with `type_info(T).specified`.
+- **Use smaller numeric types with free operators.** An operator can accept `u32` for `i64` and `f32` for `f64`. An exact match takes priority, even in reverse order.
+- **Rotate integer bits with `<<<` and `>>>`.** Rotate left or right by an unsigned count. A full turn preserves the value, including its sign bit.
+- **Choose whether to align identifier suffixes.** Set `formula_align_identifier_suffixes = false` in `.editorconfig` for files that must keep names contiguous. Existing breaks and other alignments remain unchanged.
+- **Source directory inspection from the standard library**: Check an authenticated FMDB catalog or read one file's path and syntax without loading the graph. Use the same entry type with the pack and database APIs.
+- **Source path queries.** Use `std:lang/source/query` to trace shortest paths in either direction and identify the occurrence at each step.
+- **Fuzzy match range visitor**: A caller can receive every highlight range from `std:text/fuzzy` without allocating a range buffer.
+- **Structured release archives**: The Linux and Windows releases include separate `formula-structured` archives. Each contains the compiler database and its pin.
+- **Measure large renames in the editor.** `formulatool bench-source` reports F2, paste, typing and Undo times for 8-byte and 1 MiB names. It counts software-rendered frames that take at least 16 ms.
+- **Build for Apple Silicon.** Use `--target darwin` to write an ad hoc signed Mach-O executable or add `--emit obj` for a relocatable object. The minimum macOS version defaults to `13.0`.
+- **Render offscreen with Metal.** Use `std:render/metal` with `std:render` to draw quads and read premultiplied BGRA8 pixels. The two bundled Bento shaders run without a shader compiler on the Mac.
+- **Build a Darwin child workspace.** Select `.Darwin` in `compiler.workspace_create` on any host. Use `compiler.output_layout` to read the child entry, deployment version and thread storage.
+- **POSIX file operations on Apple Silicon.** Programs can inspect and replace files by descriptor, map memory, handle signals and convert local times. `posix.fchown` changes the owner and group of an open file on Linux and macOS.
+- **TCP and UDP sockets on Apple Silicon**: Use `std:net/socket` on macOS 13 or later for IPv4 and IPv6 sockets, timeouts, and readiness polling.
+- **Descriptor-relative publication on Darwin**: Programs can create, inspect, list, rename and remove children of open directories, even after a directory moves. An exclusive rename leaves an existing destination intact.
+- **Pointers to external variables in object files**: Initialize writable globals and context defaults with addresses of external variables, fields and array elements. This includes slices of external arrays and pointers from `raw_data`. The linker resolves these addresses before the first call. Windows DLL imports still require startup code.
+- **Exchange two files on Mac**: Use `darwin.RENAME_SWAP` with `renameatx_np` to keep both files when replacing a document. `std:sys/darwin` also exposes the file name limit, the Finder visibility flag and the flags for opening files without acquiring a terminal.
+- **Use Unix sockets and thread priorities on Mac**: `std:sys/darwin` now provides local socket addresses, peer identities and host name resolution. Programs can also read thread stack bounds, request a scheduling class, create hard links and set file timestamps. `directory_entry_name` returns the volume's spelling of a name and preserves symbolic links.
+- **Pipe writes on macOS**: Use `F_SETNOSIGPIPE` and `F_GETNOSIGPIPE` in `std:sys/darwin` to control broken pipe signals for one open file description.
+- **Modus ELF object linking**: Link objects with read-only data, zero-fill data, and static GOT references. The loader rebases pointers before it removes write access from read-only data and GOT pages.
+- **Cooperative fibers on Apple Silicon.** Use `std:threads/fiber` and the `std:net/http` server on macOS. The scheduler waits for socket events with `kqueue` and reports a conflict with existing memory fault handlers.
+- **Process exit events on macOS.** Use `std:sys/darwin` to watch a process with `EVFILT_PROC` and request its wait status with `NOTE_EXITSTATUS`.
+- **Mach-O inspection.** `std:binary/macho` reads load commands and dyld imports from 64-bit executables. Packaging tools can check library paths and distinguish required symbols from weak imports.
+- **Test directory shards**: Use `formula test <directory> --shard I/N` to split a test directory across CI jobs. Each file runs in all requested modes on exactly one shard.
+- **Process exit signals.** `std:os.process_wait` and `std:os.process_run` now report the terminating POSIX signal in `signal`. A child killed by SIGKILL and a child that exits with code 137 both report 137. Only the first reports signal 9.
+- **Volume information on macOS.** Read a filesystem's status by path or open descriptor. Use `getfsstat` in `std:sys/darwin` to list cached mount records.
+- **Process information on macOS.** List visible process IDs and query a process for its parent ID, nice value, executable path and working directory. Check `Process_Info.fields` for the available values.
+- **Buffered byte count on Linux.** `std:sys/linux.FIONREAD` selects the `ioctl` request that reports the number of bytes ready to read.
+- **SSH destinations**: `std:net/ssh.parse_ssh_destination` reads a bare destination or SSH URL without allocation. It returns the user, host and optional port.
+- **Read buffered child output**: `std:os.pipe_read_available` reads from a single-reader pipe without waiting for more bytes. An empty pipe returns zero even after the last writer closes.
+- **Choose TLS and application cryptography providers with `#provide`.** Use OpenSSL or Formula for HTTPS and secure WebSockets. Use AWS-LC or Formula for AES-256-GCM and Ed25519. Bind `Secure_Random` for encryption and WebSocket masks.
+- **Use Formula TLS without a system socket.** Pass an `io.Read_Writer` for encrypted records. Bind `clock.Clock` to supply the time for certificate checks.
+- **Mach-O prefix detection**: Use `macho.has_magic` to recognize thin and universal Mach-O prefixes in either byte order without parsing the file.
+- **Use OpenSSL 3 on Apple Silicon.** HTTPS and secure WebSocket clients and servers can use Homebrew OpenSSL or a library selected at build time. Clients can use the OpenSSL trust roots or a supplied certificate store.
+- **Use AWS-LC on Apple Silicon.** Load a trusted AWS-LC dylib to encrypt messages with AES-256-GCM and sign them with Ed25519. The provider rejects functions that belong to a different library.
+- **Developed in France**: the footer on every Formula site page credits France as the place of development.
+- **Darwin library reference**: Show the native Darwin and Metal bindings in the generated reference. Document Darwin files, processes, sockets and threads. Add a Mach-O example that recognizes thin and universal prefixes.
+- **Test database publication and recovery.** Use a file provider to simulate partial writes, crashes and rollback failures. Selective reads and catalog reads can use the same provider.
+- **Control fiber scheduling in tests.** Record and replay the choice of ready fibers, logical deadlines and cancellation. The controlled scheduler rejects waits on host descriptors.
+- **Send an HTTP request over a connected stream.** Use `http_request_over` with a caller-owned stream. The HTTP client can then run with scripted input and output.
+- **Capture project collections.** Pass `--collection name=folder` to `formula source verify` and `formula source freeze`. A portable database keeps the mappings for subsequent checks and inspection.
+- **Inspect service calls.** Run `formula inspect --services` on source or a frozen program. The JSON report lists the selected providers, direct calls, effects and context use.
+- **Check provider lifetimes.** The compiler rejects references to borrowed provider state that escape the binding. Use a scoped carrier to select a checked callback and its state at runtime.
+- **Replay tests without host I/O.** Use `std:testing/faults` and `std:testing/simulation` providers to repeat short transfers, allocation failures and process results in order.
+- **Transfer service state to one task.** Use `threads.task_transfer` with a task group. The compiler rejects a second use of the state, even if submission fails.
+- **Select system or simulated providers.** Bind standard streams, files, clocks, environment access, processes, random sources, logging, scheduling and network operations at the entry point.
+- **Choose a service provider in a block.** Declare operations in an `interface` and bind a provider with `#provide`. Use `#requires` to check which services a caller must supply.
+- **Supply sources to an embedded compiler.** Set `Source_Table.read` to provide file contents for the listed paths. The compiler resolves imports and reports errors without reading unlisted files from disk.
+- **Text settings**: `std:encoding/config` reads and writes dotted keys or absolute groups without relying on indentation. Both release archives include an example that converts files and exports Trame preferences.
+- **Signed upgrades on Apple Silicon**: `formula upgrade` installs the signed `darwin-arm64` tarball. The native package includes the Metal example and the Darwin guide.
+- **Arm64 ADD and SUB immediate constants**: `std:arch/arm64` exposes the unsigned field width and the shifted immediate multiplier.
+- **Render driver checks**: `std:render/device` exposes command offsets, `draw_valid` and `bgra8_layout`. Drivers can check command records and padded pixel buffers before submission.
+- **Language provider on Apple Silicon.** On macOS 13 or later, editors can start `formula lpf` with a shared memory channel.
+
+### Changed
+
+- **Linux library names in `#foreign`.** Use the shared object's SONAME, such as `libc.so.6` or `libm.so.6`, in place of `system:c` or `system:m`. Native Linux executable builds now reject a required symbol that only another library exports.
+- **Linux amd64 system imports**: Formula links against the default function versions of glibc 2.28. It rejects newer functions and reports the ABI minimum as `target.GLIBC_MINIMUM`. Standalone programs still require no shared libraries.
+- **Compiler host OS**: `compiler.HOST_OS` now uses `target.Os`. Replace `compiler.Host_Os` with `target.Os` and compare the host directly with `target.OS`. Pure builds still report `.Unknown`.
+- **Check the complete export directory.** Graph exports with `--check` now reject stale files and directories. Use a dedicated directory for generated files.
+- **Use the Formula website logo in the editor.** The toolbar, selection and controls share a muted lavender accent.
+- **Git readers moved into a shared namespace**: `std:binary/git_pack` and `std:binary/git_tree` are now `std:binary/git/pack` and `std:binary/git/tree`.
+- **Standard library ELF wrapper path**: The ELF wrapper module is now `std:binary/elf/wrapper` with module name `wrapper`, instead of `std:binary/elf_wrapper`. Update imports to `std:binary/elf/wrapper` and calls to `wrapper.write`.
+- **Build inspector namespace**: `std:devenv/build_profile`, `std:devenv/build_report` and `std:devenv/build_view` are now `std:devenv/build/profile`, `std:devenv/build/report` and `std:devenv/build/view`, with module names `profile`, `report` and `view`.
+- **Reuse identical source objects**: `formula source record` compares existing objects in fixed-size blocks and skips rewriting them when their bytes match.
+- **Graph history shares unchanged declarations.** The editor and `source record` now store graph recipes and reusable objects. Use the previous compiler to check out old graph histories before you record them in a new store.
+- **Graph history stores syntax records for each file.** The editor and merge command reuse the restored nodes directly. Use the original compiler to check out older graph histories before recording them in a new store.
+- **Frozen compiler graphs now use portable packs.** The compiler reads declaration and syntax records directly. Use the original compiler to export older graphs before freezing them again. Editable FMS v4 snapshots remain supported.
+- **Graph revisions reuse unchanged program metadata.** A literal edit updates one group of file keys and the program root. Use the original compiler to export older graphs before freezing them again.
+- **Portable graphs load faster.** The compiler reads fixed-width records directly and skips sorting identities that are already in order. The pack format and integrity checks stay unchanged.
+- **Source merges save both parents.** The compiler finds the best common ancestor and rejects ambiguous histories. Use `source merge --format json` to get the stored revision. Older 64-byte revision records no longer load.
+- **Graph edits and merges reuse unchanged files.** Renames invalidate the declaration and its bound uses. The compiler checks the complete result before publication.
+- **Direct3D 12 interface identifiers.** IDebug2_UUID now points to the binary identifier. Use IDebug2_UUID_STRING for text. Replace IStateObjectProperties_IID with IStateObjectProperties_UUID.
+- **Direct3D 12 SDK limits.** The pipeline subobject and debug message limits now follow DirectX-Headers 656fef2c. STATE_SUBOBJECT_TYPE no longer defines MAX_VALID. Use OPTIONS9 to query wave matrix support. The obsolete WAVE_MMA feature query and its input, dimension, accumulator and result types were removed.
+- **Vulkan shader stages.** Use SHADER_STAGE_ALL to select all stages. The removed ShaderStageFlag._MAX index selected the reserved high bit.
+- **Faster structured source edits.** Subtree copies, replacements and moves now reuse verified records for files whose syntax and import ranges stay unchanged.
+- **Store compact syntax nodes in compiler snapshots.** Recreate portable graphs from their sources. The new reader rejects the former fixed-width syntax records. Export any changes with the original compiler before upgrading.
+- **Edit a source database with one full read.** In-place edits retain only active record payloads and lock the file during validation. Before upgrading to FMDB version 2, export the revisions you need with the previous compiler. Keep the original databases for their history.
+- **Inspect one file from a trusted database index.** Use `source inspect --index-digest HEX --file-number N`. Database creation and edits report both digests with `--format json`. Export older databases with their original compiler before recreating them with the new file directory.
+- **Group compiler graph edits in a working copy.** Apply and Undo keep edits in memory. Commit records them together. Amend corrects the current change while preserving its parent and session number. Save a copy before closing a session without a store.
+- **Follow longer dependency paths and revision histories.** `source trace` accepts depths above 64. Backspace retraces more than 64 map visits. The editor can scan more than 4,096 entries, and merge can follow more than 65,536 revisions.
+- **Convert larger compact projects.** FMS v4 accepts 255 units, 65,535 declarations and more than 65,536 expressions within the text budget. Fields, parameters and statements can exceed 32 per declaration. Edits and merges reject results that exceed the reconstruction budget.
+- **Reuse the source database index across saves.** The editor keeps the latest verified index until Commit, Amend or close. Each save still compares the complete file under the writer lock.
+- **Store the compiler in a smaller source database.** Formula stores token positions once and groups consecutive record numbers.
+- **Shorter amd64 multiplication.** The compiler and std:arch/amd64 now save three bytes per immediate IMUL when the multiplier fits in a signed byte.
+- **Reduce source database size.** Formula compresses individual objects with LZ4 when this saves space. `source inspect` reports compressed object counts and bytes saved.
+- **Edit names and integers in place.** Press F2 to edit. The green check accepts the edit and the red cross cancels it. Invalid spelling dims the check and keeps the draft intact.
+- **Reduce memory use during editing.** Undo and Redo reuse checked layouts for compatible scalar edits. A new edit releases discarded Redo graphs.
+- **Update the code view faster after a rename.** The editor reuses unaffected code, dependency links and folds. Reversing the last name or integer edit can reuse its checked parent while keeping a separate Undo step.
+- **Compare rename checks.** `formulatool bench-source` now times the same 12 renames with and without the previous index. It checks that both runs resolve the same names and scopes.
+- **Faster structured renames.** The editor reuses occurrence owners when their declarations and targets stay the same. It checks dependencies even in files where the text did not change.
+- **Structured renames check fewer warning rules.** The editor skips rules that require absent token pairs. It can reuse a procedure after several direct calls change names if their targets and signatures still match.
+- **Build larger projects from text and portable databases.** The compiler grows its source tables as needed. Projects can exceed 512 modules, 32,768 files and 16,384 imports.
+- **Load FMDB files in parallel.** Direct builds use the requested compiler threads to decode independent source files. The thread count does not change the executable.
+- **Reduce memory use in direct FMDB builds.** The compiler checks catalog keys in the existing offset table and uses the decoded graph directly. Large files use parallel BLAKE3 verification with the same trusted digest.
+- **Load FMDB syntax faster.** Direct builds reuse the node and token positions that the decoder has already checked.
+- **Reduce FMDB loading work.** The compiler checks tokens as it reads them and processes consecutive blocks together during object verification.
+- **Reduce work when loading syntax graphs.** FMDB reads fields directly into nodes and skips leaves during cycle detection.
+- **Read FMDB syntax directly into compiler tables.** Files with implicit identities no longer need intermediate token and node arrays. The database format and integrity checks stay the same.
+- **Reuse verified answers in Perf.** When the editor holds a checked index, the compiler validates dependencies before reusing eligible procedure bodies and conditions.
+- **Reuse machine code between Perf builds.** Linux amd64 release builds can reuse eligible integer procedures after an edit. Perf also reuses checked bodies from the current edited graph.
+- **Reuse machine code for branches and loops in Perf.** Linux amd64 release builds now reuse eligible procedures with multiple blocks. The compiler checks the current instructions and control flow before reuse.
+- **Skip IR construction for unchanged integer and boolean procedures in Perf.** Linux amd64 release builds verify the current body, bindings, types and constants before restoring machine code.
+- **Reuse structure field access and direct calls in Perf.** Linux amd64 release builds can skip IR construction after checking the field layout or a non-inline call target.
+- **Reduce the work to load structured source.** The compiler reuses link information for repeated syntax shapes and checks each target and cycle.
+- **Reuse machine code across multiple direct calls in Perf.** Linux amd64 release builds verify call order and signatures before rebinding each call to its current target.
+- **Reuse checked bodies after integer edits.** The editor tracks which answers read each integer, including reads of constants in other files. Parallel Perf builds can reuse complete primitive bodies and literal returns.
+- **Check calls and contracts in parallel builds.** The editor tracks direct call signatures and the declarations behind names. Workers collect direct calls for effect checks. Perf collects declarations in file order without rescanning all symbols for each file.
+- **Reuse checked calls in parallel Perf builds.** Workers can reuse complete procedure bodies with direct calls and integer constants after checking their dependencies. The editor collects local references and loop declarations in one pass.
+- **Reduce repeated body checks in parallel builds.** Workers retry a missing specialization only after the instance table changes at its lookup slot. Calls that stop at an expansion go directly to the serial checker.
+- **Prepare template copies in parallel for Perf.** The checker uses the editor index to prepare syntax for generic procedures and expansions. It still checks each call and assigns file and symbol numbers in source order.
+- **Reuse checked generic code in Perf.** After an edit, the checker can reuse parameter and result plans from unchanged templates. It also reuses complete local computations and slice element transfers after checking their current types.
+- **Reuse conditional slice transfers in Perf.** After an edit, the checker can replay an element exchange that depends on a comparison. It checks the current comparator signature and context requirements.
+- **Prepare generic loop bodies in parallel in Perf.** When a generic procedure starts with `#for`, workers can prepare its iterations from current source. The checker still evaluates each field and condition.
+- **Reuse type inference for repeated generic calls.** The checker can use the same specialization for positional calls with matching argument types in one body. It still checks each argument value and each call's effects.
+- **Prepare nested compile-time loops in Perf.** Workers can prepare nested iterations after an edit. The checker evaluates current conditions and field bindings and discards copies when iteration counts change.
+- **Prepare independent slice transfers in parallel.** Perf checks local references and index positions on private copies. The compiler publishes the current types and local variables in declaration order.
+- **Reuse more call checks after an edit.** Perf can reuse generic parameter patterns for concrete arguments and ordinary slices. It can also replay direct calls without results after checking their target, signature and effects.
+- **Check independent generic copies in parallel.** Perf can check a complete slice copy on a worker. If the element type changes, the compiler discards the prediction and checks the current call.
+- **Reuse checked signatures for more calls.** Perf can reuse generic signatures with inferred defaults. The checker still infers each default in the current program. Fixed positional expansions use the current signature to bind arguments.
+- **Reduce contract checks in Perf.** Frozen executable reports use the same contract roots as the command line. The checker reuses call sites in unchanged files and resolves their targets again.
+- **Reuse generic argument mappings in the editor.** The checker tracks changes to a generic declaration separately from changes to its callers. It checks argument types again after each edit.
+- **Reuse checks for complete generic procedures.** Perf can replay slice transfers, element returns and functions that read a count or return a slice from a structure. It checks field names and types against the current layout before replay.
+- **Reuse unchanged generic declarations after edits.** The editor reuses template trees and signature plans when it rebuilds the index. Each specialization still checks its current types, defaults and constraints.
+- **Compile-time field comparisons**: The compiler reuses checked field names and types when it evaluates equality in `#for` loops.
+- **Parallel checks of array arguments**: When an index is available, the compiler can check more calls that pass arrays to slice parameters in parallel.
+- **Parallel checks of generic calls and expansions**: With a previous index, the compiler avoids redundant attempts to check bodies that create instances or expand calls.
+- **Generic procedures and expansions**: With a previous index, the compiler prepares private files in parallel and assigns their numbers in call order.
+- **Parallel expansion checks**: With a previous index, the compiler checks independent callers of `#expand` procedures in parallel. It publishes nested expansions in source order.
+- **Embedded builds accept paths longer than 1,024 bytes.** The inspector accepts the full project and build program paths. Pass both paths as strings in `Embedded_Request`. Keep them unchanged until the build returns.
+- **Standard library documentation checks.** Every public declaration needs a comment. Each module needs at least one runnable example. `formulatool docs-verify` reports the first module that fails either check. It checks examples and links in member comments. A module comment counts once.
+- **Use less memory when editing a database with large `#load` files.** Editing a program with a 257 MiB resource now uses 257 MiB less peak memory on Linux. The database format and the resulting bytes stay the same.
+- **Source and Build share one window.** Switch between an editable graph and its build report without losing the draft or selection. From `formula build --gui`, open Source to read a procedure as it appeared in the build.
+- **Keep editing during a search.** Build submits the current query without copying it. A text field can now lend an immutable snapshot to one reader.
+- **Larger programs**: The checker now grows its tables for enum members, closures, captures, procedure groups, compile-time values and notes, polymorphic instances, `#bake_arguments` and `#expand`. Programs can exceed the former fixed limits when memory and index space permit.
+- **Identify the operator in a diagnostic.** A contract note names the selected operator and points to its declaration. An invalid `#poke_name` reports the rejected token.
+- **Structured source file metadata**: FMDB and FMPK no longer store registration groups or line offsets. Regenerate earlier captures from text. The standard library's `decode_file` no longer takes an allocator or a chunk limit, and `destroy_file` is gone.
+- **Visible grapheme benchmark.** `formulatool bench-source` reports offscreen draw times for the same comment cell with two or 524,288 combining marks. Both loaded projections must render identical pixels.
+- **Faster text fields.** Opening and pasting long stretches of printable ASCII takes less time.
+- **Cleaner site pages**: The website removes colored left borders, duplicate copy and decorative badges, makes each list row clickable across its full width, avoids layout shift and replaces the repeated reference index tree with one module list.
+- **GitHub link in the header**: The top bar now links to GitHub on every page, the home page names its agent prompt section "For clankers", and its build and command columns align. The site keeps the original logo font.
+- **EditorConfig results**: `parse`, `matching_properties` and `resolve` in `std:devenv/editorconfig` return an `Error` with the result. Check this value to distinguish an empty result from an allocation, read or pattern limit error.
+- **Virtual memory reservations own their mappings.** `os.vmem_reserve` returns a `Virtual_Memory` with a `bytes` slice. Pass its address, a page-aligned offset and a byte count to `os.vmem_commit`, `os.vmem_decommit` and `os.vmem_protect`. For protection, also pass the permissions, for example `{.Read}`. Commit restores read and write access. Pass the owner's address to `os.vmem_release`.
+- **The Trame template requires an explicit source.** Run `formula init my_app --template trame --source ./trame` with a compatible Git checkout. The former default used `#optional_ok`, which this compiler rejects.
+- **AMD64 instruction encoding.** Check the result of `assembler_emit_instruction` in `std:arch/amd64`. Invalid operand widths, addresses or immediates return `false` and leave the previous bytes intact.
+- **One output name per image procedure**: Set `image.Procedure.name` to the resolved output name when constructing an image. ELF, COFF, DWARF and CodeView use that field. Use `exported` to request a global symbol. Use `object_entry` to identify the procedure that startup calls. Formula declarations still accept `@(link_name)`.
+- **Checking shifts of callback arrays.** The checker can skip repeated copies when a guarded return uses a Boolean comparison, a temporary or several results.
+- **Less compiler memory for procedure probes.** In two checks with 512 procedures, the program arena uses 96 MiB less for signature probes and 44 MiB less for argument baking.
+- **Check the result of a thread join.** `threads.join` and `threads.destroy` return `false` if the join fails. They keep the worker resources so another thread can retry.
+- **Set the accept mode on the TCP listener.** Pass `&listener` to `socket.listener_set_nonblocking` before sharing the listener with a worker.
+- **Apple Silicon test archives**: `formula --version` now shows the Git revision. Use the same revision from `revision.txt` to reproduce the compiler.
+- **Select the TLS engine for HTTPS and WSS explicitly.** Set `tls_backend` on the HTTP client. For a server, pass a handshake configuration and keep its credentials alive until the server stops.
+- **Single-threaded builds reuse source line tables.** The compiler avoids repeated scans of source files when it generates code for generic instances.
+- **Faster semantic completion**: a four-thread release self-build used about 4% fewer user-mode instructions on a fixed corpus.
+- **Apple Silicon development archive.** Run the optimized compiler as `formula` and the debug compiler as `formula-debug`. The archive includes checks for native rebuilds, signed upgrades and Metal pixels in both modes.
+- **Analyzer driver imports.** To run the compiler with native packs, import `formula:driver/linked` and call `linked.run`. The standalone compiler omits the pack entry points.
+- **Mach-O build UUIDs**: Darwin executable builds reuse code-page hashes to compute a reproducible UUID. Existing inputs get a different UUID after the upgrade.
+- **Workspace compilation follows the build check policy.** When a build emits an image in a workspace in Add mode, it can skip errors in unused dependency bodies. Use `workspace_check` for a full check.
+- **Mach-O builds use fewer `#run` steps.** The writer reduces the work needed to validate relocation ranges and find live data imports.
+- **Darwin build scripts.** Writing a Mach-O file at compile time takes fewer steps for each ARM64 address pair.
+- **Darwin build scripts.** Mach-O validation uses fewer steps and less temporary memory when the compiler supplies ordered relocation ranges.
+- **Mach-O build programs use fewer compile-time steps.** The writer walks code references without slicing the word list for each record.
+- **Mach-O build programs use fewer compile-time steps.** The writer skips name lookups for local procedure symbols.
+- **Build programs can sign larger Mach-O executables.** Computing the page digests takes fewer `#run` steps. The step limit and signature format stay the same.
+
+### Removed
+
+- **Build inspector internals.** `std:devenv/build/view` now exports only `run` and `open_view`. Use `std:devenv/build/report` to inspect build results without the interface.
+- **Remove the directory revision store.** The compiler and editor keep persistent history in one FMDB file. The CLI no longer accepts `source record`, `source checkout`, `--store` or `--other`.
+
+### Fixed
+
+- **Large WebAssembly switches**: The compiler can build dense switches with many entries that share the same destination.
+- **WebAssembly loop branches**: A loop can run another iteration after two paths inside it join, instead of trapping on the branch back to its header.
+- **Release builds with string comparisons.** Comparing strings of different known lengths no longer causes an internal compiler error during stack slot allocation.
+- **Local closure return checks.** Formula rejects local captures returned through conversions, conditional values and parallel assignments. Swapping the branches of an equivalent `if` no longer changes this diagnostic.
+- **Invalid aggregate conversions**: Invalid conversions of untyped constants to strings, slices, arrays, records, or unions now report type errors at the conversion.
+- **Application modules in the editor**: Place collection declarations in `collections.fm` to check a source file with its sibling files. The compiler resolves imports against collection declarations from the whole root module and rejects directives in imported modules.
+- **Shift counts**: Shift expressions and assignments reject invalid counts, including bit sets backed by `u128`. Scalar counts keep their full width when applied to arrays. Constant right shifts now keep the sign of signed values.
+- **Documentation checks from an absolute path.** `formulatool --root` now applies the same reference checks to relative and absolute project paths.
+- **Closure returns through a switch.** Formula rejects local captures returned through switch expressions or assigned in a case that reaches the return. A case that returns early no longer changes the callback seen by another case.
+- **Reads through shared addresses.** Release builds now observe writes when a global and a `#no_alias` parameter refer to the same storage.
+- **Conditional reads in loops.** Release builds no longer read through a pointer before a loop checks its count or an atomic publication flag.
+- **Variable reads in module constants.** Formula reports the variable at the declaration of a scalar constant. Previously, using the constant sometimes stopped compilation with an internal error.
+- **128-bit sums with a constant multiplier.** Release builds on amd64 now apply the full multiplier when the addition also computes a carry.
+- **Cycles in configuration defaults.** Formula reports E7016 instead of crashing when a `#config` default depends on its own value, directly or through another constant.
+- **Loop results in release builds**: A value computed in a loop stays correct across a call after the loop, even if optimization removes one exit path.
+- **Assignment to a type name**: The compiler reports an error at the type name when it appears as an assignment target. Variables of type `typeid` remain valid targets.
+- **Slice-to-pointer diagnostics**: The compiler reports a type error for a direct slice-to-pointer conversion instead of failing internally. Use `raw_data` to obtain the data pointer.
+- **Union variant comparisons**: Compare a union with a variant using `==` or `!=` in either operand order. The compiler reports a type error if any variant does not support equality.
+- **Assertion conditions**: `assert`, `ensure`, `assert_contextless`, and `ensure_contextless` report a type error at a non-boolean condition.
+- **Circular procedure constants**: The compiler reports each constant in a circular definition once, at its declaration.
+- **LPF document allocation failures.** The document store now rejects transfers if it cannot copy metadata or reserve text storage. Restart the transfer at offset zero. If an edit cannot allocate storage, the previous text and revision remain available.
+- **Circular constants through `transmute`**: The compiler reports circular declarations with E7016 before code generation.
+- **Struct conversion diagnostics:** Converting a struct to an integer, a float or an enum now reports a type error. This also covers elements read from a `#soa` array or slice.
+- **Multiple assignment to bit fields**: Assign lists of values or procedure results to packed members without changing neighboring bits. The compiler reports a type error if a result cannot be assigned to its target.
+- **Failure builtin arguments.** Formula reports a type error for a non-string panic or assertion message. It also reports extra arguments to `unreachable()` and `intrinsics.trap()`.
+- **Circular compile-time constants**: The compiler reports a constant that reads itself during `#run`, including through an index. A duplicate declaration keeps its own diagnostic.
+- **Constant cycles through `#run`**: The compiler reports each constant in the cycle once and excludes constants that only read its members.
+- **Returning closures after loops**: E5051 now rejects a local capture that survives when a loop runs zero times or returns before its first post statement.
+- **Closure returns after loop jumps**: E5051 now catches local captures that survive a skipped assignment after `break` or `continue`, including jumps to an outer loop. It also checks direct returns that read a capture from the preceding iteration before the first assignment.
+- **Child compilation targets**: With no explicit system, a workspace now inherits the parent target in both `target.OS` and `#config(TARGET_OS, ...)`. If `Workspace_System` cannot represent the target, `workspace_system` reports E7093.
+- **Returning callbacks from loops**: E5051 now detects local captures that survive a conditional assignment or a copy in the post statement. A post statement that replaces the capture after a normal iteration or a `continue` no longer causes a false rejection.
+- **Returning copied callbacks**: E5051 now detects local captures that reach a return through successive copies across loop iterations. The check accounts for simultaneous assignments and known iteration limits.
+- **Returning callbacks from nested loops**: E5051 now detects local captures copied between nested loops, including copies before a labelled `break` or `continue`.
+- **Returning local callbacks**: E5051 now follows a callback through a field selected from a struct literal, an immediate address and dereference, or a direct call that simply returns its sole argument.
+- **Returning callbacks from local storage**: E5051 now follows direct struct fields, local pointers to callbacks and procedures that return one of several parameters. Replacing a capture through a pointer with one known target now permits a safe return.
+- **Returning callbacks from nested structs**: E5051 now distinguishes fields with the same type and follows captured callbacks when you copy or replace a nested struct.
+- **Worker ownership after a join**: `thread_join` now clears the entire low-level handle and rejects managed workers. On Modus, `join` preserves the completion flag and the allocations that `destroy` must release.
+- **Wait duration rounding**: long Windows sleeps and condition waits no longer overflow during conversion. Modus sleeps and futex waits now round fractional milliseconds up.
+- **Modus semaphore waits**: a wake without a permit no longer ends a timed wait early. Retries keep the original deadline.
+- **Modus worker stacks**: joining a worker now waits for the kernel to stop it before freeing its stack. The next managed worker creation collects finished detached workers.
+- **Switch guards**: when several alternatives match in one case, Formula now evaluates the guard once with the first match. A false guard skips to the next case.
+- **Reverse zip loops**: The compiler reports a source error for `#reverse` on a zip loop.
+- **Deterministic constant field and element folding**: Changing the thread count or schedule no longer changes the generated code for these reads.
+- **Discarded transition owner**: If the first binding of a consuming call is `_`, the compiler reports the discarded unique result at the call.
+- **Default arguments on callbacks**: Programs now build when a callback signature supplies a default that calls another procedure. This includes deferred calls.
+- **Inclusive integer ranges stop at their final value.** A forward range that ends at the maximum value of its index type no longer wraps, including after `continue`.
+- **Reverse string iteration**: `#reverse` visits UTF-8 runes from the end of the string and reports their original byte offsets. Each malformed byte yields U+FFFD.
+- **Reject unsupported reverse loops**: The compiler reports an error for `#reverse` over bit sets, enumeration types and iterator procedures. These loops previously ran in forward order.
+- **Iterator indexes**: For a `(value, ok)` iterator, the index counts successful calls from zero. This includes iterations that end with `continue`.
+- **Bit set loop indices**: The named index and `it_index` count visited members from zero for all bit set widths. Writes to either binding leave later indices unchanged.
+- **Collection loop indices**: Assigning to a named index or to `it_index` affects only the current iteration, including when the assignment uses a pointer. Enumeration, array, slice, column, string, `#soa` and zipped loops advance from the original position, including after `continue`.
+- **Numeric range bindings**: Assigning to the loop variable changes its value for the current iteration, including in deferred actions. The range still visits the same values in the same order.
+- **Aggregate equality preserves the left value**: When the right operand changes the left operand's storage, `==` and `!=` use the left value from before the change.
+- **Keep bindings when transferring code.** The editor carries required explicit imports between files of a module and rejects capture by a different private global.
+- **CString equality**: Constant comparisons and comparisons of records, arrays, and union payloads compare `cstring` values by their bytes up to the first NUL. Two nil pointers are equal, and a nil pointer differs from an empty string.
+- **CString equality in tagless unions**: `Maybe(cstring)` and other tagless unions with a `cstring` payload compare bytes through the first NUL. A null payload still differs from an empty string.
+- **Named results in expansion defers**: Inner defers in `#expand` procedures can read the values set by `return` or `or_return`. Changes to named results during cleanup do not change the returned values or whether error cleanup runs.
+- **128-bit expansion results**: A `#expand` call can return a single `u128` or `i128` at runtime and in `#run`. Both words of a named result are available to inner deferred actions.
+- **Conditional `#expand` cleanup**: A caller-scoped `defer` runs only if execution reaches its registration.
+- **Cleanup in loop headers**: Run each condition's cleanup after the loop body or before a false condition exits. Run each post's cleanup before the next condition.
+- **Nil synchronization guards**: `std:sync.guard` and `std:sync.read_guard` return false for nil targets and register no release.
+- **Source breakpoints in Linux executables**: Build with `-g` to set GDB breakpoints at Formula source lines without an external linker.
+- **Statement breakpoints in objects**: On Linux and Windows amd64, `-g --emit obj` records statement locations for debugging after linking.
+- **Reveal dependencies and source rows during zoom.** Links now appear as cards separate. Values and references fade into the expanding code preview.
+- **LLDB breakpoints in linked Windows programs**: LLDB can resolve Formula source breakpoints when the program links only Formula debug objects.
+- **Keep module colors visible during zoom.** The overview shows the destination module and its incoming and outgoing links as the grid opens.
+- **Build source discovery**: Source walkers now include `library/devenv/build` while still skipping build output folders.
+- **Large test files**: `formula test` now checks all diagnostic annotations, notes, and IR and assembly patterns, including diagnostics from more than eight other files. If memory runs out, the test fails.
+- **Test comparison limits**: `formula test` reports a limit error if annotations, diagnostics, notes, or code patterns exceed the space available for one test.
+- **Reproducible structured Linux archives.** Packaging ignores empty source directories and normalizes archive order, timestamps, permissions and ownership.
+- **Wire count fields**: `std:encoding/wire` returns `Bad_Descriptor` when `Count` names an earlier array field.
+- **Lex parser allocation failures**: Lex rejects escaped strings that do not fit in the allocator. Allocation failures report a message and a source position.
+- **Trap reports**: `testing.expect_trap` accepts assertion messages that contain report markers. It checks that the child's report is complete and matches its exit code.
+- **Foreign blocks keep their library token.** Syntax walks now follow only the declaration list as a child of a foreign block.
+- **GPT partition layouts**: A flexible partition now takes the largest contiguous range that leaves room for later partitions. The planner rejects sector counts that do not fit without overflowing.
+- **EFI System Partition type**: `gpt.GUID_EFI_SYSTEM` now writes the standard UEFI type identifier. Existing disk images retain their original identifier.
+- **Empty float bit literals**: Formula reports E3016 at a bare `0h` or `0H` prefix. Previously, checking accepted it and compilation stopped with an internal error.
+- **Standard icon masks**: `icons.prepare` now produces the same 16-pixel mask as `icons.get` without allocating scratch space. On x86-64-v3 and v4, five pixels across four icons differed by one coverage level in release builds.
+- **Vector mask rounding**: Release builds for x86-64-v3 and v4 now use the same rounding as compile-time rendering. This removes one-level alpha differences along edges.
+- **Direct3D 12 device lifetime.** Closing a renderer on Windows now releases its device reference. Failed initialization also releases the device.
+- **DXGI adapter capabilities.** GetDesc3 results now identify ACG compatibility, both fence types and keyed mutex conformance with the correct Windows SDK masks.
+- **DXGI shared resource names.** CreateSharedHandle now accepts a Windows LPCWSTR for a UTF-16 name or nil for an unnamed handle.
+- **Direct3D 12 debug identifier.** The text of DEBUG_D3D12_UUID_STRING now contains all 32 hexadecimal digits of the Windows SDK identifier.
+- **Direct3D 12 buffer views.** Byte-offset unordered access views now accept 64-bit sizes. Their stride, counter and flags use the Windows x64 layout.
+- **Direct3D 12 root descriptors.** The three data lifetime flags now use the SDK masks for volatile, static during execution and static data.
+- **Vulkan byte counts.** Shader code, specialization data, mapping alignment and allocation callbacks now use the unsigned C size_t type. Convert signed slice lengths with uintptr.
+- **Edit a copied integer in the same named change.** Commit and Amend now preserve the new value and the copy operation, including after draft recovery.
+- **Keep controls visible after resizing an X11 window.** The window now redraws at the new size, including when a child window is active.
+- **Keep typing during source edits.** The in-place editor retains text, pasted characters and the selection while Apply, Undo or Redo updates the view.
+- **Keep the compiler diagnostic after a rejected edit.** Copy the error from the status bar. New input clears the message.
+- **Keep the selected code line.** Returning from Data or Perf preserves the line when the declaration stays the same.
+- **Freeze projects with large resources.** Structured source now grows temporary storage as needed during freeze and load. A resource table larger than 1 GiB can round-trip through a portable database. Executable generation still has separate memory limits.
+- **Build executables with large embedded resources.** A 1,025 MiB `#load` resource now builds from both source text and a portable database. The compiler previously stopped with `E7006` during code generation.
+- **The map labels single items correctly.** The module and overview views use the same labels for all symbol counts.
+- **Redo stays in place after an edit.** Repeated clicks on Redo no longer reach Amend when the draft becomes dirty.
+- **Resize Formula Build and Perf without losing the selected row.** At 360 × 240, you can still select a procedure, inspect its properties and compare compiler passes. Linked panels scroll in both directions. The timeline keeps labels apart. Short builds retain their microsecond or nanosecond values in History and Pipeline. Separators keep the proportions you chose. If you scroll away from a selection, resizing preserves that choice.
+- **Release builds finish when inlining makes a loop unreachable.** Folding a bitwise complement in such a loop no longer hangs the compiler.
+- **Keep your place when resizing Formula Source.** Edit code and inspect the map, data and history at a width of 600 pixels. If a smaller window hides a field, you can continue typing after you enlarge it. Copy always gives the full digest. Horizontal scrolling stops at the longest visible code line. The map shows the start of each line even after you scroll right.
+- **Search for long names and paths in Formula Build and Perf.** You can type or paste more than 256 bytes. Search keeps one result visible at 360 × 240. After you edit the query, Enter opens only a result for the new query.
+- **Read member comments and complete signatures in `formula docs`.** Constants without a leading comment use their trailing `//` comment. The output preserves long comments and attributes. Text in a string or comment no longer creates a reference or changes a signature boundary.
+- **Keep separate `#load` files independent during in-memory builds.** If two paths share an input buffer, each file keeps its own identity and writable bytes.
+- **Detect incomplete Markdown example lists.** If `project.extract_fenced_blocks` runs out of memory, it returns an error and discards the partial list.
+- **Inline loads in constant byte slices.** A program identity can now use `#load("image.png")` or `#load("image.png", []u8)` directly in its icon list.
+- **Exact paths in frozen exports**: A new export refuses to publish if the destination filesystem merges captured directories whose names differ only by case.
+- **Windows directory reads**: Directory listing now reports an error if Windows cannot finish reading the directory.
+- **Program identity aliases.** A root constant marked `@(identity)` can now refer to a local or imported `pe.Program_Identity` constant. Windows executables include its title and icon.
+- **Comment spans in `formula tokens`.** The command now ignores comment markers inside `#+` lines and reports complete UTF-8 characters at the end of comments.
+- **Build capture diagnostics.** `--gui-capture` reports saved images and failed writes in the selected output format. With `--format json`, every output line is a JSON object.
+- **Build captures preserve existing files.** `--gui-capture` requires a new path in an existing directory. If the path names the executable or another file, Formula refuses to overwrite it.
+- **Open a database on another system.** Source queries, the editor and its Build view keep the captured target, minimum system version and build mode. The in-memory executable uses the target system's file format.
+- **Build view shutdown.** Rebuilding or leaving Build skips queued work for the previous view, asks active inspections to stop, and releases their results.
+- **Keep the target during inspection.** An in-memory build and its Typing replay inherit the parent system when the workspace has no explicit target.
+- **Keep every argument of a generic instance.** If the compiler cannot store the complete list, it reports an error. Later calls cannot reuse a partially recorded instance.
+- **Larger constant collections in `#for`.** The checker accepts more than 131,072 elements when the iteration count and generated syntax fit their indices and memory is available.
+- **Parallel signature checks**: A default argument that calls a later procedure no longer creates a second signature for that procedure. Parallel checks now use the same field indices as a single thread.
+- **Long operator chains in generated code.** The compiler can now count and copy deeply nested expressions in `#for`, `#expand` and generic procedures without exhausting the machine stack.
+- **Parallel body checks preserve existing locals.** If a worker runs out of local slots, the compiler retries the body without overwriting the first local.
+- **Module symbol lookup.** If the compiler cannot grow a module index, it reports an error. It keeps all earlier declarations available and stops registration.
+- **Build Formula from source.** The seed compiler now preserves the elements of local slice literals. This fixes missing `Type_Kind` members during bootstrap.
+- **Edit and export a project on another drive.** On Windows, structured source now accepts a built-in standard library installed on a different drive from the project.
+- **Compile larger programs from text and FMDB.** The checker now grows its type, field, symbol and local variable tables up to the ranges of their indices. Parallel checks no longer count unused local slots. If a probe runs out of storage, the diagnostic identifies the failed allocation.
+- **Use `offset_of` on large records.** The compiler now resolves fields at offsets of 512 MiB or more when the operand refers to a local variable.
+- **Complete input paths.** If the compiler runs out of memory while preparing a path, it no longer uses a truncated name for a module or a `#load` resource. `#load` rejects empty names and names that contain a NUL byte.
+- **Long constant strings keep all their bytes.** The compiler now uses the complete result for lengths, comparisons and target feature checks. Long chains of string additions no longer overflow the compiler stack.
+- **Deep `using` paths**: The compiler finds fields through more than 16 embedded pointers or 32 nested records and accepts deeply embedded bases at offset zero. It skips repeated searches of shared subtrees and rejects provisional field offsets.
+- **Scope checks now agree across compiler threads.** The checker detects Scope through deep or wide type graphs, relative pointers and relative slices. It skips caching results that depend on provisional fields.
+- **Long alias chains now resolve to their final declaration.** Aliases for procedures, procedure groups, types and constants work in either declaration order and across modules. When you rename a procedure or constant in an FMDB database, the first alias uses the new name. Later aliases keep their references.
+- **Context fields and defaults.** Programs can declare more than 256 fields and defaults. The compiler rejects duplicate field names and reports the first field that makes Context exceed 4,294,967,295 bytes.
+- **The compiler rejects types with an invalid size or alignment.** It checks array lengths, field offsets, padding, union tags and procedure results before they can wrap. It reports duplicate fields and cycles through values. Long chains of named records no longer exhaust the stack. Aliases keep the nesting depth of their types in either declaration order.
+- **Procedures can keep more local declarations in scope.** The compiler accepts more than 64 local constants, 32 local types and 32 local `using` declarations. Nested procedures and compile-time checks preserve the bindings of the caller.
+- **Use long parameter lists in generic code.** Polymorphic procedures, records and unions now accept more than 16 type or value parameters. Polymorphic calls, `#expand` and `#bake_arguments` keep parameters past position 32. The compiler also distinguishes instances whose integer arguments differ only in their high bits.
+- **Code insertion in expressions**: Use `#insert(expression)` inside an assertion or a larger expression. Expansions can accept and insert compile-time `Code` arguments.
+- **Missing entry point**: `source freeze` and `source verify` now identify a missing `main` procedure in the root module. A portable capture previously reported a path error.
+- **Parallel bootstrap builds.** The seed now selects the sort for the correct slice element type. This prevents a crash when the bootstrap compiler schedules procedures.
+- **Aggregate constant evaluation**: Probes no longer leave aggregate constants with zero values or hide invalid initializers. A workspace retries aggregate constants when their dependencies become available.
+- **Constant projections**: Reading a field of a constant column row no longer builds a temporary record. The compiler can read the field without retrying the check on its main thread.
+- **Computed array dependencies**: A workspace waits for a declaration that a computed array element reads. If the declaration stays missing, the compiler reports the missing name at the reference.
+- **Check a constant before narrowing it.** The compiler checks the sign and both words of a large integer. It rejects implicit conversions outside the target range before rounding.
+- **Check generic constraints before selecting a procedure.** An unknown or incompatible base now fails in calls, procedure groups and `compiles`. A structural interface checks the required fields and conditions.
+- **Check inputs to compile-time code.** `#run` rejects reads of unavailable runtime locals. A standalone `#run` block executes during checking even in a procedure with no callers.
+- **Build output with top-level `#run`**: `formula build` writes the requested object, IR, or module even without `main`. `--impure` reports an error when the command cannot run a native build script.
+- **Qualified layout queries**: Use imported types in type positions even when a value has the same name as the import. Layout queries can follow nested fields when the program uses generic records.
+- **Evaluate an explicit conversion after its operand.** `f32(1 / 2)` now gives zero in constants and at runtime. Use `f32(1.0 / 2)` for a fraction.
+- **Build the compiler from the seed with typed map keys.** The seed now distinguishes integer keys from structures of the same size. It also checks floating-point bounds.
+- **Call a stored procedure selection safely.** A procedure selected with `#procedure_of_call` keeps its address through an import or a constant array.
+- **Preserve argument text in stored source.** `#caller_code` sees the same argument text after a database round trip, including named and grouped arguments.
+- **Keep the width of typed integer constants.** `~u8(3)` now gives 252 during checking. The bounds of `i128` keep both words in comparisons and specializations.
+- **Check a constant argument using the supplied type.** A procedure or expansion can declare `$number: T` before or after `$T: typeid`. The compiler checks the value against `T`, including its range.
+- **Addresses returned by `#run`**: References keep their identity across compile-time runs and native execution. Overlapping slices and SoA columns keep their shared storage.
+- **Structured source inspection**: Command-line inspection and the Data view reject unknown and retired object roles in a source database.
+- **Compile-time addresses**: On targets with 32-bit pointers, `#run` preserves procedure and data addresses through indirect calls and aggregate results.
+- **Type kind queries**: `field.type.kind` and `field.owner.kind` read the kind of the reflected type even when a type declares a member named `kind` or the program contains record member procedures.
+- **Large compact source files.** Import, edit, and export compact snapshots without a shared 16 MiB text limit. Each file follows the limits of the format and the compiler's syntax model.
+- **Analysis of name injections**: The compiler can analyze files with `#poke_name` and deliver these declarations to analyzer rules that request them.
+- **Large build comparisons.** The Build dashboard can compare builds whose procedure records and keys exceed 8 MiB.
+- **Overlapping compile-time views**: `#run` preserves shared storage when views overlap at different offsets, including when a later run updates retained data.
+- **Long expressions in compact snapshots**: Import, open and export long expression chains in the file, module and project profiles.
+- **Hover effect locations**: Text and structured hover replies report the compiler's exact line and column in large files, including after repeated queries.
+- **Source line wrapping**: Source keeps accents and joined emoji intact when it wraps code. The rename field stays aligned with the name.
+- **Imports share one module.** A relative import and an absolute collection import of the same folder now share types and editor buffers. The first import sets the path in diagnostics and in `#file`.
+- **Code drawing**: Source and Build draw visible code cells without rescanning long combining sequences. Source keeps each grapheme intact across syntax colors.
+- **Cancel clicks on moving commands.** Buttons, tabs, table rows and menu options in `std:ui` cancel a click when the target moves before release.
+- **Edit in small windows.** At 360 × 240, you can edit, browse the map, inspect data and history, and close a draft. Resizing keeps your input and navigation history. When you return from Data, Build or the map, Source shows the selected code.
+- **Long menu labels**: Menu titles, selected values, and popup rows end with three dots when their text does not fit. The last visible character stays intact.
+- **Portable capture reports the rejected path**: `formula source freeze --portable` names the first path outside the working directory. If that path is the project root, the command tells you to run from there.
+- **Source editor exit status**: Choosing **Exit without saving** in a verified in-place session returns status 0 after a rejected edit and a save conflict.
+- **Structured source benchmark**: `formulatool bench-source` can freeze its generated inputs when `TMPDIR` is inside the repository.
+- **Save drafts during Apply**: Ctrl+S saves the text and selection at the key press once validation ends. Later typing stays separate.
+- **Long text fields**: Clicking, moving the caret and repainting a selection stay responsive after the field prepares its text, including for large graphemes.
+- **Source editing**: Idle frames no longer compare the entire name or integer with its original text. Restoring the original text clears the error even during Apply.
+- **Long build labels and tooltips keep whole characters.** The binary map, structure fields and phi-copy types use the available width. Long callee names remain visible in Run details. Tooltips show one ellipsis when text overflows.
+- **Build progress shows measured durations.** The timeline marks the current phase as Running and later phases as Pending. The window no longer reads the clock or wakes the worker on each request.
+- **Code shows complete line numbers in large projects.** The gutter expands to fit six or more digits. During the transition to Map, numbers disappear before they get clipped.
+- **Symbol search stays responsive with long prefixes.** The editor reuses search bounds until the query or projection changes. Use `symbols.prefix_range` to get these bounds in `sorted_rows`.
+- **Undo a complete digest in Data.** After typing all 64 digits, use Ctrl+Z to return to an empty filter and Ctrl+Y to restore each digit.
+- **Build search highlights**: Search highlights the same text it used to rank each result, even in long names. Scrolling and resizing keep whole graphemes visible. A search result opens only after its text appears.
+- **Declaration navigation**: The editor shows the declaration name after a jump, even when preceding attributes or comments fill the window. A smaller window keeps the name visible if it was visible before the resize.
+- **Memory failure diagnostics**: Formula reports compiler arena reservation failures and source inspection allocation failures even when memory is unavailable to format the error.
+- **Full source inspection rejects damaged records.** `source inspect --syntax-digest` now rejects damaged files, units, declarations and incorrect references before reporting an index digest, even with a recalculated pin.
+- **Replay absolute `#load` paths in portable captures.** The compiler reads captured resources without the original files and preserves their source text on export.
+- **Captured resource names**: Full source inspection, export and direct builds now reject malformed resource paths and conflicting read names. A rejected inspection does not report an index digest.
+- **Resource identity for disk paths**: Relative and absolute `#load` paths share one writable address when they name the same lexical path. Frozen builds preserve that identity.
+- **File data from `#load`**: Native programs keep a writable address for each loaded path, including empty files. Repeated loads of one path share their bytes within the program or within one `#run`. Substrings, including named constants and aggregate fields, see writes through other views of the same resource.
+- **Keep folded code in Source**: Switching between Focus and Whole graph keeps delimiter folds, including nested folds and folds in declarations hidden by Focus.
+- **Build navigation priority**: Build keeps the page or search you choose while it resolves the initial Source selection.
+- **Parallel native compilation**: Constant selectors on generic records no longer make backend workers change shared bindings while generating code.
+- **Freeze parent-directory imports**: A non-portable source capture can include a module imported through `../` and build without the original source files.
+- **Loaded file identity on WebAssembly**: Each loaded file has its own writable bytes. Strings, slices and aggregate fields that view the same file share those bytes, including views that start inside the file.
+- **Source catalog declaration roots**: Full catalog inspection rejects declaration groups whose roots disagree with the file syntax after relocation. It also rejects relocations that reference non-input files or reuse live origin IDs.
+- **WebAssembly output allocation errors**: The compiler reports a diagnostic if it cannot allocate or grow a WebAssembly output buffer.
+- **Nested collection paths in source captures**: A source unit uses the most specific collection root even when the roots use different path spellings.
+- **WebAssembly assembly limits**: The compiler reports allocation failures and rejects layouts that exceed the 32-bit address space or the fixed shadow stack.
+- **Native image bounds**: Builds report when a section size or a relative reference exceeds its native encoding. Valid zero-initialized data stays compact on disk.
+- **WebAssembly stack overflow**: A call that exceeds the remaining shadow stack traps before it changes the stack pointer or accesses the guard area.
+- **Compile-time conditional expressions**: Expressions that use `#if` now compile when the condition compares an imported target constant, such as `target.OS == .Windows`.
+- **Concrete arguments of generic calls**: Concrete parameters now accept the same contextual conversions as parameters of monomorphic procedures.
+- **ELF startup displacements**: Builds report out-of-range startup and import references before writing an executable. Large zero-initialized sections still work when their references fit.
+- **Text addresses in `#run`**: Text literals and constant `cstring` arguments with the same bytes share one address per run. Views into loaded files keep their file identity and byte offset.
+- **Variadic arguments**: A named variadic argument supplies a slice in polymorphic calls. The compiler rejects mixed elements and spreads, and rejects repeated spreads before code generation.
+- **Portable `#load` paths**: FMDB and FMPK replay relative paths that leave and reenter the project. An absolute request under `/formula` no longer collides with a different project resource after relocation, including for captures from `/`.
+- **Variadic type inference**: Ordinary procedures and `#expand` infer `..$T` from individual elements or a named or spread slice. A later concrete element can supply the type for an earlier argument that needs context.
+- **WebAssembly module startup**: Global initializers and `@(init)` procedures run once at instantiation. Global pointers and slices can refer to literals that stay valid for the lifetime of the instance.
+- **Procedure group arguments**: A polymorphic callback or lambda can take its type from another argument. When a direct call cannot infer a callback input type, the diagnostic points to the callback argument. An exact array member wins over a slice borrow in a procedure group, including for `#expand` members.
+- **Check large compact sources in the editor.** The editor now uses the same memory budget as the compiler command. It no longer rejects a valid revision because its source text exceeds 1 GiB.
+- **Contextual arguments in macros**: Polymorphic `#expand` calls infer fixed argument types like ordinary calls. Enum shorthand, compound literals and callbacks can use types inferred from other arguments.
+- **Convert cstrings to strings at the first zero byte.** Executable conversions see changes to a loaded file's bytes. Constant views keep their computed length and the address of their backing storage, even when the visible length is zero. Cstrings from unterminated file subranges use a separate terminated copy.
+- **Widen variadic arguments with `#modify`.** Procedures and expansions now widen separate arguments when `#modify` changes the variadic element type. Spread and named slices still require matching element types.
+- **Nested bracket literal inference.** A nested bracket literal that needs a type can take it from a sibling or a later polymorphic argument. The same rule applies to named variadic slices and `#expand` calls.
+- **WebAssembly imports for procedure values.** A foreign procedure keeps its import when code or static data refers to it by address.
+- **Logical assignments to bit fields.** `&&=` and `||=` now compile for boolean members of a `bit_field`. They evaluate the target once and skip the right operand when the member already decides the result. Changes to neighbouring fields survive the assignment.
+- **Big-endian integers in constant objects.** WebAssembly globals preserve the byte order of big-endian fields and array elements. Compile-time reads of these elements and scalar `#run` results preserve their numeric value and sign.
+- **WebAssembly source locations.** Release builds now preserve the line number of `#location()` when the compiler declines to inline a call. The module bytes match across thread counts.
+- **Bit-field constant storage**: Preserve the byte order of bit fields returned by `#run` and initialize addressable Wasm constants that contain bit fields.
+- **Bit field literals**: The compiler now accepts local and dynamic initializers for 128-bit integer and enum members, including members that occupy only part of a word.
+- **Constant bit fields preserve wide enumeration members.** An implicit member such as `.Value` now keeps its high bits in fields wider than 64 bits, including nested constants and constants accessed by address.
+- **Callback input types**: a module declaration with the same name as an unbound type parameter no longer supplies a callback input type or adds a second error.
+- **Read named 128-bit bit fields from `#run`.** Copying the constant or reading a field now preserves both words on native and WebAssembly targets.
+- **Compound assignments to 128-bit members.** The compiler now accepts compound assignments to `i128` and `u128` members of a `bit_field`, even when the member occupies fewer than 128 bits.
+- **Typed callbacks now respect template parameter scope.** A later argument or callback field can supply a type parameter even when a module type has the same name. This also works inside nested record types such as `Box(Box(T))`.
+- **Constant reads of bit_field members.** Constants now retain both words of a packed value and the sign of each member. Global variables initialized from a member infer its declared type.
+- **Unnamed callback parameters and results preserve type inference.** A typed callback can supply `T` through `proc($T) -> T` or `proc() -> ($T, bool)` without another generic parameter.
+- **Complete compile-time results.** The checker stops if it cannot store a field or relocation. Workspace slices now accept any nonnegative length whose backing storage fits in 32 bits.
+- **Build programs keep diagnostics for added source.** If `code_add` queues invalid text, the final result reports the error and its location. The compiler rejects invalid literals in generated declarations, fields, statements and expressions. Lexical errors now point to the offending byte or the opening delimiter.
+- **The loader stops if it cannot store a complete source file.** A storage error now identifies missing bindings, an incomplete output path or missing additional source.
+- **Linux directory listings describe the link itself.** `read_directory` and `Walker` keep literal backslashes in names and report a failed metadata lookup.
+- **Import large projects in Formula Build.** Embedded builds now accept deep folders, more than 16,384 files and over 64 MiB of inputs. If staging fails, the build stops and reports the error.
+- **Inspect large projects.** Build reports and typing replay now use the same memory limits as the build command for text and structured sources.
+- **Migration keeps edits inside the selected folder.** If an entry name contains a backslash or starts with a drive prefix, `formula migrate` refuses the operation before writing. Module loading, source conversion, embedded builds and library indexing reject the same ambiguous names.
+- **Typed constants retain named data.** A constant can now name a record, array, slice or `#run` result of the same type without losing its value.
+- **String views returned by `#run`**: after a change to `#load` bytes, a returned string keeps its offset and the bytes after the first NUL. An empty view keeps its non-null address.
+- **Workspace results**: The compiler reports E5004 if it cannot store inputs, hashes or declarations. It stops before it delivers an incomplete or stale declaration wave.
+- **Generate code across more than 16 workspace rounds.** Build programs can add code until they have supplied all declarations. In modification mode, retries no longer reduce the number of additions. The compiler reports a failed write and rejects additions after generation.
+- **Projections keep shared resource addresses.** When `#run` changes a loaded file, a projected `string`, `cstring` or `[]u8` keeps its offset into the same private copy.
+- **Directory walks report incomplete results.** Source import and export now process trees deeper than 128 levels. The standard library walker reports the first error and its path. Use `walker_skip` to skip a directory before opening it. `os.directory_contains` checks whether two normalized paths name the same directory or a directory and its descendant. LPF discards the library index if traversal fails.
+- **Formula Build reports missing measurements.** Large builds can now record more than 64 MiB of timing data. If storage runs out, the report marks timing as incomplete and compilation continues.
+- **Keep workspace strings valid across compilations.** Repeated workspace builds during `#run` no longer corrupt earlier strings or crash the compiler when it reads them.
+- **Migrate deeply nested sources.** `formula migrate` now scans source folders beyond 128 levels when the filesystem supports their paths.
+- **Copy and remove deep directory trees.** `os.copy_directory_all` and `os.remove_all` no longer stop at 64 and 128 levels. Copy rejects overlapping roots.
+- **Keep pending additions when creating workspaces.** Creating more workspaces between two `code_add` calls no longer corrupts declarations or stops the compiler in Add and Modify modes.
+- **Build programs can load larger projects from disk.** Nested workspaces now use the parent compiler's arena capacity. Projects with more than 2 GiB of resources can pass the same checks as direct builds.
+- **Workspace edits now stop on storage failure.** The compiler reports E5004 if it cannot store replacement text, modification hashes, records or procedure names. It withholds the build output.
+- **Aligned identifiers**: File, fragment and token range parsers now report E3001 when the lexer cannot allocate identifier names. If node allocation fails, the parser releases the private name buffer.
+- **Keep completed `#run` results in declarations.** Checking an array constant, a field length or a file-level `#if` again no longer repeats the same call. A field length can use a procedure that reads a global before its type check.
+- **Workspace checks preserve completed `#run` effects**: When added code resolves a missing name, the compiler reuses completed `#run` results in procedure conditions and local constants.
+- **Wait for missing names in module constants.** Message workspaces now check the value after later additions and report unresolved names when additions stop.
+- **Workspaces check the final program before generation.** After the last edit, workspaces check active file assertions, finish deferred type layouts, execute file `#run` directives and check program identity. A failure returns diagnostics without output.
+- **Workspace directives can wait for added code.** File-level `#if` and `#insert` deliver ready declarations once, even in additions with no other declarations. If a name remains unknown when additions stop, the workspace reports an error.
+- **Workspace declaration types**: In Add and Modify mode, the compiler waits for missing types and array bounds before it sends Typechecked for a declaration or its callers.
+- **Workspace messages wait for initializers and defaults.** In Add and Modify modes, later code can supply missing names for mutable globals, parameter defaults and context defaults. The compiler reports unresolved names and rejects context fields added after the first `Typechecked_All`.
+- **LPF standard library completions.** LPF imports each eligible folder once and keeps its full relative path. If a folder name breaks the import syntax, LPF discards the catalogue.
+- **Procedure groups in message workspaces**: In Add and Modify modes, groups and their callers wait for all members and concrete signatures before overload selection and Typechecked delivery.
+- **Workspace conditions wait for missing declarations.** A top-level `#if` can read an array element or call a procedure with `#run` when a later addition supplies the missing name.
+- **Replaced procedure bodies can use later additions.** A workspace waits for missing calls, types and `#if` conditions in a replacement. It reports an unresolved name when additions end.
+- **Library completions**: The language provider can now suggest calls and imports when the library catalogue needs more than 512 MiB.
+- **Initialize globals on first use in `#run`.** Skipped branches no longer run initializers for globals or `@(static)` locals. Initializers see earlier writes in the same evaluation.
+- **Workspace messages report the whole round.** At `Typechecked_All`, `message.checked` includes bodies checked by `#run` and all internal waves. The initial count uses the actual declarations.
+- **Floating-point constants**: The compiler no longer repeats a completed `#run` when a later operand, array element or record field waits for a declaration.
+- **Numeric expressions at file scope.** An untyped number can take its type from a later operand, as it does in a local variable. This includes arithmetic, conditional expressions, `min`, `max` and `clamp`.
+- **Native global initialization follows declaration order.** An initializer now reads zero from a later global even when its initializer is a constant.
+- **Compile-time arguments**: Formula evaluates each `#run` argument once during type inference, overload selection and expansion. Separate calls keep their own results.
+- **Generic procedures keep their arguments during checking.** A compile-time call can use a default that names a type parameter. Workspaces can resume a specialized body or default after a later addition supplies a missing name.
+- **Shared imports initialize before their importers.** Global initializers and `@(init)` procedures now see the initialized values of dependencies that the program also imports directly.
+- **Procedure literals in replacement bodies**: When a `#run` waits for added code, the workspace now checks later procedure literals again with their enclosing scope. A valid `return` no longer causes error E5160.
+- **Result types in initializers and defaults.** Globals and parameter defaults keep the selected result type even when an argument refers to a later declaration. A `#run` default that returns `f32(4.25)` keeps its fraction.
+- **Global type dependencies.** An early `#run` now sees the types of globals in compound expressions. Long chains of `type_of` queries and array literals no longer consume the limit on nested types. The compiler reports cycles and retries missing declarations after `code_add`.
+- **Type checks before `#run`**: The compiler rejects incompatible values before execution can change a `#no_reset` global. This check also applies to typed module constants and value arguments of generic records.
+- **A slice can take `#run nil`.** Local variables, globals, fields and default arguments now receive a null address and a zero length.
+- **A workspace can resume a body that captures a local.** If the body needs a missing name, the build program receives the next phase and can supply the declaration. The compiler reports the enclosing declaration once and preserves completed `#run` values at every thread count.
+- **Overloaded operators in initializers**: A scalar result now initializes its destination correctly in native and WebAssembly builds.
+- **Deep chains of default arguments compile**: Omitted arguments can call procedures whose own arguments are omitted without overflowing the compiler stack.
+- **Compile-time execution in global array literals**: Probing a global with `compiles` or `is_constant` no longer delays a literal's `#run` until after a constant reads its effects.
+- **Global initializers and parameter defaults of type `any`**: the compiler now accepts temporary values and preserves the address of variables.
+- **Constants of type `any`**: Declared and inferred boxes retain their concrete type and payload, including results of `#run`. Copying a box from a constant record or array preserves its payload address.
+- **Calls with omitted arguments in `compiles`.** Probes check indirect calls without running compile-time defaults or changing the defaults used by later calls.
+- **Forward procedure signatures**: The compiler infers parameter types from later procedures, overload groups and globals. It reports a cyclic signature dependency at the declaration that closes the cycle.
+- **Compound literal diagnostics**: If a compound literal has the wrong type, the compiler reports the error once.
+- **Early returns from omitted arguments.** The compiler checks `or_return` in defaults against the caller's results, including calls through a procedure value. It rejects propagation inside `defer` or outside a procedure, and rejects direct `return` in a default.
+- **Conditional argument inference:** A call or operator uses the selected `#if` branch to infer its result type. A probe of a mutable global does not run code to learn whether the global is constant.
+- **Inferred generic return types.** Global initializers and parameter defaults now keep the same record types as their generic calls, including records nested in arrays, slices, pointers, and procedure signatures.
+- **Generic signature queries.** Querying a signature with `#procedure_of_call` preserves the selected procedure for later calls. A record field can take its type from a signature that resolves later.
+- **Computed array elements**: An inline `#run` executes once for each element that reaches it. Each `#if` selects its branch once, even in an empty array.
+- **Empty slices keep their address after `#run`**: Empty views retain their offset into the original storage, including at the end. Nil slices keep a null address.
+- **Local variables in initializers and omitted arguments.** Each evaluation has its own local variables, including loop bindings, references and 128-bit values. Static variables keep their shared storage.
+- **Static data in libraries**: Objects without `main` and Modus modules now preserve static local initializers and the defaults of structures and arrays.
+- **Resuming a computed array**: If a build program supplies a missing declaration, the compiler resumes at the first incomplete element. It preserves completed `#run` results within that element.
+- **Names after a declaration error**: The compiler keeps names visible through a chain of failed declarations. It reports the original error and any independent missing names.
+- **Invalid static initializers.** The compiler reports references to enclosing automatic variables and jumps out of the initializer. It also reports invalid uses of `@(static)`.
+- **Static local initialization.** Native and WebAssembly programs initialize static locals in declaration order, including declarations in global initializers and parameter defaults. An earlier reader sees zero.
+- **Defaults in `#expand`.** Omitted arguments follow the usual rules for `any`, `or_return` and dependency cycles. Each expansion runs a default's `#run` only if it uses that default.
+- **Local storage during compilation**: An early `#run` no longer causes false errors for `@(static)` and `@(thread_local)` locals. Build programs no longer receive these locals as module declarations.
+- **Indexed reads in a new procedure**: An earlier assignment can no longer make the compiler treat an indexed read as a write or stop with an internal error.
+- **WebAssembly startup**: WebAssembly modules now skip initializers for unreachable globals, as native builds do. Unreachable procedures no longer add imports to the module.
+- **Writable data in native objects**: Objects without `main` preserve the values and addresses of slice elements in writable storage. If an initializer needs execution, the compiler reports `E7096` at its source.
+- **Keep the current documentation link visible.** Both sidebars follow the selected page or section. Links near the end of a page select the requested heading.
+- **Cyclic parameter defaults in workspaces**: a workspace reports the cycle once even when another operand makes the checker wait for a declaration.
+- **Procedure default scope**: Omitted arguments use the compile-time bindings of their declaration, including when a call uses a procedure value. A completed `#run` in a default is reused when another caller omits the same argument.
+- **Late aliases in procedure groups**: A workspace waits for an alias whose target a later addition can supply. It reports an invalid group member only when the alias resolves to an invalid target.
+- **Repeated calls to `entry` in a library**: In a native object without `main`, calls to `entry` now preserve globals and static locals.
+- **Repeated diagnostics in default arguments and `#run`**: The compiler reports a failed default once for its signature. If a body called by `#run` fails its check, the compiler reports the body error at its source.
+- **Aggregate constant diagnostics**: A call without `#run` in a constant initializer gives one error when a projection reads the constant before its declaration is checked.
+- **Renaming inside expression probes**: source edits update resolved names in `compiles` and `is_constant`, even when `compiles` returns false. The editor rejects a rename that binds a previously unresolved name in a probe.
+- **Global type checks after a storage error**: A failed allocation no longer leaves a global declaration marked as active.
+- **Static lengths of named types**: Objects without a startup procedure can initialize global and static local variables with `len` of named enum, array, and SIMD types.
+- **Computed array probes through `#if`**: `compiles(TABLE[0])` can use the type of a computed array constant in a statically selected arm without running its element code.
+- **Closure capture diagnostics**: A rejected capture no longer triggers an undeclared-name error for its use in the closure body.
+- **Procedure checks in workspaces.** An interrupted body check does not increase `message.checked`. If the caller waits, the compiler still reports each body error once, including errors in `#c_vararg` procedures.
+- **Forward typed aggregate aliases**: `compiles` now recognizes projections through typed aggregate aliases declared after the probe. The probe does not run the initializer.
+- **Constant dependencies.** Long chains of arithmetic, field reads, array indexing and compile-time calls compile without overflowing the compiler stack. A field read preserves the order of effects in an independent literal. The compiler reports each declaration in a cycle once, including cycles through computed arrays and floating-point expressions. Reading an independent field from a running compile-time call does not require the address of the whole aggregate. An initializer call interrupted by an independent field read resumes without repeating its effects. Nested compile-time calls can read more than 64 globals or static variables. Compile-time loops can carry more than 64 values across a block, including SIMD values.
+- **Aliases in declaration conditions**: A top-level `#if` can probe an alias whose target is already in scope. This also works when the condition reads a constant that contains the probe.
+- **Renaming constants in compile-time expressions.** A rename updates resolved names in expressions, fields and array elements. A reference stays in the index even if the checker skips it when it resumes.
+- **Dependent array lengths**: When `len`, `min` or `max` needs a fixed array dimension from `#run`, changes to `#no_reset` globals are kept.
+- **Keep the selected arm of a `#if` expression.** A constant evaluates only the selected arm, even if a later `compiles` probe gives a different answer.
+- **Aliases with the same name.** Renaming `helper.Value` updates the initializer in `Value :: helper.Value`. Local uses of `Value` keep their name.
+- **Constant dependencies in `#run`**: A chain of direct calls can read forward constants without losing values or compile-time effects. If nested execution reaches its limit, the compiler reports the failing `#run`.
+- **Required operands in `compiles`**: A probe rejects operations with unavailable operands. It can recognize an in-scope procedure signature before the ordinary signature check.
+- **Nested constant probes.** Nested `compiles` and `is_constant` checks can share work while resolving the same constant. Each independent probe sees the current declarations and values.
+- **Cycles in type dimensions.** The compiler reports each declaration in the cycle once. Dependent lengths, lane counts, bit set bounds, field widths, alignments and parameter indices no longer produce extra errors.
+- **Exact type dimensions**: The compiler rejects dimensions and procedure parameter indices that only fit after truncation. It also checks bit set spans without wrapping.
+- **Constant fields and elements in `#run` bodies**: A compile-time procedure can read an independent field or array element before the whole constant is ready. A cyclic read or a failed initializer stops with its diagnostic.
+- **Bit set storage.** An explicit backing type must be an integer with enough bits for every position in the set. Constant and runtime operations now use the same domain.
+- **Nested reads of local constant arrays.** The compiler no longer repeats the same checks exponentially when a nested index depends on a procedure parameter.
+- **Typed projections in `#run`**: Compile-time code can read independent fields of any supported value size, with their declared types. Reads of other aggregates keep initializer order. A run that returns no value reports an error instead of failing during code generation.
+- **Native loop variables.** AMD64 builds preserve every loop-carried value when an edge needs more than 256 copies.
+- **Constant cycles through `#run`**: The compiler keeps `E7016` on each declaration when a nested `#run` reads a field that closes a cycle.
+- **WebAssembly vector rotations.** Loop-carried vectors keep their original inputs when several values change together.
+- **Compile-time execution errors**: Each failed `#run` reports its own error even after an unrelated failure. If a procedure body fails its check, callers keep the original diagnostic. The compiler no longer emits `E7066` at each call.
+- **Constant arithmetic with `f32` operands**: the compiler now rounds each operation and converts both operands before a comparison. An ordinary conditional keeps the precision of its common branch type. Untyped expressions still round once at conversion.
+- **Failed compile-time calls**: Retrying a constant keeps the original failure of each concrete `#run`. The retry does not execute the failed call again.
+- **Resuming compile-time calls in computed arrays**: Each element resumes its own `#run` when a dependency becomes ready. Effects already executed by that call do not run again.
+- **Independent fields in a constant literal**: A nested `#run` can read a global or call another procedure that needs the reader of a different field. The compiler resumes the initializer without repeating its effects.
+- **Procedure values in array lengths**: a `#run` that determines an array length can now store, pass and call a procedure before the compiler reaches its declaration.
+- **Local lambdas with bound arguments**: you can assign a lambda created with `#bake_arguments` to a callback and call it by its local name in the same scope.
+- **Selected procedure addresses**: Constant arrays, records and static globals keep the procedure selected by `#procedure_of_call`, including through imports and aliases. The image writer reuses completed `#run` results.
+- **Procedure constants in `#run`.** Reading a constant record or array now preserves the selected procedure or `nil` before the compiler checks the remaining declarations.
+- **Errors in constant initializers**: When `is_constant` reads an array element or a field, the compiler reports the initializer error once. It still reports errors in the operand and in independent calls. If a valid constant needs a later declaration, the probe can resume without selecting the wrong branch.
+- **Numeric conversions of aggregate data**: Formula reports E4020 at `T(value)` or `cast(T)value`, including conversions inside constant expressions. Previously, a program could read an address, a constant could silently take the wrong value, or compilation could stop with an internal error.
+- **Numeric constants from addresses.** Both conversion forms now give zero for `nil`, including in constant arrays. If a number requires a procedure or storage address, the checker reports the conversion. Runtime conversions remain available.
+- **Array index errors**: The compiler reports a failed index expression once, including when a workspace resumes the check after a missing declaration becomes available.
+- **Relative type names**: Diagnostics and `compiler.type_name` show the offset width and element type of relative pointers and slices. Closure names keep their `[..]` marker.
+- **Keep the address of constant data.** A constant `raw_data` pointer now refers to the same storage as its operand. Numeric conversions use the address at execution.
+- **Both conversion forms now reject invalid scalar conversions.** The compiler reports a non-boolean operand of `cast(bool)` and rejects aggregate or closure storage as a number or pointer. Strings still convert to `cstring`.
+- **Pointer constants keep their target.** Converting a procedure or a C string to a pointer now preserves its address across nested conversions.
+- **Floating-point constants**: Both conversion forms now accept boolean values, enumerations, type IDs, bit sets and bit fields in constants. A conversion gives the same number as a call with a parameter of that type.
+- **Bit set and bit field conversions**: A set with bit 63 set keeps its unsigned value when widened. A signed bit field now keeps its sign in a constant, in `#run` and at runtime.
+- **Numeric pointer arguments in `#run`.** Direct calls now preserve explicit pointer values outside the interpreter's reserved address ranges for numeric conversions.
+- **Numeric conversions of 128-bit bit sets and bit fields**: Floating-point conversions use both words. Integer conversions keep the low bits, including for named constants.
+- **Independent constant errors**: An error in one declaration no longer hides invalid conversions in other module constants.
+- **Constant byte slices**: A byte slice converted from a string keeps the original address, length and offset. This also applies to named slice types and fields.
+- **Local bindings with invalid dependencies**: The compiler reports the dependency error without reporting that the local name is undeclared. It still reports independent errors, including a forbidden procedure call with an invalid default argument.
+- **Strings from constant byte slices**: A string keeps the original data address through conversion, slicing and field access. Two separate slices with equal bytes keep separate addresses.
+- **Storage of `#run` views**: A returned slice or string keeps its backing storage and offset, including when its length is zero.
+- **Constant views reject reads of mutable arrays.** The compiler reports the variable at the original read. `raw_data` can still take the address of a fixed array element.
+- **A failed constant slice reports its error once.** Reading the slice through a field, an alias or another literal keeps the diagnostic on the original declaration.
+- **Constant view queries**: The compiler folds lengths, element reads, and string joins on immediate constant views. Array dimensions can use the length of a view returned by `#run`, including a projected field. Fixed lengths use the operand's type without evaluating its elements or index.
+- **Explicit conversions of nil**: Both conversion forms produce zero values in constants, including records, arrays, wide bit fields and closures. Local procedure constants can hold nil.
+- **Conditional `#run` constants**: A compile-time run keeps its type and value when a conditional expression selects it for a module constant.
+- **Read changes to retained text.** After a successful `#run` writes to `#no_reset` storage, constant string queries and aliases see the new bytes. Earlier scalar results and concatenations keep their values.
+- **Keep the selected value of a conditional constant.** A conversion in a selected branch returns its value instead of a type number. An array, slice or record keeps its contents when a branch names it through an alias.
+- **Untyped context for `#run`**: A conditional can combine a Boolean literal and a Boolean returned by `#run`. The run keeps its result type until the checker joins the branches.
+- **Isolate declarations after a generic probe.** A declaration selected by `#if` no longer inherits a temporary procedure's type or an unrelated constant value.
+- **Keep the values computed in a constant aggregate.** A later `#run` can change the bytes behind a view. Earlier byte reads, `cstring` lengths and comparisons keep their results. This also applies to bit field initializers and bit set members and range bounds.
+- **Inferred arithmetic types**: In a module constant, arithmetic preserves the numeric type of a `#run` result, including distinct types and 128-bit integers.
+- **Constant C string views**: Converting a C string returned by `#run` to a constant string keeps its address and its original length. Later writes change the bytes visible through the string.
+- **Bit set literal ranges at the limits of `int`**: The compiler accepts ranges that include the largest `int` and treats ranges that exclude the smallest `int` as empty.
+- **Relative pointers and slices.** Module aliases keep the offset width. Typed `nil` works in constants, conversions, branches and procedure results, including `#run`.
+- **Typed `nil` values.** Constants now use the same zero value as assignments and returns, including for records and 128-bit enumerations. Formula rejects `nil` for unions declared with `#no_nil`. Comparisons with `nil` evaluate the other operand once in either order. Empty `#soa` slices now compare equal to `nil`.
+- **Literals and conversions of `any`**: Constant literals preserve the fields and addresses they specify. Both explicit conversion forms work in executable code and in `#run` under the existing lifetime rules.
+- **Array keys and computed elements.** If `#run` changes a view, earlier array keys and element values keep the bytes they read. Each computed element reads the current bytes when it starts. Range keys can cross a machine word boundary. If several initializers write the same index, constant reads use the last value.
+- **Relative values from calls**: Calls and assignments now preserve relative pointer and slice targets when they unpack multiple results. An explicit conversion to a named relative slice now compiles as an argument.
+- **Wide array indices.** Array reads keep both words of a wide index and use the full minimum of an enumerated array.
+- **Named nil constants**: A module constant that holds `nil` takes its layout from each use. A use such as `len(EMPTY)` reports a type error during checking.
+- **Array literal keys respect scope.** A variable used as a bare key now gives an error even when an outer constant or an enumeration member has the same name.
+- **Empty relative slices keep their address.** After a conversion or copy, `raw_data` returns the original address even when the slice has length zero.
+- **A failed constant reports its own error.** Reading a field or an array element through `#run` no longer adds a second error for a dependency cycle.
+- **Typed results of `#run` in indices**: Indexing, literal keys and slice bounds inside procedures now accept the same types as their module-scope equivalents.
+- **Top-level conditions**: A chain of dependent `#if` declarations can resolve in reverse source order without consuming the `#insert` recursion budget.
+- **Top-level condition errors**: Each rejected `#if` reports its error once. If its compile-time code reports an error, the compiler keeps that diagnostic without adding a condition error.
+- **Threaded switches and pattern bindings**: Threaded switches follow the normal statement nesting limit. Patterns can bind more than 16 names.
+- **Custom calling convention identity**: Programs keep distinct calling conventions separate in procedure types even when they use more than 256 conventions.
+- **Nested compile-time loops**: Reflection loops can nest past 16 levels within the general statement nesting limit.
+- **Wide zip loops**: Named and implicit zip loops accept more than eight inputs. Use decimal selectors such as `it.10` to access later inputs.
+- **Bindings in pattern alternatives**: The compiler rejects alternatives that omit, add, or repeat a name. Each alternative must bind the same names with the same types and reference modes.
+- **Local copies of nested constant fields.** Local constants and variables can read fields of a `#run` result inside nested literals. Local names no longer hide the initializer's bindings. Strings, `cstring` values and byte slices keep their original addresses, even at length zero.
+- **Constant indices and slice bounds**: Constant projections reject booleans and untyped `nil` as positions. A constant projection with a mutable index reports the variable read.
+- **Constant pointer comparisons.** Module and local constants now compare addresses directly or through names. Equality uses the storage target and byte offset. A comparison that needs a runtime address reports an error at the initializer.
+- **Bounds checks for constant view reads**: Constant string and slice reads report an out-of-range index at the read, even when nothing uses the result.
+- **Complete target-specific API documentation.** `formula docs` now describes `base:compiler.HAS_SIMD`, C character types and Linux and POSIX layouts on arm64. It includes the Direct3D 12 example on Windows. On Modus and WebAssembly, it explains system trust stores and file locks and shows how to handle allocation failure.
+- **Local constant initializers**: A local constant reports the variable it reads or the procedure it calls without `#run`, even if nothing uses the constant.
+- **Addresses of constant slice and string elements.** Local and module constants can take an element address with `&view[i]`. The pointer keeps the original storage and byte offset. An index at or beyond the view length reports E7083.
+- **Constant initializer diagnostics**: A module constant reports the specific variable read or procedure call that prevents a conditional or address comparison from folding.
+- **Pointer comparisons in arrays.** Array literals and computed arrays now compare procedure targets and storage addresses consistently. Each computed element uses its own bindings and evaluates the left operand before the right operand.
+- **Constant address probes**: `is_constant` recognizes known element addresses and comparisons of known pointers or procedure targets without executing the operand.
+- **Byte views in native constants**: Named untyped strings now work as byte slices in aggregate constants and static initializers. Views of a loaded file keep its shared storage, including in images without a startup procedure.
+- **Global variables initialized from file loads**: An unannotated global initialized from a default `#load` constant now takes type `[]u8`, including through aliases and module qualifiers.
+- **Foreign library aliases in active branches.** A top-level `#if` can select a library alias or path constant before or after its `#foreign` block. Compile-time checks of Windows imports use the selected library. Errors name the missing alias or invalid path constant.
+- **Long Windows paths.** File operations and directory walks now support paths beyond the legacy Windows limit without a registry change.
+- **Reject numeric pointers into reserved `#run` data.** The compiler now rejects these arguments on Windows even before the run allocates data.
+- **Constant conditions compare the correct enum members.** When two enums share a member name, the result type no longer changes the comparison. For example, a build can select the Windows workspace system with `target.OS == .Windows`.
+- **Top-level declarations keep their scope across branches.** A declaration can use a name supplied later by an active `#if` or `#insert`. An `else` block keeps the declarations after its first nested condition.
+- **Report deeply nested declaration blocks.** The compiler reports E3311 when declaration blocks exceed 256 levels, including `else #if` chains. It also rejects older snapshots that exceed this limit before checking them.
+- **Check amd64 scopes in nested branches.** An `#if` at the start of an `else` block no longer hides the scope of later declarations or `#insert` directives. Long conditions and expressions before x86 calls no longer crash the checker.
+- **Record defaults can use constants declared later.** Typed and inferred fields now wait for active `#if` and `#insert` declarations. If the name stays unresolved, the compiler reports the missing name once.
+- **Use constants supplied by later declarations in types.** Enum members, generic record value arguments, bit field widths and bit set bounds now wait for constants from `#if`, `#insert` or workspace additions. Completed `#run` expressions keep their results.
+- **Report late context declarations.** The compiler reports E5112 when a directive or later workspace round adds a field or default. An unknown field type now stops checking before it causes errors in unrelated code.
+- **Wait for the complete context layout.** Conditions now use the final size of `Context`, including through aliases, constants and enclosing records. A field whose layout needs a context member reports a circular dependency.
+- **Long Windows source paths.** The compiler can read, write and list files in deeply nested folders. `formula migrate --apply` can now update those files.
+- **Check the boolean result of directive conditions.** `#if` and `#assert` check that each predicate returns one boolean before running it. A pending declaration no longer lets `#if` read a mutable variable. The compiler reports missing names at their use and keeps other operand errors. Resuming a procedure keeps completed conditions.
+- **Evaluate untyped conditional results at compile time.** `#run`, `#if` and `#assert` now accept valid conditional expressions that call a procedure. Untyped integer results retain all 128 bits.
+- **Keep strings returned by `#run` valid.** Later compile-time calls and assertions no longer overwrite the bytes of a string constant. Views keep their original offset, even when empty. If the compiler cannot store a string, it reports E5004 once and leaves the result unpublished.
+- **Declaration conditions see the complete `Context`.** A top-level `#if compiles(...)` now waits for the layout before checking its size or fields.
+- **Constant conditions**: The compiler checks both operands of `&&` and `||` for boolean types even when the left operand decides the result.
+- **Reflection in module constants**: You can alias `type_info` and `field_note` and call the aliases in `#run`. A call without `#run` now reports the missing directive.
+- **Explicit conversions in constants**: Directives, comparisons and array lengths reject invalid conversions, including conversions from integers to booleans.
+- **Check the type of each condition.** The compiler rejects untyped `nil` even in a skipped logical operand. For `!!nil`, it reports the invalid operand once without a second error about the destination type. A `bool` parameter or variable still accepts `nil` as `false`. A three-part `for` now reports the inferred type of an array used as its condition.
+- **Switch guards require one boolean value.** The compiler now reports E4017 for non-boolean guards in switch statements and expressions, including integer results from `#run`.
+- **Windows API reference**: `std:sys/windows` lists `GetFullPathNameW` once, with its original parameter names and the documented return value when the buffer is too small.
+- **Syntax highlighting for shell examples.** The site colors shell commands and Formula excerpts. Copying an example preserves its text.
+- **Search in the compact menu**: The search field and results stay within the menu, and all navigation links remain accessible by vertical scrolling.
+- **Guide search**: Search the site for a Guide heading and open the section directly from the results.
+- **Site search stays responsive**: Search shows results for the latest query. Results no longer reopen after you clear the search, press Escape, or click outside.
+- **Reproducible release archives.** On each platform, identical inputs give identical archive bytes. `formulatool package` refuses incomplete releases and preserves other files in the output folder, including the other archive variant.
+- **ZIP file permissions.** Unix extractors can read files and enter directories from archives that `std:archive/zip` creates on any platform.
+- **Keep the selected module visible in Overview.** When you resize the window, a visible selection stays in view. If you scrolled away from it, the editor keeps your place.
+- **Follow the selected declaration in Symbols.** A filtered list now tracks the declaration you open, even when two modules use the same name. If the filter hides it, the list clears the previous highlight.
+- **Open Build search results in a short window.** At 360 × 190, the first result and its context now fit below the filters. You can open it with Enter or a click.
+- **Keep existing backups during upgrades.** `formula upgrade` uses private folders for the new and previous files. It refuses overlapping upgrades and incomplete archives. On Windows, running the compiler leaves existing `.old` files intact.
+- **Long editor fields**: Opening and pasting long ASCII names in monospaced fields takes less work.
+- **Linked drivers follow the compiler's build mode.** Release compilers now build graphical drivers and analyzer packs in release mode, including LPF providers. The program keeps its requested build mode.
+- **Reproducible self-hosted compilers.** `formulatool` now builds identical debug and release compilers for the same repository with relative or absolute `--root` paths.
+- **Save draft after a conflict**: Source disables Save draft and ignores Ctrl+S when the database changes elsewhere. Local edits remain available, and you can retry a temporary save failure.
+- **Isolate release builds.** Diagnostic settings and analysis packs in the output directory or its parents no longer change the packaged compiler database or the archive checks.
+- **Keep diagnostic settings with the project.** FMDB and FMPK builds use each file's saved settings. Select packs with `--analyzer`. To replace an older capture, export its source with the original compiler and capture it again. Keep the original file for its history.
+- **Build Formula from the bootstrap sources.** The seed compiler can read the ASCII case conversions that the lexer now imports.
+- **Incomplete EditorConfig settings**: Formula reports `E3223` if it cannot read the diagnostic settings or finish matching a pattern. It refuses to reuse a cached build or an editor action with unknown settings. `fmt -w` leaves the affected file unchanged.
+- **Explicit system defaults in graph builds**: FMDB and FMPK now accept `--os-minimum 4.18` on Linux and `--os-minimum 10.0.17763` on Windows for captures that use those defaults. A different minimum still stops the build.
+- **Linux import guidance**: the E7060 reference now distinguishes the glibc 2.28 export list from the search path for other libraries. The guide explains how to select a loader and use POSIX threads.
+- **Wayland window resizing.** The editor and build reports now fit the size set by the compositor. Resizing keeps the status bar and controls in view at fractional scales.
+- **Idle CPU use in Source and Build**: both views stop redrawing when nothing changes. Map transitions, draft saves and build results still update without further input.
+- **Map labels during zoom**: when two labels share the same space, the first fades out before the second appears. Reversing the zoom keeps the same transition.
+- **Keep debugger locations within each procedure.** Debuggers no longer show an unrelated Formula line in startup code or alignment gaps. Generic instances share one file entry. Generated procedures retain their statement locations without a false declaration.
+- **Formula can rebuild itself inside Modus.** The checker can reserve tables larger than one Modus memory object and commit their pages as they fill.
+- **Repeated compiler commands release their tables.** A process can run `build`, `check`, `code`, `run` and `measure` again after a success or a failure without retaining each command's address space.
+- **Relative pointer arguments on amd64**: Calls preserve the full address of scalar relative pointers passed on the stack or in registers.
+- **Windows test executable identity**: `formula build --test` preserves the program title, publisher and other resources. Identity flags still override their fields.
+- **AMD64 aggregate results**: The compiler accepts calls that return an aggregate in registers even when the calling convention leaves no free general-purpose register.
+- **Verified IR rewrites**: IR and assembly patterns use the program checked in the mode they name. `formula test --write-ir` preserves line endings and waits for the patterns and selected test modes to pass on the replacement text. A `#load` of the source prevents publication.
+- **Procedures without standalone SSA**: `formula ir` lists expansions with a reason. IR patterns on assembly procedures and expansions report that reason instead of an internal error.
+- **Implicit build output names**: `formula build` resolves relative roots such as `..` and `../src` from the working directory before deriving the output name.
+- **File size limits on Linux**: If the file size limit prevents an IR dump, the compiler reports E7039, removes the incomplete file and keeps the previous dump.
+- **Drive-relative test paths on Windows**: `formula test D:` and `formula test D:.` now search the current directory of drive D. With `--write-ir`, they update sources in that directory.
+- **Repeated native images**: Building several images from one checked program no longer accumulates constant objects or type IDs in that program. The compiler reports a storage refusal without publishing a partial image.
+- **Root-only IR filters**: Selecting a procedure by name with `formula ir --root-only` preserves the IR and costs from the full root listing.
+- **AMD64 calls.** Indirect calls preserve their target when a result uses the same register. Calls honor stack alignment and space reserved by the calling convention. Large argument blocks now grow the stack page by page on Windows and Modus.
+- **Inline assembly diagnostics.** `formula check` now identifies invalid `#asm` bindings, registers, instructions, prefixes and calling conventions. If the operands need more registers than the target provides, E6326 names the procedure.
+- **Windows debugger symbols.** LLDB can resolve procedure names and source lines from a PDB linked from Formula objects. If CodeView cannot represent a line or record, the compiler reports E7098.
+- **Compile-time execution errors.** If the interpreter runs out of space for a `#run` or `#modify` call, it reports E7057. An allocation failure in the program still returns `.Out_Of_Memory` to the program.
+- **IR file replacement.** `build --emit ir` and `test --write-ir` finish the new file before replacing the old one. They reject linked or locked destinations and preserve the original file if they cannot retain its permissions.
+- **Compiler memory errors.** If the compiler cannot reserve space for a procedure's IR, it reports E7057 and stops. A failed optimization or register allocation can no longer leave an incomplete procedure in the output.
+- **Dependencies between notes.** A note can read a later member's notes. Reading a name or index alone no longer triggers a cycle. If a note depends on its own list, the compiler reports E6077.
+- **Context in Modus modules.** Exports can install a local context and use the module's default failure handler for implicit checks. They restore the caller's context register on return.
+- **Modus exports.** A module can pass up to twelve integer or pointer arguments to an export. E7099 identifies signatures that the module cannot represent and exports that require an incoming Formula context.
+- **Native image limits.** The compiler rejects code, data and jump tables that exceed the image layout (E7094). It reports an out-of-range branch or reference with E7095 before writing the image.
+- **Repeatable release builds.** A full inlining cache or a retry on the main thread no longer changes which calls the compiler inlines. A failed worker reports the affected procedure without publishing partial code or constants.
+- **Shared bit masks.** In release builds, combining consecutive masks preserves the intermediate value for other expressions that still read it.
+- **Large source files.** The compiler reports E3008 when a file exceeds 4,294,967,295 bytes. It reports E3224 when a token's line or byte column exceeds 2,147,483,647.
+- **Stack frame limits.** If local storage or a block of call arguments exceeds the range of its stack offsets, the compiler reports E7097. Large frames can no longer wrap around and overlap other values.
+- **Type descriptors in compiled programs.** Types used inside constant aggregates keep their descriptors. Checking for a note with `field.has_note(T)` no longer keeps the note's value in the executable.
+- **Compile-time notes.** The compiler checks notes on concrete declarations, members, parameters and results even if the program never reads them. Notes now use the local names and generic arguments in scope at their declaration.
+- **Large WebAssembly functions.** Long chains of branches and deeply nested control flow no longer exhaust the compiler stack. Functions can reuse locals of the same type. If the function still needs more than 50,000 parameters and locals in total, the compiler reports E7007.
+- **WebAssembly shifts.** A 64-bit shift count now keeps all its bits when the shifted value is 32 bits wide. Large counts give the same result as native code and `#run`.
+- **Windows volume paths.** `path.parent` and `path.normalize` stop at a drive, device volume or UNC share root by default. `os.absolute_path` resolves a drive-relative name such as `D:file.fm` from that drive's working directory.
+- **Inlining decisions in debug pass reports**: The release optimization replay applies the shared procedure limits to the bodies checked by the debug build.
+- **Deep aggregate copies**: The compiler takes linear time to lower copies of small aggregates with deeply nested records. These copies no longer exhaust the compiler stack.
+- **AMD64 stack block home space**: Custom conventions without argument registers reserve their declared shadow space before stack arguments, even for calls with no arguments.
+- **Keep compiler inputs stable during IR rewrites**: `formula test --write-ir` verifies the whole batch before replacing files. It keeps a file that another test read and still writes independent replacements.
+- **Source position constants**: The compiler now builds constants that read fields of `#location` and `#caller_location`, including converted values and aliases across modules.
+- **AMD64 context across custom calls**: Calls that use or clobber `r15` preserve the caller's context. A contextless convention can use `r15` for an argument, a result or a result address.
+- **Explicit calling convention registers**: The compiler rejects duplicate registers within one argument or result list. On AMD64, it rejects operands that use `r15` when the convention uses that register for the implicit context.
+- **Procedure names in source positions**: Constants and compile-time checks now read the enclosing procedure name from `#procedure` and from source positions without a named target.
+- **Custom calling convention signatures**: The compiler rejects AMD64 signatures whose convention cannot carry a result or pass a floating-point or variadic argument.
+- **Source positions in initializers**: Module and context initializers now report an empty procedure name. Static local initializers keep their enclosing procedure at startup, in `#run`, and in images without startup.
+- **AMD64 aggregate arguments and results**: The compiler can classify deeply nested aggregates and avoids repeated traversal of overlapping fields.
+- **IR rewrites with compile-time workspaces**: `formula test --write-ir` can update a file when its workspaces read independent inputs. Reads of the original file still prevent its replacement, even after a workspace resets.
+- **Empty naked procedure addresses**: Native executable and object builds now accept references to an emitted empty `#abi(abi.Naked)` procedure.
+- **Runtime type descriptors**: Native programs can inspect result tuples, including their field and note types, and look up descriptors for `Code` and `Scope`.
+- **Defaults of type `any`**: A typed empty literal in a record field keeps its type and value. Context defaults convert concrete values to `any` when the program starts.
+- **Calling conventions of expansions and closures**: A specialized expansion checks its declared convention. A closure checks shared slots after its environment argument and reports each invalid parameter or result once.
+- **Early reads of `any` initializers**: A `#run` in a constant declaration or file assertion can read context defaults and global initializers of type `any` before the normal declaration checks.
+- **Global borrows in `any` initializers**: Native images without startup code preserve the address and type of a borrowed global, field, or array element in global initializers and context defaults.
+- **WebAssembly type information**: `type_info` can read runtime descriptors from module startup onward. Native and WebAssembly builds follow each reachable type once when building the descriptor table.
+- **Type descriptors in `#run`**: A direct call to `type_info` with a valid constant type now returns the descriptor. Descriptors saved before their notes are read expose the completed notes to constant expressions, later runs and native code.
+- **EditorConfig reads during IR rewrites**: `formula test --write-ir` keeps a selected source unchanged when the compiler or test harness reads it through an EditorConfig alias, in every cache mode. Independent files can still be rewritten.
+- **Empty procedure symbols in objects**: ELF and COFF objects retain symbols for emitted empty procedures, so other objects can link to them. Empty procedures keep their own names when they share the entry address. DWARF units without subprograms no longer declare an empty child list.
+- **Source positions in parameter defaults**: `#procedure` and `#location()` refer to the signature that declares the default. `#caller_location` refers to the call that omits the argument, including in compile-time calls.
+- **Source places in string joins**: String concatenation accepts `#procedure` and the text fields of source places in procedure bodies, parameter defaults and `#run`.
+- **Early compile-time calls in constant fields**: `#run` can read an independent field of a constant whose initializer is still in progress.
+- **External procedures declared with `---`**: A declaration outside a foreign block now imports its symbol. An executable needs a provider even when it only takes the procedure's address.
+- **Result positions in compile-time reflection**: A named procedure result keeps its source location in `type_info` when the compiler checks the signature in parallel.
+- **Source places in string bounds and conditions**: String joins use the correct procedure name when a bound or condition reads its length or a byte. This also applies to omitted arguments and `#run`.
+- **Type IDs from intrinsics**: `type_info` can find descriptors for the types returned by `type_elem_type` and `type_proc_parameter_type` at runtime.
+- **Dependency manifest reads during IR rewrites**: `formula test --write-ir` keeps a selected source unchanged when a dependency's `collections.lex` is a hard link to it. This applies even when the compiler rejects the manifest.
+- **WebAssembly descriptor errors**: The compiler reports a diagnostic when it cannot build or write the runtime type descriptor table.
+- **Calling conventions in layout probes**: A `compiles` probe checks recursive signatures before it returns. A later use reports its own error once.
+- **Calling conventions in closure adapters**: An explicit conversion to a closure passes arguments and results using the source procedure's checked convention. The conversion no longer hides an invalid plain signature declared later.
+- **Type identities in `any`**: When `#run` reads an initializer that boxes a type name or type query, the box keeps the `typeid` payload and its identity.
+- **Diagnostics for rejected local type aliases**: The compiler reports the error at the declaration and no longer reports the alias as undeclared at each use.
+- **Calling conventions in borrowed layouts**: A probe leaves the enclosing instance’s signature for its own validation. Valid callbacks remain callable, and invalid callbacks report the error at the field.
+- **Local type alias shadowing**: Expressions, conversions, layout queries and compile-time evaluation use the nearest visible declaration when a type alias and a value share a name.
+- **Tests of `#no_nil` unions**: Assertions and type switches select the only variant even when the union stores no tag. Patterns test and bind the payload of the first variant.
+- **Union patterns**: A `#no_nil` switch covers its first variant and rejects `nil`, including in nested patterns. Missing-case diagnostics name the variant and the field used in the split. A nullable union still allows a catchall for `nil` after all variants have cases.
+- **Isolated jump targets**: Deferred statements, expansions, `#run` operands and static local initializers get their own jump targets. Their labels cannot replace the enclosing code's labels.
+- **Switch case jump targets**: The checker rejects fallthrough outside a switch statement case or into a case with bindings, including jumps inside nested blocks. Type queries check jump targets in `#run` operands without executing them.
+- **Switch coverage**: A switch accounts for `nil` and unnamed enumeration values when checking where a closure can escape. An unguarded catchall handles these values. A guarded case does not prove that the switch handles a value.
+- **Closure captures on failure paths**: The compiler tracks closure captures separately on the success and failure paths of fallible expressions. It rejects local captures that escape through a loop jump, `or_return`, or a bare return of named results.
+- **Returns from specialized procedures**: The compiler rejects a checked generic instance if a path reaches its closing brace without returning a result. A `compiles` probe of such a call gives false.
+- **Return paths**: The compiler checks whether procedures and `or` blocks can reach their closing brace. It follows jumps from expressions, inserted statements, and switch cases.
+- **Unevaluated type queries**: `typeid_of`, `size_of`, `align_of` and `offset_of` check their value operands without executing them, including in module constants.
+- **Closure captures at switch exits**: The compiler checks the captures present at each switch jump. A fallthrough carries captures to the next case, and a break carries them to the exit of its target.
+- **Deferred procedure body checks**: A procedure or generic instance waits for its declarations before the compiler publishes its checked body. The retry checks its returns and reports any definitive errors once.
+- **Constant projection scope**: A projection uses the reader's bindings for its indices and the declaration's bindings for the named initializer, even in the same file.
+- **Qualified record layout queries**: `size_of(box.V)` uses the type argument of the record instance selected by `box`. A missing member gives a checker error.
+- **Builtin aliases in declaration waves**: Aliases now use declarations supplied by pending conditions and insertions. If a generator uses a builtin alias and then shadows its target, the compiler reports the cycle at the alias initializer.
+- **A switch accepts only one default.** The compiler reports E5223 at each extra `case:` in a switch statement or expression.
+- **Runtime call arguments**: A named runtime argument retains its control transfers when it precedes a compile-time argument. A multi-result expression passed to a tuple parameter leaves later defaults in effect.
+- **Return paths in patterns and searches**: The compiler follows transfers from pattern bounds and from the first evaluation of a nonempty computed array or search. An unguarded catchall ends case selection before the default.
+- **Captures in fallible values**: The compiler preserves closure captures in both values of `or_else`. Explicit and named returns reject captures stored in record fields, including fields written through a known pointer.
+- **Deferred closure assignments.** A deferred assignment reads the callbacks present at scope exit, after the return expression has saved its result. The compiler tracks captures through switches, fallible calls and value blocks.
+- **Non-returning procedure bodies**: The compiler rejects a reachable return or closing brace in a body declared `-> !`. This check also applies to specialized procedures and expansions.
+- **Aliases of type queries**: Module constants can call aliases of `typeid_of`, `size_of`, `align_of` and `offset_of` without evaluating the query operands.
+- **Return checks follow known conditions**: A constant boolean, a guard or a `switch` with agreeing arms can prove a return. A known success status skips the failure action.
+- **Shared parameter defaults**: The compiler checks normal completion once per omitted parameter in each walk. Nested calls that reuse defaults no longer repeat the same completion check exponentially.
+- **Unreachable switch defaults**: When the other cases cover the subject, the compiler excludes the default from the return check unless a case falls through to it. A default that no case enters no longer contributes closure bindings at the end of its body.
+- **Callable conversions preserve non-returning promises.** A conversion cannot add a `-> !` promise that the source type does not provide, including in callback parameters and results. A cast to a plain procedure cannot discard a closure’s environment.
+- **Closures in switch results**: The compiler tracks captures in fields and through pointers from arms that yield a value. Returning a safe field no longer depends on captures in other fields.
+- **Short-circuit operators preserve callback bindings.** When the right operand can be skipped, the compiler checks both paths for a returned callback that captures a local variable.
+- **Exit checks for constant records**: Boolean and enum status fields of checked constant records can prove that a procedure returns, including inside a `#for` iteration.
+- **Closure captures across loop iterations.** The checker reports an escaping closure at the return that reads it, including after a jump or a copy of a record field. A checked integer conversion in a range bound preserves its width and sign when the checker decides which returns are reachable.
+- **Closures in switch cases**: The compiler follows writes in tests and guards when it checks a returned closure. An unreachable default no longer causes a false error, and `fallthrough` keeps the values from the jump.
+- **128-bit error enums**: Failure handlers and `defer #on_error` test both words of a status. Error propagation preserves both words in native code and in `#run`.
+- **Unused pattern bindings (E5210)**: The checker counts uses of the same binding in the guard and body, including in generated code, type annotations, probes and captures. A use of a shadowing declaration does not count.
+- **Names in record patterns**: `Point{y}` binds the value of field `y` even when an outer declaration has that name. In a type switch with patterns, the default binds the whole union.
+- **Guards on switch conditions**: The compiler reports E5224 for `switch { case condition if guard: ... }`, which ignored the guard. Combine the two conditions with `&&`.
+- **Deferred switch reads**: A switch test or guard can clear a local capture before a deferred read. The compiler keeps captures on paths that skip the write.
+- **Closure captures follow switch bindings.** A pattern binding or type switch keeps the captures of the field or variant it selects. A write through a reference binding updates the original value, even when the guard is false. A switch in a defer reads those captures when the defer runs.
+- **Dead writes in switches**: The compiler warns about the first dead write of a local in the source, even when it checks a later case test first.
+- **Conditions in deferred cleanups**: An `if` with a known outcome can clear a local capture before the scope exits. An unknown condition keeps the captures of both paths.
+- **Closure values after a loop**: The compiler accepts a returned callback when a loop must run and every break replaces its local capture. It also checks replacements made by deferred assignments.
+- **Returning closures through record pointers.** The compiler now rejects a return through `pointer.field` when the field can hold a closure that captures local variables.
+- **Builtin aliases in generated conditions**: If a generated `#if` reads a builtin through an alias and then shadows it, the compiler reports E7016 at the alias. This also applies when the condition waits for another declaration.
+- **Type queries respect `using` fields.** Direct queries and their aliases now use the field type and fixed array length when a field hides a module declaration.
+- **Assign multiple atomic values in order.** Each assignment to an `Atomic(T)` in a list now uses the same sequentially consistent store as a single assignment. A returned value can initialize an atomic binding, argument or array element.
+- **Check shared callback signatures once per type pair.** Assignments between deeply nested procedure types no longer repeat the same check for each path to a shared callback.
+- **Type switch diagnostics.** A missing case now points to `switch`. An invalid subject points to the expression after `in` and shows its type.
+- **Type switch subjects.** A type switch now accepts the same unions and pointers through `distinct` with or without a guard. A record pattern requires a union when the header binds a variant.
+- **Arguments in indirect closure calls.** A closure call uses the parameter names and defaults of its declared signature. It accepts variadic arguments like a call through a plain procedure value.
+- **Closure captures in fixed arrays**: Returning a closure that captures local variables now reports an error through array fills, keyed literals, conversions and decompositions. Replacing an element or selecting a sibling field only affects captures at that position.
+- **Local closure constants**: The compiler rejects runtime captures in a constant initializer and accepts local closure constants with an empty capture list.
+- **Expansion argument order and captures**: `#expand` evaluates explicit runtime arguments in written order, then omitted defaults in parameter order. A direct return of an argument preserves its closure captures, and checking `Code` does not change the caller's runtime capture state.
+- **Closure capture tracking for fixed array selections.** The compiler follows captures through checked index blocks and through possible elements at a runtime index, including accesses through local pointers.
+- **Closure capture checks in assignments**: The compiler follows assignment order when the source redirects a pointer or a later target reads an earlier write. The same check applies when a deferred assignment runs, including tuple and comma-ok assignments.
+- **Variadic arguments in generic calls**: A compile-time parameter after a variadic parameter no longer drops positional elements or their side effects.
+- **Parameter types inside `#run`.** Groups, generic calls and expansions give shorthand literals their parameter type, including in conditional arms and value blocks. An untyped rotation uses the selected parameter's width.
+- **Report storage exhaustion in array capture transfers.** The checker discards incomplete loop results and can retry a refused worker check. Exact loop transfers use a bounded cycle witness instead of keeping every generation.
+- **Tuple expansion before a variadic parameter**: The compiler reports a call error if an implicit tuple expansion reaches a variadic parameter.
+- **Captures in named results.** The compiler follows captures through identity procedures, scalar result initializers and `#as` projections. A write to a shared result name updates the last matching result.
+- **Captures in tuple arguments**: When a tuple supplies several call arguments, the compiler checks the captures of the selected result. Later arguments cannot change that result.
+- **Closure captures through array views**: The compiler detects escaping captures when code indexes, iterates, or writes through nested views and views with several possible origins.
+- **Array captures across loop iterations.** The compiler follows captures from an earlier iteration through array reads, copies, known aliases and deferred assignments. A definite overwrite clears only the selected positions.
+- **Warnings in inferred call arguments**: A local read by a nested call is no longer reported as unused. Dead-write warnings follow argument evaluation order.
+- **Spread argument positions**: The compiler reports a misplaced `..` at the marker. In a procedure group, the marker excludes overloads that cannot take a variadic slice at that position.
+- **Saturating integer operators.** A typed operand on either side supplies the bounds for `+|`, `-|` and `*|`, including in nested expressions and comparisons. Two untyped operands use the expected integer type, or must fit in `int` without that context.
+- **Closure captures in loop elements.** The compiler detects when returning a local capture read from an array loop or from a view with known bounds.
+- **Captured callbacks in views and cleanup loops.** The compiler checks all possible elements of array views with runtime bounds and reads loop elements when cleanup runs.
+- **Saturation on 128-bit integers.** Saturation preserves all 128 bits in constants, compiled code and `#run`. The checked operators `+?`, `-?` and `*?` reject a 128-bit operand on either side.
+- **Borrowed callbacks in padded arrays**: After a copy from an array of padded records, an unknown index can select a borrowed callback without inheriting a sibling's local capture.
+- **Specialization keys from `#run`**: Rejected overloads no longer cause false ambiguity when an argument or constraint rules them out without evaluating the key. Procedure groups also accept contextual enum literals such as `#run .Red` for constant parameters.
+- **Compile-time operands of free operators**: An operand can use a `#run` in a selected `#if` arm. The operator uses the operand's type to select a signature and evaluates the written operands in order.
+- **Saturating operands in compile probes.** `compiles` returns false for out-of-range operands in direct and generated expressions. Saturating expressions in `#expand` use the constants from the expansion's scope.
+- **128-bit integer expressions**: Long chains of unary and binary operators compile without overflowing the compiler stack. An operation keeps its signed or unsigned behavior when its result is converted.
+- **Inferred literals in operator calls.** An indexed write such as `table[2] = {number}` takes the literal's type from the selected setter without crashing the compiler.
+- **Nested compile-time calls**: A `#run` in a generic call executes once even after a local constant declaration. A discarded `#if` branch no longer triggers specialization.
+- **Constant shift counts.** A shift of an `i128` or `u128` value uses the full count. A shift count of `2^64` (`u128(1) << 64`) shifts out every bit.
+- **Contextual runs in procedure groups.** An overload that fails an independent constraint no longer forces an explicit type on a `#run` argument. This also applies to named arguments and `#expand`.
+- **Avoid repeated checks of nested probes.** Passing `compiles` or `is_constant` to overloaded procedures no longer doubles the work at each level.
+- **Run `#modify` once per call in arithmetic operands.** A value block can take its result type from a free operator or the other operand without repeating the call.
+- **Mixed arithmetic keeps the fraction in either operand order.** The compiler rejects implicit conversions between typed integers and floats in arithmetic, including inside `#run`.
+- **Comparisons with `#run`.** Either operand can supply the numeric context or the record type of a shorthand literal. A floating-point comparison preserves the fraction of a division in assertions, constants and procedure bodies.
+- **Nested `#run` expressions.** The compiler no longer exhausts the stack when checking nested `#run` operands within the expression depth limit.
+- **Closure checks follow slice fields and array elements.** The compiler now rejects returns of local captures read or written through a copied slice header.
+- **Closure checks follow reassigned slices across loop iterations.** The checker now rejects returns that let a local capture escape through a later slice access. A loop keeps its original input when its body reassigns the slice.
+- **Procedure groups use variadic arguments to resolve a `#run` value parameter.** An incompatible element or slice no longer causes a false ambiguity between parameter types.
+- **Local variables in intrinsic arguments**: Calls in a block passed to an intrinsic now read the correct locals during generic argument inference. This also fixes invalid calls through local procedure aliases.
+- **Block arguments**: Procedure groups and generic calls now infer the type of `.Red` or `.{...}` at the end of a block after a call.
+- **Check the range of the complete expression.** Arithmetic now treats untyped numbers under `#run` and `#if` like ordinary constants on either side. A free operator can take a wider parameter than its result.
+- **Closure capture checks in slice loops**: The compiler recognizes exact slice lengths in `for` and zip loops. It also checks the final subview of a loop without adding positions from later iterations.
+- **Constant probes and `#run`**: `is_constant` returns false for a new `#run` with an untyped integer operand.
+- **Block operands keep their local bindings**: Comparisons, shifts, index operators and updates preserve block values without repeating compile-time effects or reporting false unused writes and variables.
+- **Effects in comparison operands.** Rechecking a value block with local constants no longer repeats its compile-time effects.
+- **Closure capture checks in integer ranges**: The compiler uses the first index in traversal order for `#reverse` ranges. It no longer relies on that value when code writes to the index or takes its address.
+- **Closure checking on storage refusal**: The compiler preserves capture bindings and deferred switch data when it cannot store a complete update.
+- **Integer range errors.** The compiler reports an out-of-range value argument once. If conversion of the left operand fails after operator selection, the compiler no longer reports a second type mismatch.
+- **Bootstrap compiler.** The seed accepts larger generated inputs, named and variadic arguments, generic bindings and Windows imports from `advapi32`. Labelled jumps, `fallthrough` and early exits now run the appropriate deferred statements.
+- **Omitted arguments.** Calls evaluate explicit arguments in source order, then defaults in parameter order. An early exit runs pending cleanups and skips later defaults and the procedure body.
+- **Named results on failure.** When `or_return` propagates a failure, named results keep their initial values and any later writes through aliases. Grouped initializers apply to each named result, even after an unnamed result.
+- **Tuple declarations and conversions.** In `a, b: T = pair()`, each result must fit `T`, including discarded results. Fills and conversions to `any`, unions and callbacks read each result at its own width.
+- **Captures in the first local variable.** Returning a borrowed callback after a loop no longer reports a false escape for the first parameter or named result. A closure created in the loop still cannot return a reference to a local variable.
+- **Captures in tuple bindings and union payloads.** The compiler follows each tuple result and each field of an asserted union variant separately. The success flag of an assertion carries no captures.
+- **Captures in generic calls.** When a generic call returns a parameter, it keeps the captures present when the caller supplied that argument. Later arguments, deferred writes and failed probes cannot change the saved closure.
+- **Union assertions and type switches.** Assertions, patterns and type switches test the pointer of a nullable union that has no stored tag. A type switch evaluates its subject once.
+- **Switch subjects passed by reference.** If a test or guard changes the subject, later cases compare the new value. The compiler checks which cases cover that value without relying on earlier tests.
+- **Effects in inferred arguments.** A `#pure` procedure rejects an impure call in a runtime argument of a nested call or a procedure group.
+- **Storage failures in callable conversions.** If a callable conversion or assignment exhausts working storage, the compiler reports E5004 and discards the incomplete result.
+- **Vector initializers and branches.** Scalar initializers fill every lane, and a branch that cannot reach the result no longer supplies a spurious vector value. Compile-time vector minimum and maximum select the second operand on ties and NaN.
+- **16-bit and 32-bit boot assembly.** The `std:arch/amd64` assembler checks registers and operand sizes against the selected mode. It encodes string operations by suffix and evaluates numeric expressions in source order.
+- **Parallel procedure signatures.** Parallel checks preserve parameter names, defaults, notes and result locations across retries. A failed worker cannot leave a partial signature.
+- **Notes on enumeration members.** A note that defines another enumeration no longer changes which member receives the note.
+- **Ignored `where` clauses.** The compiler now rejects `where` on procedure types and on procedures, structs and unions without specialization parameters. It also rejects a second `where` instead of dropping earlier conditions.
+- **Reading a note count leaves the workspace unchanged.** During `.Parsed`, `compiler.declaration_note_count` counts the notes without running them. An overload constraint can read the count before the workspace checks or replaces the declaration.
+- **Keep local `#run` results across repeated checks.** A local type alias no longer causes repeated effects. Each computed array element keeps its value when the compiler checks the block again. Workspace retries no longer report local aggregate storage as a new declaration.
+- **A selected overload keeps the types created by its constraints.** A generic record first used in `#modify` has the same identity in the result and in later calls. Repeated specializations share their static variables.
+- **Long chains of saturating operators compile faster.** When no integer type sets the width, the checker reuses earlier sums in expressions that alternate `+` and `+|`.
+- **Workspace retries preserve `#modify` effects.** Calls, procedure values and expansions reuse completed decisions and resume suspended blocks without repeating completed `#run` expressions.
+- **Specialization predicates.** `where` compares constant pointers and procedures with `nil` and tests all bits of wide integers and bit sets. A runtime parameter hides an outer constant of the same name.
+- **Generic records keep separate `#run` results.** Each instance keeps its field defaults. Each application evaluates its omitted arguments once. Computed arrays resume at the suspended element without repeating completed runs.
+- **Check the first eligible group member before taking a later one.** Calls, expansions and procedure values now use the signature that `#modify` and `where` select, even when a constraint needs `#run`. A rejected member cannot change a retained global, consume a workspace handle or write an output.
+- **A workspace retry keeps an accepted expansion predicate.** If the caller waits for a later declaration, the selected group member no longer repeats the effects of its `where` clause.
+- **Inserted returns in loops.** E5051 now points to the insertion that returns a closure with local captures.
+- **Deeply nested `compiles` calls.** The checker no longer exhausts a 2 MiB stack on 250 nested calls.
+- **Nested procedure groups use less memory.** The compiler no longer expands every path through shared groups when it checks a declaration.
+- **Overload selection stops on storage failure.** If the compiler cannot run a constraint or save its result, it reports the error at the call. It no longer selects another overload.
+- **Deep `#modify` calls now report a nesting error.** The compiler counts active blocks toward the existing limit of 32 polymorphic instantiations. Chains of distinct templates previously crashed the compiler.
+- **Overload selection with `#run` arguments.** A procedure that borrows an array as a slice no longer causes a false ambiguity with a matching array parameter.
+- **Wait for names in `where` clauses.** In Add and Modify workspaces, a call can now use a constant added in a later round. A procedure group waits before it selects another candidate.
+- **Inspect calls with compile-time value arguments.** `typeid_of` and `#procedure_of_call` now resolve required `#run` values for direct calls and procedure groups. Runtime arguments remain unevaluated.
+- **The bootstrap seed checks arguments to `len`, `panic` and `intrinsics.trap`.** It rejects unsupported operands and incorrect argument counts. It evaluates the message before `panic` stops the program.
+- **Specialization arguments in `#modify`**: A nested `#run` now reads the incoming types and constant values. A procedure group can select a member that tests these arguments.
+- **Bootstrap seed**: The seed rejects unsupported tuple result conversions and scalar fills of arrays and vectors. It checks explicit types even for discarded results.
+- **Iterator groups check the final receiver type.** A group skips incompatible receivers after `#modify` and prefers an array match over a slice borrow. Named iterators evaluate a `#run` receiver once with the selected parameter type.
+- **Suspended procedure constraints reuse completed `#run` results.** A wait inside a helper no longer repeats earlier effects in `#modify` blocks or `where` predicates of direct calls and expansions.
+- **Exits from custom iterator loops**: An inserted loop body now returns the caller's results and accepts the caller's loop labels. Each exit runs the deferred actions of the scopes it leaves.
+- **Overloads with contextual literals**: Procedure groups and operators now reject candidates whose parameter types cannot accept a literal. This also applies to named arguments and variadic elements.
+- **Report errors during procedure group selection.** A failed `#run`, invalid `#modify` block or attempt to change an existing workspace now stops selection. A constraint that returns `false` still permits the next member. `is_constant` returns `false` when a constraint needs a new `#run`.
+- **Computed arrays accept procedure groups in `#run`.** Each element selects its procedure when the compiler evaluates the run. Empty arrays and probes leave the selection's effects uncommitted.
+- **A group decision runs each parameter default once per instance.** A `#run` default evaluated inside an accepted group decision stays completed for later calls. A rejected decision or an effect-free probe discards it.
+- **Iterator targets in inserted bodies**: A `fallthrough` or `continue switch` inside an iterator loop body now targets the caller's switch case or `#threaded switch` and runs the deferred actions of every scope it leaves. Nested iterator expansions keep the same caller targets.
+- **Local names work as named iterators.** A local constant alias or alias chain to an iterator or procedure group is accepted by a named loop, and a local variable, constant, alias, value or type shadows a module iterator with the same name. A direct named iterator no longer passes an empty group selection.
+- **Suspended record constraints reuse completed `#run` results.** A wait inside a polymorphic record `#modify` block or `where` predicate no longer repeats earlier effects. Separate and nested applications own separate decisions.
+- **Computed array runs keep per-element selection inside operands and expansions.** A deferred `#run` now selects and rewrites its signature for each reached element, restores all operand annotations across suspended retries, and keeps pending dependencies as waits in both `Add` and `Modify` workspaces.
+- **Polymorphic candidates with an incompatible argument**: A procedure group or expansion no longer evaluates the `#modify` or `where` constraints of a candidate whose known argument cannot pass a fixed parameter. The checker selects the next candidate without a diagnostic and keeps faults from constraints that it actually reaches.
+- **Bootstrap comparisons.** The seed compares records by field and arrays by element. It rejects recursive records with slice fields without exhausting the stack.
+- **Bootstrap procedure groups.** The seed selects the first compatible generic member and accepts callbacks that pass the same slice through a variadic parameter.
+- **Bootstrap bit sets.** The seed preserves signed and offset domains. It checks member types and applies set inclusion, union and complement consistently.
+- **Cold bootstrap.** The bridge sizes the Linux and Windows images from their contents. A seed larger than one mebibyte now loads in full.
+- **One fault in a comparison reports one diagnostic.** A `#run` fault in a `where` comparison no longer appears twice, in a direct procedure or a procedure group. The error keeps its place and note, and a separate fault in the other operand still reports.
+- **Multi-threaded bootstrap builds succeed**: a compiler built by the seed now gives each worker its own heap and temporary arena. A bootstrap build of `src/driver` at 1, 4 or 16 threads finishes and writes the same driver bytes. If the system cannot join a worker, the profile still records its work, idle time and CPU time.
+- **Seed string and cstring conversions and equality**: The seed compiler now converts strings and cstrings with the correct pointer and length, keeps nil distinct from empty, truncates constant conversions at the first zero byte, compares cstrings by content, compares supported text aggregates field by field, and refuses conversion and aggregate forms outside its subset with explicit diagnostics.
+- **Bootstrap seed numeric copies and constant floats**: The seed checks that implicit untyped integers fit the target integer type, refuses implicit untyped integers for pointers and bit sets, and refuses finite floats outside `f32` range. An untyped integer expression in a float context keeps its integer value, uses the unsigned conversion path above `i64.max`, converts once for the right rounding, and is refused when its constant evaluator cannot represent it.
+- **Bootstrap seed untyped integer chains**: The seed checks a chain of untyped integer constant operators, shifts or divisions in a float context in time proportional to its expression instead of rescanning each prefix. Bounds, one-time float conversion and diagnostics are unchanged.
+- **Bit set membership member types**: `in` and `not_in` now reject a member whose type is not the element type of the set, as a set literal does, instead of accepting booleans, other integer widths or `nil`, or stopping with an internal error for strings, slices and records.
+- **Bootstrap conversions**: the seed truncates floating constants for integer and pointer conversions, preserves string addresses and clears complete nil aggregates. It rejects invalid constant conversions and unsupported scalar array fills before generating code.
+- **The seed checks comparison types.** It rejects incompatible typed numbers, enums and pointers. It compares matching anonymous records by field and handles named nil values and empty slices.
+- **Bootstrap floating constants.** The seed now rounds decimal literals to nearest, including subnormal values. It evaluates constant arithmetic before narrowing to f32 and rejects integer division by zero in floating expressions.
+- **Bit set constants compare with nil.** A comparison with `nil` uses the empty set on either side. You can use the result in native code.
+- **Set operators check both operand types.** The compiler rejects mixed set and number operands and comparisons between different set types. Use `s + {1}` to add member `1`.
+- **Group decisions preserve the arguments of typed notes.** After a group accepts a candidate, generic procedures and expansions now check their notes once with their own arguments. A rejected candidate runs none of these notes.
+- **Direct polymorphic calls and expansions**: the checker rejects incompatible fixed arguments before running constraints. A rejected constraint discards retained writes, new workspaces and pending output, including effects from selected group members.
+- **Calls in computed arrays**: The compiler rejects incompatible arguments and results even in empty arrays and branches that no element takes. It checks all possible overloads before running a modifier with side effects.
+- **Invalid bit set constants get a diagnostic.** If the compiler cannot evaluate a set or its comparison, it reports the initializer before native code generation.
+- **Bootstrap diagnostics for 128-bit integers.** The seed now reports unsupported operations at the source location before code generation. It also rejects transmutations between values of different sizes.
+- **Closures preserve 128-bit integers captured by value.** A closure could read unrelated data from its environment instead of the captured integer.
+- **Bootstrap bit sets.** The seed accepts nil as an empty set in assignments, calls and comparisons. It rejects mismatched set literals and oversized members and bounds before they can lose their high bits.
+- **The bootstrap preserves both words of 128-bit integers.** It checks the full value before an implicit conversion. Integer division, shifts, comparisons, arguments and results keep their high word.
+- **The bootstrap seed checks active assertions and unused root aggregate constants.** It rejects false or unsupported assertions in root declarations and checked procedure bodies. It also checks unused root array and record initializers.
+- **Constant C string conversions preserve addresses.** Imported C string constants now compile. Converting a literal through a string view keeps its address even if a zero byte shortens the view. A null string converts back to a null C string.
+- **The seed preserves null string addresses.** Converting a nil `string` constant to `cstring` now returns nil. A view of a terminated literal keeps its address and all bytes after the first zero.
+- **Procedure groups prefer an exact callback signature.** Parameter names and defaults do not change the match. Purity, the calling convention and the variadic form still distinguish signatures. Two exact matches give E4010.
+- **Named type arguments in the bootstrap compiler.** A generic call now accepts a literal before its named type argument.
+- **Floating constants in the bootstrap compiler**: constant records and arrays now accept `f32` values and untyped integers in `f32` and `f64` positions.
+- **Compile-time assertions**: When a declaration fails, the compiler no longer reports a second error for an assertion that needs its value. Independent false assertions still report E6058.
+- **Generic calls keep their effects on retry.** An accepted constraint now applies nested writes and workspace creations once. Procedure notes also resume when a workspace closes a modification wave.
+- **Empty cstring addresses.** An untyped empty string constant now keeps the same non-null address as `cstring("")` through aliases, imports and array elements. Direct `#run` calls accept `nil` for a `cstring` parameter and preserve the null pointer.
+- **Integer destinations preserve untyped arithmetic.** Assignments, arguments and returns now agree with named constants for 128-bit division and remainder. Shifts of two untyped constants use all bits of the count and reject negative counts.
+- **The seed rejects duplicate declarations.** Two active declarations in the same scope now produce an error. File-private names can repeat in different files.
+- **Bootstrap conversions agree with the compiler.** The seed now rounds each word of a large integer before adding them as `f64` values. It rejects implicit conversions above the finite range of `f32`, including the first integer above that limit.
+- **Dead writes in switch tests.** A0002 now reports initial values that tests or scalar guards overwrite before any read. Its note identifies a replacement on a path from the reported write, including across a `break`.
+- **The seed checks floating operands in either order.** Arithmetic with a typed `f32` now rejects finite untyped operands outside its range. Two untyped operands can still cancel before conversion.
+- **Closure returns after conditional writes**: The compiler accepts more returns when a switch test or a jump excludes the write of a local closure.
+- **Group selection preserves nested procedures.** A helper checked by a generic constraint sometimes called the selected group member in place of its own local procedure. The helper now calls the same procedure during compilation and at run time.
+- **The seed follows file-private names in later conditions.** An earlier condition no longer fixes an alias to a module declaration. Nested conditions see all direct declarations in their branch. The seed rejects `#defined` instead of assuming the name is absent.
+- **Closure checks across switch jumps.** The checker now tracks callbacks through breaks and fallthrough in deferred blocks and loops that change slice headers. Returns and continues no longer feed the next statement after the switch.
+- **Closure checks in deferred loops.** The checker now tracks callbacks across breaks and continues in deferred loops. It rejects escaping captures on a continue from a switch test or guard and accepts a break that excludes the capture.
+- **Recursive calls with local pointers.** The checker now finishes when each call adds a local to a linked list. It preserves captures reachable through earlier calls and distinguishes the current local from those earlier values.
+- **Nested procedures use less compiler memory.** Procedures in the same block now share the constants visible at their declarations.
+- **Variadic closure returns.** The checker now rejects a returned closure that captures a local variable when a variadic procedure selects it from separate arguments.
+- **Callback addresses in records and arrays.** The checker now tracks reads and writes through callback pointers in arguments passed by value. It rejects a returned callback that still captures a local variable after such a write.
+- **Closure checks follow one return status.** The checker no longer reports an escaping closure when all error cleanups together remove it before the caller reads it.
+- **Closure returns through `#expand`.** The checker follows callbacks through expansion parameters, tuple results and inserted iterator bodies. It reports E5051 when the caller returns a closure that captures its locals.
+- **Nested returns preserve earlier results.** The checker now rejects escaping closures passed through a nested return, `or_return`, or a named result initializer.
+- **Dead writes in loop conditions**: When a `for` condition always fails, A0002 keeps the writes from the condition and ignores the unreachable body and post statement.
+- **Callback copies in ranges**: the checker now accounts for copies guarded by an equality with a later range index, including in reverse order.
+- **Boolean conversions in switches.** The checker now accepts a missing return in an unreachable arm when a boolean conversion preserves a known value. This applies to procedures and failure handlers.
+- **Callback selection in range loops**: The checker tracks tests of an outer index inside nested loops. At a matching index or the last iteration, it reads the selected array or slice element when checking callback returns.
+- **Callback checks stop on storage failure.** The checker keeps the first storage error and discards incomplete call results.
+- **Boolean switch selection.** The checker now recognizes known results of `!`, `&&` and `||` in switch subjects and alternatives. Unreachable arms no longer cause missing return or closure escape errors in these cases.
+- **Check closure lifetimes across operator calls.** The checker now rejects local captures returned through implicit and explicit operators. It accepts a borrowed callback after an operator replaces a local capture.
+- **Calls to known closures**: The checker now rejects local captures returned through a known closure. It accepts a callback after the closure replaces a local capture with a borrowed value.
+- **Workspace edits update existing generic calls.** After `body_replace`, generated code and closure escape checks use the new body for existing and new instances.
+- **Replaced bodies stop waiting for names.** Adding a declaration no longer runs suspended `#run` expressions or reports errors from discarded local generic procedures.
+- **Local references in expression probes**: Taking a local's address or capturing it by reference inside `compiles` or `is_constant` no longer causes false closure lifetime errors in the surrounding procedure.
+- **Callbacks captured by value.** The checker now follows calls through stable copies of a callback. It detects returns of local closures and recognizes writes that replace them with borrowed callbacks.
+- **Late constants in procedure constraints**: If `#modify` or `where` needs a constant declared later with `#run`, the compiler now retries the same candidate. It publishes the selected procedure's constraint effects once.
+- **Nested returns in indexed assignments.** The checker now accounts for changes made by an inferred key before it checks a return inside the assigned value. This also applies to explicit calls to `operator []=`.
+- **Editing a procedure specialization**: `body_replace` now accepts an edit in the specialization's `Typechecked` window without a prior edit of its template.
+- **Procedure group selection**: If a constraint reads a constant whose initializer failed, the compiler reports the original error and skips later candidates. A false constraint still permits the next candidate.
+- **Dead writes in indexed assignments.** A0002 now accounts for reads and writes in an inferred key before the assigned value. This also applies to explicit calls to `operator []=`.
+- **Nested compile-time writes**: A caller that reads a `#no_reset` global now preserves changes from a nested `#run` or accepted constraint. Writes to separate fields also survive through aliases.
+- **Order of compile-time operands**: Comparisons and free operators evaluate explicit `#run` operands in written order when their types are known without evaluating the values. A symmetric operator keeps that order when it swaps parameter positions.
+- **Closure calls after a copy**: The checker now follows the callback and its environment at each read, including calls inside `#expand` and recursive calls. It reports E5051 when a returned callback retains a local capture and accepts a copy that a later assignment leaves safe.
+- **Closure checks before execution**: `compiles` and `#run` now account for calls that prevent a callback replacement. The checker reports each return that exposes a local capture.
+- **Compile-time operand diagnostics**: Type inspection no longer reports errors from provisional bindings. Comparisons keep errors from both operands and run their values in written order when the types are available.
+- **Indexed assignment diagnostics**: An overloaded operator in the assigned value reports its effect error once when the index needs an inferred type.
+- **Partial pointer writes in nested `#run`**: Retained aliases keep the combined bytes of pointers and slice headers, including unaligned writes. Invalid addresses in the resulting values get a diagnostic.
+- **Returns after a call**: The checker uses known Boolean arguments to detect calls that never return. It no longer reports a local capture on those unreachable paths.
+- **Closure returns after calls**: The compiler accepts an unreachable return of a local closure after a helper with no normal exit, even without `-> !`.
+- **Direct calls to procedure literals in `compiles`**: The probe now checks the called body and returns `false` if it is invalid. This includes returning a closure that captures locals.
+- **Boolean arguments in closure checks**: A forwarded Boolean literal or an omitted literal default now keeps its value in escape checks. An `if` can use that value directly, negate it, or compare it with a Boolean literal.
+- **Closure escape checks across recursive calls**: The compiler preserves a possible capture when a recursive call does not always return the address or callback needed to clear it.
+- **Closure captures in column arrays**: The compiler rejects returned callbacks that capture the current procedure's locals through fixed `#soa` arrays or `#aosoa` tiles.
+- **Closure returns through expansions**: The compiler uses known Boolean arguments and defaults when checking which closure an expansion returns.
+- **Closure returns through Boolean control flow**: The checker uses proven Boolean arguments for loop conditions and switches with literal alternatives when checking for escaped captures.
+- **Conditional operands of floating-point conversions**: Constant folding preserves the branch type and the result of integer division inside an explicit conversion.
+- **Closure checks follow reachable loop exits.** A loop over a nonempty fixed array can prove that a later return is unreachable. A post statement that stops before its failure jump does not create an exit.
+- **Boolean copies in closure lifetime checks.** A procedure can select a safe callback through a local copy of a known Boolean parameter when neither binding can change.
+- **Closure return diagnostics**: The compiler no longer reports a captured closure escaping after a call whose deferred cleanup prevents it from returning.
+- **Enum aliases in the bootstrap seed**: Enum initializers can read earlier members by name or with dot shorthand. In a comparison, the other enum operand determines the type of the shorthand.
+- **Free operators in module constants**: Formula reports a missing enclosing `#run` when an arithmetic initializer selects a free operator before evaluating either operand.
+- **Closure returns through indirect calls**: The checker rejects a return of a local capture through a known call target even when another target or an unknown alias is possible.
+- **Isolate provisional operand checks.** Keep dead-write warnings and unused pattern errors when a discarded check is the only one that reads the local.
+- **Closure checks after ordinary calls**: The compiler checks straight-line sequences of ordinary calls without replaying the enclosing procedure for each call. If a call does not return, the check skips the rest of that path.
+- **Closure escape diagnostics**: The compiler detects escaping captures when code reads or writes callbacks through a pointer index or a slice captured by reference.
+- **Preserve initializer order in typed operands.** When an operator needs a literal's type, the compiler leaves its values for the normal operand check.
+- **Seed builtin operands.** The cold-start compiler rejects integers passed to `card` or `raw_data` and out-of-range operands passed to bit and overflow intrinsics.
+- **Seed enum values**: Direct member references now match stored enum values at run time. The seed rejects unsupported enum initializers and bit set domains before it constructs the domain.
+- **Bootstrap float expressions**: Explicit conversions preserve integer division through parentheses, unary operators and conditionals. The seed also evaluates typed float arithmetic and comparisons in constants.
+- **Cycles in compile-time constraints**: The checker reports circular module constants once per declaration, including cycles reached through `#modify`, `where` or `#if`.
+- **Bootstrap comparisons with `nil`**: The seed compares both words of a 128-bit integer with zero and supports floating-point comparisons with `nil`. It rejects untyped boolean, integer and rune literals compared with `nil`.
+- **Local boolean constant aliases**: A local alias of a boolean constant keeps its boolean type in conditions, comparisons and calls.
+- **Free operators in constants**: The compiler reports a missing enclosing `#run` on an operator call in a module or local constant, even if the constant is unused.
+- **Compile-time operand order**: A comparison can read a block's type without moving its value runs ahead of the left operand.
+- **Closure checks during `#run`**: The compiler reports a compile-time call cycle when closure validation needs a procedure whose body is still under check.
+- **Stopped return operands**: A closure does not escape through a return if a later operand stops. The compiler reports each escaping operand on other reachable exits.
+- **Exact integer ordering**: `min`, `max`, `clamp` and `abs` preserve both words of untyped integers. An inferred `int` reports a range error if the result does not fit.
+- **Escaping callbacks through array pointers**: the compiler detects escapes after a read or a write through an unproved pointer index into a known fixed array.
+- **Inferred array comparisons**: Checking an inferred array no longer repeats the array prefix for every compile-time input needed by an element type.
+- **Closure escapes from column loops.** The compiler tracks callbacks in `#soa` arrays, `#aosoa` tiles and column slices. A loop keeps the original descriptor when the body reassigns the slice.
+- **Keep both words of integer constants.** The seed evaluates untyped `abs`, `min`, `max` and `clamp` before checking the result against its destination.
+- **Order of compile-time calls during closure checks.** A clean return no longer prepares a helper only because another path crosses a loop, switch, conditional value or expansion.
+- **Recursive callback slot reads**: Direct dereferences of permuted callback pointers no longer require checking every field order. Indexed reads still use the original layout.
+- **Bootstrap integer ordering**: the seed checks each argument against an implicit type and uses signed 128-bit ordering when arguments remain untyped. An explicit conversion uses the result of the operation.
+- **Constant ordering comparisons**: Compile-time comparisons use the bound ordering builtin and check its arguments against a concrete peer on either side. An explicit floating-point conversion uses the completed result, including when the builtin has an alias.
+- **Bootstrap seed: nested numeric calls.** Nested conditional constants compile without repeated branch checks. The seed rejects incompatible nested operand types and floating-point complements even in discarded arguments.
+- **Bootstrap test coverage.** `formulatool check` reports missing, duplicate and malformed seed cases. Both bootstrap runners check the diagnostics for rejected constants and report proto tests separately.
+- **Free operators with inferred operands**: A call whose `#modify` block supplies a structure type can now select the operator that sets the other operand's type.
+- **Block comparisons**: Checking several compile-time conditions or keys in one operand no longer allocates duplicate locals and procedures for each replay.
+- **Column slice literals**: If the compiler runs out of memory while tracking a row, it reports the failure and stops checking the literal.
+- **Ordering in generic constraints.** A `#run` argument can supply the numeric type for earlier arguments of `min`, `max` and `clamp`. The compiler reuses the result without repeating the effects.
+- **Closure diagnostics on independent paths.** The checker reports local captures on valid return paths even when another branch fails type checking. It skips returns that depend on a rejected call.
+- **Generic array lengths**: the bootstrap seed uses each structure's type arguments when it evaluates a conditional in an array length.
+- **A conditional operand runs its modifier once.** When `#if` selects a `#run` call, an unrelated operator overload no longer repeats `#modify`. This also applies to comparisons nested in a constant.
+- **Report independent closure escapes.** An unreachable case or a type error in a switch test, guard or `#expand` branch no longer hides a closure escape on another path.
+- **Closure returns after array unpacking.** The checker follows captures through each element and the rest binding, including inside helper procedures and loops.
+- **Local captures in union bindings.** The checker rejects a returned callback that captures local variables when a switch selects it from a union. This also applies to deferred switches.
+- **Closure returns after a loop.** The checker now recognizes a callback replacement when a loop index equals an integer selected by `#if`.
+- **Local variable limit**: the checker now reports an index range error before a local symbol reaches the reserved value 0xFFFF_FFFF.
+- **Skipped logical operands no longer run modifiers.** Directives and constants check arguments and known branches without executing a skipped `#run` or `#modify`. A nested `#if` accepts fixed lengths and type queries. It reports E4107 for runtime inputs such as a cycle counter.
+- **Local procedures in comparisons.** When a compile-time condition calls a local procedure, the compiler now reuses its checked body and its compile-time results.
+- **Local procedures can read deferred constants in comparisons.** A compile-time condition now uses the captured value even when the caller declares the same name.
+- **Check captured callbacks on each returning path.** A conditional expansion can register a cleanup that changes a callback or stops execution. The compiler now checks the saved return value against the cleanups that run on that path.
+- **Keep module name lookup valid after probes.** Procedure and closure literals in expression probes and rejected constraints no longer exhaust or corrupt the module symbol index.
+- **Closure escapes through iterator jumps.** The checker now reports E5051 when a `break` or `continue` in an inserted iterator body lets a returned closure capture a local variable.
+- **Returning the last callback from a fixed array.** The checker now accepts a loop that replaces a local capture with a plain procedure on its last visit.
+- **Local types in compile-time conditions**: A local procedure can now accept a value of the same local type after a compile-time call selects an operand.
+- **Local parameter defaults.** A compile-time condition in a comparison now evaluates each required default once. Explicit arguments no longer hide errors in unused defaults.
+- **Repeated Boolean tests preserve closure lifetimes.** The checker now accepts safe returns when the same stable condition selects a deferred write and the returned callback.
+- **Column assignments and slices.** Single row assignments resolve their target before evaluating the source. Indexing and reslicing keep the original column pointers when a bound changes them. The compiler tracks callbacks through `#soa[]` columns, copied descriptors and calls.
+- **Local procedures can capture run results in comparisons.** When a condition selects the operand type, the compiler evaluates each required `#run` once in its declaration scope.
+- **Conditional cleanup in loops.** The checker now accepts safe closure returns when a stable Boolean copy or an expansion parameter selects the turn that registers a defer.
+- **Closure returns after a guarded switch.** The checker now uses a known integer match and a stable Boolean guard to exclude impossible captures.
+- **Closure checks after expanded calls**: the checker now handles successive calls that discard a callback without exploring every combination of private callback values.
+- **Comparisons preserve the order of compile-time effects.** An unused local constant with a conditional initializer no longer forces the right block to run before the left operand.
+- **Field defaults respect local scope.** A local structure now uses the nearest visible constant for both the field type and its value, even when that constant hides a generic parameter.
+- **Independent procedure fields.** The checker now handles independent callback choices in records and arrays without enumerating every combination when a deferred call reads one field.
+- **Operator inputs after a workspace wait**: If an operand needs a later declaration, `#run` keeps its effects and no longer repeats changes to another workspace.
+- **Keep diagnostic columns in tests.** `formula fmt` preserves lines checked by a caret or an explicit column. It inserts blank lines after the diagnostic’s carets and notes.
+- **Checking repeated deferred calls**: the checker now shares independent procedure choices when deferred calls read them in declaration order.
+- **Check the full stored value in `enum_valid`.** Constants and running code now agree for narrow and 128-bit enums. A procedure named `enum_valid` keeps its own behavior.
+- **Check builtin calls before using their constant values.** `len` and `card` respect procedure declarations and aliases. Directives and type declarations reject extra or named arguments to builtins and type queries.
+- **Parameter assignment**: The compiler now reports E5037 for each procedure parameter reassigned in a list of targets or when unpacking a tuple.
+- **Keep the meaning of type predicates through aliases.** Imported and renamed predicates give the same answer in constants, `#run` and native code. An unknown `type_is_*` name now gives E4088.
+- **Bootstrap generic array arguments.** The seed now accepts repeated uses of the same fixed array type in a generic structure or procedure.
+- **Seed refusal files**: `formulatool check` now reports files placed directly in `bootstrap/tests/seed_constants_refused/`. Put each case in its own directory.
+- **Dead write notes.** A0002 skips unreachable assignments after loops and calls that never return. If no replacement is reachable, the warning has no note. An unreachable `fallthrough` no longer hides warnings in other cases.
+- **Reject invalid constant calls before running their arguments.** Numeric builtins and conversions check argument names, spreads and counts first. `card` reports invalid members and ranges in directives and array lengths.
+- **Byte comparison and padding predicates**: `type_is_simple_compare` checks the storage used by equality, including column alignment. `type_struct_has_implicit_padding` detects alignment gaps even when struct fields overlap.
+- **Calls to procedures named `compiles` or `is_constant`** now use the visible declaration or alias. The compiler checks the arguments and effects of these calls.
+- **Intrinsic argument types**: `has_target_feature` now requires a constant string. `type_proc_parameter_type` rejects Boolean and enum values as parameter indices.
+- **Calls through promoted procedure fields.** Calling a field by its name after `using` now calls its current procedure without a compiler error.
+- **Check deeply nested types without a crash.** `intrinsics.type_is_simple_compare` now reuses the result for each repeated field type.
+- **Procedure parameter diagnostics**: `type_proc_parameter_type` now reports the original operand error once. It still reports independent errors in both arguments.
+- **Conversions to 128-bit sets** keep both words of an integer or set in constants, `#run` and native code. Converting a `u128` value to a `bit_set` no longer stops compilation.
+- **Constant lengths**: `len` and its aliases now count bytes up to the first zero in a `cstring` field or element. They reject pointer types and still accept pointers to arrays and vectors.
+- **Target feature queries**: `intrinsics.has_target_feature` reads the correct procedure name and computed array element. It rejects runtime inputs even in skipped operands. A discarded branch or an empty constant array no longer starts a `#run` to obtain a feature name.
+- **Calls that share a name with a type query**: procedures named `size_of`, `align_of`, `offset_of` or `typeid_of` accept ordinary, named and spread arguments. A query resolves selectors in the same scope as a value expression.
+- **Constant lengths of C string conversions.** `len` now counts bytes up to the first NUL when a constant converts a projected string suffix or an array element address to `cstring`.
+- **Bootstrap byte comparison**: The seed checks shared record layouts once and rejects raw unions for byte comparison. It reports unsupported field placement and column layouts.
+- **Record keys with `#place` views**: `Map` and `Fixed_Map` ignore views when they hash and compare record keys. Introspection still lists each view and marks it with `Field_Info.is_placed`.
+- **Lengths of constant cstrings.** Converting a short view of a constant field to `cstring` uses terminated storage in native code and in `#run`. Constant length queries reject backing storage without a NUL during declaration checking.
+- **Local constants in skipped operands**: The compiler checks their names and types without executing their `#run` initializers.
+- **Type queries preserve local array types.** A query can inspect a computed array without executing a deferred `#run` in an element. It still reports invalid element types and missing names.
+- **Constant reads from inline computed arrays.** An index can read a computed array directly in a constant expression, including inside another computed array.
+- **Type queries in specialized records**: `size_of`, `align_of` and `typeid_of` now use the type bound to a record parameter.
+- **`compiles` checks array expressions consistently.** A constant declaration or directive around the probe no longer makes a runtime array index constant. An explicit constant declaration inside the probe still checks its own initializer.
+- **Type queries on value blocks**: A fixed `len` or a type query checks the block without running its local initializers. An initializer runs only when its value determines the type.
+- **Parameter defaults in type queries**: The compiler checks the defaults of a procedure declared in a type query. A call needed to compute the type evaluates only the defaults for omitted arguments.
+- **Order of inline array projections**: Constant initializers evaluate the computed array before its indices and later operands. Fixed-length queries still read only the type.
+- **Type queries respect procedures named `type_of`.** Layout queries use the procedure's result type without calling it. A1002 again suggests `typeid_of(value)` for a redundant builtin query and leaves user procedures intact.
+- **Inactive conditional arms**: Constant checks such as `#assert` no longer execute `#run` in an inactive arm. The compiler still checks the names and types of an ordinary conditional.
+- **Local procedures in type queries use less memory.** When several compile-time calls determine one type, the checker keeps one signature per local declaration across calls.
+- **Local constants in expression probes**: `is_constant` can check a local constant whose value depends on `#run` without executing it. Invalid uses still report their own errors.
+- **Procedure defaults in type inquiries**: A type inquiry checks local procedure signatures without running unused defaults or bodies. Calls that compute a required dimension or specialization key still use their defaults.
+- **Type inquiries use lexical keys.** A specialization key reads local constants in declaration order. An optional bake can stay unevaluated when its value is unavailable.
+- **Computed array projections**: In directive conditions and array dimensions, compute the array before evaluating its index.
+- **Local calls in type keys**: A type query can use a local procedure to compute a required specialization key. The call uses its captured constants and evaluates only the defaults for omitted arguments.
+- **Run inputs in compilation probes**: `compiles` rejects local constant initializers whose `#run` reads an enclosing runtime local. This check also applies to the element of an empty computed array.
+- **Omitted arguments in type queries**: A compile-time call in a type query can read local constants through an omitted argument. The default uses the scope of its declaration.
+- **Short circuits in compile-time assertions**: A compile-time assertion can call a procedure and skip an operand that contains an unevaluated `#run`. The compiler still checks the operand for name and type errors.
+- **Computed arrays in directives**: Evaluate each projected array once. A yield expression can combine ordinary calls or operators with `#run`, including calls with a compile-time key or modifier.
+- **Isolated carriage returns in the formatter**: A carriage return inside a line comment keeps the comment on the same line. A carriage return before an expected note keeps the note attached to its diagnostic.
+- **Local procedures in type queries**: Use `#bake_arguments` and `#procedure_of_call` on local procedure literals. A required `#run` calls the selected specialization. A type query leaves unused bodies unchecked.
+- **Memory for expression probes**: Repeated probes of large local scopes reuse temporary storage. A layout query keeps its caller's pending expressions intact.
+- **Repeated image builds.** Generating an image no longer overwrites unused constant slots in the checked program.
+- **Nested scopes in type inquiries**: Type queries now resolve compile-time arguments and array lengths inside nested statements. A required `#run` uses its declaration scope, including captured constants and procedures.
+- **Safe type inquiry simplification**: A1002 preserves comments and keeps one trailing comma. It skips edits that can change observed source locations or captured call text.
+- **Local generic procedure inspection**: The compiler reuses specializations during compile-time operand inspection. Repeated inspections no longer grow the checker tables quadratically.
+- **Procedure literals in type queries**: Successive compile-time inputs can call procedure literals and use their results in specialization arguments and array lengths. A retained signature no longer hides the procedure or its captured constants from a required call.
+- **Memory use during specialization.** Type queries now reuse a completed partial specialization. Repeated lookups and refused arguments no longer leave temporary values in the compiler's constant table.
+- **Computed array projections in directives**: Nested projections can read the enclosing iteration binding. Runs in interpreted yield bodies and logical operands follow the same order as in an explicit `#run`. A failed receiver reports its original error once.
+- **Memory use in type queries.** Resolving a captured `#run` no longer copies the scopes of every subsequent local procedure.
+- **Defaults in type inquiries**: Direct calls and calls through `#procedure_of_call` now share each compile-time default for the same specialization.
+- **Type identifier simplification**: A1002 offers safe edits when an omitted default mentions `#caller_location` only in a string or comment.
+- **Procedure selection in type inquiries.** A procedure alias no longer prevents a local run from supplying a constant argument. A required direct modifier runs at its call site and reuses its accepted decision.
+- **Computed arrays in directives**: A statically skipped branch in an interpreted source or yield no longer runs its compile-time code. A computed source that folds runs its element code for each reached element.
+- **Captured constants in type queries.** Rechecking a local procedure no longer creates a new copy of each captured array, string or computed constant.
+- **Polymorphic parameters in type inquiries**: A selected procedure keeps its own parameter types when an earlier compile-time value has the same name.
+- **Reuse generic copy checks**: Structured-source checks again prepare eligible generic copy bodies in parallel when they query the element size.
+- **Compile-time arguments in `#bake_arguments`**: The compiler checks a run's result type before executing it. Type and length queries evaluate required baked values, and `compiles` probes leave them unevaluated.
+- **Conditional inputs to type inquiries**: A required run reads a constant condition before requesting the selected value. A skipped operand does not trigger a deferred local run.
+- **Inactive branches in a required run**: A type inquiry no longer evaluates a deferred local constant just because an inactive `if` branch refers to it. The compiler still checks both branches.
+- **Local procedures returned by runs.** A type inquiry can call a captured procedure obtained by a local `#run` again, with the original bindings.
+- **Conditional parameter defaults in type queries**: When a type query needs an omitted value, Formula resolves its condition first and reads only the selected operand.
+- **Baked procedure arguments**: A complete bake applies the procedure constraints. Baked values can supply array lengths and other dependent types. A baked `#run` result converts to the parameter type, including `any`, without changing the saved result.
+- **Local baking during type inquiries.** A baked run can call an earlier local alias when it supplies a required key. An unresolved local bake still hides a name in an outer scope.
+- **Argument storage for compile-time probes**: The compiler reuses argument rows when it discards a specialized procedure. Record types keep their arguments after a probe.
+- **Runs in baked arguments**: Type queries now resolve runs nested inside a baked argument. Procedure groups evaluate baked keys during the decision and discard their effects when they reject a candidate.
+- **Known branches in type inquiries.** When a condition is known, a type inquiry skips unused values in inactive branches of omitted defaults and local procedures. It still checks those branches.
+- **Nested parameter defaults in type queries**: Formula activates omitted defaults needed by a nested call. Distinct polymorphic instances complete their own defaults without repeating runs.
+- **Local runs used as constant arguments**: Type queries now resume a local run after its prerequisite becomes available. The run uses the bindings at its declaration.
+- **Predicates in direct calls from type inquiries**: A direct call reuses the accepted `where` decision for its call site and specialization. The value check no longer repeats the predicate's effects.
+- **Order of runs in direct call arguments**: Type inspection no longer activates a later argument's modifier before an earlier run supplies its constant key.
+- **Constrained overloads in type inquiries**: Type inquiries resume selection when a group needs a decision or a compile-time key. The compiler reports a rejected group at the call and ignores unread keys in short-circuited predicates.
+- **Binding baked procedures.** A baked procedure uses the caller's injected operators. If a parameter omits its type, the bake infers the type from its default.
+- **Nested defaults in type queries**: Checking a chain of omitted arguments no longer scans the probe journal to find defaults whose types are already valid.
+- **Cached baked arguments of type `any`**: Repeated specialization can reuse an existing box instead of allocating a header and payload for each cache lookup.
+- **Shadowing in specialized procedures.** A nested procedure or lambda keeps its own parameters when a captured type or value has the same name.
+- **Dependent parameters after a partial bake**: Calls and later bakes check dependent argument types against the key that `#modify` produces.
+- **Procedure values baked into `any` or unions**: `#bake_arguments` now stores a procedure in the parameter's representation, including its type or union tag.
+- **Deferred parameter notes**: Accepted constraints evaluate each parameter note once, even when later calls reuse argument storage before acceptance.
+- **Procedure literals in replayed defaults**: Type inquiries reuse a procedure literal from the same concrete default. The checker no longer creates a new specialization on each retry.
+- **Inserted procedure defaults in type inquiries**: A procedure literal from `#insert` can read captured constants in its defaults. The inquiry evaluates only the selected branch and reuses each concrete specialization.
+- **Storage failures in baked procedures.** The compiler reports a storage failure if it cannot compare baked objects or complete a baked procedure name.
+- **Repeated checks of aggregate literals use less memory.** The compiler releases temporary arrays and records after checking a specialization key or an `is_constant` expression.
+- **Procedure type identifiers in `any`.** Boxing a procedure now uses the same type identifier as `typeid_of`, including for direct and indirect references.
+- **Lambda results in type inquiries**: Infer the result of a lambda or a partially applied lambda when an ordered type inquiry needs it. Replay each required compile-time key in the lambda's scope.
+- **Generated name storage errors**: The compiler reports a storage error if it cannot write a complete name for a local type, procedure literal, closure thunk or polymorphic instance.
+- **Type inference in `#bake_arguments`**: a typed argument now gives earlier literals their type when both arguments bind the same type parameter.
+- **Fixed arguments after `#modify`.** A specialization uses the rewritten type for fixed procedures and for parameters whose type comes from a default.
+- **Keys inserted into lambdas**: A type inquiry can replay a required key declared by `#insert` in the lambda's specialization.
+- **Inference constraints in specializations.** Later bakes respect earlier type constraints. A declared dimension must agree with the array length inferred from the same name.
+- **Relative module qualifier storage errors**: The compiler reports a storage error if it cannot write a complete relative module qualifier.
+- **Imported constants in length queries**: A compile-time call can copy a captured record after its imported initializer becomes available.
+- **Baked value parameter errors**: `#bake_arguments` reports the same error as an ordinary call when a value cannot serve as a polymorphic key.
+- **Bake projected records with addresses.** A module-level `#bake_arguments` now accepts a constant record with pointers to array elements or fields. The pointers keep their shared target and offsets.
+- **Module instance qualifiers**: Parametric modules use bounded names derived from their source and arguments. Names used during initialization come from the supplied arguments. Other instances use their effective arguments. Source folders named `#instance` remain valid.
+- **Numeric runs in arithmetic operators**: A conditional operand can now supply a common parameter type before the first operand runs. This preserves fractional division and operand order.
+- **Storage failures in baked literals.** If the checker cannot keep a literal argument, it discards the incomplete specialization. A failed allocation in an outer constraint now reports one storage error at the call site.
+- **Inspect calls with computed numeric keys.** `type_of`, `typeid_of` and `#procedure_of_call` now resolve required `#run` inputs inside conversions and arithmetic expressions.
+- **Overloaded comparisons**: A numeric `#run` on the left now uses the common parameter type when a computed length selects the right block's result. Floating-point division keeps its fraction.
+- **Named constant arguments run in written order.** Direct calls, procedure groups and signature inquiries now evaluate independent specialization keys in the same order.
+- **Inspect calls with boolean and string keys.** `type_of`, `typeid_of` and `#procedure_of_call` now evaluate required `#run` inputs in logical expressions, comparisons, conditional expressions and constant string joins.
+- **Local declarations**: If the checker runs out of space for a name, it reports E5004 once and preserves the previous declaration.
+- **Free operators keep fractional results in numeric `#run` calls.** With an `f32` parameter, `#run(min(1 / 2, 1))` now gives 0.5. The same rule applies to `max`, `clamp` and `abs`.
+- **Late numeric conversions after `#run`**: If an operator supplies a type after execution, the compiler now rejects calculations that can change value. Give the calculation inside `#run` an explicit type to select its precision.
+- **Reject nonconstant specialization keys before running other arguments.** A required key that reads a runtime value no longer lets another named argument hide the call error with a compile-time panic.
+- **Module instance names**: Equal parameter values now give the same names in either import order. Distinct instances keep separate output symbols even when their defaults observe the same procedure name.
+- **Numeric operands of overloaded operators**: A division under `#run` keeps the operator parameter type when a conditional alternative fixes its result through direct `#modify` assignments. The compiler runs the modifier only for the selected call.
+- **Named specialization arguments.** Procedure groups now compare required runs by argument name or position in the call. Reordering parameters no longer makes matching destinations ambiguous.
+- **Generic call diagnostics**: if an argument is invalid, the compiler reports the argument error without a second error about a missing type parameter.
+- **Integer shifts inside `#run`**: If an operator supplies its parameter type after execution, the compiler now checks the width of intermediate results. It rejects conversions that can change the answer.
+- **Binary arithmetic diagnostics:** A failed operand no longer causes a secondary type error on the arithmetic result. Independent operand errors are still reported.
+- **Polymorphic call diagnostics**: A failed compile-time argument no longer adds a missing type parameter error after its dependency reports the cause.
+- **Composite keys in ordinary calls.** Procedure groups accept constant strings joined from explicit `#run` expressions. Ordinary calls check explicit runs in argument order, including runs in inactive ordinary arms. Inspections evaluate only the values they need.
+- **Overload selection for compile-time arguments**: The compiler uses complete specialization keys in `where` clauses before running an argument. It excludes candidates whose predicates must read an optional parameter kept at runtime. If `compiles` or `is_constant` needs a pending argument, the compiler retries the predicate when the argument is available.
+- **Lambda result diagnostics:** If the compiler cannot infer the result of a lambda, it reports the cause without treating later returns and calls as void.
+- **Rotations and saturation in `#run`**: without an integer context, both operations use the width of `int` even when an operand contains a call.
+- **Integer operand bounds**: rotations and saturating arithmetic now reject out-of-range values in conditional expressions and blocks before discarding their high bits.
+- **Literal diagnostics in `#modify`**: An optional string literal after the decision no longer prevents an overloaded operator from supplying the type of a `#run` operand.
+- **Distinct specialization symbols**: Local types and procedure signatures from different module instances now give specializations distinct output names. Strings read from `#procedure` during import keep their original values.
+- **Preserve intermediate bits before integer rotations and saturation.** Untyped calculations now keep both words through shifts and switch expressions until the operation uses the default integer width.
+- **Local type names in `#for` loops**: If the compiler cannot save the loop members, E5004 now points to the local type declaration.
+- **Overload selection with pending keys.** An ignored probe or a named Boolean constant no longer causes a false ambiguity when a predicate rules out an overload.
+- **Conditional expressions preserve the calculation inside `#run`.** Either branch can supply the floating-point type or integer width before the calculation runs.
+- **Untyped saturation and rotation check dynamic operands.** If the operation defaults to `int`, an out-of-range value now traps at the operator, including in `#run`. Rotation distances keep their full range.
+- **Keep fractions in conditional expressions.** A numeric `#run` now uses the type assigned unconditionally by a direct `#modify` in the other branch. A local in that branch hides an outer variable with the same name.
+- **Rotations and saturating arithmetic check conditional results.** The compiler checks the possible values after shifts and masks, including in blocks and `#insert` expressions.
+- **Nested calls and probes.** On a 2 MiB stack, the compiler now checks calls mixed with operators, `compiles` and `is_constant` up to the expression depth limit.
+- **Use the floating operand on either side of `#run`.** Both `(#run(1 / 2)) + 0.0` and `0.0 + (#run(1 / 2))` now give `0.5`. Both orders reject integer saturation in a floating calculation.
+- **Numeric operands of free operators**: A nested `#run` now uses the operator parameter type when a block ending in `#modify` proves that type. The operator's return type no longer changes the precision of the calculation.
+- **Shifts after an untyped rotation keep all 128 bits.** Without a concrete integer context, the rotation uses `int` and its result stays untyped. In native code and in `#run`, `(((1 <<< 1) << 65) >> 64) +| 0` now gives 4.
+- **Use the numeric operand type before executing `#run`.** Arithmetic now keeps fractions when a conditional hides the calculation or a modifier fixes the other operand's type. Both operand orders use the same precision.
+- **Keep both words of untyped integer arithmetic.** A right shift or division after a rotation or saturation now uses the full intermediate value before conversion to a scalar.
+- **Conditional expressions in `#modify`.** The compiler now evaluates only the selected arm of a `#if` expression in a modifier or its nested `#run`. A discarded call no longer prevents the modifier from running.
+- **Free operator operands**: The compiler preserves the order of a left `#run` and a right `#modify` call. A numeric conditional on either side takes its type from the selected operator parameter.
+- **Closure returns through `#insert`**: The compiler now reports E5051 when an inserted expression returns a closure that captures a local variable from the departing procedure.
+- **Keep fractions in nested arithmetic with `#run`.** A floating operand now sets the precision of an untyped calculation on its left, even across intermediate additions or multiplications.
+- **Compile-time comparisons**: An unrelated operator no longer changes the width or diagnostic of a numeric `#run` comparison. The left calculation runs before the right modifier and procedure body.
+- **Procedure literals in reuse reports**: `formula test --explain-reuse` reports calls through procedure literals as static indirect calls and shows their resolved targets.
+- **Numeric context for compile-time runs**: A floating operand keeps the fraction of an untyped calculation inside `#run` through arithmetic, value blocks and selected branches. Both arms of an `if` use the same numeric context, and a typed arm keeps its type.
+- **Assignment targets in `#insert`**: The compiler rejects writes to protected bindings and outer variables in parallel loops through an inserted name. It reports unread writes through inserted names and in assignments with more than four targets.
+- **Index operators in inserted expressions**: Reads, assignments and address selection use the same operators as written expressions. Assignments evaluate the receiver and key once.
+- **Compile-time comparison inputs**: A comparison can use the result type of a modified procedure before it runs the modifier. An inapplicable overload no longer changes the comparison or the order of its effects.
+- **Modifier effects in typed constants.** A file-level constant initialized by a `#run` value block no longer repeats the `#modify` effects of its calls.
+- **Shared writes in parallel loops**: The compiler checks assignments and builtin `copy` destinations against each enclosing parallel loop. It rejects writes to global and static bindings through iteration references. An assignment or address taken from an index invalidates separation based on that index.
+- **Assignment targets**: The compiler rejects writes to constants, temporary values and read-only views. It also rejects bit-field members as `next` destinations before generating code.
+- **Resource contracts across insertions**: The compiler checks unique ownership and temporary origins through `#insert`, including inserted index receivers, keys and values.
+- **Comparison width from the right operand**: A procedure group can supply the width of a numeric run when its signature proves the result type. If the signature requires a local constant, its initializer runs once in its declaration scope.
+- **Dead writes follow assignment order.** A0002 now accounts for writes in target indices and secure erases. An interrupted assignment no longer supplies a replacement note.
+- **Assignment provenance**: Context fields stay read-only through insertions and nested projections. A conditional view or commit scratch slice cannot make read-only elements writable.
+- **Dead writes through aliases**: A0002 respects addresses taken in parentheses or generated code. An address inside a probe or on a different local with the same name no longer hides a warning.
+- **Compound assignment order**: A compound assignment to a scalar local uses the value left by the right operand, including in `#run`.
+- **Dead writes respect interrupted expressions.** A0002 stops at an argument or cleanup that cannot return. It follows selected and inserted statements in their execution order.
+- **Inserted context assignments**: An inserted whole `context` target now installs a context until the block exits. The checker rejects assignment forms that cannot push a context.
+- **Borrows in `with` loops and generated code**: The compiler tracks borrows through ordinary and zip loop bindings. It also checks `with` blocks generated by `#for` and `#insert`. The diagnostic points to the offending operand or its insertion site.
+- **Static choices in operator operands**: An inactive `#if` arm no longer constrains the type of the other operand. A required condition can select the calculation type before `#run` executes.
+- **Local lookups in large procedures**: Local name lookups stay indexed when more than 65,534 bindings are in scope. Returning from a large block keeps the index active.
+- **Floating-point arithmetic keeps its destination type**: An inapplicable free operator no longer makes a compile-time operand lose its floating-point context while the other operand's type is pending.
+- **Dead writes through operator receivers**: the compiler no longer warns that a write is unread when a selected operator passes the receiver's address implicitly.
+- **Numeric context from `#modify` branches**: Identical type assignments in both arms of an `if #run` now supply the numeric context for the other operand.
+- **Floating destinations preserve numeric context.** Assignments, returns and literal entries give nested `#run` calculations the same floating-point context as declarations and arguments. That context reaches the result of a value block and the value arms of a conditional.
+- **Computed array branch types**: The compiler checks both ternary arms against the known results of guarded procedure calls. Empty arrays and unused arms also get this check, including values supplied by blocks and aggregate literals.
+- **Dead writes around jumps in assignment targets.** The compiler keeps reporting unread writes when a target address in a multiple assignment exits or continues a loop.
+- **Dead writes in conditional code**: A0002 follows only reachable branches. A logical assignment counts as a write only if its right operand runs and finishes.
+- **Dead writes before assignment targets**: A0002 reports dead writes when an earlier source or target prevents a later target from taking a local's address. A deferred read in a target also preserves warnings for values overwritten by a source.
+- **Dead writes in loops**: A0002 recognizes reads on the next iteration, including reads from inserted code and assignment target addresses. Reads of shadowing variables and unreachable reads do not hide the warning.
+- **Computed array effect order**: A reached ordinary call in a constant element reports that it needs `#run` before later operand values can execute.
+- **Procedure literals selected by inspection**: A call through `#procedure_of_call` now links to the selected literal, including literals with compile-time parameter defaults.
+- **Multiple assignments under memory pressure**: if dead-write tracking runs out of space, the checker stops that warning and continues checking types and closures.
+- **Computed array element order**: A failed projection stops later value operands in a constant element. Text comparisons evaluate their operands from left to right.
+- **Pending calls in computed arrays**: An inactive element can use a pending call when its signature proves compatibility with the destination. Type queries still require one concrete result type.
+- **Dead-write warnings in deferred code**: A read after a local `break` in a `defer` now counts even if an earlier `defer` stops the enclosing scope's exit.
+- **Dead writes in call arguments**: A0002 now follows interrupted defaults in overloaded and generic calls. It keeps the success path of an assertion separate from its failure message.
+- **A0002 ignores address uses in empty loops.** Taking the address of a local in a loop that cannot run no longer hides an unread write.
+- **Layout queries in computed arrays**: `size_of`, `align_of` and fixed-length `len` retain the iteration bindings used in their operands.
+- **Loop jumps resolve to active targets.** Jumps in loop headers reach enclosing targets, including when labels share a name. The compiler rejects references to an inactive loop and keeps dead-write warnings on the correct paths.
+- **Dead writes at loop exits.** A0002 omits replacement notes after loops that cannot exit because cleanup stops their breaks or continues.
+- **Scope entry on storage exhaustion**: The checker keeps the enclosing scope intact when it runs out of storage for a block or an expansion.
+- **Slice assignment warnings.** A bulk assignment reads the selected slice descriptor. A caller-scope selector no longer hides an unread variable of the same name in the expansion. Scope parameters no longer interfere with tracking the first local variable.
+- **Assignment list diagnostics**: A read-only target still gives its type to the corresponding source. Enum shorthand no longer causes a second error about missing type context.
+- **Conditional results in computed arrays**: A `#run` arm keeps its type until the conditional combines both arms. A procedure group can accept the same conditional argument as a direct call.
+- **Dead-write analysis of branches**: Branch joins and deferred assignment targets share pending writes. Large branch chains and assignments with many targets use less memory.
+- **Pending signatures in computed arrays**: The compiler checks inactive calls against explicit destinations, including procedure parameters. Both conditional arms use the same destination. Operators, projections and length queries require a common result type. Inspection does not execute the calls.
+- **Dead writes after a fixed length**: parallel checks now report the same warnings as single-threaded checks when a fixed `len` skips a non-returning argument.
+- **Expansion scope in computed arrays**: File-scope computed arrays enforce the caller scope of `#expand`, including at length zero. Pending groups check destinations using only results that the scope permits, without running predicates.
+- **Dead-write diagnostics in deferred code**: A0002 respects source reads before jumps in assignment targets. It omits replacement notes for locals that deferred code can overwrite.
+- **Nested compile probes**: The compiler checks nested `compiles` calls with operator chains up to the expression depth limit on a 2 MiB stack.
+- **Nested runs in computed arrays**: An enclosing `#run` waits for reached nested runs, including call arguments in inline projections. A known condition skips the inactive arm, and a workspace retry reuses completed runs.
+- **Replacement notes after deferred reads.** A0002 identifies the ordinary assignment or secure erase that replaces a value after a deferred read in an assignment source.
+- **Numeric variants in constant unions**: Typed numeric conversions now keep their value and tag in computed arrays and conditional constant initializers.
+- **Missing switch cases no longer hide closure errors.** The compiler also reports a reachable return of a closure that captures local variables.
+- **Capture diagnostics in deferred statements.** If one branch has a type error, the compiler still reports E5051 when another branch lets a closure escape.
+- **Closure checks skip unreachable switch cases.** A known enumeration member or union tag can rule out a return of a local capture. If a pointer value determines the tag, the checker keeps both cases.
+- **Unread initial values.** A0002 now reports an initializer when only unreachable code reads the value, even if no assignment replaces it.
+- **A conversion to a `-> !` type keeps the following code reachable.** The compiler now sees later reads and reports missing returns and escaping local captures on these paths.
+- **Context defaults in objects without an entry point**: `context_default()` and `push_context()` now read the program's defaults on the first call from C, including its assertion handler.
+- **Process groups on macOS**: `os.process_kill` and `os.process_close` now succeed when only the exited group leader remains. Closing the handle also releases the child after a signal error.
+- **Process exit**: A procedure declared `-> !` can end with `os.exit`. The checker also accepts this call on a branch that has no return value.
+- **Recursive callbacks in `compiles`**: The compiler now returns `false` when a field after a recursive `#abi` callback has an invalid array length.
+- **End a test helper with `testing.fail_now`.** The checker now accepts this call at the end of a helper declared `-> !`.
+- **Use variables exported by native libraries.** Reads, writes and addresses now refer to the library's storage on Apple Silicon, Linux amd64 and Windows amd64. This includes constants such as CoreText's `kCTFontURLAttribute`.
+- **Darwin imports**: Mach-O objects and executables reject a procedure and a referenced variable with the same external name.
+- **Foreign addresses in constant aggregates**: The checker reports E7022 when a constant field or element takes the address of imported storage.
+- **PE import diagnostics**: Windows executables reject an export used as both a procedure and a variable. COFF identifies the linker symbol in a conflicting import, and EFI names the variable it cannot import. A Windows executable names the DLL and the first version when a variable needs a newer Windows.
+- **Linux object imports**: The linker rejects absolute version labels and other symbols without usable storage. Versioned object imports bind to the default definition.
+- **Closing a process group on macOS**: `os.process_close` no longer reports a permission error when an exited descendant still awaits collection.
+- **Timed waits on Darwin**: Futex and condition waits no longer report an error as a wake. Retries keep the original deadline, and semaphore waits can consume a permit available at expiry.
+- **Windows shutdown handlers**: A procedure declared `-> !` can now end with `windows.ExitProcess` without a false E5113 error.
+- **Analyzer driver cache**: Builds and checks can reuse custom analyzer drivers when their inputs are unchanged. Table edits still invalidate the driver.
+- **WebAssembly foreign variables**: The compiler reports `E7102` when a WebAssembly module needs the address of a foreign variable.
+- **Context defaults in workspace objects**: A C entry selected after workspace compilation can use the program defaults, including pointers to imported variables.
+- **Foreign data in Modus modules**: The module writer refuses references to foreign variables that the loader cannot bind. It no longer emits a file with unbound foreign pointers.
+- **Configured embedded files**: A procedure can return `#load(PATH)` when a string constant, such as a `#config` value, supplies the path.
+- **Raw system calls on Darwin**: The compiler reports a source error at calls to `base:intrinsics.syscall` on Darwin.
+- **X11 protocol on Darwin**: Programs that parse X11 data can import `std:windowing/x11` on Darwin. The Linux socket transport remains available to Linux build scripts that target Windows.
+- **Fiber scheduling and HTTP shutdown.** Fibers inherit the application context and keep their place across repeated yields. Windows checks every waiting socket. Linux restores the calling thread's signal stack and preserves other active schedulers. The HTTP server rejects a second owner and releases its connections after shutdown or a failed accept.
+- **HTTP service under resource pressure.** The server keeps existing connections open while it waits for descriptors or socket buffers. `socket.tcp_accept_nonblocking` reports `.Resource_Exhausted` so callers can delay the next attempt.
+- **Native filename syntax.** Use `syntax = .Native` in `std:path` for paths from the operating system. On POSIX, `std:os.absolute_path` now preserves backslashes and drive-like names.
+- **Atomic operands and fence arguments**: Atomic intrinsics and methods now report incompatible operands with `E8001` and show the expected type. This retires `E4168`. Atomic initialization, assignment and calls apply implicit `#as` projection. Atomic methods reject missing values and extra arguments. Each fence takes at most one order.
+- **Waiting for children on macOS**: `std:os.process_wait` now keeps a suspended child active until it exits or the wait times out.
+- **Conditional global initialization.** A global declared inside a selected module-level `#if` branch now initializes in source order. A later initializer can read its value at startup.
+- **Accept larger TLS client handshakes.** The Formula server now accepts the ClientHello sent by OpenSSL 3.5 with its default groups.
+- **Close pending connections on HTTP server shutdown.** The server releases sockets, TLS sessions and pending WebSocket buffers before `server_serve` returns. This includes connections suspended during a handshake or write.
+- **Keep the process running when an OpenSSL connection breaks.** On Linux, a failed write or shutdown no longer stops the application with `SIGPIPE`.
+- **Preserve the requested application protocol.** HTTP offers `http/1.1` even on a shared OpenSSL context configured for another protocol. The TLS transport rejects long ALPN names instead of truncating them.
+- **Check WebSocket upgrades and frame masks.** The client checks the Upgrade and Connection headers. Each endpoint rejects frames with the wrong masking direction.
+- **Reject plaintext on a TLS connection as soon as the header arrives.** The Formula TLS reader no longer waits for a payload length taken from an HTTP request.
+- **Reject an incompatible OpenSSL library.** `openssl.available()` now checks that the library can initialize a TLS client. A library that loads but lacks the required TLS functions returns `false`.
+- **Use the Mac's DNS settings for HTTP and HTTPS.** WebSocket clients and the system network provider use the same resolver. If macOS cannot resolve a name, Formula no longer sends it to a public DNS server.
+- **Numeric defaults for distinct fields**: Numeric literals, untyped named constants, and arithmetic on these values can initialize fields whose distinct numeric type is declared later.
+- **Defaults with distinct numeric constants**: Declared and inferred field defaults accept expressions such as `3 * temporal.Second` and `temporal.Second * 3` regardless of declaration order.
+- **Static member qualifiers.** The checker ignores runtime calls, writes and control transfers in an unevaluated record qualifier. It still checks the qualifier's type.
+- **Empty defaults in nested records**: the compiler no longer crashes when a chain of record fields uses `{}` as its default.
+- **Linux PIE linking**: AMD64 ELF objects with absolute addresses in constants now link into position-independent executables without text relocations from those constants.
+- **Fields of static composite constants**: Read, address and index fields of a record's composite constant without evaluating the expression that qualifies the constant.
+- **Inspect catalog reads in memory.** `formula explain` no longer reports a file size query when the catalog comes from bytes. It still reports file access for a catalog on disk.
+- **Bit set assertions in inspection**: `formula explain` can verify assertions that read a constant bit set as an integer of the same size. This includes the Darwin memory flags.
+- **Long field chains in `compiles`.** The checker avoids repeating type inquiries when a field shares its name with an unrelated static member. A chain of 144 links used 83% fewer build instructions in the single-thread regression case.
+- **Static members in constants**: Module constants and array lengths resolve static members without evaluating their qualifiers. Skipped operands do not create constant dependency cycles.
+- **Bit set constant values**: The compiler can read a named constant that uses `transmute` from a bit set to a same-size little-endian integer. This also fixes arithmetic that uses the converted value.
+- **Type queries for named constants**: A type query can use a constant's type when its value is unavailable. This also applies through aliases.
+- **Unavailable constant values in native builds**: The checker uses a constant's known type to diagnose incompatible operands. If native code needs the value and it is unavailable, the compiler reports the constant at its use. A supplied argument leaves the default unevaluated.
+- **WebAssembly SIMD equality masks**: Integer SIMD equality sets every bit of a matching lane. `strings.index_byte` can find matches in a SIMD block.
+- **Static selections in signature lengths**: Array lengths use earlier signature parameters to select record arguments and record namespace constants, including inside nested `#if` and `#run` expressions. A local with the same name takes priority. A bare parameter name cannot read a global with the same name. A signature parameter also hides a field promoted by `using`.
+- **Service inspection**: `formula inspect --services` now gives the same report at different thread counts. Read the qualified provider name in `provider_type`. The report no longer includes `provider_type_id`.
+- **Unavailable constant reads during `#run`.** A read whose value is unavailable fails only if execution reaches it. A skipped branch or operand can contain such a read.
+- **128-bit C variadic arguments.** Calls preserve both words of `i128` and `u128` on Darwin arm64, SysV AMD64 and Win64, including after inlining. If a calling convention cannot pass the argument, the compiler reports the error at the call.
+- **Metal submission checks**: Offscreen rendering rejects invalid draws and command lists above the device's buffer limit without changing the output. Clear-only passes skip command uploads. In `std:sys/darwin/metal`, the unsigned Objective-C getter is now `get_unsigned` instead of `status`.
+- **Static data alignment on Darwin arm64.** Mach-O executables and objects preserve the alignment of constants and globals. Builds reject static alignment above the run-time limit of 16 KiB. Each embedded file uses the alignment of its own views.
+- **Type references in impact reports**: `formula impact` no longer reports unrelated declarations as references from union cases. Named cases and concrete generic arguments refer to the types selected by the checker.
+- **Unavailable constant reads in IR output.** `formula ir` reports E7096 at the constant read, as `formula build` does.
+- **Package smoke tests**: Structured packaging works when the output path contains a symbolic link. Both variants reject an extracted compiler that differs from the staged compiler.
+- **ARM64 vector layout.** Natural 32- and 64-byte SIMD vectors align to 16 bytes on Darwin and Linux arm64. Records that contain these vectors now match the corresponding Clang layouts.
+- **Generic foreign procedures remain imports.** The compiler specializes their signatures and keeps the declared link name, library and calling convention.
+- **Darwin ARM64 stack alignment.** Local values and temporaries now keep their requested alignment above 16 bytes, regardless of the caller's stack address.
+- **Small C vectors on Apple Silicon**: Formula and Clang now agree on 2- and 4-byte vector arguments and results. A vector on the stack no longer shifts the scalar arguments that follow it.
+- **Exact GPU image sampling**: Clipped images and masks select the same source pixels on Vulkan, Direct3D 12, Metal and software, even with large destination bounds.
+- **Unsupported calling conventions.** Formula reports incompatible calls and procedure bodies before code generation. The check covers specializations, closure adapters, and native build scripts.
+- **Zero-length array fields on ARM64**: Formula and Clang now agree on the argument and result layout of C aggregates with zero-length array fields.
+- **Object builds report an import that hides an explicit export.** The compiler names the conflicting export before writing an ELF, COFF or Mach-O object. This includes imports that the writer adds for startup or thread-local storage.
+- **Direct3D 12 vertex shader validation**: The bundled renderer vertex shader now declares unordered access support so the DXIL validator accepts it.
+- **Build scripts with a `main` procedure.** `check --impure` now reports the same error as `build --impure` when a script also defines `main`, including through `#insert`.
+- **Short tile output**: A direct submission to the software tile driver now rejects a short destination before writing the first tile.
+- **Typed `#load` views.** Slice lengths and bounds count elements. A slice of a loaded file shares its bytes with the other views. `len` also checks the bounds of constant slices.
+- **File scope in impure scripts.** A top-level `#run` keeps the imports and private declarations of its file. The requested target selects the root declaration branches. Diagnostics and location directives point to the source operand, quotation or insertion site.
+- **Metal example bitmap check.** The example checks the CoreGraphics row stride, format and BGRA8 channel order before Metal writes to the bitmap.
+- **Local type aliases in the bootstrap.** The seed resolves local aliases for arrays, slices and pointers without crashing.
+- **Top-level runs in native build scripts.** Multiline operands and runs in selected declaration branches work with `--impure`. Each run on a shared line executes once, and a return in a run block leaves only that block.
+- **Compilation probes inside type inquiries.** `compiles` now checks the body of a new specialization inside `typeid_of`. A call with an incompatible calling convention makes the probe return `false`.
+- **Pointer storage in Darwin ARM64 objects.** `E7106` reports a misaligned pointer or a known page crossing before the compiler writes the object.
+- **Structured installations.** If the compiler database or its pin is present, `formula upgrade` leaves the installation unchanged. Extract the new structured archive into a separate directory.
+- **LPF provider version.** `formula upgrade` updates the version in the original Formula provider manifest. It preserves local edits, other providers and examples.
+- **Language provider shutdown on macOS.** If the editor exits unexpectedly, the provider stops. For an approved project, its launcher and pack driver also stop.
+- **Language provider on Linux.** Editors can start `formula lpf` even when standard input or output is closed.
+- **Build the compiler for Apple Silicon.** The root `build.fm` now writes the same signed Mach-O executable as `formula build src/driver --target darwin-arm64`.
+- **Darwin standard stream inheritance**: Selecting a descriptor to pass to a child no longer passes unrelated close-on-exec pipes in standard stream slots. Explicit redirections still pass the requested files.
+- **Build output bytes:** `compiler.output_write` uses the bytes visible at the call, including changes to retained slices made during the same `#run`.
+- **Reads after vector stores and volatile accesses**: Optimized programs now read the updated bytes after a conditional vector store. They also observe writes made by a fault handler during a volatile access.
+- **Darwin thread-local addresses.** Access to a thread-local variable with a large alignment now preserves procedure arguments. Empty variables have distinct addresses inside the thread block.
+- **Volatile copies and zero fills**: Optimized programs preserve the order of small volatile copies and zero fills. An optimized loop now keeps a `#secure` write to its temporary array.
+- **Thread-local exports**: The compiler reports E6078 if a thread-local variable definition uses `@(export)`. Export a procedure to access the variable from an external caller.
+- **Identify the data region that exceeds the image limit.** E7094 now reports the end offset of the region that exceeds the 32-bit layout. Alignment errors still name the individual variable.
+- **Scalar rounding in `std:math`.** `round` returns zero for the `f64` values immediately inside ±0.5. `floor`, `ceiling`, `truncate` and `round` preserve the sign of a zero result. `floor` and `ceiling` return NaN for NaN inputs.
+- **Darwin executable symbols.** Direct builds now omit the same implicit platform procedure names as workspace builds. Both builds keep the code.
+- **Apple Silicon and Metal documentation.** The site now shows the native Metal driver. The installation guide, ABI reference and build help describe the supported platforms and output options.
+- **Test commands use the same configuration.** `formula test` now sets `TEST=true` for discovery, code checks and execution, as `formula build --test` does. An explicit `--define TEST=false` still takes precedence. The LPF snapshot tests can find the compiler's library outside the installation directory.
+- **C calls return records safely into packed fields.** Direct calls and calls through a procedure value now pass an aligned result address on Darwin ARM64, SysV AMD64 and Win64.
+- **Reject type IDs in numeric type declarations**: Array lengths, SIMD lane counts, bit set bounds, bit field widths, enum member values, and alignments no longer use compiler-assigned type IDs.
+- **Windows import guards cover `#expand` calls.** The compiler rejects unguarded uses in expanded code and honors a guard at the call site.
+
+### Security
+
+- **Refuse redirects from HTTPS to HTTP.** A new origin drops the previous certificate name, Host header, authorization and cookies. This also applies to redirects that start with `//`.
+- **Reject incomplete TLS shutdowns.** If the connection ends without a TLS close notification, HTTPS discards any response that relies on closure to mark its end.
+- **Release signatures.** Before publication, Formula verifies every archive with the public key in `formula upgrade`. The updater rejects an archive if its signed version differs from the announced version.
+
 ## [0.23.0] - 2026-12-17
 
 ### Added
@@ -1582,6 +2936,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **A system call in the release mode**: a value that lives across `intrinsics.syscall` no longer stays in a register that the arguments of the call overwrite, so code that makes two system calls gives the right result.
 - **Repeated live recompiles on one workspace and worker start-epoch synchronization**: `workspace_begin`, `workspace_compile`, and `workspace_check` now reclaim the previous compile's arenas (`w->arena`, `source`, `rodata`, `data`) instead of exhausting the 64 GiB workspace arena after ~11 live recompiles, and worker threads initialize their seen epoch from the current batch epoch when started lazily.
 
+[0.24.0]: https://github.com/sachahjkl/formula/releases/tag/v0.24.0
 [0.23.0]: https://github.com/sachahjkl/formula/releases/tag/v0.23.0
 [0.22.0]: https://github.com/sachahjkl/formula/releases/tag/v0.22.0
 [0.21.0]: https://github.com/sachahjkl/formula/releases/tag/v0.21.0
