@@ -1267,6 +1267,12 @@ serial walk can evaluate constants between visits.
     Each new index owns its tree. Each instance copies the nodes before checking its body.
     Never copy inferred types, resolved symbols, evaluated defaults, constraints or loop expansions.
     Rechecking those dependencies permits reuse when an edit changes another file.
+  - The serial body checker can also keep unannotated trees for the current text build.
+    Match the symbol, file, declaration and source node storage. Reject synthetic files and files with syntax rewrites.
+    Skip probes, build programs in modification mode, and templates with a modifier.
+    Retain only successful copies whose edge stacks fit in the local buffer. An allocation failure in the ordinary walk must remain observable.
+    Allocate the same private nodes and annotation tables on a hit. Only the optional cache uses a separate reservation.
+    A refusal in that reservation leaves the ordinary copy path available. Release the reservation after body checking.
   - An unchanged template can also supply the field order and parameter flags of a previous specialization.
     During indexing, share this plan across specializations of the same declaration.
     Copy the plan from a validated parent once. A new index must survive release of the parent arena.
