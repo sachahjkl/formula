@@ -1,6 +1,6 @@
 # String value parameters
 
-Status: **Decided by the owner on 2026-12-10. Implemented on 2026-12-10.** `src/checker/poly.fm`, `program.fm`, `pass4.fm`, `comptime.fm`, `expr.fm`; tests in `tests/string_value_parameters.fm`; first user `utf16.literal` ([utf16.md](utf16.md)).
+Status: **Decided by the owner on 2026-12-10. Implemented on 2026-12-10.** `src/checker/poly.fm`, `program.fm`, `body_checking.fm`, `comptime.fm`, `expr.fm`; tests in `tests/string_value_parameters.fm`; first user `utf16.literal` ([utf16.md](utf16.md)).
 
 ## Purpose
 

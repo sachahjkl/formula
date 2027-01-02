@@ -455,7 +455,7 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 - On `src/driver` (70.7k lines), single-thread debug throughput rose from 176k to 329k lines/s (`init`: 35.6 ms -> 27 µs; `lex`: 51.3 ms -> 22.0 ms at 3.21M l/s; `check`: 156.7 ms -> 72.0 ms at 982k l/s; `generate`: 105.1 ms -> 84.1 ms).
 - On `examples/showcase` (263.1k lines, 32.7k types, 34.3k symbols, 3.55k imports, 5.74k poly instances), `check` dropped from 1,933.6 ms to 468.9 ms (4.12×) and `lex` dropped from 186.9 ms to 80.0 ms (3.29M l/s).
 
-**2026-12-06, Compile Speed Overhaul + Runtime Speed Waves 1 & 2 (`stage3_release`, modular `src/`).** Measured after parallel Pass 4, chunked intra-file lex/parse, SWAR line tables, dynamic symbol tables, demand-driven checking, content-hashed build cache, out-of-line cold bounds stubs, register internal ABI, SSA indirect calls & 128-bit ops, loop/dominator BCE, alias disambiguation, loop unrolling, LCSSA RA splitting, and `--cpu=x86-64-v3` (AVX2, FMA3, BMI1/BMI2, POPCNT/LZCNT/TZCNT):
+**2026-12-06, Compile Speed Overhaul + Runtime Speed Waves 1 & 2 (`stage3_release`, modular `src/`).** Measured after parallel body checking, chunked intra-file lex/parse, SWAR line tables, dynamic symbol tables, demand-driven checking, content-hashed build cache, out-of-line cold bounds stubs, register internal ABI, SSA indirect calls & 128-bit ops, loop/dominator BCE, alias disambiguation, loop unrolling, LCSSA RA splitting, and `--cpu=x86-64-v3` (AVX2, FMA3, BMI1/BMI2, POPCNT/LZCNT/TZCNT):
 
 | Target | Lines | Mode | Threads | Time | Throughput |
 |---|---|---|---|---|---|

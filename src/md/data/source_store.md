@@ -2191,7 +2191,7 @@ A separate probe at the full-body counter printed **complete 42 Stmt_Return** an
 The compiler pack went from 30 to 31 complete bodies, one to four loops, seven to nine locals and two to four writes.
 All 90,742 references and 11,710,824 ELF bytes matched the full check. The other four projects gained no loops.
 
-Time the body dispatch in pass4.fm between flow_begin and the polymorphic-call check with intrinsics.read_cycle_counter.
+Time the body dispatch in body_checking.fm between flow_begin and the polymorphic-call check with intrinsics.read_cycle_counter.
 Run without the printing probe. Alternate full and incremental order on core 6. Interleave the first two binaries in AB, BA, BA, AB order.
 The last column counts wins over the full check in the same process. Report medians in counter units.
 
@@ -2585,12 +2585,12 @@ Entry means signature rejection before any statement. Pairs counts successful no
 | Compiler | eval_const_symbol | 0 | 24:entry | Multiple results | 1 |
 | Compiler | const_symbol_evaluate | 0 | 24:entry | Multiple results | 2 |
 | Compiler | check_proc_defaults_early | 0 | 27:3282 | Assign: Selector | 0 |
-| Compiler | run_pass2_parallel_procs | 0 | 27:13652 | Callee lookup: len | 0 |
+| Compiler | resolve_signatures_parallel | 0 | 27:13652 | Callee lookup: len | 0 |
 | Compiler | load_program_root | 0 | 46:8122 | If: Selector | 0 |
 | Compiler | resolve_declarations | 0 | 49:245 | If: Binary / Selector | 1 |
 | Compiler | check_single_proc_body | 0 | 49:2515 | Var_Decl: Unary | 1 |
-| Compiler | run_pass4_parallel_wave | 0 | 49:5174 | Callee lookup: len | 0 |
-| Compiler | check_pass4_demand_driven | 0 | 49:9286 | Var_Decl: Binary / Call | 0 |
+| Compiler | check_bodies_parallel | 0 | 49:5174 | Callee lookup: len | 0 |
+| Compiler | check_reachable_bodies | 0 | 49:9286 | Var_Decl: Binary / Call | 0 |
 | Compiler | instantiate_record | 0 | 51:3387 | Var_Decl: Index | 0 |
 | Compiler | eval_poly_modify_clause | 0 | 51:9142 | If: Selector | 0 |
 | Compiler | expand_macro_call | 0 | 51:14568 | If: Selector | 0 |

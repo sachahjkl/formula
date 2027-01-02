@@ -73,7 +73,7 @@ The parser recognizes contextual `replace` and the enum attribute `@(error)`.
 
 ### Publication across checker paths
 
-`src/checker/pass4.fm` runs `check_contracts` after deferred layout and before `check_context_closure`.
+`src/checker/body_checking.fm` runs `check_contracts` after deferred layout and before `check_context_closure`.
 `src/checker/workspace_results.fm` also calls `check_program`. The message path in `src/checker/workspace.fm`
 rechecks waiting bodies separately. Before `f6614316` it skipped contract checks. The regression in `tests/workspace_contracts.fm`
 requires E5416 on both the original blocking call and a replacement through a helper. An empty replacement clears the error.
@@ -84,7 +84,7 @@ Preserve existing error ordering. Where the workspace has more waves, discard af
 Do not release executable code for a changed body under stale contracts. A modification after a consumed generation remains subject to existing modification windows.
 
 For the initial query, read final bindings. Only experiment with worker collection after establishing an oracle.
-In `check_single_proc_body`, stage candidate edges privately. Publish with the committed result after `commit_pass4_proc_pending` resolves IDs.
+In `check_single_proc_body`, stage candidate edges privately. Publish with the committed result after `resolve_pending_types` resolves IDs.
 A retry, failed speculative check, discarded expansion or `workspace_apply_body_replace` must not append a second copy.
 A worker result with no calls replaces the old edge list with an empty list. Merge in stable body order, not worker order.
 Compare the two collectors on the same committed bodies. Reject the replacement if any target, call role or span differs.

@@ -1298,7 +1298,7 @@ and 283.95 ms for cb7a8465 on the same 251,218 lines. The candidate won 39 pairs
 Its paired median was 0.10 ms slower. Its last 24 builds took 277.55 ms at the median.
 None met the million-line floor. Keep this series separate from the final measurement.
 
-A pass 4 cache reused 1,601 syntax copies for 824 KB. The first and second waves
+A body checking cache reused 1,601 syntax copies for 824 KB. The first and second waves
 still deferred 429 and 378 procedures for polymorphic calls. The serial join replayed
 624 bodies and built 1,373 instances. Eight no-cache pairs at 16 threads reduced
 instructions by 0.19% but raised the median from 242.05 to 245.20 ms on eabe52b1.

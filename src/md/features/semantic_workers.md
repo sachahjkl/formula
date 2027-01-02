@@ -1,6 +1,6 @@
 # Semantic replay in body workers
 
-Pass 4 owns the annotations of one parsed body until it accepts the check or clears them for a retry.
+The body checker owns the annotations of one parsed body until it accepts the check or clears them for a retry.
 Only that worker can replay the body. It borrows the prepared file table and the previous answers as immutable data.
 It never records an answer or advances a rejection cursor.
 

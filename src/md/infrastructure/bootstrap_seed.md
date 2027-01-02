@@ -435,7 +435,7 @@ Reject type assertions outside the seed subset. A zeroed result would make even 
 
 Preserve labels from parsing through emission. In `library/os/process_linux.fm`, `continue inherited` leaves the loop over
 excluded environment names. Jumping only around that inner loop puts an excluded entry back into the environment.
-`src/checker/pass4.fm` uses the same rule to keep parameters ahead of captured statics.
+`src/checker/body_checking.fm` uses the same rule to keep parameters ahead of captured statics.
 Resolve a labelled jump to the nearest matching declaration. Reject a missing label and a `continue` aimed at a switch.
 `continue switch` needs a threaded switch. Never emit a no-op for a jump with no matching target.
 

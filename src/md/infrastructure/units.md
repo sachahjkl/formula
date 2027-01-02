@@ -175,21 +175,21 @@ On the last pass, disable waiting. A missing name then gets its ordinary diagnos
   At the join, intern the pending types and append each complete signature once. Resolve deferred declarations at their position in this order.
   A retry must leave no gap in the field table. Reserving permanent fields on a worker made their indices depend on the schedule.
   A result keeps its source file and token even when it has no name. These identify the field for diagnostics and distinguish it from a synthetic result.
-  Both paths must preserve the same notes, defaults and declaration scope. See [pass 2](compiler_architecture.md#the-job-system).
-- **Lock-free Pass 4 pending structural types (`src/checker/pass4.fm`, `src/checker/types.fm`)**: when `allow_parallel_type_lock` is false (`typeid_of`, `type_info`, or `#run` present), Pass 4 workers allocate pending structural types (`^T`, `[]T`, `[N]T`, `#simd`, `tuple2`, `#rel` pointer/slice) in disjoint upper-half slices of `Program.types` and `Program.fields`, plus worker-local `any` coercion records. The canonical serial join interns pending types, rewrites local and AST `node_types` only for bodies that created pending types, and interleaves deferred bodies in ascending `Symbol_Id` order.
-- **O(1) `Scope` check fast path (`Program.has_scope_type_ref`)**: `type_contains_scope` and `validate_proc_scope_rules` return in one branch when the program does not reference `Scope` or `#scope_caller`, eliminating O(N^2) DFS traversals during Pass 2 on large GUI codebases.
+  Both paths must preserve the same notes, defaults and declaration scope. See [signature resolution](compiler_architecture.md#the-job-system).
+- **Lock-free pending structural types in body checking (`src/checker/body_checking.fm`, `src/checker/types.fm`)**: when `allow_parallel_type_lock` is false (`typeid_of`, `type_info`, or `#run` present), body workers allocate pending structural types (`^T`, `[]T`, `[N]T`, `#simd`, `tuple2`, `#rel` pointer/slice) in disjoint upper-half slices of `Program.types` and `Program.fields`, plus worker-local `any` coercion records. The canonical serial join interns pending types, rewrites local and AST `node_types` only for bodies that created pending types, and interleaves deferred bodies in ascending `Symbol_Id` order.
+- **O(1) `Scope` check fast path (`Program.has_scope_type_ref`)**: `type_contains_scope` and `validate_proc_scope_rules` return in one branch when the program does not reference `Scope` or `#scope_caller`, eliminating O(N^2) DFS traversals during declaration resolution on large GUI codebases.
 - **Measures** (2026-12-07, `stage3_release`, 16 threads, best of 3):
-  - 1,000,054-line corpus (`build/corpus.fm`, 230,773 procs): `check.pass2` 110.9 ms -> 37.7 ms (2.94x), `check` 205.0 ms -> 116.8 ms (1.76x, 8.56M l/s), total 263.3 ms -> 174.4 ms (5.73M l/s).
-  - `src/driver` (150k lines): `check.pass2` 7.64 ms -> 4.55 ms (1.68x), `check` 33.3 ms -> 31.0 ms, total 93.4 ms -> 91.5 ms.
-  - Modus kernel (`build/modus/modulus`, 42.9k lines): `check.pass2` 3.71 ms -> 1.88 ms (1.97x), `check` 20.6 ms -> 12.2 ms (1.70x), total 30.4 ms -> 18.4 ms (2.33M l/s).
-  - `gui_toolkit/examples/showcase` (269.5k lines, 30.6k types, `typeid_of`/`std:reflect`): `check.pass2` 132.5 ms -> 22.8 ms (5.82x), `check` 324.1 ms -> 208.4 ms (1.56x), total 516.9 ms -> 399.4 ms.
-  - 10,000-proc unique-array + `typeid_of` corpus: `check.pass2` 3.29 ms -> 1.47 ms (2.23x), `check.pass4` 17.60 ms -> 8.62 ms (2.04x), `check` 22.24 ms -> 11.22 ms (1.98x).
+  - 1,000,054-line corpus (`build/corpus.fm`, 230,773 procs): signature resolution 110.9 ms -> 37.7 ms (2.94x), `check` 205.0 ms -> 116.8 ms (1.76x, 8.56M l/s), total 263.3 ms -> 174.4 ms (5.73M l/s).
+  - `src/driver` (150k lines): signature resolution 7.64 ms -> 4.55 ms (1.68x), `check` 33.3 ms -> 31.0 ms, total 93.4 ms -> 91.5 ms.
+  - Modus kernel (`build/modus/modulus`, 42.9k lines): signature resolution 3.71 ms -> 1.88 ms (1.97x), `check` 20.6 ms -> 12.2 ms (1.70x), total 30.4 ms -> 18.4 ms (2.33M l/s).
+  - `gui_toolkit/examples/showcase` (269.5k lines, 30.6k types, `typeid_of`/`std:reflect`): signature resolution 132.5 ms -> 22.8 ms (5.82x), `check` 324.1 ms -> 208.4 ms (1.56x), total 516.9 ms -> 399.4 ms.
+  - 10,000-proc unique-array + `typeid_of` corpus: signature resolution 3.29 ms -> 1.47 ms (2.23x), body checking 17.60 ms -> 8.62 ms (2.04x), `check` 22.24 ms -> 11.22 ms (1.98x).
   - Bit-identical output verified at 1, 4, and 16 threads and under `--schedule-seed` shuffles across all targets.
 
-## Pass 4 restart measure
+## Body checking retries
 
 - **Measured on `src/driver`** (2026-12-08, `--cache never --release`, `stage3_release` compiling itself):
-  - **Procedures checked in Pass 4**: 2,359 in the main parallel wave, plus 29 in five small demand-driven tail waves (11, 5, 5, 4, 4, each below `PASS4_MIN_PARALLEL_PROCS` = 32), for 2,388 total procedures.
+  - **Procedure bodies checked**: 2,359 in the main parallel wave, plus 29 in five small demand-driven tail waves (11, 5, 5, 4, 4, each below `BODY_MIN_PARALLEL_PROCEDURES` = 32), for 2,388 total procedures.
   - **`--threads 1`**: 2,359 checked sequentially (0 restarts, 0.00%).
   - **`--threads 4` and `--threads 16`** (identical counts across both thread counts):
     - Wave 0 succeeded: 2,280 (96.65% of the main wave).
@@ -205,4 +205,4 @@ On the last pass, disable waiting. A missing name then gets its ordinary diagnos
 1. **Done: pending types and fields for the bodies.** A speculative body that makes a structural type or `any` coercion passes even with `typeid_of`/`type_info`; the canonical join interns its types and rewrites its facts.
 2. **Done: parallel procedure signatures.** Compare all published fields and their metadata with the serial result, including after a retry.
 3. **Done: message rounds.** Keep the program between rounds. Retry pending work and count completed units. See [message rounds](#message-rounds).
-4. **Deferred by measurement: the checker that yields in place.** Measured Pass 4 restarts on `src/driver` are 3.35% unique / 5.26% total at 4 and 16 threads (below 10%).
+4. **Deferred by measurement: the checker that yields in place.** Measured body checking retries on `src/driver` are 3.35% unique / 5.26% total at 4 and 16 threads (below 10%).
