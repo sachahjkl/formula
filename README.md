@@ -92,6 +92,10 @@ The compiler replaces `library/`, `src/` and its executable. Keep your own files
 It updates `share/lpf/providers/formula.lpf` only if the installed file matches the release template for the running version.
 It preserves local edits, missing manifests, other providers and examples.
 
+The 0.23.0 installer leaves the LPF manifest at 0.23.0 when it installs 0.24.0.
+If you use LPF, extract the signed 0.24.0 archive into a new directory.
+Point your editor at that installation. The `--force` option preserves a manifest with a different version.
+
 If an upgrade stops, keep `.formula-upgrade-lock` and the private `.formula-upgrade-*` folder until you check the installation.
 Confirm that the installer has stopped. Copy the installation, including the hidden folders, before changing anything.
 The `backup/` folder holds previous files. The `stage/` folder holds files from the new archive.
