@@ -9,6 +9,7 @@
 // The CLI tests check object symbols, TLS fallbacks, and stack probes.
 
 #import "base:compiler"
+#import "base:target"
 encoder :: #import "std:arch/amd64"
 #import "std:binary/image"
 #import "std:binary/pe"
@@ -16,23 +17,12 @@ encoder :: #import "std:arch/amd64"
 #import "std:os"
 #import "std:path"
 #import "std:strings"
+#import "std:sys/windows"
 #import "std:testing"
 
-get_u16 :: proc "contextless" (bytes: []u8, at: int) -> int {
-	return int(bytes[at]) | (int(bytes[at + 1]) << 8)
-}
-
-get_u32 :: proc "contextless" (bytes: []u8, at: int) -> int {
-	return get_u16(bytes, at) | (get_u16(bytes, at + 2) << 16)
-}
-
-get_u64 :: proc "contextless" (bytes: []u8, at: int) -> int {
-	value := 0
-
-	for i in 0..<8 do value |= int(bytes[at + i]) << uint(8 * i)
-
-	return value
-}
+get_u16 :: pe.get_u16
+get_u32 :: pe.get_u32
+get_u64 :: pe.get_u64
 
 // Compares an 8-byte COFF section header name field against `expected`.
 short_name_equals :: proc "contextless" (bytes: []u8, at: int, expected: string) -> bool {
@@ -67,9 +57,10 @@ coff_symbol_name_equals :: proc "contextless" (bytes: []u8, sym_at: int, strtab_
 
 // Looks up a COFF symbol index by name, or returns -1 if not present.
 find_coff_symbol :: proc "contextless" (bytes: []u8, symtab_off: int, num_syms: int, strtab_off: int, strtab_size: int, name: string) -> int {
-	for i in 0..<num_syms {
+	for i := 0; i < num_syms; i += 1 {
 		ent := symtab_off + i * pe.COFF_SYMBOL_SIZE
 		if coff_symbol_name_equals(bytes, ent, strtab_off, strtab_size, name) do return i
+		i += int(bytes[ent + pe.COFF_SYMBOL_AUXILIARY_COUNT_OFFSET])
 	}
 
 	return -1
@@ -560,6 +551,8 @@ test_executable_object_symbols :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(text, "/ALTERNATENAME:mainCRTStartup=__formula_crt_startup"))
 	testing.expect(t, strings.contains(text, "/ALTERNATENAME:WinMainCRTStartup=__formula_crt_startup"))
 	testing.expect(t, !strings.contains(text, "_tls_index"))
+	testing.expect(t, section_header(object, pe.COFF_TLS_START_SECTION) < 0 && section_header(object, pe.COFF_TLS_END_SECTION) < 0)
+	testing.expect(t, symbol_index(object, "__formula_tls_used") < 0)
 }
 
 LIBRARY_OBJECT :: `#module program
@@ -647,30 +640,184 @@ test_thread_local_object :: proc(t: ^testing.T) {
 			testing.expect(t, symbol_index(object, "_tls_used") < 0)
 
 			directives := section_header(object, ".drectve")
-			if !executable {
-				testing.expect(t, directives < 0, "the library object does not select TLS fallbacks")
-				testing.expect(t, symbol_index(object, "__formula_tls_index") < 0)
-				testing.expect(t, symbol_index(object, "__formula_tls_used") < 0)
-				continue
-			}
-			if !testing.expect(t, directives >= 0, "the executable object selects TLS fallbacks") do return
+			if !testing.expect(t, directives >= 0, "an object with TLS can supply the fallback") do return
 			options := transmute(string) section_bytes(object, directives)
-			testing.expect(t, strings.contains(options, "/ALTERNATENAME:_tls_index=__formula_tls_index"))
 			testing.expect(t, strings.contains(options, "/ALTERNATENAME:_tls_used=__formula_tls_used"))
+			testing.expect(t, strings.contains(options, "/ALTERNATENAME:_tls_index=__formula_tls_index"))
 			testing.expect(t, strings.contains(options, "/INCLUDE:_tls_used"))
+			testing.expect_value(t, strings.contains(options, "mainCRTStartup"), executable)
 
-			data  := section_header(object, ".bss")
-			rdata := section_header(object, ".rdata")
-			if !testing.expect(t, data >= 0 && rdata >= 0, "the object defines TLS fallback storage") do return
-			_ = expect_symbol(t, object, "__formula_tls_index", pe.IMAGE_SYM_CLASS_EXTERNAL, 1 + (data - pe.COFF_HEADER_SIZE) / pe.COFF_SECTION_HEADER_SIZE)
-			directory := expect_symbol(t, object, "__formula_tls_used", pe.IMAGE_SYM_CLASS_EXTERNAL, 1 + (rdata - pe.COFF_HEADER_SIZE) / pe.COFF_SECTION_HEADER_SIZE)
-			if directory < 0 do return
-			start := expect_symbol(t, object, "__formula_tls_start", pe.IMAGE_SYM_CLASS_STATIC, tls_section)
-			end   := expect_symbol(t, object, "__formula_tls_end", pe.IMAGE_SYM_CLASS_STATIC, tls_section)
-			place := get_u32(object, symbol_offset(object, directory) + 8)
+			section_number :: proc(header: int) -> int { return 1 + (header - pe.COFF_HEADER_SIZE) / pe.COFF_SECTION_HEADER_SIZE }
+			directory := section_header(object, pe.COFF_TLS_DIRECTORY_SECTION)
+			if !testing.expect(t, directory >= 0) do return
+			directory_section := section_number(directory)
+
+			Fallback_Section :: struct { name: string, size, selection: int }
+			expected := Fallback_Section.[
+				{pe.COFF_TLS_DIRECTORY_SECTION, pe.COFF_TLS_DIRECTORY_SIZE, pe.IMAGE_COMDAT_SELECT_ANY},
+				{pe.COFF_TLS_INDEX_SECTION, size_of(u32), pe.IMAGE_COMDAT_SELECT_ASSOCIATIVE},
+				{pe.COFF_TLS_START_SECTION, 0, pe.IMAGE_COMDAT_SELECT_ASSOCIATIVE},
+				{pe.COFF_TLS_END_SECTION, 0, pe.IMAGE_COMDAT_SELECT_ASSOCIATIVE},
+			]
+			marker_flags :: pe.IMAGE_SCN_CNT_INITIALIZED_DATA | pe.IMAGE_SCN_MEM_READ | pe.IMAGE_SCN_MEM_WRITE | pe.IMAGE_SCN_ALIGN_1BYTES | pe.IMAGE_SCN_LNK_COMDAT
+
+			for section in expected {
+				header := section_header(object, section.name)
+				if !testing.expect(t, header >= 0) do return
+				testing.expect_value(t, get_u32(object, header + pe.COFF_SECTION_RAW_SIZE_OFFSET), section.size)
+				flags := get_u32(object, header + pe.COFF_SECTION_FLAGS_OFFSET)
+				testing.expect(t, flags & pe.IMAGE_SCN_LNK_COMDAT != 0)
+				// Empty markers must not impose alignment or add padding to another CRT's template.
+				if section.size == 0 do testing.expect_value(t, flags, marker_flags)
+				symbol := expect_symbol(t, object, section.name, pe.IMAGE_SYM_CLASS_STATIC, section_number(header))
+				if symbol < 0 do return
+				testing.expect_value(t, object[symbol_offset(object, symbol) + pe.COFF_SYMBOL_AUXILIARY_COUNT_OFFSET], u8(1))
+				auxiliary := symbol_offset(object, symbol + 1)
+				testing.expect_value(t, get_u32(object, auxiliary), section.size)
+				expected_relocations := pe.COFF_TLS_DIRECTORY_RELOCATIONS if section.selection == pe.IMAGE_COMDAT_SELECT_ANY else 0
+				testing.expect_value(t, get_u16(object, auxiliary + pe.COFF_SECTION_DEFINITION_RELOCATIONS_OFFSET), expected_relocations)
+				testing.expect_value(t, get_u16(object, auxiliary + pe.COFF_SECTION_DEFINITION_NUMBER_OFFSET), directory_section)
+				testing.expect_value(t, int(object[auxiliary + pe.COFF_SECTION_DEFINITION_SELECTION_OFFSET]), section.selection)
+			}
+
+			_      = expect_symbol(t, object, "__formula_tls_used", pe.IMAGE_SYM_CLASS_EXTERNAL, directory_section)
+			_      = expect_symbol(t, object, "__formula_tls_index", pe.IMAGE_SYM_CLASS_EXTERNAL, section_number(section_header(object, pe.COFF_TLS_INDEX_SECTION)))
+			start := expect_symbol(t, object, "__formula_tls_start", pe.IMAGE_SYM_CLASS_STATIC, section_number(section_header(object, pe.COFF_TLS_START_SECTION)))
+			end   := expect_symbol(t, object, "__formula_tls_end", pe.IMAGE_SYM_CLASS_STATIC, section_number(section_header(object, pe.COFF_TLS_END_SECTION)))
 
 			for symbol, field in int.[start, end, index] {
-				testing.expect(t, has_relocation(object, rdata, symbol, pe.IMAGE_REL_AMD64_ADDR64, place + 8 * field), "the TLS directory relocates its start, end and index")
+				testing.expect(t, has_relocation(object, directory, symbol, pe.IMAGE_REL_AMD64_ADDR64, size_of(u64) * field), "the TLS directory relocates its start, end and index")
+			}
+		}
+	}
+}
+
+// Each payload spans whole TLS section alignment units, so order adds no linker padding.
+LINKED_TLS_SOURCE :: `#module program
+TLS_PAYLOAD_SIZE :: 64
+`
+
+LINKED_TLS_LIBRARY :: LINKED_TLS_SOURCE + `
+@(thread_local) storage: [TLS_PAYLOAD_SIZE]u8
+@(export)
+library_tls :: proc "win64" () -> ^u8 { return &storage[0] }
+`
+
+LINKED_TLS_ENTRY :: LINKED_TLS_SOURCE + `
+#foreign _ "win64" {
+	library_tls :: proc() -> ^u8 ---
+}
+`
+
+LINKED_TLS_MAIN_WITHOUT_STORAGE :: LINKED_TLS_ENTRY + `
+main :: proc() -> int { return int(library_tls()^) }
+`
+
+LINKED_TLS_MAIN_WITH_STORAGE :: LINKED_TLS_ENTRY + `
+@(thread_local) storage: [TLS_PAYLOAD_SIZE]u8
+main :: proc() -> int {
+	// Distinct values reveal aliasing between the entry and library variables.
+	ENTRY_MARKER :: 4
+	LIBRARY_MARKER :: 8
+	INITIAL_VALUE_FAILURE :: 1
+	ALIAS_FAILURE :: 2
+	other := library_tls()
+	if other^ != 0 || storage[0] != 0 do return INITIAL_VALUE_FAILURE
+	storage[0] = ENTRY_MARKER
+	other^ = LIBRARY_MARKER
+	return 0 if storage[0] == ENTRY_MARKER && other^ == LIBRARY_MARKER else ALIAS_FAILURE
+}
+`
+
+// A successful run alone cannot detect an access just past the TLS allocation.
+check_linked_tls_bounds :: proc(t: ^testing.T, executable: []u8, expected_size: int) {
+	// IMAGE_TLS_DIRECTORY64 starts with four virtual addresses: raw start, raw end, index and callbacks.
+	RAW_END\ _OFFSET :: size_of(u64)
+	CALLBACKS_OFFSET :: 3 * size_of(u64)
+	ZERO_FILL_OFFSET :: 4 * size_of(u64)
+	if !testing.expect(t, len(executable) >= size_of(windows.IMAGE_DOS_HEADER), "read the PE DOS header") do return
+	nt_header := get_u32(executable, offset_of(windows.IMAGE_DOS_HEADER, e_lfanew))
+	if !testing.expect(t, nt_header <= len(executable) - size_of(windows.IMAGE_NT_HEADERS64), "read the PE32+ header") do return
+	coff := nt_header + offset_of(windows.IMAGE_NT_HEADERS64, FileHeader)
+	optional_header := nt_header + offset_of(windows.IMAGE_NT_HEADERS64, OptionalHeader)
+	image_base      := get_u64(executable, optional_header + offset_of(windows.IMAGE_OPTIONAL_HEADER64, ImageBase))
+	tls_entry       := optional_header + offset_of(windows.IMAGE_OPTIONAL_HEADER64, TLSTable)
+	directory_rva   := get_u32(executable, tls_entry + offset_of(windows.IMAGE_DATA_DIRECTORY, VirtualAddress))
+	if !testing.expect_value(t, get_u32(executable, tls_entry + offset_of(windows.IMAGE_DATA_DIRECTORY, Size)), pe.COFF_TLS_DIRECTORY_SIZE) do return
+	section_table := optional_header + get_u16(executable, coff + offset_of(windows.IMAGE_FILE_HEADER, SizeOfOptionalHeader))
+	section_count := get_u16(executable, coff + offset_of(windows.IMAGE_FILE_HEADER, NumberOfSections))
+	if !testing.expect(t, section_table + section_count * pe.COFF_SECTION_HEADER_SIZE <= len(executable), "read the PE section table") do return
+	tls_start, tls_size, directory: int
+
+	for index in 0..<section_count {
+		header       := section_table + index * pe.COFF_SECTION_HEADER_SIZE
+		size         := get_u32(executable, header + pe.COFF_SECTION_VIRTUAL_SIZE_OFFSET)
+		address      := get_u32(executable, header + pe.COFF_SECTION_VIRTUAL_ADDRESS_OFFSET)
+		displacement := directory_rva - address
+		if displacement >= 0 && displacement + pe.COFF_TLS_DIRECTORY_SIZE <= get_u32(executable, header + pe.COFF_SECTION_RAW_SIZE_OFFSET) {
+			directory = get_u32(executable, header + pe.COFF_SECTION_RAW_POINTER_OFFSET) + displacement
+		}
+		if short_name_equals(executable, header, ".tls") {
+			tls_start = image_base + address
+			tls_size  = size
+		}
+	}
+
+	if !testing.expect(t, directory > 0 && directory <= len(executable) - pe.COFF_TLS_DIRECTORY_SIZE && tls_start > 0, "the linked PE has a TLS section and directory") do return
+	testing.expect_value(t, tls_size, expected_size)
+	testing.expect_value(t, get_u64(executable, directory), tls_start)
+	testing.expect_value(t, get_u64(executable, directory + RAW_END_OFFSET), tls_start + tls_size)
+	testing.expect_value(t, get_u64(executable, directory + CALLBACKS_OFFSET), 0)
+	testing.expect_value(t, get_u32(executable, directory + ZERO_FILL_OFFSET), 0)
+}
+
+@(test)
+test_linked_thread_local_objects :: proc(t: ^testing.T) {
+	folder, folder_error := os.make_directory_temp("", "formula_coff_tls_*")
+	if !testing.expect_value(t, folder_error, .None) do return
+	defer _ = os.remove_all(folder)
+	definition :: "LIBRARY KERNEL32.dll\nEXPORTS\nExitProcess\n"
+	if !testing.expect_value(t, os.write_entire_file(path.join(folder, "kernel32.def"), transmute([]u8) definition), .None) do return
+	imports, import_error := os.process_run({working_dir = folder, command = {"lld-link", "/lib", "/def:kernel32.def", "/machine:x64", "/out:kernel32.lib"}})
+	// The separate object checks run on hosts without this linker.
+	if import_error == .Not_Found && !#config(REQUIRE_COFF_LINKER, false) do return
+	if !testing.expect_value(t, import_error, .None) do return
+	defer os.process_output_destroy(imports)
+	if !testing.expectf(t, imports.exit_code == 0, "build the import library: {}", transmute(string) imports.stderr_bytes) do return
+
+	release        := !target.DEBUG
+	library_object := build_object(t, LINKED_TLS_LIBRARY, release)
+	if len(library_object) == 0 do return
+	if !testing.expect_value(t, os.write_entire_file(path.join(folder, "library.obj"), library_object), .None) do return
+	library_tls := section_header(library_object, ".tls$M")
+	if !testing.expect(t, library_tls >= 0, "the library contributes TLS storage") do return
+	library_size := get_u32(library_object, library_tls + pe.COFF_SECTION_RAW_SIZE_OFFSET)
+
+	for entry_has_storage in bool.[false, true] {
+		source       := LINKED_TLS_MAIN_WITH_STORAGE if entry_has_storage else LINKED_TLS_MAIN_WITHOUT_STORAGE
+		entry_object := build_object(t, source, release)
+		if len(entry_object) == 0 do return
+		if !testing.expect_value(t, os.write_entire_file(path.join(folder, "entry.obj"), entry_object), .None) do return
+		entry_tls := section_header(entry_object, ".tls$M")
+		testing.expect_value(t, entry_tls >= 0, entry_has_storage)
+		expected_size := library_size + (library_size if entry_has_storage else 0)
+
+		for reverse in bool.[false, true] {
+			first  := "library.obj" if reverse else "entry.obj"
+			second := "entry.obj" if reverse else "library.obj"
+			linked, link_error := os.process_run({working_dir = folder, command = {"lld-link", "/nodefaultlib", "/opt:ref", "/subsystem:console", "/out:linked.exe", first, second, "kernel32.lib"}})
+			if !testing.expect_value(t, link_error, .None) do return
+			defer os.process_output_destroy(linked)
+			if !testing.expectf(t, linked.exit_code == 0, "link {} before {}: {}", first, second, transmute(string) linked.stderr_bytes) do continue
+			executable, read_error := os.read_entire_file(path.join(folder, "linked.exe"), context.allocator)
+			if !testing.expect_value(t, read_error, .None) do return
+			check_linked_tls_bounds(t, executable, expected_size)
+
+			#if target.OS == .Windows {
+				run, run_error := os.process_run({working_dir = folder, command = {path.join(folder, "linked.exe")}})
+				if !testing.expect_value(t, run_error, .None) do return
+				defer os.process_output_destroy(run)
+				testing.expect_value(t, run.exit_code, 0)
 			}
 		}
 	}
