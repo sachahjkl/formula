@@ -224,6 +224,7 @@ On Unix, the compiler still joins a folder named `D:` to its child with a slash.
 - **The output walk keeps the current source file.** Most children stay in the same file. Change files for cross-file children and when resuming pending items from another file. Keep the same order of visits and marks.
 - **`ssa_arena` holds the work of one procedure.** `ssa_emit_procedure` marks it before lowering and resets it after selection. The IR, CFG, liveness and allocation of a procedure live only while the compiler generates it. The inliner rewinds the work space of every shared preparation. Private preparations use their own arena.
 - **Indexes, not pointers.** A type, a symbol, a file, a module, a node, an IR value and a block is a `u32` index. `Type_Id`, `File_Id`, `Module_Id`, `Value_Id` and `Block_Id` are distinct types. Reason: half the memory of a pointer, and tables that grow by a copy.
+  Built-in type IDs never denote distinct types. Only a distinct declaration needs a walk through its underlying types.
 - **Structure of arrays** where a pass reads in a loop, as in `Ir_Function` ("The IR").
 - **The value arrays of a procedure take their size from its source** (one value for 4 bytes), so they grow once at most ([one_ir.md](one_ir.md), "Step 3, first round: debug through the IR").
 
@@ -1234,6 +1235,8 @@ serial walk can evaluate constants between visits.
   The operand of `compiles` has no such range. Clear its annotations with the same explicit stack and child rules as the subtree copier.
   Include the conversion flags and `any` slots. A storage refusal must invalidate the check even when the probe suppresses ordinary errors.
 - **Count a procedure template once.** Both inference paths clone the same declaration after leaving the parallel wave. Only the clone receives instance-specific edits. Keep the node count on the template, never on a clone or on a temporary checker.
+  - Follow the first child field and leaf siblings directly. Preserve the edge order and give each occurrence of a shared child its own index.
+    A copy rewrites the root sibling link only if the caller excludes its siblings. The walk already replaces every other nonempty link.
   - The editor records the source file, declaration node and symbol of each template cloned during body checking.
     These are scheduling hints, never type or binding proofs. Ignore changed files, shifted symbols, nested scopes and replacements.
   - During replay the coordinator validates the current declaration and links private copy slots in request order.

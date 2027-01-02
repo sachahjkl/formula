@@ -54,6 +54,7 @@ Keep earlier switch matches when a later test or guard fails to type-check. A mi
 An invalid test ends the search. No unmatched path reaches the default through that test.
 A missing case or default rejects the switch without invalidating the transfers of its selected arms.
 Account for that diagnostic separately after checking the tests. Keep the existing entry and completion proofs.
+An empty branch delta has no bindings to merge. A closing loop can still carry exits without a branch delta.
 A case after an unconditional catch-all has no direct entry. Its coverage diagnostic rejects no transfer on the selected paths.
 Keep the selected writes and expression results. An explicit fallthrough can still enter the later body.
 An expansion shares the owner's journal. Keep the enclosing declaration or return when only a nested arm failed.
@@ -72,7 +73,11 @@ Foreign and unknown calls keep a possible exit. This analysis does not infer a `
 
 Each completion walk owns its pending operations. Write each operation into its final slot after the capacity check.
 Publish the slot only after all fields are set. A failed growth leaves the old pending operations in place.
-Use the same order and the same slot for each operation. Keep the popped operation independent of storage that can grow.
+Keep the popped operation independent of storage that can grow.
+Read only the file, node, condition and label for a node visit. Copy the full operation only when the dispatcher needs it.
+For a value proof with no results, failure symbol or cleanup tracking, a single neutral leaf needs no pending work.
+Use the same leaf classification when visiting a node. A truth request still evaluates the leaf.
+Record a possible write while dispatching the node that can write. Keep the same operator and call checks.
 
 The exit can depend on an immutable Boolean parameter, even when the procedure has no callback parameters.
 Bind the known conditions with the same argument cursor as a transfer. Keep them in the demand and its private frame.
