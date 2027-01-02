@@ -417,6 +417,8 @@ The controller owns the only writer on the editor's standard input. An explicit 
 Before the token, EOF cancels launch. After launch, EOF makes the editor exit and lets the provider's owner watch act.
 The legacy wrapper reads the gate itself, so the controller can release it after the editor dies and the kernel reparents it.
 For an approved project, register the launcher, the generated driver and a ready, passive descendant in the dedicated group.
+The launcher signals its group and calls `_exit(0)` on owner exit. Accept either SIGKILL or that clean exit for the launcher.
+The driver can also exit cleanly through its own watch.
 Require SIGKILL for the passive descendant. It has no LPF watch and its own time limit.
 Check the private directory. An exit event and ESRCH establish process exit. Only wait for and reap the controller's direct children.
 Keep the editor's group identifier reserved until cleanup. Never signal the approved group from a reported PID.
