@@ -113,6 +113,10 @@ This avoids a second list of symbols and a separate allocation during recovery.
 Type operands follow the same rule. A failed fold of an enum member, record value argument, bit field width or set bound
 needs an operand check to distinguish a missing dependency from a nonconstant expression.
 Stop at the first blocked operand. Keep completed effects and dependencies, including those inside compound expressions.
+Use one rule for folded array lengths, SIMD lane counts, set bounds, field widths, enum member values and alignments.
+A `typeid`, including a distinct type over it, carries a compiler-assigned ID. Reject it in these numeric positions so unrelated declarations cannot change layout or member values.
+Check the constant type after array enum-index resolution and before checking the numeric range.
+Keep boolean and enum constant folds and genuine type arguments. A folded type ID does not request another pass.
 An enum exposes its backing type and earlier members only during evaluation. Restore its previous layout if evaluation stops.
 An unrelated pending directive cannot turn an invalid value into a wait.
 

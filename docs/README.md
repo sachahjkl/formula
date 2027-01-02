@@ -446,6 +446,8 @@ Each member of a `bit_field` uses its own declared type.
 Named `struct` declarations are nominal. Unnamed `struct { ... }` types share structural identity when their field names, types, order, and layout flags match.
 Give each direct field a different name. Use `_` for padding.
 Use `#align(N)` to increase the alignment. Choose a positive power of two that fits in `u32`.
+A `typeid` constant cannot set an alignment, a `bit_field` member width, or an enum member value.
+This also applies to distinct types based on `typeid`.
 The size of a type includes its final padding and any union tag. It cannot exceed 4,294,967,295 bytes.
 A value cannot contain itself. Use a pointer for recursive links, as in `Node :: struct { next: ^Node }`.
 An enum member can use the size of its backing type. The index range of the enum requires all its members.
@@ -546,6 +548,8 @@ main :: proc() {
 ### Arrays, columns and updates
 
 An array length must fit in `u32`, even for zero-sized elements.
+A `typeid` constant cannot set an array length, a `#simd` lane count, or a `bit_set` range bound.
+This also applies to distinct types based on `typeid`. An enum type can still index a fixed array.
 Write `values := [1, 2, 3]` for a `[3]int`. Choose `u8.[1, 2, 3]` for bytes.
 A fixed destination supplies the element type and requires the exact length.
 Use an explicit element type for an empty array. In `[u8(1), 2]`, both elements are bytes. `[u8(1), 256]` fails because `256` does not fit.
