@@ -198,6 +198,16 @@ The Windows entry stub follows the zero tail. Use the same entry references to c
 
 The static and dynamic ELF writers check the signed fields they resolve. These include startup references to program data, offsets from the thread pointer, and jumps through the import table. Measure each distance from the instruction that uses it. Keep ELF segment sizes independent of the range of an instruction.
 
+Startup temporaries can back a global slice after startup returns. Keep their full type alignment inside the
+block, align the block within writable data and propagate its requirement to the image. A stack alignment
+limit does not apply to static storage.
+
+## Relocatable ELF data
+
+The linker chooses each section address independently. Carry the image's two base alignments in `sh_addralign`,
+including for zero-filled data and constants that need relocations. Keep the file compact: padding a file offset
+cannot constrain the address chosen by the linker. Reject invalid requirements before writing the object.
+
 ## Native Linux programs with system imports
 
 Use the static writer unless the executable reaches an imported procedure or variable. For native Linux
