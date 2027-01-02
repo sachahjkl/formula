@@ -142,6 +142,13 @@ On the compiler sources at 674fbb02c, this reused 2,932 of 3,752 analyses.
 Nine alternating no-cache release builds at 16 threads used 0.106% fewer user instructions at the paired median.
 Every executable matched the single-thread reference.
 
+After the final phase C sweep, fold rotations in the address walk. Try the rotation before
+the address pattern at each instruction. Neither the old bitwise opcode nor the new
+rotation opcode passes an address operand test. An OR in the byte-load pattern takes a
+conversion or another OR on the left, so it cannot also match a rotation.
+The backward scan sees all earlier rotations in the block, as it did in the separate pass.
+Keep replacement lookups, block length tests, insertions and their order in the address walk.
+
 When the high result reuses a low input register, consume both low inputs first.
 Use the flag-preserving materializer between ADD and ADC, including for a zero high input.
 If the low sum supplies the high input, read it only after ADD.
