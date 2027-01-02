@@ -35,3 +35,6 @@ The coordinator validates the actual specialization before publishing any annota
 Relocate parameter references and use the current slice type. Keep the checked layout operand and branch choice.
 If preparation or publication cannot allocate storage, the body uses the ordinary check or reports its storage failure.
 Count a parallel copy body only after publication.
+Count a refused private checker allocation where it occurs. Merge that count after the join.
+The bounded scratch test checks the reserved size and requires a refusal before it accepts an ordinary check.
+The usable slice can still be empty after a successful reservation on a host that commits pages as needed.
