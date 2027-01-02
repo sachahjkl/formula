@@ -129,8 +129,11 @@ Visit DCE roots and their preceding definitions in the reverse instruction walk.
 Queue a definition only if a live operand reaches it after the walk passed it.
 Drain that queue before removing instructions so a back edge can keep its definitions live.
 Resolve replacements when marking live operands. Keep the final sweep in the original order.
+Check the range of a live operand once on the direct path. Check it again only after following a replacement chain.
 Keep the common non-replacement operand read in the caller, with the chain walk out of line.
 Read alias facts for load forwarding only if a scalar load remains. Share them with the loop passes in the same epoch.
+Check the volatile flag in the local forwarding walk only for operations that can form a memory barrier.
+Route dynamic writes and volatile accesses to the same invalidation path. Keep the order of instructions and table entries.
 Seed CFG cleanup from the dominator walk when phase C kept its edges.
 If folding removed an edge, compute reachability again before deleting blocks and phi inputs.
 
