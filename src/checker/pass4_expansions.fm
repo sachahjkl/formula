@@ -16,6 +16,12 @@ Expansion_Result :: struct {
 	instances: []Expand_Instance,
 	arguments: []Expand_Arg_Bind,
 	edits:     []Pass4_Ast_Edit,
+	caller_bindings: []u32,
+	caller_failed:   bool,
+	type_limit, field_limit: u32,
+	context_file:    File_Id,
+	context_token:   u32,
+	private_context: bool,
 }
 
 @(private)
@@ -95,7 +101,8 @@ begin_expansion_body :: proc(p: ^Program, sid: u32) -> ^Expansion_Result {
 clone_worker_expansion :: proc(p: ^Program, symbol: u32, caller: File_Id, node: u32) -> File_Id {
 	edits  := p.pass4_ast_edits
 	result := edits.expansion
-	index  := int(p.file_count - result.base)
+	if edits.cold_expansion do return clone_cold_expansion(p, symbol, caller, node)
+	index := int(p.file_count - result.base)
 	if index >= len(result.requests) do return NO_FILE
 	if u32(caller) < result.base && (caller != edits.file || node < edits.first || node >= edits.end) do return NO_FILE
 	request := result.requests[index]
@@ -114,9 +121,76 @@ clone_worker_expansion :: proc(p: ^Program, symbol: u32, caller: File_Id, node: 
 }
 
 @(private)
+begin_cold_expansion :: proc(p: ^Program) -> bool {
+	edits := p.pass4_ast_edits
+	if p.pending_type_cur != p.pending_proc_start || len(edits.any_records) != 0 do return false
+	result   := memory.arena_allocate(p.arena, Expansion_Result) or_return
+	bindings := memory.arena_allocate_slice(p.arena, u32, int(edits.end - edits.first)) or_return
+	if raw_data(p.files) == raw_data(p.parent_program.files) {
+		p.files = grow_source_table(p.arena, p.files[:p.file_count]) or_return
+	}
+	result.base = p.file_count
+	result.caller_bindings = bindings
+	edits.expansion        = result
+	p.expand_instances     = nil
+	p.expand_args = nil
+	p.expand_instance_count    = 0
+	p.expand_arg_count         = 0
+	p.allow_parallel_type_lock = false
+	result.type_limit, result.field_limit       = p.pending_type_limit, p.pending_field_limit
+	p.pending_type_limit, p.pending_field_limit = 0, 0
+	return true
+}
+
+@(private = "file")
+clone_cold_expansion :: proc(p: ^Program, symbol: u32, caller: File_Id, node: u32) -> File_Id {
+	edits  := p.pass4_ast_edits
+	result := edits.expansion
+	if p.file_count == u32(NO_FILE) || int(p.file_count - result.base) == EXPANSION_LIMIT do return NO_FILE
+	if u32(caller) < result.base {
+		if caller != edits.file || node < edits.first || node >= edits.end ||
+		p.files[caller].node_symbols[node] != 0 || result.caller_bindings[node - edits.first] != 0 do return NO_FILE
+	}
+	template      := &p.symbols[symbol]
+	source        := p.files[template.file_index]
+	size, failure := template_file_size(p.arena, source.ast.nodes, template.decl_node, template.kind_data.procedure.syntax.template_node_count, nil)
+	if failure != .None do return NO_FILE
+	file, ready := clone_template_file(p.arena, source, template.decl_node, size, nil)
+	if !ready do return NO_FILE
+	if int(p.file_count) == len(p.files) {
+		larger, available := grow_source_table(p.arena, p.files)
+		if !available do return NO_FILE
+		p.files = larger
+	}
+	file.place_file  = u32(caller) + 1
+	file.place_token = p.files[caller].ast.nodes[node].token
+	id         := File_Id(p.file_count)
+	p.files[id] = file
+	p.file_count += 1
+	return id
+}
+
+// Expose the private binding only through the worker's view of its parsed body.
+@(private)
+worker_call_symbol :: proc(p: ^Program, file: ^Source_File, node: u32) -> u32 {
+	binding := file.node_symbols[node]
+	edits   := p.pass4_ast_edits
+	if binding == 0 && edits != nil && edits.cold_expansion && edits.expansion != nil &&
+	node >= edits.first && node < edits.end && file == p.files[edits.file] {
+		return edits.expansion.caller_bindings[node - edits.first]
+	}
+	return binding
+}
+
+@(private)
 finish_expansion_body :: proc(p: ^Program, sid: u32, result: ^Expansion_Result) {
 	parent := p.parent_program
+	edits  := p.pass4_ast_edits
 	defer {
+		if edits.cold_expansion {
+			memory.zero_slice(p.files[result.base:p.file_count])
+			p.pending_type_limit, p.pending_field_limit = result.type_limit, result.field_limit
+		}
 		p.file_count       = result.base
 		p.expand_instances = parent.expand_instances
 		p.expand_args      = parent.expand_args
@@ -125,21 +199,39 @@ finish_expansion_body :: proc(p: ^Program, sid: u32, result: ^Expansion_Result) 
 		p.allow_parallel_type_lock = parent.allow_parallel_type_lock
 	}
 	symbol := &p.symbols[sid]
-	if p.parallel_abort || symbol.has_push_context || symbol.calls_indirect_ctx ||
-	int(p.file_count - result.base) != len(result.files) || int(p.expand_instance_count) != len(result.instances) ||
+	if p.parallel_abort || symbol.has_push_context || symbol.calls_indirect_ctx {
+		p.parallel_abort = true
+		return
+	}
+	if edits.cold_expansion {
+		count := p.file_count - result.base
+		if count != p.expand_instance_count || p.waiting_hit || !symbol.checked || symbol.body_check_failed {
+			p.parallel_abort = true
+			return
+		}
+		ready: bool
+		result.files, ready = memory.arena_allocate_slice_uninitialized(p.arena, ^Source_File, int(count))
+		if !ready {
+			p.parallel_abort = true
+			return
+		}
+		_ = copy(result.files, p.files[result.base:p.file_count])
+		result.instances = p.expand_instances[:p.expand_instance_count]
+		result.arguments = p.expand_args[:p.expand_arg_count]
+	}
+	if int(p.file_count - result.base) != len(result.files) || int(p.expand_instance_count) != len(result.instances) ||
 	int(p.expand_arg_count) != len(result.arguments) {
 		p.parallel_abort = true
 		return
 	}
 
 	for instance, index in result.instances {
-		if p.files[instance.call_file].node_symbols[instance.call_node] != EXPAND_SYMBOL_BASE + u32(index) {
+		if worker_call_symbol(p, p.files[instance.call_file], instance.call_node) != EXPAND_SYMBOL_BASE + u32(index) {
 			p.parallel_abort = true
 			return
 		}
 	}
 
-	edits := p.pass4_ast_edits
 	if edits.count != 0 {
 		ready: bool
 		result.edits, ready = memory.arena_allocate_slice_uninitialized(p.arena, Pass4_Ast_Edit, edits.count)
@@ -206,7 +298,12 @@ publish_expansion_body :: proc(p: ^Program, sid: u32, result: ^Expansion_Result,
 	symbol := &p.symbols[sid]
 	if symbol.uses_context {
 		procedure := &symbol.kind_data.procedure
-		procedure.context_use_file = expansion_file(procedure.context_use_file, result.base, start)
+		if result.private_context {
+			procedure.context_use_file = expansion_file(result.context_file, result.base, start)
+			procedure.context_use_tok  = result.context_token
+		} else {
+			procedure.context_use_file = expansion_file(procedure.context_use_file, result.base, start)
+		}
 	}
 
 	for edge in edges {
@@ -215,10 +312,12 @@ publish_expansion_body :: proc(p: ^Program, sid: u32, result: ^Expansion_Result,
 		context_call_push(p, call)
 	}
 
-	stats := &p.semantic_queries.stats
-	stats.parallel_expansion_bodies += 1
-	stats.parallel_expansions       += len(result.instances)
-	stats.reused_template_trees     += len(result.instances)
-	stats.expansion_signatures      += len(result.instances)
+	if p.semantic_queries != nil {
+		stats := &p.semantic_queries.stats
+		stats.parallel_expansion_bodies += 1
+		stats.parallel_expansions       += len(result.instances)
+		stats.reused_template_trees     += len(result.instances)
+		stats.expansion_signatures      += len(result.instances)
+	}
 	return true
 }

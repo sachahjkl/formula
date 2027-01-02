@@ -1,0 +1,255 @@
+#module parallel_cold_expansions
+
+#import "formula:checker"
+#import "std:format"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+
+PARALLEL_THREADS :: u32(16)
+// With no giant bodies, Pass 4 limits the worker count to one per four bodies.
+BODIES_PER_WORKER :: 4
+CALLER_COUNT :: int(PARALLEL_THREADS) * BODIES_PER_WORKER
+SHUFFLE_SEED :: u64(1) // A nonzero seed separates worker order from publication order.
+SOURCE_PATH :: "main.fm"
+
+NESTED_EXPANSION\  _COUNT :: 2 // The inner expansion and its outer caller.
+RETRIED_EXPANSION\ _COUNT :: NESTED_EXPANSION_COUNT + 1 // The call that omits an argument also expands in serial.
+
+#assert(CALLER_COUNT >= checker.PASS4_MIN_PARALLEL_PROCS)
+#assert(CALLER_COUNT >= checker.PASS4_MIN_PARALLEL_NO_GIANT)
+
+append_callers :: proc(source: ^strings.Builder, template: string, result := "int") -> bool {
+	for index in 0..<CALLER_COUNT {
+		if _, failure := format.writeln_builder(source, "caller_{} :: proc(value: int) -> {} {{ return {}(value) }}", index, result, template); failure != .None do return false
+	}
+
+	return true
+}
+
+load_cold_program :: proc(program: ^checker.Program, table: ^checker.Source_Table, threads: u32) -> bool {
+	program.thread_count  = threads
+	program.demand_driven = false
+	program.schedule_seed = SHUFFLE_SEED
+	return checker.source_table_bind(program, table) && checker.load_program(program, SOURCE_PATH)
+}
+
+worker_owns_expansion :: proc(program: ^checker.Program, expansion: checker.Expand_Instance) -> bool {
+	// The coordinator publishes the clone itself. Its nodes stay in the arena that created them.
+	address := uintptr(raw_data(program.files[expansion.body_file].ast.nodes))
+
+	for arena in program.worker_arenas {
+		start := uintptr(raw_data(arena.buffer))
+		if address >= start && address - start < uintptr(arena.used) do return true
+	}
+
+	return false
+}
+
+@(test)
+relocate_cold_nested_expansions :: proc(test: ^testing.T) {
+	arena, ready := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, ready) do return
+	defer os.arena_release(arena)
+	source := strings.builder_make(0, memory.arena_allocator(&arena))
+	_, failure := strings.builder_write_string(&source, `#module app
+#add_context marker: int = 9
+step :: proc(value: int) -> int { return value + 1 }
+inner :: proc(value: int) -> int #expand { return step(value) + context.marker }
+outer :: proc(value: int) -> (result: int) #expand {
+	result = inner(value)
+	return
+}
+defaulted :: proc(value: int = 3) -> int #expand { return value }
+retry :: proc(value: int) -> int {
+	first := outer(value)
+	return first + defaulted()
+}
+`)
+	if !testing.expect(test, failure == .None) do return
+	if !testing.expect(test, append_callers(&source, "outer")) do return
+	_, failure = strings.builder_write_string(&source, "main :: proc() -> int { return retry(caller_0(2)) }\n")
+	if !testing.expect(test, failure == .None) do return
+
+	inputs := [1]checker.Source_Override {{path = SOURCE_PATH, source = strings.to_string(&source)}}
+	table  := checker.Source_Table {files = inputs[:]}
+	reference, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&reference)
+	if !testing.expect(test, load_cold_program(&reference, &table, 1) && checker.check_program(&reference), checker.program_error_text(&reference, false)) do return
+
+	scratch, allocated := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, allocated) do return
+	defer os.arena_release(scratch)
+	program, available := checker.program_create(&scratch)
+	if !testing.expect(test, available) do return
+	defer checker.program_destroy(&program)
+	if !testing.expect(test, load_cold_program(&program, &table, PARALLEL_THREADS) && checker.check_program(&program), checker.program_error_text(&program, false)) do return
+	if !testing.expect(test, program.semantic_queries == nil && program.previous_queries == nil) do return
+
+	expansion_count := u32(RETRIED_EXPANSION_COUNT + CALLER_COUNT * NESTED_EXPANSION_COUNT)
+	if !testing.expect_value(test, reference.expand_instance_count, expansion_count) ||
+	!testing.expect_value(test, program.expand_instance_count, expansion_count) ||
+	!testing.expect_value(test, program.expand_arg_count, reference.expand_arg_count) ||
+	!testing.expect_value(test, program.file_count, reference.file_count) ||
+	!testing.expect_value(test, program.local_count, reference.local_count) do return
+
+	for expansion, index in program.expand_instances[:expansion_count] {
+		if !testing.expect(test, expansion == reference.expand_instances[index], "Expansion order, locals or location changed") do return
+		if !testing.expect_value(test, worker_owns_expansion(&program, expansion), index >= RETRIED_EXPANSION_COUNT) do return
+		caller := program.files[expansion.call_file]
+		testing.expect_value(test, caller.node_symbols[expansion.call_node], checker.EXPAND_SYMBOL_BASE + u32(index))
+		body     := program.files[expansion.body_file]
+		expected := reference.files[expansion.body_file]
+		testing.expect_value(test, body.place_file, u32(expansion.call_file) + 1)
+		testing.expect_value(test, body.place_token, expansion.call_token)
+		if !testing.expect_value(test, body.ast.node_count, expected.ast.node_count) do return
+
+		for binding, node in body.node_symbols[:body.ast.node_count] {
+			if !testing.expect_value(test, binding, expected.node_symbols[node]) do return
+		}
+	}
+
+	for argument, index in program.expand_args[:program.expand_arg_count] {
+		if !testing.expect(test, argument == reference.expand_args[index], "The expansion argument changed") do return
+	}
+
+	// The first successful expansion in retry must be discarded when the defaulted call refuses.
+	// Each inner clone supplies both the context-read location and the call edge of its caller.
+	context_reads := 0
+
+	for edge in program.context_calls[:program.context_call_count] {
+		if program.symbols[edge.callee_sym].name != "step" do continue
+		inner_index := 0 if context_reads == 0 else RETRIED_EXPANSION_COUNT + (context_reads - 1) * NESTED_EXPANSION_COUNT
+		if !testing.expect(test, inner_index + 1 < int(expansion_count)) do return
+		inner    := program.expand_instances[inner_index]
+		outer    := program.expand_instances[inner_index + 1]
+		caller   := &program.symbols[edge.caller_sym]
+		expected := reference.symbols[edge.caller_sym].kind_data.procedure
+		testing.expect_value(test, inner.call_file, outer.body_file)
+		testing.expect_value(test, edge.file_index, inner.body_file)
+		testing.expect(test, caller.uses_context)
+		testing.expect_value(test, caller.kind_data.procedure.context_use_file, inner.body_file)
+		testing.expect_value(test, caller.kind_data.procedure.context_use_tok, expected.context_use_tok)
+		context_reads += 1
+	}
+
+	testing.expect_value(test, context_reads, CALLER_COUNT + 1)
+}
+
+@(test)
+cold_expansion_storage_refusal_matches_serial :: proc(test: ^testing.T) {
+	check_storage_refusal(test, with_or_return = false)
+}
+
+@(test)
+cold_expansion_storage_refusal_clears_or_return_flag :: proc(test: ^testing.T) {
+	check_storage_refusal(test, with_or_return = true)
+}
+
+check_storage_refusal :: proc(test: ^testing.T, with_or_return: bool) {
+	arena, ready := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, ready) do return
+	defer os.arena_release(arena)
+	source := strings.builder_make(0, memory.arena_allocator(&arena))
+	ordinary := `#module app
+increment :: proc(value: int) -> int #expand { return value + 1 }
+grow :: proc(input: int) -> int {
+	value := input
+	value = increment(value)
+	return increment(value)
+}
+`
+	fallible := `#module app
+success :: proc(value: int) -> bool #expand { return value > 0 }
+grow :: proc(input: int) -> bool {
+	y := input + 1
+	success(y) or_return
+	return true
+}
+`
+	_, failure := strings.builder_write_string(&source, fallible if with_or_return else ordinary)
+	if !testing.expect(test, failure == .None) do return
+	if with_or_return {
+		if !testing.expect(test, append_callers(&source, "success", "bool")) do return
+	} else if !testing.expect(test, append_callers(&source, "increment")) do return
+	main      := "main :: proc() -> int { if grow(3) do return 0; return 1 }\n" if with_or_return else "main :: proc() -> int { return grow(3) }\n"
+	_, failure = strings.builder_write_string(&source, main)
+	if !testing.expect(test, failure == .None) do return
+
+	inputs     := [1]checker.Source_Override {{path = SOURCE_PATH, source = strings.to_string(&source)}}
+	table      := checker.Source_Table {files = inputs[:]}
+	limit      := 0
+	diagnostic := ""
+	used_locals, expansions, arguments, file_count: u32
+
+	for threads, attempt in u32.[PARALLEL_THREADS, 1, PARALLEL_THREADS] {
+		scratch, allocated := os.arena_reserve(checker.WS_ARENA_SIZE)
+		if !testing.expect(test, allocated) do return
+		defer os.arena_release(scratch)
+		program, created := checker.program_create(&scratch)
+		if !testing.expect(test, created) do return
+		defer checker.program_destroy(&program)
+		if attempt != 0 do checker.program_table(&program, .Locals).capacity = limit
+		if !testing.expect(test, load_cold_program(&program, &table, threads)) do return
+		checked := checker.check_program(&program)
+		text    := checker.program_error_text(&program, false)
+		grow: ^checker.Symbol_Info
+
+		for &symbol in program.symbols[:program.symbol_count] {
+			if symbol.kind != .Proc || symbol.name != "grow" do continue
+			grow = &symbol
+			break
+		}
+
+		if !testing.expect(test, grow != nil) do return
+		if attempt == 0 {
+			if !testing.expect(test, checked, text) do return
+			// Leave room for grow's input, its variable and the first expansion's argument.
+			// The return slot of that expansion is the first local that exceeds the cap.
+			RETURN_SLOT_PREFIX :: 3
+			// Leave room for only the input. Allocation of y fails before or_return.
+			OR_RETURN_PREFIX :: 1
+			prefix    := OR_RETURN_PREFIX if with_or_return else RETURN_SLOT_PREFIX
+			procedure := grow.kind_data.procedure
+			limit      = int(procedure.first_local) + prefix
+			if !testing.expect(test, program.expand_instance_count != 0 && procedure.local_count > u32(prefix)) do return
+			first := program.expand_instances[0]
+			if !testing.expect(test, worker_owns_expansion(&program, first)) do return
+			if !with_or_return && !testing.expect_value(test, first.ret_ptr_lid, u32(limit)) do return
+		} else {
+			if !testing.expect(test, !checked && program.table_full && strings.contains(text, "E8002"), text) do return
+			if with_or_return && !testing.expect(test, strings.contains(text, "y := input + 1"), text) do return
+			if threads == 1 {
+				copied: bool
+				diagnostic, copied = memory.arena_clone_string(&arena, text)
+				if !testing.expect(test, copied) do return
+				used_locals, expansions, arguments = program.local_count, program.expand_instance_count, program.expand_arg_count
+				file_count = program.file_count
+			} else {
+				testing.expect_value(test, text, diagnostic)
+				testing.expect_value(test, program.local_count, used_locals)
+				testing.expect_value(test, program.expand_instance_count, expansions)
+				testing.expect_value(test, program.expand_arg_count, arguments)
+				testing.expect_value(test, program.file_count, file_count)
+			}
+		}
+
+		if with_or_return {
+			parsed := program.files[grow.file_index]
+			or_return_nodes := 0
+
+			for node in parsed.ast.nodes[:parsed.ast.node_count] {
+				if node.kind != .Expr_Or_Return do continue
+				expected := parser.NODE_FLAG_OR_SINGLE if checked else u64(0)
+				flag     := node.flags & parser.NODE_FLAG_OR_SINGLE
+				testing.expectf(test, flag == expected, "NODE_FLAG_OR_SINGLE at {} threads: expected {}, got {}", threads, expected, flag)
+				or_return_nodes += 1
+			}
+
+			if !testing.expect_value(test, or_return_nodes, 1) do return
+		}
+	}
+}

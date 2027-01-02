@@ -1230,10 +1230,20 @@ serial walk can evaluate constants between visits.
 ## The parallel check of bodies
 
 - **A wave** (`run_pass4_parallel_wave`, `checker/pass4.fm`) checks a list of bodies on the workers, the largest first. Each job owns a parsed body range and private storage for its locals, context calls and pending types.
+  Keep the body marks in the attempt too. Other workers can read the same symbol byte, for example to resolve a call.
+  After the body passes all publication checks, merge only its added and cleared bits into the symbol. Preserve marks that the coordinator set.
+  A refused attempt leaves no marks for its retry. The serial check writes its marks directly.
 - **A body leaves the wave** when it needs a write to shared state: a new polymorphic instance, an `#insert`, a `#run`, a nested scope or an `#asm` body.
   Undo edits and clear the whole parsed body range before retrying. A clone can have different node indices. Check it on the coordinator.
   The operand of `compiles` has no such range. Clear its annotations with the same explicit stack and child rules as the subtree copier.
   Include the conversion flags and `any` slots. A storage refusal must invalidate the check even when the probe suppresses ordinary errors.
+- **First-wave expansion prototype.** A cold worker can clone a fixed-signature template from its original declaration at the first eligible call.
+  The template body is outside all worker-owned body ranges. Clone the syntax before checking it, and keep the new file and instance tables private.
+  Keep provisional expansion IDs for parsed calls in the result. A worker can read its own IDs, and only the coordinator writes permanent IDs into parsed annotations.
+  Reject probes, dynamic signatures, and operations that need a shared mutation. Discard incomplete results and restore the caller before a serial retry.
+  Log changes to parsed node flags as well as node kinds. A retry can stop before it reaches the same node again.
+  Leave calls that already have a generated file or need pending types to the serial path.
+  Publish through the same ordered join as a replay expansion. Leave semantic indexing and replay on their existing paths.
 - **Count a procedure template once.** Both inference paths clone the same declaration after leaving the parallel wave. Only the clone receives instance-specific edits. Keep the node count on the template, never on a clone or on a temporary checker.
   - Follow the first child field and leaf siblings directly. Preserve the edge order and give each occurrence of a shared child its own index.
     A copy rewrites the root sibling link only if the caller excludes its siblings. The walk already replaces every other nonempty link.

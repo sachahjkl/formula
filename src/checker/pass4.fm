@@ -993,6 +993,9 @@ check_single_proc_body :: proc(p: ^Program, sid: u32, from_run := false) {
 			file := p.files[sym.file_index]
 			body := file.ast.nodes[sym.decl_node].c
 			reset_worker_body(sym, file, body, parsed_body_range_end(file, sym.file_index, body), job.expansion.edits)
+			if len(job.expansion.caller_bindings) != 0 {
+				sym.body_check_failed = job.expansion.caller_failed
+			}
 		}
 	}
 	sym.body_check_failed = false
@@ -1098,13 +1101,17 @@ check_single_proc_body :: proc(p: ^Program, sid: u32, from_run := false) {
 	sym.kind_data.procedure.local_count = p.local_count - sym.kind_data.procedure.first_local
 	if check_unused_parameters do quality_finish_parameters(&bc)
 	if bc.warnings {
-		sym.marks &= ~(SYMBOL_MARK_UNREAD_VARIABLE | SYMBOL_MARK_DEAD_WRITE)
+		added: u8
 		if p.error_count == entry_errors {
 			// Popping the body scope counted the unread variables.
-			if bc.unread_variables != 0 do sym.marks |= SYMBOL_MARK_UNREAD_VARIABLE
-			if bc.flow.on && (sym.marks & SYMBOL_MARK_SKIPPED_BRANCH) == 0 && flow_dead_writes(&bc) do sym.marks |= SYMBOL_MARK_DEAD_WRITE
-			if (sym.marks & (SYMBOL_MARK_UNREAD_VARIABLE | SYMBOL_MARK_DEAD_WRITE)) != 0 do p.files[sym.file_index].marked_bodies.store(1, .Relaxed)
+			if bc.unread_variables != 0 do added |= SYMBOL_MARK_UNREAD_VARIABLE
+			skipped := sym.marks & SYMBOL_MARK_SKIPPED_BRANCH != 0
+			if edits := p.pass4_ast_edits; edits != nil && edits.symbol == sid {
+				skipped ||= edits.marks.added & SYMBOL_MARK_SKIPPED_BRANCH != 0
+			}
+			if bc.flow.on && !skipped && flow_dead_writes(&bc) do added |= SYMBOL_MARK_DEAD_WRITE
 		}
+		update_body_marks(&bc, added, SYMBOL_MARK_UNREAD_VARIABLE | SYMBOL_MARK_DEAD_WRITE)
 	}
 	// A later `#run` must not lower a body whose check already reported an error.
 	failed := p.error_count != entry_errors || p.cycle_count != cycles_before || bc.reported_dependency_failures != 0
@@ -1131,6 +1138,35 @@ Pending_Any_Coercion :: struct {
 	temporary: u32,
 }
 
+Body_Mark_Change :: struct {
+	added, cleared: u8,
+}
+
+@(private)
+publish_body_marks :: proc(symbol: ^Symbol_Info, file: ^Source_File, change: Body_Mark_Change) {
+	if (change.added | change.cleared) == 0 do return
+	symbol.marks = (symbol.marks & ~change.cleared) | change.added
+	if (change.added & SYMBOL_MARKS_OF_WARNINGS) != 0 do file.marked_bodies.store(1, .Relaxed)
+}
+
+@(private)
+update_body_marks :: proc(body: ^Body_Checker, added: u8, cleared := u8(0)) {
+	p := body.program
+	if p.parallel_mode {
+		edits := p.pass4_ast_edits
+		if edits == nil || body.proc_symbol != edits.symbol {
+			p.parallel_abort = true
+			return
+		}
+		edits.marks.added    = (edits.marks.added & ~cleared) | added
+		edits.marks.cleared |= cleared
+		return
+	}
+	// An expansion can change the current file while the caller owns the warning.
+	symbol := &p.symbols[body.proc_symbol]
+	publish_body_marks(symbol, p.files[symbol.file_index], {added, cleared})
+}
+
 Pass4_Proc_Result :: struct {
 	locals:        []Local_Info,
 	context_calls: []Context_Call_Edge,
@@ -1143,6 +1179,7 @@ Pass4_Proc_Result :: struct {
 	has_service_requirements: bool,
 	serial_only: bool,
 	ready:       bool,
+	marks:       Body_Mark_Change,
 }
 
 Pass4_Ast_Edit :: struct {
@@ -1151,12 +1188,15 @@ Pass4_Ast_Edit :: struct {
 }
 
 Pass4_Ast_Edits :: struct {
-	expansion:   ^Expansion_Result,
-	any_records: []Pending_Any_Coercion,
-	file:        File_Id,
-	first:       u32,
-	end:         u32,
-	count:       int,
+	expansion:      ^Expansion_Result,
+	cold_expansion: bool,
+	any_records:    []Pending_Any_Coercion,
+	symbol:         u32,
+	marks: Body_Mark_Change,
+	file:  File_Id,
+	first: u32,
+	end:   u32,
+	count: int,
 	instance_miss: Instance_Miss,
 	log: [64]Pass4_Ast_Edit,
 }
@@ -1175,9 +1215,10 @@ pass4_log_ast_edit :: proc(program: ^Program, file: File_Id, node: u32, original
 }
 
 Pass4_Worker_State :: struct {
-	queries:        Semantic_Queries,
-	deferred_count: int,
-	wave_idx:       u8,
+	queries:         Semantic_Queries,
+	deferred_count:  int,
+	wave_idx:        u8,
+	cold_expansions: bool,
 	wp:         Program,
 	proc_sids:  []u32,
 	sched_idx:  []u32,
@@ -1255,7 +1296,8 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 				serial = wp.previous_queries.serial_bodies[sid] == key && key != 0
 				if serial do w.queries.stats.serial_hints += 1
 			}
-			edits.expansion = nil
+			edits.expansion      = nil
+			edits.cold_expansion = w.cold_expansions
 			if serial && w.wave_idx == 0 {
 				edits.expansion = begin_expansion_body(wp, sid)
 			}
@@ -1265,6 +1307,8 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 			}
 			saved_pt      := wp.pending_type_cur
 			saved_pf      := wp.pending_field_cur
+			saved_cycles  := wp.cycle_count
+			saved_failed  := sym.body_check_failed
 			wp.local_count = 0
 			wp.context_call_count = 0
 			wp.has_context_use    = false
@@ -1278,6 +1322,8 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 			wp.in_pointer_type_depth = 0
 			// The memory of `#run` of a thread is its own: a copy of the program starts with none.
 			wp.active_bc      = nil
+			edits.symbol      = sid
+			edits.marks       = {}
 			edits.file        = sym.file_index
 			edits.first       = dn.c
 			edits.count       = 0
@@ -1288,7 +1334,8 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 			if wp.semantic_queries != nil do saved_stats = w.queries.stats
 			check_single_proc_body(wp, sid)
 			if edits.expansion != nil {
-				if wp.pending_type_cur != saved_pt || wp.pending_field_cur != saved_pf || len(edits.any_records) != 0 do wp.parallel_abort = true
+				if wp.pending_type_cur != saved_pt || wp.pending_field_cur != saved_pf || len(edits.any_records) != 0 ||
+				(edits.cold_expansion && wp.cycle_count != saved_cycles) do wp.parallel_abort = true
 				finish_expansion_body(wp, sid, edits.expansion)
 				edits.instance_miss = {}
 			}
@@ -1299,6 +1346,10 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 				wp.pending_type_cur  = saved_pt
 				wp.pending_field_cur = saved_pf
 				wp.error_count       = 0
+				if edits.cold_expansion {
+					wp.cycle_count        = saved_cycles
+					sym.body_check_failed = saved_failed
+				}
 				reset_worker_body(sym, f, dn.c, edits.end, edits.log[:edits.count])
 				w.deferred_count += 1
 				w.results[idx].instance_miss = edits.instance_miss
@@ -1306,8 +1357,12 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 			}
 			// The coordinator must relocate the body before #run can lower it.
 			sym.checked = false
+			if edits.cold_expansion && edits.expansion != nil {
+				edits.expansion.caller_failed = saved_failed
+			}
 			w.results[idx] = {
 				ready         = true,
+				marks         = edits.marks,
 				locals        = wp.locals[:wp.local_count],
 				context_calls = wp.context_calls[:wp.context_call_count],
 				any_records   = edits.any_records,
@@ -1327,7 +1382,7 @@ pass4_worker_entry :: proc(raw: rawptr) {
 	pass4_worker_run((^Pass4_Worker_State)(raw))
 }
 
-run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32, giant_end: int, results: []Pass4_Proc_Result, enable_pending: bool = false, wave_slot: u8 = 0, deferred_count: ^int = nil) -> bool {
+run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32, giant_end: int, results: []Pass4_Proc_Result, enable_pending: bool = false, wave_slot: u8 = 0, deferred_count: ^int = nil, first_wave := false) -> bool {
 	if p.table_full do return false
 	wave_count := len(sched_idx)
 	if p.thread_count < 2 || wave_count < PASS4_MIN_WAVE_PROCS || (wave_count < PASS4_MIN_PARALLEL_NO_GIANT && giant_end < 2) || p.arena == nil do return false
@@ -1372,6 +1427,8 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 	if p.table_full do return false
 
 	use_pending := enable_pending && !p.allow_parallel_type_lock && wave_slot < PENDING_WAVES
+	cold        := first_wave && !p.modify_mode && p.parent_program == nil && p.semantic_queries == nil && p.previous_queries == nil &&
+	p.expand_instance_count == 0 && p.expand_arg_count == 0 && p.native_script == nil
 
 	workers: [MAX_COMPILER_THREADS]Pass4_Worker_State = ---
 	worker_arenas: [MAX_COMPILER_THREADS]^memory.Arena
@@ -1383,8 +1440,9 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 
 	for wi in 0..<worker_count {
 		workers[wi] = Pass4_Worker_State {
-			wave_idx = wave_slot,
-			wp       = p^,
+			wave_idx        = wave_slot,
+			cold_expansions = cold,
+			wp = p^,
 			.proc_sids,
 			.sched_idx,
 			giant_end = effective_giant_end,
@@ -1524,7 +1582,7 @@ another_retry_wave :: proc(tail: []Pass4_Proc_Result) -> bool {
 	return false
 }
 
-check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Sizes = nil) {
+check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Sizes = nil, first_wave := false) {
 	count := len(proc_sids)
 	if count == 0 do return
 	if p.thread_count < 2 || count < PASS4_MIN_PARALLEL_PROCS || p.arena == nil {
@@ -1582,7 +1640,7 @@ check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Size
 	for idx in sizes.end..<count do sched_idx[idx] = u32(idx)
 
 	deferred := 0
-	if !run_pass4_parallel_wave(p, proc_sids, sched_idx, giant_count, results, true, 0, &deferred) {
+	if !run_pass4_parallel_wave(p, proc_sids, sched_idx, giant_count, results, true, 0, &deferred, first_wave) {
 		for sid in proc_sids {
 			check_single_proc_body(p, sid)
 		}
@@ -1870,8 +1928,8 @@ demand_scan_symbol :: proc(p: ^Program, s: ^Symbol_Info, import_mask: u64, mod_b
 	}
 }
 
-check_demanded_wave :: proc(program: ^Program, procedures: []u32, original_count: u32, sizes: ^Body_Sizes = nil) {
-	check_bodies_list(program, procedures, sizes)
+check_demanded_wave :: proc(program: ^Program, procedures: []u32, original_count: u32, sizes: ^Body_Sizes = nil, first_wave := false) {
+	check_bodies_list(program, procedures, sizes, first_wave)
 
 	// A body can lift another procedure or instantiate a template.
 	for sid := original_count; sid < program.symbol_count; sid += 1 {
@@ -2110,7 +2168,7 @@ check_pass4_demand_driven :: proc(p: ^Program) {
 	if p.progress != nil do p.progress.procedures_known.add(known_procedures, .Relaxed)
 
 	if unreached_count == 0 {
-		check_demanded_wave(p, proc_sids[:procedure_count], initial_sym_count, &sizes)
+		check_demanded_wave(p, proc_sids[:procedure_count], initial_sym_count, &sizes, first_wave = true)
 		return
 	}
 
@@ -2144,7 +2202,7 @@ check_pass4_demand_driven :: proc(p: ^Program) {
 		if demand_proc_has_body(p, symbol) {
 			unreached_count -= 1
 			if unreached_count == 0 {
-				check_demanded_wave(p, proc_sids[:procedure_count], initial_sym_count, &sizes)
+				check_demanded_wave(p, proc_sids[:procedure_count], initial_sym_count, &sizes, first_wave = true)
 				return
 			}
 		}
@@ -2189,9 +2247,11 @@ check_pass4_demand_driven :: proc(p: ^Program) {
 	prev_sym\  _end := initial_sym_count
 	prev_file\ _end := init_file_count
 	wave_sids       := proc_sids[:pcount]
+	first_wave      := true
 
 	for len(wave_sids) > 0 {
-		check_demanded_wave(p, wave_sids, prev_sym_end)
+		check_demanded_wave(p, wave_sids, prev_sym_end, first_wave = first_wave)
+		first_wave = false
 
 		// Linearly scan `node_symbols` of files touched in this wave + any newly cloned files
 		// so any dynamically discovered callee (e.g. via `using`, proc groups, or poly templates) is checked too.
@@ -2320,7 +2380,7 @@ check_pass4_all_bodies :: proc(p: ^Program) {
 		}
 	}
 
-	check_bodies_list(p, proc_sids[:pcount])
+	check_bodies_list(p, proc_sids[:pcount], first_wave = true)
 
 	// Check any new procedure bodies created during serial checking (e.g. anonymous proc literals).
 	for sid := initial_sym_count; sid < p.symbol_count; sid += 1 {
