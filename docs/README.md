@@ -629,6 +629,9 @@ The same applies when both arms of `if #run` make the same direct type assignmen
 The compiler then evaluates the left operand before the right operand's modifier and value.
 If the right operand reveals an incompatible width after the left calculation, give the calculation an explicit type (E4066).
 An inapplicable overload does not change this order.
+
+A comparison does not fill a fixed array or SIMD vector from a scalar, even when the scalar comes from `#run`.
+
 In primitive floating-point arithmetic, an overload with an incompatible result does not remove the destination's numeric context.
 
 ```formula

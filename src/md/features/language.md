@@ -777,6 +777,9 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **Saturation clamps the result.** For scalar `+|`, `-|` and `*|`, both operands must fit the operation's integer type. The type can come from either side of an enclosing comparison. Without an integer context, both operands must fit in `int`. An explicit conversion such as `u8(200 +| 200)` converts the result of the `int` operation.
 - **The checker and constant evaluator recognize the same six comparisons.** Resolve operands before checking
   compatibility. A shorthand left operand needs the right operand's type first. Mixed untyped numbers use `f64`.
+  A comparison does not fill a fixed array or SIMD vector from a scalar. Its peer can still supply an inferred literal's type.
+  Keep the peer's type as context through result expressions and operator operands.
+  Keep a saved scalar from `#run` in its scalar type until the comparison checks its operands. Scalar fill still applies to an assignment.
   An untyped number under `#run` can take its width from either side. Select that width before executing the operand.
   An untyped floating operand supplies `f64` to a division under `#run`. Converting the integer quotient loses the fraction.
   If the peer supplies a free operator's parameter type before execution, use it for the calculation.
