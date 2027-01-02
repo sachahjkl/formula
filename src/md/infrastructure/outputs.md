@@ -378,10 +378,18 @@ The tests of the backend run its code with no file. The test harness of the comp
   survive the encoder. No output can borrow its temporary bytes. Name the growing arena procedures explicitly:
   the seed-built compiler refused the initial 512 KiB allocation with the overloaded allocator.
 - **The static Linux build can give the ELF writer its image buffer.** It reserves room before the image for
-  the ELF header and entry stub. If the buffer also fits the symbol tables, the writer consumes it, applies the
-  rebases in place and clears the file bytes outside the image. When the image outgrows the code buffer,
-  reserve the same prefix on the replacement image. This avoids another copy of large resources.
-  If the file does not fit, the writer copies the image. Build programs that retain their image use the copy path.
+  the ELF header and entry stub. A release build without debug information can also reserve room for the symbol
+  tables and section headers. The checker measures the same names that the image records. The ELF writer owns
+  the bound, including terminators and padding. Use the same bound if data outgrows the code buffer.
+  Keep the extended file buffer in separate pages so it cannot consume the compiler arena's remaining capacity.
+  Keep these pages through the file write and any cache use. The emitter owns them if the caller only needs a file.
+  Otherwise the caller owns the executable output and releases it after its last read.
+  A direct image caller can omit file storage or copy any bytes that must outlive it.
+  The encoder still grows in the compiler arena.
+  If the bound or separate allocation fails, use the compiler arena with only the original prefix.
+  If the image and file do not fit together, the writer copies the image. A compile that exposes its image
+  keeps the original allocation path so the observer retains the original lifetime.
+  Separate pages do not guarantee that the host has enough memory for a build.
 - **A build program writes it.** `library/binary/elf/elf.fm` is formula code: it takes the image of a workspace from `base:compiler`, applies its rebases at the fixed address `0x401000`, and writes a static executable of Linux with three segments (code, constant data, data) and a stub. The stub aligns the stack, puts the address of the default context in `r15`, calls the entry and exits with its result. Trailing zero bytes in `.data` (beyond the last non-zero byte and last `.data` rebase) are omitted from the file and mapped as `.bss` (`p_memsz > p_filesz` in static/dynamic ELF and `elf/wrapper`, `VirtualSize > SizeOfRawData` in PE32+, `SHT_NOBITS` `.bss` for zero-only `.data` in `ET_REL`, and trimmed segment payloads in Modus `.module`). `examples/hello` is the test: the debug and `--release` builds write the same bytes, and the program prints its line.
 - **It is not the ELF wrapper of a module.** It writes the image itself, with no module file. The system calls come through `intrinsics.syscall`.
 

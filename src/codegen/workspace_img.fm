@@ -404,10 +404,31 @@ compile_workspace_image :: proc(arena: ^memory.Arena, program: ^checker.Program,
 	return compile_image(arena, program, release, no_simd, .Workspace)
 }
 
+// Size the non-loaded ELF tables without allocating the procedure names or requiring final code offsets.
+@(private = "file")
+elf_symbol_tail_size :: proc(program: ^checker.Program, reachable: []bool) -> int {
+	count      := u32(0)
+	name_bytes := u32(0)
+
+	for sid in u32(1)..<u32(len(reachable)) {
+		if !reachable[sid] do continue
+		symbol := &program.symbols[sid]
+		if symbol.kind != .Proc || symbol.alias_target != 0 || !(symbol.checked || symbol.is_foreign) do continue
+		// An executable has no implicit globals. The checker already recognizes entry and explicit export names.
+		size, measured := checker.procedure_output_name_size(program, sid, false)
+		if !measured || size > max(u32) - name_bytes do return 0
+		name_bytes += size
+		count      += 1
+	}
+
+	storage := elf.executable_storage_size(0, count, name_bytes)
+	return storage - elf.IMAGE_OFFSET if storage > 0 else 0
+}
+
 // Compiles a type-checked workspace `Program` into a flat relocatable `[text | rodata | data]`
 // image with zero `.rodata` rebases, RIP-relative `.text` code references, and foreign stub discovery. `purpose`
 // decides the roots of its reachability (`image_roots`).
-compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: bool, no_simd: bool, purpose: Image_Purpose, debug_info := false, link_system_imports := false, elf_storage: ^[]u8 = nil) -> checker.Workspace_Compile_Output {
+compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: bool, no_simd: bool, purpose: Image_Purpose, debug_info := false, link_system_imports := false, elf_storage: ^Elf_File_Storage = nil) -> checker.Workspace_Compile_Output {
 	fail := checker.Workspace_Compile_Output {ok = false}
 	// An object holds the facts that a linker and the start of a C program need (src/md/infrastructure/backends.md, "The
 	// objects from the image").
@@ -489,15 +510,26 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	file_storage: []u8
 	cg.fixed_image = purpose == .Executable && ws_target == .Linux && !object
 	own_elf       := elf_storage != nil && cg.fixed_image && cg.machine.architecture == .amd64
+	reserve_tail  := own_elf && release && !debug_info && arena.reserved > 0 && arena.commit == nil && program.observed_image == nil
+	tail_capacity := elf_symbol_tail_size(program, reachable_slice) if reserve_tail else 0
 	if own_elf && release {
 		// Code offsets stay relative to the image, after the ELF header.
 		size := backend.CODEGEN_DEFAULT_CODE_CAP + u32(elf.IMAGE_OFFSET)
-		buffer, allocated := arch.buffer_make(size, memory.arena_allocator(arena))
+		buffer: arch.Byte_Buffer
+		allocated := false
+		if tail_capacity > 0 && u64(tail_capacity) <= u64(max(u32) - size) {
+			buffer, allocated = arch.buffer_make(size + u32(tail_capacity), os.page_allocator())
+			if allocated {
+				elf_storage.code = buffer.data[:buffer.capacity]
+				buffer.allocator = memory.arena_allocator(arena)
+			}
+		}
+		if !allocated do buffer, allocated = arch.buffer_make(size, memory.arena_allocator(arena))
 		if allocated {
-			file_storage     = buffer.data[:buffer.capacity]
-			buffer.data      = raw_data(file_storage[elf.IMAGE_OFFSET:])
-			buffer.capacity -= elf.IMAGE_OFFSET
-			cg.code = buffer
+			file_storage    = buffer.data[:buffer.capacity]
+			buffer.data     = raw_data(file_storage[elf.IMAGE_OFFSET:])
+			buffer.capacity = backend.CODEGEN_DEFAULT_CODE_CAP
+			cg.code         = buffer
 		}
 	}
 	if cg.code.data == nil {
@@ -1001,10 +1033,20 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		// Keep room for the ELF prefix even when the data outgrows the original code buffer.
 		prefix := elf.IMAGE_OFFSET if own_elf else 0
 		size   := prefix + int(total_image)
-		allocated, ok_img := memory.arena_allocate_bytes(arena, size, 16)
+		allocated: []u8
+		ok_img := false
+		if tail_capacity > 0 && tail_capacity <= max(int) - size {
+			pages, failure := memory.allocate_bytes(size + tail_capacity, 16, os.page_allocator())
+			if failure == .None {
+				elf_storage.replacement = pages
+				allocated = pages
+				ok_img    = true
+			}
+		}
+		if !ok_img do allocated, ok_img = memory.arena_allocate_bytes(arena, size, 16)
 		if !backend.codegen_allocated(program, ok_img, size, " bytes to the image") do return fail
 		if own_elf do file_storage = allocated
-		image = allocated[prefix:]
+		image = allocated[prefix:size]
 	}
 
 	// A new allocation is already zeroed. Clear reused code bytes before placing the sections.
@@ -1033,7 +1075,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	}
 
 	if file_storage != nil && raw_data(image) == raw_data(file_storage[elf.IMAGE_OFFSET:]) {
-		elf_storage^ = file_storage
+		elf_storage.bytes = file_storage
 	}
 
 	emitted_strings: []checker.Emitted_String
