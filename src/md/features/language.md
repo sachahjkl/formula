@@ -170,6 +170,9 @@ Infer this type before the first use. Apply the same constant reference rule whe
   A filter match does not bypass the rules for address constants or change the values that an array length accepts.
   Resolve an alias through a value with the declaration dependency walk. Follow each checked static selector to its type, regardless of declaration order.
   Collect possible static names from templates and extensions before checking bodies. A worker copies the name filter with the program.
+  Test three positions in one word with separate parts of the name hash.
+  A collision on a common field can otherwise send many bodies back to the coordinator.
+  A missing bit rules out a static name without borrowing a probe checker or changing binding marks.
   A match only requests a type inquiry. Resolve the name in the requesting file, including its private extensions and promoted fields.
   Reuse the inquiry's consecutive field selections while checking the same chain. A repeated field name must not trigger a new walk of each prefix.
   An expression probe does not publish the unevaluated receiver flag. Use the inquiry's checked field bindings to identify consecutive direct record fields before restoring its annotations.
