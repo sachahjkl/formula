@@ -26,6 +26,7 @@ E7105 identifies an explicit object export whose link name an emitted import tak
 E7106 identifies an absolute pointer in a Darwin arm64 object that violates the chain alignment or crosses a known page boundary.
 Report the section offset and the alignment or page size from the Mach-O writer. There is no source span for that offset.
 If the writer also reports an explicit export collision, keep E7105.
+E7107 reports a static alignment above the limit for the output format. Include the region or declaration, the requested alignment and the format limit.
 E7077 describes a host read. Its guidance about host access cannot fix a stack switch.
 Type queries use E4135 for the same argument count error in a type, a directive or an expression.
 This retires E6011 and E6014. E6012 and E6013 still distinguish an invalid index type from an invalid position.

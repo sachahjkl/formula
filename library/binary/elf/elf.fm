@@ -32,6 +32,19 @@ IMAGE_OFFSET :: IMAGE - BASE
 // Byte offset of the entry stub inside the first ELF page.
 STUB :: 0x800
 
+// The page size of a Linux amd64 executable.
+EXECUTABLE_PAGE_SIZE :: 0x1000
+
+// The next power of two leaves no room for a full aligned slot in the signed 32-bit image span.
+STATIC_ALIGNMENT_LIMIT :: 1 << 30
+
+// Returns the first static image offset at or after `minimum` whose virtual address meets both
+// page alignment and the region's `alignment`. Pass a nonnegative minimum from the 32-bit image layout
+// and zero or a power of two no greater than STATIC_ALIGNMENT_LIMIT.
+executable_region_start :: proc "contextless" (minimum, alignment: int) -> int {
+	return align_up(IMAGE + minimum, max(EXECUTABLE_PAGE_SIZE, alignment)) - IMAGE
+}
+
 // Writes a 16-bit little-endian integer into `bytes` at byte offset `at`.
 put_u16 :: proc(bytes: []u8, at: int, value: int) {
 	endian.unchecked_put_u16_le(bytes[at:], u16(value))
@@ -415,6 +428,7 @@ linux_start :: proc(file: []u8, start: int, image_address: int, program: binary_
 // at `IMAGE_OFFSET` in that storage, and the storage must fit the whole file. In that case the result aliases the
 // given storage. Otherwise the writer leaves the given storage intact and returns a separate file.
 // A static executable cannot resolve an imported variable.
+// The caller must place each region at an offset that meets its declared alignment at IMAGE.
 // If a signed displacement does not fit, returns nil and records the value in `displacement_error` when supplied.
 executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allocator, location := #caller_location, owned_file_storage: []u8 = nil, displacement_error: ^Displacement_Error = nil) -> []u8 {
 	if displacement_error != nil do displacement_error^ = {}
@@ -432,6 +446,15 @@ executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allo
 	rebases := program.rebases
 	rodata  := program.rodata_start
 	data    := program.data_start
+	if rodata < 0 || data < rodata || data > len(image) do return nil
+	if !executable_region_alignment_fits(rodata, program.rodata_alignment) ||
+	!executable_region_alignment_fits(data, program.data_alignment) do return nil
+	if max(program.rodata_alignment, program.data_alignment) > EXECUTABLE_PAGE_SIZE {
+		// Neither segment can share a page with the preceding segment.
+		if rodata % EXECUTABLE_PAGE_SIZE != 0 || data % EXECUTABLE_PAGE_SIZE != 0 do return nil
+		_, fits := checked_displacement(len(image), "the over-aligned ELF image span", displacement_error)
+		if !fits do return nil
+	}
 	// The block of the thread-local variables of the main thread, below its thread pointer (src/md/features/
 	// thread_local.md): an anonymous `mmap` of the block and of 64 bytes, the thread pointer at the address plus the size
 	// of the block, `[tp] = tp`, then `arch_prctl(ARCH_SET_FS, tp)`; and the size of the block into
@@ -526,13 +549,22 @@ executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allo
 
 	segment(file, 0, 5, 0, BASE, IMAGE_OFFSET + rodata)
 	segment(file, 1, 4, IMAGE_OFFSET + rodata, IMAGE + rodata, data - rodata)
-	program_header(file, 2, PT_LOAD, 6, IMAGE_OFFSET + data, IMAGE + data, data_file_size, data_memory_size, 0x1000)
+	program_header(file, 2, PT_LOAD, 6, IMAGE_OFFSET + data, IMAGE + data, data_file_size, data_memory_size, EXECUTABLE_PAGE_SIZE)
 
 	copy(file[STUB:STUB + stub_size], stub[STUB:STUB + stub_size])
 	if !write_thread_offsets(file, IMAGE_OFFSET, program, block, displacement_error) do return nil
 
 	write_executable_symbols(file, prefix_size, BASE + STUB, STUB, stub_size, IMAGE, IMAGE_OFFSET, rodata, symbols[:symbol_count], layout, debug)
 	return file
+}
+
+@(private = "file")
+executable_region_alignment_fits :: proc "contextless" (offset, alignment: int) -> bool {
+	if alignment == 0 do return true
+	if alignment > STATIC_ALIGNMENT_LIMIT || !memory.is_power_of_two(alignment) do return false
+	// BASE need not be a multiple of an alignment stronger than a page.
+	mask := alignment - 1
+	return ((IMAGE & mask) + (offset & mask)) & mask == 0
 }
 
 // One shared library and its imported symbol names for dynamic ELF linking.
@@ -734,6 +766,7 @@ dynamic_start :: proc(file: []u8, image_offset: int, program: binary_image.Image
 }
 
 // Writes a dynamic ELF image. A C entry in the image requires libc startup.
+// Place the constant and writable regions as for an executable without imports.
 // Imported variables must be loaded through the GOT. Link-time pointers in data require a relocatable object.
 // If a signed displacement does not fit, returns nil and records the value in `displacement_error` when supplied.
 dynamic_executable_file :: proc(program: binary_image.Image, main: int, libraries: []Import_Library, interpreter: string, rpath: string, allocator: Allocator, location := #caller_location, displacement_error: ^Displacement_Error = nil) -> []u8 {
@@ -750,6 +783,8 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	rodata % 0x1000 == 0 && data % 0x1000 == 0 && len(image) % 0x1000 == 0 &&
 	len(interpreter) > 0 && INTERP_OFFSET + len(interpreter) + 1 <= STUB
 	if !ok do return nil
+	if !executable_region_alignment_fits(rodata, program.rodata_alignment) ||
+	!executable_region_alignment_fits(data, program.data_alignment) do return nil
 	address_slots, addresses_ok := import_address_slots(program, allocator, location)
 	if !addresses_ok do return nil
 
@@ -892,8 +927,11 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	if got_size == 0 do got_size = 8
 	dynamic_rw_size := (got_offset + got_size) - dynamic_rw_offset
 
-	// Layout Formula image after `dynamic_rw`, omitting trailing `.bss` zeroes.
-	image_offset      := align_up(dynamic_rw_offset + dynamic_rw_size, 0x1000)
+	// Both alignments divide the displacement from the static image base.
+	alignment    := max(EXECUTABLE_PAGE_SIZE, max(program.rodata_alignment, program.data_alignment))
+	displacement := align_up(dynamic_rw_offset + dynamic_rw_size - IMAGE_OFFSET, alignment)
+	image_offset := IMAGE_OFFSET + displacement
+	if alignment > EXECUTABLE_PAGE_SIZE && image_offset + len(image) > int(max(i32)) do return nil
 	image_address     := BASE + image_offset
 	jumps, jump_error := memory.make_slice(Import_Jump, foreign_total, allocator, location)
 	if jump_error != .None do return nil

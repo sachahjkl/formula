@@ -89,7 +89,31 @@ On Linux amd64, `commands.emit_linux_executable` selects `elf.executable_file` f
 For system imports, `commands.link_linux_executable` resolves the libraries and calls `elf.dynamic_executable_file`.
 Windows uses `pe.windows_file`. Relocatable objects use `elf.object_file` or `pe.object_file`.
 Modus modules use `std:binary/modus`.
-The Mach-O writer consumes both alignment requirements. ELF, PE/COFF and Modus still use their own section placement rules.
+Each native writer owns its section placement rules. The compiler places regions before it resolves any image references.
+Formats with a static alignment limit reserve one byte for an addressable empty object. Its address must belong to its region even at the end.
+Startup can leave the backing storage of a slice in writable data. Align each static slot and its block before placing that region.
+
+The static Linux amd64 executable keeps its code at `elf.IMAGE`. Place each data region at an independently aligned virtual address.
+Start writable data after read-only data, including its padding. Load segments keep page congruence between file offsets and virtual addresses.
+The fixed virtual addresses supply higher alignment. Keep the existing layout for alignments up to one page.
+The largest alignment is 1 GiB. The next power of two leaves no room for a full aligned slot in the signed 32-bit image span.
+For alignments above one page, check the span after placing both regions. Keep the signed displacement checks for each reference.
+The static writer checks the input region addresses. The executable prefix and symbol storage bound stay the same.
+Use the same placement for a Linux amd64 workspace and for executables with system imports.
+Dynamic tables precede the code and vary with the imports. Move the complete image by a multiple of
+the largest section alignment from its static position. This preserves both section alignments and every
+internal displacement. Keep page alignment when neither section needs more.
+Modus modules retain their page placement. An ELF object leaves placement to the linker.
+
+An amd64 PE executable uses the greater of 4 KiB and its two data alignments for all section boundaries and the first section RVA.
+Moving the entire flat image by the first RVA preserves the relative references that the compiler already resolved.
+Keep file alignment at 512 bytes and base-relocation pages at 4 KiB.
+The preferred image base and loader rebasing guarantee alignments up to 64 KiB.
+The [PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) limits the mapped image to 2 GiB, including sections added by the writer.
+A Windows workspace uses PE placement. Its caller can select COFF, whose writer checks the stricter alignment limit.
+COFF uses its alignment flags to tell the linker how to place `.rdata`, `.data`, `.bss` and `.tls$M`.
+Keep the 16-byte minimum and reject requests above the 8192-byte limit of those flags.
+The PE TLS template has its own 64-byte limit.
 
 The Linux amd64 ELF object writer keeps the image constants in one section.
 If a constant holds an absolute address, emit `.data.rel.ro` and `.rela.data.rel.ro`.

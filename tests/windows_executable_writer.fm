@@ -8,24 +8,173 @@
 // Windows runs it.
 
 #import "base:target"
+#import "std:binary/image"
+#import "std:binary/pe"
 #import "std:os"
 #import "std:path"
+#import "std:strings"
 #import "std:testing"
 
 FOLDER :: "tests/data/windows_writer"
 
-// Runs the compiler with `arguments`; the build must succeed.
-compile :: proc(t: ^testing.T, arguments: []string) -> bool {
+// Runs the compiler with `arguments` and checks its status.
+compile :: proc(t: ^testing.T, arguments: []string, refusal := "") -> bool {
 	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
 	if !testing.expect(t, found && len(compiler) > 0, "FORMULA_TEST_BIN names the compiler") do return false
-	command: [10]string
+	COMMAND_CAPACITY :: 16 // Fits the compiler and the options for both alignment defines.
+	command: [COMMAND_CAPACITY]string
+	if !testing.expect(t, len(arguments) < len(command)) do return false
 	command[0] = compiler
 
 	for argument, index in arguments do command[index + 1] = argument
 
 	result, run_error := os.process_run(os.Process_Desc {command = command[:len(arguments) + 1]})
 	if !testing.expect_value(t, run_error, os.Error.None) do return false
+	defer os.process_output_destroy(result)
+	if len(refusal) != 0 {
+		return testing.expectf(t, result.exit_code == 1 && strings.contains(transmute(string) result.stderr_bytes, refusal),
+			"the compiler rejects the alignment: {}", transmute(string) result.stderr_bytes)
+	}
 	return testing.expectf(t, result.exit_code == 0, "{}: {}", arguments[1], transmute(string) result.stderr_bytes)
+}
+
+@(test)
+test_windows_static_alignment :: proc(t: ^testing.T) {
+	source :: "tests/data/windows_aligned_globals.fm"
+	// Field offsets in the PE and COFF headers.
+	SECTION_COUNT\   _FIELD :: 6
+	IMAGE_BASE\      _FIELD :: 24
+	SECTION_ALIGNMENT_FIELD :: 32
+	FILE_ALIGNMENT\  _FIELD :: 36
+	SIZE_OF_IMAGE\   _FIELD :: 56
+	VIRTUAL_SIZE\    _FIELD :: 8
+	VIRTUAL_ADDRESS\ _FIELD :: 12
+	RAW_OFFSET\      _FIELD :: 20
+	CHARACTERISTICS\ _FIELD :: 36
+	// COFF stores one plus the base-two logarithm in the alignment field.
+	COFF_ALIGNMENT_MASK :: 0x00f00000
+	ALIGN_4096_FLAG :: 0x00d00000
+	ALIGN_8192_FLAG :: 0x00e00000
+	COFF_DATA\ _ALIGNMENT :: pe.COFF_STATIC_ALIGNMENT_LIMIT
+	COFF_RODATA_ALIGNMENT :: COFF_DATA_ALIGNMENT / 2
+	folder, folder_error := os.make_directory_temp("", "formula_windows_alignment_*")
+	if !testing.expect_value(t, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	executable := path.join(folder, "aligned.exe")
+	// Use different alignments and request the loader's 64 KiB limit for writable data.
+	exe_args := ["build", source, "--target", "windows-amd64", "--cache", "never", "-o", executable,
+		"-D", "WRITE_ALIGNMENT=65536", "-D", "READ_ALIGNMENT=16384"]
+	if !compile(t, exe_args[:]) do return
+	bytes, read_error := os.read_entire_file(executable, context.allocator)
+	if !testing.expect_value(t, read_error, os.Error.None) || !testing.expect(t, len(bytes) >= pe.HEADERS_SIZE) do return
+	alignment :: pe.WINDOWS_STATIC_ALIGNMENT_LIMIT
+	testing.expect_value(t, pe.get_u32(bytes, pe.OPTIONAL_AT + SECTION_ALIGNMENT_FIELD), alignment)
+	testing.expect_value(t, pe.get_u32(bytes, pe.OPTIONAL_AT + FILE_ALIGNMENT_FIELD), pe.FILE_ALIGN)
+	testing.expect_value(t, pe.get_u64(bytes, pe.OPTIONAL_AT + IMAGE_BASE_FIELD) % alignment, 0)
+	previous_end := alignment
+
+	for index in 0..<pe.get_u16(bytes, pe.PE_AT + SECTION_COUNT_FIELD) {
+		at  := pe.SECTIONS_AT + index * pe.COFF_SECTION_HEADER_SIZE
+		rva := pe.get_u32(bytes, at + VIRTUAL_ADDRESS_FIELD)
+		testing.expect_value(t, rva, previous_end)
+		previous_end = pe.align_up(rva + pe.get_u32(bytes, at + VIRTUAL_SIZE_FIELD), alignment)
+	}
+
+	testing.expect_value(t, pe.get_u32(bytes, pe.OPTIONAL_AT + SIZE_OF_IMAGE_FIELD), previous_end)
+	#if target.OS == .Windows {
+		result, run_error := os.process_run(os.Process_Desc {command = {executable}})
+		if testing.expect_value(t, run_error, os.Error.None) {
+			defer os.process_output_destroy(result)
+			testing.expect_value(t, result.exit_code, 0)
+		}
+	}
+	refused_executable := path.join(folder, "refused.exe")
+	// 128 KiB is the first power of two above the PE limit.
+	refused_exe_args := ["build", source, "--target", "windows-amd64", "--cache", "never", "-o", refused_executable,
+		"-D", "WRITE_ALIGNMENT=131072", "-D", "READ_ALIGNMENT=16384"]
+	if !compile(t, refused_exe_args[:], "error[E7107]: the alignment of `zero_block` is `131072` bytes, but the output format supports at most `65536` bytes") do return
+	testing.expect(t, !os.exists(refused_executable))
+
+	object := path.join(folder, "aligned.obj")
+	obj_args := ["build", source, "--target", "windows-amd64", "--cache", "never", "-o", object,
+		"--emit", "obj", "-D", "OMIT_ENTRY=true", "-D", "ZERO_ONLY=true"]
+
+	for zero_only in bool.[false, true] {
+		// In the initialized case, omit the last define and its value.
+		count := len(obj_args) if zero_only else len(obj_args) - 2
+		if !compile(t, obj_args[:count]) do return
+		contents, error := os.read_entire_file(object, context.allocator)
+		if !testing.expect_value(t, error, os.Error.None) || !testing.expect(t, len(contents) >= pe.COFF_HEADER_SIZE + 3 * pe.COFF_SECTION_HEADER_SIZE) do return
+		rdata := pe.COFF_HEADER_SIZE + pe.COFF_SECTION_HEADER_SIZE
+		data  := rdata + pe.COFF_SECTION_HEADER_SIZE
+		writable_name := ".bss" if zero_only else ".data"
+		testing.expect_value(t, transmute(string) contents[rdata:rdata + len(".rdata")], ".rdata")
+		testing.expect_value(t, transmute(string) contents[data:data + len(writable_name)], writable_name)
+		testing.expect_value(t, pe.get_u32(contents, rdata + CHARACTERISTICS_FIELD) & COFF_ALIGNMENT_MASK, ALIGN_4096_FLAG)
+		testing.expect_value(t, pe.get_u32(contents, data + CHARACTERISTICS_FIELD) & COFF_ALIGNMENT_MASK, ALIGN_8192_FLAG)
+		testing.expect_value(t, pe.get_u32(contents, rdata + RAW_OFFSET_FIELD) % COFF_RODATA_ALIGNMENT, 0)
+		raw_offset := pe.get_u32(contents, data + RAW_OFFSET_FIELD)
+		testing.expect(t, raw_offset == 0 if zero_only else raw_offset > 0 && raw_offset % COFF_DATA_ALIGNMENT == 0)
+	}
+
+	refused_object := path.join(folder, "refused.obj")
+	// 16 KiB is the first power of two above the COFF limit.
+	refused_obj_args := ["build", source, "--target", "windows-amd64", "--cache", "never", "-o", refused_object,
+		"--emit", "obj", "-D", "OMIT_ENTRY=true", "-D", "READ_ALIGNMENT=16384"]
+	if !compile(t, refused_obj_args[:], "error[E7107]: the alignment of `constant data` is `16384` bytes, but the output format supports at most `8192` bytes") do return
+	testing.expect(t, !os.exists(refused_object))
+}
+
+@(test)
+test_overaligned_pe_relocation_pages :: proc(t: ^testing.T) {
+	alignment :: 4 * pe.SECTION_ALIGN // Both rebase sites fit in one section-alignment unit.
+	data_start :: 2 * alignment
+	rebases := u32.[data_start, data_start + pe.SECTION_ALIGN]
+	bytes: [3 * alignment]u8
+	bytes[0] = 0xc3 // The entry and startup both return.
+
+	for rebase in rebases do pe.put_u64(bytes[:], int(rebase), alignment)
+
+	program := image.Image {
+		bytes        = bytes[:],
+		rebases      = rebases[:],
+		code_size    = 1,
+		rodata_start = alignment,
+		rodata_size  = size_of(u64),
+		rodata_alignment = alignment,
+		.data_start,
+		data_size     = pe.SECTION_ALIGN + size_of(u64),
+		context_place = alignment,
+		initialize_arguments = -1,
+	}
+	layout: pe.Windows_Layout
+	executable := pe.windows_file(program, 0, nil, pe.SUBSYSTEM_WINDOWS_CUI, {}, context.allocator, layout = &layout)
+	SECTION_COUNT :: 6 // Three image sections, startup, imports and relocations.
+	if !testing.expect_value(t, len(layout.sections), SECTION_COUNT) do return
+	relocations := layout.sections[len(layout.sections) - 1]
+	data        := layout.sections[2]
+	testing.expect_value(t, relocations.name, ".reloc")
+	testing.expect_value(t, data.name, ".data")
+	testing.expect_value(t, pe.get_u64(executable, data.file_at), pe.IMAGE_BASE + 2 * alignment)
+	// A block contains a page RVA, its size, a 16-bit relocation and one 16-bit padding entry.
+	SINGLE_RELOCATION_BLOCK_SIZE :: 2 * size_of(u32) + 2 * size_of(u16)
+	block_size := pe.get_u32(executable, relocations.file_at + size_of(u32))
+	testing.expect_value(t, block_size, SINGLE_RELOCATION_BLOCK_SIZE)
+	testing.expect_value(t, pe.get_u32(executable, relocations.file_at), alignment + int(rebases[0]))
+	testing.expect_value(t, pe.get_u32(executable, relocations.file_at + block_size), alignment + int(rebases[1]))
+
+	invalid := program
+	invalid.rodata_alignment = 2 * pe.WINDOWS_STATIC_ALIGNMENT_LIMIT
+	testing.expect_value(t, len(pe.windows_file(invalid, 0, nil, pe.SUBSYSTEM_WINDOWS_CUI, {}, context.allocator)), 0)
+	testing.expect_value(t, len(pe.object_file(invalid, {}, context.allocator)), 0)
+
+	// Force the final mapped extent past the limit without allocating the TLS template.
+	program.thread_local_size = pe.WINDOWS_IMAGE_SIZE_LIMIT
+	range_error: pe.Windows_Range_Error
+	refused := pe.windows_file(program, 0, nil, pe.SUBSYSTEM_WINDOWS_CUI, {}, context.allocator, range_error = &range_error)
+	testing.expect_value(t, len(refused), 0)
+	testing.expect(t, range_error.virtual_extent > pe.WINDOWS_IMAGE_SIZE_LIMIT)
 }
 
 @(test)

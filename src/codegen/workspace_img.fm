@@ -204,7 +204,7 @@ image_allocate_static_slot :: proc(cg: ^backend.Codegen, slot, region: string, s
 	alignment := max(alignment, 1)
 	if !backend.static_alignment_fits(cg, slot, alignment) do return false
 	data_alignment^ = max(data_alignment^, alignment)
-	// Mach-O address targets must be inside a section, including zero-sized globals.
+	// A zero-sized address target at the end must still belong to its section.
 	size := max(size, 1) if cg.static_alignment_limit != 0 else size
 	return image_allocate_slot(cg.program, region, &cg.data_size, size, alignment, offset)
 }
@@ -509,7 +509,13 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	cg.thread_local_block = thread_local_block
 	file_storage: []u8
 	cg.fixed_image = purpose == .Executable && ws_target == .Linux && !object
-	own_elf       := elf_storage != nil && cg.fixed_image && cg.machine.architecture == .amd64
+	// Linux system imports use object relocations in a final executable.
+	linux_elf  := ws_target == .Linux && cg.machine.architecture == .amd64 && (purpose == .Executable || purpose == .Workspace)
+	windows_pe := ws_target == .Windows && (purpose == .Executable || purpose == .Workspace)
+	if linux_elf do cg.static_alignment_limit = elf.STATIC_ALIGNMENT_LIMIT
+	if windows_pe do cg.static_alignment_limit = pe.WINDOWS_STATIC_ALIGNMENT_LIMIT
+	if ws_target == .Windows && object do cg.static_alignment_limit = pe.COFF_STATIC_ALIGNMENT_LIMIT
+	own_elf       := elf_storage != nil && linux_elf && cg.fixed_image
 	reserve_tail  := own_elf && release && !debug_info && arena.reserved > 0 && arena.commit == nil && program.observed_image == nil
 	tail_capacity := elf_symbol_tail_size(program, reachable_slice) if reserve_tail else 0
 	if own_elf && release {
@@ -636,7 +642,10 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 			t  := program.types[s.type_id]
 			al := t.align
 			if al < 1 do al = 1
+			if ws_target == .Windows && object && !backend.static_alignment_fits(&cg, s.name, int(al)) do return fail
 			slot_size := int(t.size)
+			// A COFF TLS address must also belong to its section.
+			if ws_target == .Windows && object do slot_size = max(slot_size, 1)
 			if ws_target == .Darwin {
 				// Even an empty variable needs a distinct address inside the thread block.
 				slot_size = max(slot_size, 1)
@@ -795,9 +804,11 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 
 	for sid in proc_syms[:proc_count] do emitted_procedures[sid] = true
 
-	data_alignment = max(data_alignment, int(cg.static_slot_alignment))
-	data_prefix   := memory.align_forward(int(cg.loaded_file_size), data_alignment)
-	data_extent   := data_prefix + int(cg.data_size)
+	data_alignment      = max(data_alignment, int(cg.static_slot_alignment))
+	writable_alignment := max(data_alignment, int(cg.loaded_file_alignment))
+	if !backend.static_alignment_fits(&cg, "writable data", writable_alignment) do return fail
+	data_prefix := memory.align_forward(int(cg.loaded_file_size), data_alignment)
+	data_extent := data_prefix + int(cg.data_size)
 	if !image_size_fits(program, "writable data with loaded files", data_extent) do return fail
 	global_data_offset := u32(data_prefix)
 	cg.data_size        = u32(data_extent)
@@ -813,14 +824,23 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		cg.ctx_def_data_off += global_data_offset
 	}
 
-	// Compute flat `[text | rodata | data]` section offsets (page-aligned for ELF/PE segments).
-	code_extent := max(memory.align_forward(int(cg.code.length), IMAGE_PAGE_SIZE), IMAGE_PAGE_SIZE)
+	// PE places all sections at the strongest alignment. ELF aligns virtual addresses independently.
+	section_alignment := IMAGE_PAGE_SIZE
+	if windows_pe do section_alignment = pe.windows_section_alignment(int(cg.rodata_alignment), writable_alignment)
+	rodata_offset := max(memory.align_forward(int(cg.code.length), section_alignment), section_alignment)
 	// Empty only in a module of modus, which then has no page of constant data.
-	read_only_extent := code_extent + memory.align_forward(int(cg.rodata.length), IMAGE_PAGE_SIZE)
-	image\   _extent := read_only_extent + max(memory.align_forward(int(cg.data_size), IMAGE_PAGE_SIZE), IMAGE_PAGE_SIZE)
+	data_offset     := rodata_offset + memory.align_forward(int(cg.rodata.length), section_alignment)
+	overaligned_elf := linux_elf && max(int(cg.rodata_alignment), writable_alignment) > elf.EXECUTABLE_PAGE_SIZE
+	if overaligned_elf {
+		rodata_offset = elf.executable_region_start(rodata_offset, int(cg.rodata_alignment))
+		data_offset   = elf.executable_region_start(rodata_offset + int(cg.rodata.length), writable_alignment)
+	}
+	image_extent := data_offset + max(memory.align_forward(int(cg.data_size), section_alignment), section_alignment)
+	if overaligned_elf && !image_displacement_fits(program, "the over-aligned ELF image span", i64(image_extent)) do return fail
+	if windows_pe && purpose == .Executable && !windows_image_size_fits(program, image_extent + section_alignment) do return fail
 	if !image_size_fits(program, "the page-aligned image", image_extent) do return fail
-	rodata_start := u32(code_extent)
-	data\ _start := u32(read_only_extent)
+	rodata_start := u32(rodata_offset)
+	data\ _start := u32(data_offset)
 	total_image  := u32(image_extent)
 
 	// Each patch or data relocation produces at most one rebase or one reference.
@@ -1017,7 +1037,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 
 	if purpose == .Executable && ws_target == .Windows && startup != 0 && reachable_slice[startup] && program.entry_symbol != 0 {
 		initialize_arguments := int(program.symbols[initialize_arguments_sym].code_offset) if initialize_arguments_sym != 0 else -1
-		references := pe.windows_entry_references(image_extent, int(program.symbols[startup].code_offset), code_extent + int(ctx_ro_off), initialize_arguments, int(program.symbols[program.entry_symbol].code_offset))
+		references := pe.windows_entry_references(image_extent, int(program.symbols[startup].code_offset), rodata_offset + int(ctx_ro_off), initialize_arguments, int(program.symbols[program.entry_symbol].code_offset))
 
 		for reference in references {
 			if !image_displacement_fits(program, "the Windows entry stub", i64(reference.displacement)) do return fail
@@ -1111,7 +1131,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		.foreign_syms,
 		data_size        = cg.data_size,
 		rodata_alignment = int(cg.rodata_alignment),
-		data_alignment   = max(data_alignment, int(cg.loaded_file_alignment)),
+		data_alignment   = writable_alignment,
 		.entry_place,
 		context_default_place      = i64(data_start + cg.ctx_def_data_off) if cg.has_ctx_runtime else -1,
 		initialize_arguments_place = i64(program.symbols[initialize_arguments_sym].code_offset) if initialize_arguments_sym != 0 else -1,

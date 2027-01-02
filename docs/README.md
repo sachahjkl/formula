@@ -446,6 +446,9 @@ Each member of a `bit_field` uses its own declared type.
 Named `struct` declarations are nominal. Unnamed `struct { ... }` types share structural identity when their field names, types, order, and layout flags match.
 Give each direct field a different name. Use `_` for padding.
 Use `#align(N)` to increase the alignment. Choose a positive power of two that fits in `u32`.
+For static storage, a Linux amd64 executable supports alignments up to 1 GiB.
+If a region needs more than one page of alignment, the image and its padding must fit in a signed 32-bit span.
+Windows amd64 supports alignments up to 64 KiB in executable static storage and 8192 bytes in COFF sections.
 A `typeid` constant cannot set an alignment, a `bit_field` member width, or an enum member value.
 This also applies to distinct types based on `typeid`.
 The size of a type includes its final padding and any union tag. It cannot exceed 4,294,967,295 bytes.
