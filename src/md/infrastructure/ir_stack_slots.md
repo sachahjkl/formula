@@ -58,6 +58,19 @@ Measured on a build of `src/driver` with one thread (`perf stat -e instructions:
 - **A Win64 frame holds no homes of the parameters.** A procedure of `.Shared` pairing keeps its argument registers in the shadow space that its caller reserves above the return address ([../features/calling_conventions.md](../features/calling_conventions.md)), so its frame holds only its slots and spills, as on SysV. Until 2026-12-10 the frame held a home for each of the four integer and the four float argument registers, 64 bytes that no slot shared: the frames of `tests/dce_stack_rodata/lib.fm` were 96 and 80 bytes on Windows for 32 and 16 on Linux, and they are now the same.
 - **A slot of the startup is not in the frame** (`FLAG_SLOT_STATIC`, [one_ir.md](one_ir.md), "Step 2, conventions, the startup and `--no-simd`"). It takes its own place in a block of static data, shares it with no slot, and the analyses above skip it.
 
+## Local alignment on amd64
+
+When a place needs more than 16 bytes of alignment, round a copy of RBP down to the largest local alignment.
+All local places use this common base, including reused places and compiler temporaries.
+The adjustment is at most the alignment minus 16. The allocator reserves this space before spills.
+The indirect result pointer stays above the places. Spills and parameter homes keep their fixed offsets from RBP.
+
+Store RBP in a fixed home and mask the copy in memory. This leaves every argument register intact, including RAX under custom conventions.
+Reload it with `mov` and form addresses with `lea`: a conditional move can still need the comparison flags.
+Use the general argument path for local aggregates because the fast parallel moves read fixed RBP offsets.
+The frame size includes the home and padding. Windows stack probes cover the whole frame.
+The prologue preserves the RBP chain. The alignment operation changes neither RBP nor RSP.
+
 ## Refused forms
 
 - **Scope numbers carried on each slot, compared in the allocator.** A pass can move an access out of the region of its scope, and the inliner would have to renumber the scopes of the callee.
