@@ -67,6 +67,8 @@ import_available_target :: proc(p: ^Program, file_index: File_Id, node: u32) -> 
 import_reference :: proc(bc: ^Body_Checker, node: u32, sym: u32) {
 	p := bc.program
 	if !symbol_is_weak_import(p, sym) || bc.in_import_available do return
+	// Declaration checks only resolve the type of an expansion default.
+	if bc.in_expand_default && bc.unevaluated_operand do return
 	if bc.proc_symbol != 0 && bc.proc_symbol < p.symbol_count {
 		update_body_marks(bc, SYMBOL_MARK_WEAK_IMPORT)
 		return
@@ -185,9 +187,10 @@ Import_Guard :: struct {
 	outer:  i32,
 }
 
-// A node to walk, and the innermost guard in force there.
+// A checked node to walk, and the innermost guard in force there.
 @(private = "file")
 Guard_Walk_Item :: struct {
+	file:  File_Id,
 	node:  u32,
 	guard: i32,
 }
@@ -214,12 +217,25 @@ check_import_guards :: proc(p: ^Program) {
 	allocator := memory.arena_allocator(p.arena)
 	walked    := collections.stack_make([]u64 {}, allocator)
 	defer collections.stack_release(&walked)
+	parents: []Call_Target
 
 	for sid := u32(1); sid < p.symbol_count; sid += 1 {
 		s := &p.symbols[sid]
-		if (s.marks & SYMBOL_MARK_WEAK_IMPORT) == 0 || s.is_foreign || s.kind != .Proc || u32(s.file_index) >= p.file_count do continue
-		root := import_guard_root(p, s.file_index, s.decl_node)
-		key  := u64(u32(s.file_index)) << 32 | u64(root)
+		if !import_guard_body(p, s) do continue
+		if parents == nil {
+			ready: bool
+			parents, ready = import_guard_parents(p)
+			if !ready do return
+		}
+		file, node := s.file_index, s.decl_node
+
+		for parents[file].node != parser.NO_NODE {
+			parent    := parents[file]
+			file, node = parent.file, parent.node
+		}
+
+		root := import_guard_root(p, file, node)
+		key  := u64(u32(file)) << 32 | u64(root)
 		seen := false
 
 		for index in 0..<walked.count {
@@ -227,35 +243,86 @@ check_import_guards :: proc(p: ^Program) {
 		}
 
 		if seen do continue
-		_     = collections.stack_push(&walked, key)
-		walk := Guard_Walk {.p, file = s.file_index}
+		if !collections.stack_push(&walked, key) {
+			import_guard_storage_error(p, file, root)
+			return
+		}
+		walk       := Guard_Walk {.p, .file}
 		walk.items  = collections.stack_make([]Guard_Walk_Item {}, allocator)
 		walk.guards = collections.stack_make([]Import_Guard {}, allocator)
-		first      := int(walk.items.count)
-		guard_walk_children(&walk, root, -1)
+		guard_walk_push(&walk, root, -1)
 
-		for low, high := first, int(walk.items.count) - 1; low < high; low, high = low + 1, high - 1 {
-			walk.items.items[low], walk.items.items[high] = walk.items.items[high], walk.items.items[low]
-		}
-
-		for walk.items.count > 0 {
+		for walk.items.count > 0 && !p.table_full {
 			walk.items.count -= 1
-			item := walk.items.items[walk.items.count]
+			item     := walk.items.items[walk.items.count]
+			walk.file = item.file
 			guard_walk_node(&walk, item.node, item.guard)
 		}
 
 		collections.stack_release(&walk.items)
 		collections.stack_release(&walk.guards)
+		if p.table_full do return
 	}
 }
 
-// The top-level declaration of `file` that holds `node`, or `node` when none does, as code that `#insert` writes.
+@(private = "file")
+import_guard_body :: proc(p: ^Program, symbol: ^Symbol_Info) -> bool {
+	return (symbol.marks & SYMBOL_MARK_WEAK_IMPORT) != 0 && symbol.kind == .Proc &&
+	!symbol.is_foreign && !symbol.removed && u32(symbol.file_index) < p.file_count
+}
+
+// A lifted literal in an expanded or inserted body must start at the outer declaration.
+// Starting at the clone would lose the guards of the call or insertion.
+@(private = "file")
+import_guard_parents :: proc(p: ^Program) -> ([]Call_Target, bool) {
+	parents, ready := memory.arena_allocate_slice(p.arena, Call_Target, int(p.file_count))
+	if !ready {
+		storage_error(p, p.place_file, p.place_token, "the checker cannot store the weak import guard sites", "E5004")
+		return nil, false
+	}
+
+	for instance in p.expand_instances[:p.expand_instance_count] {
+		if instance.body_node != parser.NO_NODE && instance.call_file < instance.body_file {
+			parents[instance.body_file] = {file = instance.call_file, node = instance.call_node}
+		}
+	}
+
+	for sid in u32(1)..<p.symbol_count {
+		symbol := &p.symbols[sid]
+		if !import_guard_body(p, symbol) do continue
+		file := symbol.file_index
+
+		for parents[file].node != parser.NO_NODE do file = parents[file].file
+
+		source := p.files[file]
+		if source.iterator_body || source.insert_parent != nil {
+			// A generated file can also contain a top-level declaration. Only a
+			// checked insertion supplies a lexical parent for the guard walk.
+			for index in u32(0)..<p.file_count {
+				parent := p.files[index]
+
+				for node in u32(1)..<parent.ast.node_count {
+					child := guard_inserted_file(p, parent, node)
+					if child != NO_FILE && index < u32(child) do parents[child] = { file = File_Id(index), .node }
+				}
+			}
+
+			break
+		}
+	}
+
+	return parents, true
+}
+
+// The outer declaration of a source file, or the root of a cloned declaration.
 @(private = "file")
 import_guard_root :: proc(p: ^Program, file: File_Id, node: u32) -> u32 {
-	f  := p.files[file]
+	f    := p.files[file]
+	root := f.ast.root
+	if f.ast.nodes[root].kind != .File do return root
 	at := f.ast.tokens[f.ast.nodes[node].token].start
 
-	for decl := f.ast.nodes[f.ast.root].a; decl != parser.NO_NODE; decl = f.ast.nodes[decl].next {
+	for decl := f.ast.nodes[root].a; decl != parser.NO_NODE; decl = f.ast.nodes[decl].next {
 		dn := f.ast.nodes[decl]
 		if dn.span_end > dn.span_start && at >= dn.span_start && at < dn.span_end do return decl
 	}
@@ -264,16 +331,35 @@ import_guard_root :: proc(p: ^Program, file: File_Id, node: u32) -> u32 {
 }
 
 @(private = "file")
+import_guard_storage_error :: proc(p: ^Program, file: File_Id, node: u32) {
+	storage_error(p, file, p.files[file].ast.nodes[node].token, "the checker cannot store the weak import guard walk", "E5004")
+}
+
+@(private = "file")
 guard_walk_push :: proc(walk: ^Guard_Walk, node: u32, guard: i32) {
-	if node != parser.NO_NODE do _ = collections.stack_push(&walk.items, Guard_Walk_Item { .node, .guard })
+	guard_walk_push_at(walk, walk.file, node, guard)
+}
+
+@(private = "file")
+guard_walk_push_at :: proc(walk: ^Guard_Walk, file: File_Id, node: u32, guard: i32) {
+	if node != parser.NO_NODE && !collections.stack_push(&walk.items, Guard_Walk_Item { .file, .node, .guard }) {
+		import_guard_storage_error(walk.p, file, node)
+	}
 }
 
 // Pushes each node of the list that starts at `head`.
 @(private = "file")
 guard_walk_list :: proc(walk: ^Guard_Walk, head: u32, guard: i32) {
-	f := walk.p.files[walk.file]
+	guard_walk_list_at(walk, walk.file, head, guard)
+}
 
-	for node := head; node != parser.NO_NODE; node = f.ast.nodes[node].next do guard_walk_push(walk, node, guard)
+@(private = "file")
+guard_walk_list_at :: proc(walk: ^Guard_Walk, file: File_Id, head: u32, guard: i32) {
+	f := walk.p.files[file]
+
+	for node := head; node != parser.NO_NODE; node = f.ast.nodes[node].next {
+		guard_walk_push_at(walk, file, node, guard)
+	}
 }
 
 // Pushes the children of `node`, each a list.
@@ -314,7 +400,11 @@ guard_after :: proc(walk: ^Guard_Walk, condition: u32, guard: i32) -> i32 {
 		operand := n.b if is_and else node
 		if guard_is_available_call(walk, operand) {
 			target := import_available_target(walk.p, walk.file, f.ast.nodes[operand].b)
-			if target != 0 && collections.stack_push(&walk.guards, Import_Guard { symbol = target, outer = result }) {
+			if target != 0 {
+				if !collections.stack_push(&walk.guards, Import_Guard { symbol = target, outer = result }) {
+					import_guard_storage_error(walk.p, walk.file, operand)
+					return result
+				}
 				result = i32(walk.guards.count - 1)
 			}
 		}
@@ -334,8 +424,8 @@ guard_holds :: proc(walk: ^Guard_Walk, guard: i32, sym: u32) -> bool {
 	return false
 }
 
-// Walks `node`: it checks the node and pushes its children in the order of the source, then turns them over on the
-// stack, so the walk meets the uses, and reports the errors, in the order of the source.
+// Reverse the newly queued nodes so diagnostics follow the traversal order,
+// even when a checked argument or body comes from another file.
 @(private = "file")
 guard_walk_node :: proc(walk: ^Guard_Walk, node: u32, guard: i32) {
 	first := int(walk.items.count)
@@ -347,10 +437,52 @@ guard_walk_node :: proc(walk: ^Guard_Walk, node: u32, guard: i32) {
 }
 
 @(private = "file")
+guard_inserted_file :: proc(p: ^Program, file: ^Source_File, node: u32) -> File_Id {
+	kind := file.ast.nodes[node].kind
+	if kind != .Stmt_Insert && kind != .Stmt_Comptime_For && kind != .Expr_Insert do return NO_FILE
+	binding := file.node_symbols[node]
+	if binding == 0 || binding - 1 >= p.file_count do return NO_FILE
+	return File_Id(binding - 1)
+}
+
+// The checked bindings replace the written arguments. A Code argument, for
+// example, only runs where the expansion inserts it.
+@(private = "file")
+guard_walk_expansion :: proc(walk: ^Guard_Walk, node, binding: u32, guard: i32) {
+	p := walk.p
+	instance_index := binding - EXPAND_SYMBOL_BASE
+	if instance_index >= p.expand_instance_count do return
+	instance := &p.expand_instances[instance_index]
+	if instance.body_node == parser.NO_NODE || instance.call_file != walk.file || instance.call_node != node do return
+	// Each checked body and default is in a newer file. Explicit arguments
+	// are children of the call in the same file.
+	if instance.body_file <= walk.file do return
+
+	for argument_index in instance.first_arg..<instance.first_arg + instance.arg_count {
+		argument := &p.expand_args[argument_index]
+		guard_walk_push_at(walk, argument.arg_file, argument.arg_node, guard)
+	}
+
+	results := p.types[instance.proc_type].kind_data.procedure_returns
+
+	for field_index in results.first_field..<results.first_field + results.count {
+		field := &p.fields[field_index]
+		if .Has_Default in field.flags do guard_walk_push_at(walk, instance.body_file, field.default_node, guard)
+	}
+
+	guard_walk_push_at(walk, instance.body_file, instance.body_node, guard)
+}
+
+@(private = "file")
 guard_walk_visit :: proc(walk: ^Guard_Walk, node: u32, guard: i32) {
 	p := walk.p
 	f := p.files[walk.file]
 	n := f.ast.nodes[node]
+	if has_expression_flag(f, node, .Unevaluated) do return
+	if is_iterator_expansion(f, node) {
+		guard_walk_expansion(walk, node, f.node_symbols[node], guard)
+		return
+	}
 	#partial switch n.kind {
 	case .Stmt_If:
 		// The clauses of a chain of `else if`, then its last `else`: a condition guards only its own `then` block.
@@ -381,6 +513,11 @@ guard_walk_visit :: proc(walk: ^Guard_Walk, node: u32, guard: i32) {
 		guard_walk_push(walk, n.b, right_guard)
 	case .Expr_Call:
 		if guard_is_available_call(walk, node) do return
+		binding := f.node_symbols[node]
+		if binding >= EXPAND_SYMBOL_BASE && binding < BUILTIN_SYMBOL_BASE {
+			guard_walk_expansion(walk, node, binding, guard)
+			return
+		}
 		target := import_available_target(p, walk.file, n.a)
 		if target != 0 && symbol_is_weak_import(p, target) {
 			if !guard_holds(walk, guard, target) do import_newer_error(p, walk.file, n.a, target, true)
@@ -388,9 +525,17 @@ guard_walk_visit :: proc(walk: ^Guard_Walk, node: u32, guard: i32) {
 			guard_walk_push(walk, n.a, guard)
 		}
 		guard_walk_list(walk, n.b, guard)
+	case .Stmt_Insert, .Stmt_Comptime_For, .Expr_Insert:
+		file := guard_inserted_file(p, f, node)
+		if file != NO_FILE && file > walk.file {
+			generated := p.files[file]
+			head      := generated.ast.nodes[generated.ast.root].a
+			if n.kind == .Expr_Insert do guard_walk_push_at(walk, file, head, guard)
+			else do guard_walk_list_at(walk, file, head, guard)
+		}
 	case .Expr_Ident, .Expr_Selector:
 		target := import_available_target(p, walk.file, node)
-		if target != 0 && symbol_is_weak_import(p, target) {
+		if target != 0 && !p.symbols[target].is_polymorphic && symbol_is_weak_import(p, target) {
 			if !guard_holds(walk, guard, target) do import_newer_error(p, walk.file, node, target, false)
 		} else if n.kind == .Expr_Selector {
 			guard_walk_push(walk, n.a, guard)

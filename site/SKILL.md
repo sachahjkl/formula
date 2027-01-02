@@ -862,6 +862,7 @@ For a string tag, call `reflect.struct_tag_lookup(field.struct_tag, key)` from `
 Each expansion gets its own omitted defaults. A `#run` in a default runs once for that expansion.
 Neither `type_of` nor `compiles` starts the run. A default uses the bindings of its signature.
 In a default, `or_return` propagates failure to the calling procedure. In the body, it ends the expanded call.
+On Windows, a `windows.available` guard at the call site also covers the expanded body and its omitted defaults.
 
 Procedures marked `#expand` (postfix `proc(...) #expand` or prefix `#expand proc(...)`) expand inline at the call site with full hygiene by default. Macro locals never shadow or mutate caller variables.
 An expansion needs a caller body. A computed array at file scope cannot use an expansion's result type to check its elements, even at length zero or inside `#run`.
