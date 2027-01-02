@@ -136,6 +136,11 @@ Check the volatile flag in the local forwarding walk only for operations that ca
 Route dynamic writes and volatile accesses to the same invalidation path. Keep the order of instructions and table entries.
 Seed CFG cleanup from the dominator walk when phase C kept its edges.
 If folding removed an edge, compute reachability again before deleting blocks and phi inputs.
+Keep the phase C dominator and loop facts for the second preheader pass if folding and cleanup preserve the CFG.
+Check the current phi inputs again because scalar folding can change them without changing the CFG.
+On the compiler sources at 674fbb02c, this reused 2,932 of 3,752 analyses.
+Nine alternating no-cache release builds at 16 threads used 0.106% fewer user instructions at the paired median.
+Every executable matched the single-thread reference.
 
 When the high result reuses a low input register, consume both low inputs first.
 Use the flag-preserving materializer between ADD and ADC, including for a zero high input.
